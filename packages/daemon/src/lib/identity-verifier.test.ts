@@ -604,7 +604,9 @@ describe("boundedIdentityVerifier", () => {
       `,
       )
       const loaded = await loadIdentityVerifier(path)
-      const wrapped = boundedIdentityVerifier(loaded)
+      // The race under test is the deadline callback, not the default bound (30030 raised it to 3000ms),
+      // so the 1200ms block below crosses an explicit 1000ms bound.
+      const wrapped = boundedIdentityVerifier(loaded, { waitMs: 1_000 })
       const completionLog = vi.spyOn(console, "error").mockImplementation(() => {})
       const previousLevel = getLogLevel()
       setLogLevel("info")
