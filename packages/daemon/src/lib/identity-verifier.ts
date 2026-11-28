@@ -174,11 +174,12 @@ const VERDICT_TTL_MS = 30_000
 // 28947: 250 ms was set against a steady-state probe (p50 2 ms); the measured cold tail — generation
 // starts, register waves, the supervisor-socket leg under load — runs past it, and every refusal in
 // the daemon log clustered there. The wait is scoped to the calling connection, so only the cold call
-// itself pays. 30030 (@cto 89412ca3, 2026-11-28): 1000 ms still lost the race 7 times in 12 h under host
-// load (every refusal "verifier child still running"); of 501 probes that outlived 1000 ms in 24 h, 83
-// ran past 3 s. 3000 ms stays under the socket's 5 s ack budget; the retry stays the fallback. Undo is
-// this constant.
-const VERDICT_WAIT_MS = 3_000
+// itself pays. 30030 (@cto 1043d0e4, 2026-11-28): 1000 ms still lost the race 7 times in 12 h under host
+// load (every refusal "verifier child still running"). The 24 h "landed after" distribution: 501 probes
+// over 1 s, 83 over 3 s, 19 over 5 s, max 7420 ms. 8000 ms covers that max, only a slow probe waits it,
+// and a refusal plus retry costs more than the wait. It stays under the wire client's default 10 s call
+// timeout (callTimeoutMs in wire/src/client.ts); the retry stays the fallback. Undo is this constant.
+const VERDICT_WAIT_MS = 8_000
 const VERDICT_CACHE_MAX = 1_024
 
 /**
