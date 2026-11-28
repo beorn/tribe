@@ -42,8 +42,8 @@ export function parseThreshold(s: string): number {
  * drift onto a second hand-kept number.
  */
 export const RECALL_INDEX_CADENCE = "4h"
-/** `timeout -k 10 600` on the recall-index command. */
-export const RECALL_INDEX_RUN_TIMEOUT_SEC = 600
+/** `timeout -k 10 1800` on the recall-index command (#39347: loaded daytime session phase ran 510s to >600s). */
+export const RECALL_INDEX_RUN_TIMEOUT_SEC = 1800
 /** Extra window beyond the command timeout so a full-length run still counts as on-cadence. */
 export const RECALL_INDEX_RUN_SLACK = "5m"
 /** Timeout plus slack. Derived: a longer timeout widens the reader window. */
@@ -82,8 +82,8 @@ export interface IndexFreshness {
 
 /**
  * ms → "45s" / "62m" / "7.0h", for a verdict's own label. Minutes hold to six hours: the default window is cadence
- * plus run time (255m at 4h, 33868), and in tenths of an hour a 260m-old index against it would read "4.3h old vs
- * 4.3h window", a stale verdict naming two equal numbers.
+ * plus run time (275m at 4h + 30m timeout + 5m slack, #39347), and in tenths of an hour a 280m-old index against it
+ * would read "4.7h old vs 4.6h window", a stale verdict naming near-equal rounded hours.
  */
 export function describeMs(ms: number): string {
   if (ms < 60_000) return `${Math.round(ms / 1000)}s`

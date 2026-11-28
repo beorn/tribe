@@ -1290,7 +1290,7 @@ describe("recall search output", () => {
       const text = callsText(logSpy)
       expect(text).toContain('No matches found for "nohits"')
       expect(text).toContain(
-        `transcript index rebuilt ${rebuilt} (30m ago, within its 255m schedule window); sessions after that may be absent`,
+        `transcript index rebuilt ${rebuilt} (30m ago, within its 275m schedule window); sessions after that may be absent`,
       )
     } finally {
       process.exitCode = previousExitCode
@@ -1577,7 +1577,7 @@ describe("recall search output", () => {
         expect(stdoutLines()).toEqual([
           `\x1b[2mSearching: "goldenneedle" last 30d\x1b[0m\n`,
           `Found 8 matches for "goldenneedle" in 0ms:\n`,
-          "\x1b[2m  transcript index rebuilt 2026-10-20T12:00:00.000Z (0s ago, within its 255m schedule window); sessions after that may be absent\x1b[0m",
+          "\x1b[2m  transcript index rebuilt 2026-10-20T12:00:00.000Z (0s ago, within its 275m schedule window); sessions after that may be absent\x1b[0m",
           HEAVY,
           "\u{1F4C1} golden-a...  |  /test/golden  |  2h ago",
           HEAVY,
@@ -1650,7 +1650,7 @@ describe("recall search output", () => {
         expect(stdoutLines()).toEqual([
           `\x1b[2mSearching: "livegoldenneedle" last 30d\x1b[0m\n`,
           `Found 5 matches for "livegoldenneedle" in 0ms:\n`,
-          "\x1b[2m  transcript index rebuilt 2026-10-20T12:00:00.000Z (0s ago, within its 255m schedule window); sessions after that may be absent\x1b[0m",
+          "\x1b[2m  transcript index rebuilt 2026-10-20T12:00:00.000Z (0s ago, within its 275m schedule window); sessions after that may be absent\x1b[0m",
           HEAVY,
           "\u{1F534} CURRENT SESSION  |  4 matches",
           HEAVY,

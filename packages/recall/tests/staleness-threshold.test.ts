@@ -43,9 +43,9 @@ describe("parseThreshold", () => {
     expect(() => parseThreshold("")).toThrow(/invalid duration/)
   })
 
-  test('default RECALL_STALE_THRESHOLD_DEFAULT is "255m" — covers the scheduled 4h rebuild (33868)', () => {
-    expect(RECALL_STALE_THRESHOLD_DEFAULT).toBe("255m")
-    expect(parseThreshold(RECALL_STALE_THRESHOLD_DEFAULT)).toBe(255 * 60 * 1000)
+  test('default RECALL_STALE_THRESHOLD_DEFAULT is "275m" — covers the scheduled 4h rebuild + 30m timeout (39347)', () => {
+    expect(RECALL_STALE_THRESHOLD_DEFAULT).toBe("275m")
+    expect(parseThreshold(RECALL_STALE_THRESHOLD_DEFAULT)).toBe(275 * 60 * 1000)
   })
 })
 
@@ -57,9 +57,9 @@ describe("getStaleThresholdMs (env override)", () => {
     else process.env.RECALL_STALE_THRESHOLD = originalEnv
   })
 
-  test("defaults to 255m when env unset", () => {
+  test("defaults to 275m when env unset", () => {
     delete process.env.RECALL_STALE_THRESHOLD
-    expect(getStaleThresholdMs()).toBe(255 * 60 * 1000)
+    expect(getStaleThresholdMs()).toBe(275 * 60 * 1000)
   })
 
   test('honors RECALL_STALE_THRESHOLD="10m"', () => {

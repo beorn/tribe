@@ -271,7 +271,7 @@ async function refreshClaudeForQuery(
   } catch (error) {
     const busy =
       error instanceof IndexWriterBusyError ||
-      /exceeded the 10m refresh budget|already active/.test(error instanceof Error ? error.message : String(error))
+      /exceeded the \d+m refresh budget|already active/.test(error instanceof Error ? error.message : String(error))
     if (busy) return receipt({ stoppedBy: "busy", notSearched: candidates.length, roots: walked })
     throw error
   }

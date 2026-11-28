@@ -13,6 +13,7 @@ import * as path from "path"
 import * as fs from "fs"
 import { pathToFileURL } from "node:url"
 import { CURRENT_SCHEMA_VERSION, DB_PATH, initSchema } from "./db-schema.ts"
+import { RECALL_INDEX_RUN_TIMEOUT_SEC } from "../lib/staleness.ts"
 
 // Re-export constants from schema
 export { CLAUDE_DIR, DB_PATH, PROJECTS_DIR, MAX_CONTENT_SIZE } from "./db-schema.ts"
@@ -125,7 +126,7 @@ export function acquireIndexWriter(db: Database) {
   if (lock !== null) return lock
 
   // Read diagnostic age only after the kernel proves another owner. Match
-  // the host's 10m budget so reports cannot hide a stuck lifecycle/manual run.
+  // the host's run timeout budget so reports cannot hide a stuck lifecycle/manual run.
   let owner: unknown
   try {
     owner = JSON.parse(fs.readFileSync(lockPath, "utf8"))
@@ -141,9 +142,10 @@ export function acquireIndexWriter(db: Database) {
   ) {
     throw new Error(`Recall active index writer has invalid start evidence: ${lockPath}`)
   }
-  if (Date.now() - owner.startedAt > 10 * 60_000) {
+  const budgetMs = RECALL_INDEX_RUN_TIMEOUT_SEC * 1000
+  if (Date.now() - owner.startedAt > budgetMs) {
     throw new Error(
-      `Recall index writer exceeded the 10m refresh budget for ${db.filename}; inspect the active run before retrying.`,
+      `Recall index writer exceeded the ${Math.round(RECALL_INDEX_RUN_TIMEOUT_SEC / 60)}m refresh budget for ${db.filename}; inspect the active run before retrying.`,
     )
   }
   throw new IndexWriterBusyError(

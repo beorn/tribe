@@ -370,7 +370,7 @@ describe("Recall refresh completion", () => {
 
   test("a writer exceeding the refresh budget is a failure, not endless reported contention", async () => {
     using lock = tryAcquireFlock(`${realpathSync(dbPath)}.rebuild.lock`, {
-      body: JSON.stringify({ startedAt: Date.now() - 11 * 60_000 }),
+      body: JSON.stringify({ startedAt: Date.now() - 31 * 60_000 }),
     })
     expect(lock).not.toBeNull()
     await expect(cmdIndex({ incremental: true })).rejects.toThrow("exceeded")

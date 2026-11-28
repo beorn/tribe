@@ -144,7 +144,7 @@ export function readIndexProvenance(options: { refresh?: boolean }): IndexProven
 }
 
 /**
- * 33868: "complete" means inside the declared schedule window (cadence plus run time, 255m at 4h), not "through now".
+ * 33868 / 39347: "complete" means inside the declared schedule window (cadence plus run time, 275m at 4h + 30m timeout + 5m slack), not "through now".
  * Name the transcript index's rebuild time on complete text answers so an empty or short answer is never read as
  * "nothing happened since". Vault lexical search reads its own bound DB and is not covered by this stamp.
  */
