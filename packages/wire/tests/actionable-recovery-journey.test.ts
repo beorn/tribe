@@ -1271,15 +1271,15 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
     expect(absentAuthority.stderr).toContain("--session <name>")
     expect(absentAuthority.stderr).toContain("--anonymous")
 
-    // End the wake fixture's obligations before testing one-time drain and transport replacement.
+    // End foreign's wake obligation so its one-time drain clears it; keep own's ball open across the
+    // foreign read so post-foreign cli_inbox_status verifies unread_count=1 under #38730 (settled balls
+    // stop counting as unread immediately).
     const settledDb = openDatabase(dbPath)
     const settledStatements = createStatements(settledDb)
-    for (const [id, recipient] of [
-      ["managed-cli-own-request", runtimeName],
-      ["managed-cli-foreign-request", foreignName],
-    ] as const) {
-      settledStatements.closePendingRequest.run({ $request_id: id, $recipient: recipient })
-    }
+    settledStatements.closePendingRequest.run({
+      $request_id: "managed-cli-foreign-request",
+      $recipient: foreignName,
+    })
     settledDb.close()
 
     const foreignRead = await runCli(["inbox", "--consume", "--json"], cliEnv, {
@@ -1305,6 +1305,14 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
       unread_count: 1,
     })
     postForeignObserver.close()
+
+    // End own's wake obligation before testing one-time cursor drain and transport replacement.
+    const settleOwnDb = openDatabase(dbPath)
+    createStatements(settleOwnDb).closePendingRequest.run({
+      $request_id: "managed-cli-own-request",
+      $recipient: runtimeName,
+    })
+    settleOwnDb.close()
 
     const drainRun = await runCli(["inbox", "--consume", "--json"], cliEnv, { throughParent: true })
     expect(drainRun.exitCode, drainRun.stderr).toBe(0)
