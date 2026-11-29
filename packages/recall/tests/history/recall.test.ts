@@ -383,6 +383,7 @@ describe("recall integration", () => {
   let fixtureDir = ""
   let previousDbPath: string | undefined
   let previousClaudeDir: string | undefined
+  let previousSkipProviders: string | undefined
   beforeAll(() => {
     previousDbPath = process.env.RECALL_DB_PATH
     fixtureDir = fs.mkdtempSync(join(tmpdir(), "recall-integration-"))
@@ -392,6 +393,10 @@ describe("recall integration", () => {
     previousClaudeDir = process.env.CLAUDE_DIR
     process.env.CLAUDE_DIR = join(fixtureDir, "claude")
     fs.mkdirSync(join(process.env.CLAUDE_DIR, "projects"), { recursive: true })
+    // The same refresh also asks the provider catalog, which walks the seat's live ~/.codex transcripts (275 MB on a
+    // worker host) and ran past the row budgets with nothing of its own to index. No row here reads a provider row.
+    previousSkipProviders = process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS
+    process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = "1"
     closeDb()
     process.env.RECALL_DB_PATH = join(fixtureDir, "fixture.db")
     const db = getDb()
@@ -430,6 +435,8 @@ describe("recall integration", () => {
     else process.env.RECALL_DB_PATH = previousDbPath
     if (previousClaudeDir === undefined) delete process.env.CLAUDE_DIR
     else process.env.CLAUDE_DIR = previousClaudeDir
+    if (previousSkipProviders === undefined) delete process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS
+    else process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = previousSkipProviders
     safeRemoveSync(fixtureDir, { within: tmpdir(), allowMissing: true })
   })
 
