@@ -86,7 +86,8 @@ describe("Tribe command descriptors", () => {
     ])
     expect(send.options?.find((option) => option.name === "type")?.default).toBe("notify")
     expect(send.options?.find((option) => option.name === "fanout")?.enum).toEqual(["first", "all"])
-    expect(send.options?.find((option) => option.name === "fanout")?.default).toBe("first")
+    // #30913: a multi-recipient request names its fanout; the descriptor publishes no default.
+    expect(send.options?.find((option) => option.name === "fanout")?.default).toBeUndefined()
     expect(send.options?.find((option) => option.name === "expires-in-ms")?.mapsTo).toBe("expires_in_ms")
     expect(sendDescriptor.mcp.inputSchema.properties?.expires_in_ms).toMatchObject({
       type: "integer",
