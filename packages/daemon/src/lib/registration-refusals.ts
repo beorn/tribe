@@ -20,6 +20,9 @@ type Refusal = {
   readonly pid: number
   readonly launchId: string | null
   readonly foreignReason: string | null
+  /** Register attempts refused for this name since it last succeeded (#39476): one is a one-off, several in seconds
+   *  is a transport replaying, and the page has to be able to say which. */
+  readonly attempts: number
 }
 
 export type RegistrationRefusals = {
@@ -43,13 +46,16 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
     note(name, kind, identity, detail) {
       if (!name || name.startsWith("pending-") || name === "(no name)") return
       const foreign = detail?.rule === FOREIGN_HABITAT_RULE
-      refusals.set(foreign ? `foreign-habitat\u0000${name}` : name, {
+      const key = foreign ? `foreign-habitat\u0000${name}` : name
+      const previous = refusals.get(key)
+      refusals.set(key, {
         name,
         kind,
         at: Date.now(),
         pid: identity.pid,
         launchId: identity.launchId,
         foreignReason: foreign ? (detail?.reason ?? "no reason given") : null,
+        attempts: (previous?.attempts ?? 0) + 1,
       })
     },
     registered(name) {
@@ -73,9 +79,22 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
           continue
         }
         const age = `${Math.max(1, Math.round((now - refusal.at) / 1000))}s ago`
+        // 39476: the page must name the transport it refused. It used to say only "the refused transport is still
+        // not registered", so a moved seat's replay read as a second seat and nobody could find it: @chief paged on
+        // 2026-11-29 on `NameConflict ... pid=2443308`, a pid that belongs to the LIVE holder, not the registrant.
+        const serving = live.filter((session) => session.name === refusal.name).map((session) => session.pid)
+        const what = [
+          `refused pid ${refusal.pid}`,
+          ...(refusal.launchId === null ? [] : [`launch ${refusal.launchId}`]),
+          refusal.attempts === 1 ? "1 attempt" : `${refusal.attempts} attempts`,
+        ].join(", ")
+        const served =
+          serving.length === 0
+            ? "no live transport holds the name"
+            : `the name is served now by pid ${serving.join(",")}, so the refusal is a second transport, not the seat going dark`
         issues.push(
           refusal.foreignReason === null
-            ? `registration refused for ${refusal.name} (${refusal.kind}) ${age}; the refused transport is still not registered`
+            ? `registration refused for ${refusal.name} (${refusal.kind}) ${age}: ${what}; ${served}; the refused transport is still not registered`
             : `another habitat's token claiming ${refusal.name} was refused (${refusal.kind}) ${age}: ${refusal.foreignReason}; this habitat's ${refusal.name} is unaffected`,
         )
       }

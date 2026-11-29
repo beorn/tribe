@@ -5043,8 +5043,13 @@ export function withDispatcher<
           // tribe.sessions query AND verify the holder is a real live
           // process (vs. a stale daemon-side ghost). JSON-RPC error code
           // -32000 = "Server error" (application range).
+          // 39476: name the transport that was REFUSED, not only the holder. The old line printed holder_pid
+          // alone, so a moved seat's replay paged as "a second seat" against a pid that belongs to the live
+          // holder, and neither @chief nor the seat's owner could find the registrant from the page.
+          const claimantPid = Number(p.pid ?? 0)
+          const claimantLaunch = typeof p.launchId === "string" && p.launchId.trim() !== "" ? p.launchId.trim() : "-"
           log.info?.(
-            `NameConflict on ${method}: "${err.desiredName}" taken (existing=${err.existing_names.length}, pid=${err.holder_pid ?? "?"})`,
+            `NameConflict on ${method}: "${err.desiredName}" taken (existing=${err.existing_names.length}, holder_pid=${err.holder_pid ?? "?"}, claimant_pid=${claimantPid}, claimant_launch=${claimantLaunch}, connection=${connId})`,
           )
           return makeError(id, -32000, err.message, {
             existing_names: err.existing_names,

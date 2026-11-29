@@ -16,9 +16,29 @@ describe("registration refusals (33946, #38997)", () => {
     const ledger = createRegistrationRefusals(TTL)
     ledger.note("habmod", "name-conflict", { pid: 7, launchId: null })
     expect(ledger.unresolved(1_000 + Date.now(), [])).toEqual([
-      expect.stringMatching(/^registration refused for habmod \(name-conflict\) \d+s ago; the refused transport/),
+      expect.stringMatching(
+        /^registration refused for habmod \(name-conflict\) \d+s ago: refused pid 7, 1 attempt; no live transport holds the name; the refused transport is still not registered$/,
+      ),
     ])
     expect(ledger.unresolved(Date.now(), [{ name: "habmod", pid: 7, launchId: null }])).toEqual([])
+  })
+
+  // #39476: @chief 2026-11-29 paged on a moved seat's register conflict whose text named no transport, so it read
+  // as a second seat and nobody could find the registrant. The issue must carry the refused pid, how many attempts
+  // there were, and whether the name is served — the fact that separates a replay from a seat going dark.
+  it("a refusal names the refused transport, its attempts, and that the name is still served", () => {
+    const ledger = createRegistrationRefusals(TTL)
+    const launch = "1cd4056e-49d8-48ff-9554-9745f225e48e@4"
+    ledger.note("@dev/20", "name-conflict", { pid: 9001, launchId: launch })
+    ledger.note("@dev/20", "name-conflict", { pid: 9001, launchId: launch })
+    const at = Date.now()
+    const [issue] = ledger.unresolved(at, [{ name: "@dev/20", pid: 2443308, launchId: null }])
+    expect(issue).toContain("refused pid 9001")
+    expect(issue).toContain(`launch ${launch}`)
+    expect(issue).toContain("2 attempts")
+    expect(issue).toContain("the name is served now by pid 2443308")
+    expect(issue).toContain("a second transport, not the seat going dark")
+    expect(issue).toContain("the refused transport is still not registered")
   })
 
   it("a successful register clears the member's own refusal, never another habitat's", () => {
