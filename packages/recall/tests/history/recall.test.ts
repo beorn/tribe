@@ -468,8 +468,17 @@ describe("recall integration", () => {
 
   test("returns fewer results for narrow time filter", async () => {
     const previousDbPath = process.env.RECALL_DB_PATH
+    const previousClaudeDir = process.env.CLAUDE_DIR
+    const previousSkipProviders = process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS
     const fixtureDir = fs.mkdtempSync(join(tmpdir(), "recall-time-filter-"))
     closeDb()
+    // The query refreshes the index from its own roots before it answers. These rows seed their data
+    // directly and no transcript backs them, so an isolated empty root keeps the refresh a no-op
+    // instead of rebuilding the host's live index into a 300 MB fixture under the memory-backed
+    // /tmp (the same isolation `recall-integration` uses; #39540).
+    process.env.CLAUDE_DIR = join(fixtureDir, "claude")
+    fs.mkdirSync(join(process.env.CLAUDE_DIR, "projects"), { recursive: true })
+    process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = "1"
     process.env.RECALL_DB_PATH = join(fixtureDir, "fixture.db")
     try {
       const db = getDb()
@@ -499,7 +508,11 @@ describe("recall integration", () => {
       closeDb()
       if (previousDbPath === undefined) delete process.env.RECALL_DB_PATH
       else process.env.RECALL_DB_PATH = previousDbPath
-      fs.rmSync(fixtureDir, { recursive: true, force: true })
+      if (previousClaudeDir === undefined) delete process.env.CLAUDE_DIR
+      else process.env.CLAUDE_DIR = previousClaudeDir
+      if (previousSkipProviders === undefined) delete process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS
+      else process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = previousSkipProviders
+      safeRemoveSync(fixtureDir, { within: tmpdir(), allowMissing: true })
     }
   }, 15_000)
 

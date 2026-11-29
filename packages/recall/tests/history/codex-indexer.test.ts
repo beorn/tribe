@@ -11,7 +11,9 @@ import {
   utimesSync,
   existsSync,
   statSync,
+  realpathSync,
 } from "node:fs"
+import { safeRemoveSync } from "removely"
 import { createHash } from "node:crypto"
 import { tmpdir, homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -81,6 +83,9 @@ describe("Codex Transcript Indexer", () => {
       delete process.env.CLAUDE_DIR
     }
     db.close()
+    // Every fixture lives under one per-test tempDir whose query-index.db is hundreds of MB; a
+    // killed run left it behind on the memory-backed /tmp (#39540). Remove it on the normal path.
+    safeRemoveSync(tempDir, { within: realpathSync(tmpdir()), allowMissing: true })
   })
 
   function makeMockAg(content: string): string {
