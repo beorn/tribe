@@ -326,6 +326,16 @@ export type HandlerOpts = {
    * `tools/call`, and tests keep the existing acknowledgement semantics.
    */
   callerDeliveryAlive?: () => boolean
+  /**
+   * 39440 — run a mailbox acknowledgement only once the response carrying the
+   * rows was accepted by the caller's transport. The dispatcher supplies this
+   * and runs the queued acknowledgement after `socket.write` succeeded; a
+   * one-shot CLI that hit its 10 s daemon-call deadline and closed its socket
+   * gets nothing retired, so those rows stay unread instead of vanishing.
+   * Absent for MCP `tools/call` and identity-only direct handler calls, where
+   * the acknowledgement is immediate (the caller is the process itself).
+   */
+  onDelivered?: (acknowledge: () => void) => void
   /** Realtime snapshot of connected sessions (daemon clients Map). */
   getActiveSessionInfo: () => ActiveSessionInfo[]
   /** The registered caller's declaration owner; absent in identity-only direct handler calls. */
@@ -6329,6 +6339,15 @@ function handleFetch(ctx: TribeContext, a: ToolArgs, opts?: HandlerOpts): ToolRe
   // 24284 — acknowledgement rides delivery. Read once here; the socket can die
   // between now and the write, which is exactly the case this gate covers.
   const deliveryAlive = (): boolean => opts?.callerDeliveryAlive?.() ?? true
+  // 39440 — and the write has to HAPPEN: `deliveryAlive()` alone cannot see a
+  // caller whose 10 s CLI deadline expired while this handler was blocked in a
+  // SQLite write (the destroyed flag only flips when the event loop runs).
+  // With a delivery queue the acknowledgement waits for a successful write.
+  const deliver = (acknowledge: () => void): void => {
+    const queue = opts?.onDelivered
+    if (queue === undefined) acknowledge()
+    else queue(acknowledge)
+  }
   // 28909 — the bound lives in ONE place (tribe-wire/lib/fetch-limits, shared
   // with the CLI's pre-connect check) and an out-of-range limit is REFUSED by
   // name, never silently clamped to the default: `limit: 1000` used to return
@@ -6745,7 +6764,9 @@ function handleFetch(ctx: TribeContext, a: ToolArgs, opts?: HandlerOpts): ToolRe
       const skipped = filterRowsByTrust(ctx, unreturned)[0]
       const acknowledged = skipped === undefined ? ackTarget : Math.min(ackTarget, skipped.rowid - 1)
       if (acknowledged > 0) {
-        ctx.stmts.advanceMailboxCursor.run({ $recipient: currentName, $seq: acknowledged, $now: Date.now() })
+        deliver(() => {
+          ctx.stmts.advanceMailboxCursor.run({ $recipient: currentName, $seq: acknowledged, $now: Date.now() })
+        })
       }
     }
   } else if (ids && ids.length > 0 && isReceipt && deliveryAlive()) {
@@ -6765,11 +6786,13 @@ function handleFetch(ctx: TribeContext, a: ToolArgs, opts?: HandlerOpts): ToolRe
       .map((row) => row.id)
     if (readIds.length > 0) {
       const readAt = Date.now()
-      ctx.db.transaction(() => {
-        for (const messageId of readIds) {
-          ctx.stmts.upsertMessageRead.run({ $recipient: currentName, $message_id: messageId, $read_at: readAt })
-        }
-      })()
+      deliver(() => {
+        ctx.db.transaction(() => {
+          for (const messageId of readIds) {
+            ctx.stmts.upsertMessageRead.run({ $recipient: currentName, $message_id: messageId, $read_at: readAt })
+          }
+        })()
+      })
     }
   }
 
@@ -6781,10 +6804,13 @@ function handleFetch(ctx: TribeContext, a: ToolArgs, opts?: HandlerOpts): ToolRe
   // health:inbox-stale pages a dark seat by, and would clear a prune notice
   // no model ever saw.
   if (attention !== null && isReceipt && deliveryAlive()) {
-    ctx.stmts.touchMailboxAttentionRead.run({ $recipient: currentName, $now: Date.now() })
-    // 21757 — the prune notice was delivered in this canonical read (it rides
-    // the projection built above); one notice per pruning episode.
-    if (attention.pruned !== undefined) ctx.stmts.deleteMailboxPrune.run({ $recipient: currentName })
+    const pruneNotice = attention.pruned === undefined ? null : currentName
+    deliver(() => {
+      ctx.stmts.touchMailboxAttentionRead.run({ $recipient: currentName, $now: Date.now() })
+      // 21757 — the prune notice was delivered in this canonical read (it rides
+      // the projection built above); one notice per pruning episode.
+      if (pruneNotice !== null) ctx.stmts.deleteMailboxPrune.run({ $recipient: pruneNotice })
+    })
   }
 
   // 27488 must-hold A — one body per read. A row already in

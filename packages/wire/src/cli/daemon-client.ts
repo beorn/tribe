@@ -14,7 +14,9 @@ export async function withCliDaemonClient<T>(
 ): Promise<T> {
   const socketPath = resolveSocketPath()
   try {
-    const client = await connectToDaemon(socketPath, connectOpts)
+    // 39440 — a timed-out one-shot call destroys its own connection: the daemon must see that the caller left
+    // before it retires the mailbox rows this process never printed, and this client is never reused.
+    const client = await connectToDaemon(socketPath, { destroyOnCallTimeout: true, ...connectOpts })
     try {
       return await action(client)
     } finally {

@@ -143,6 +143,15 @@ export type ConnectToDaemonOpts = {
    * that owns its own connect retry.
    */
   connectRetryWindowMs?: number
+  /**
+   * 39440 — destroy the connection when a GENERIC (not caller-supplied) call deadline expires, so the daemon
+   * can see the caller is gone before it retires mailbox rows. A one-shot CLI (`tribe inbox --consume`) uses
+   * this: it never reuses the connection after a failed call, and a daemon that spent the deadline blocked in
+   * a SQLite write cannot notice a graceful close until its event loop resumes. Default false: a long-lived
+   * adapter keeps its socket across a single slow call (and the existing three-strike rule still applies).
+   * Explicit per-call deadlines (`timeoutMs`) never destroy — a long-poll's own deadline is a healthy hold.
+   */
+  destroyOnCallTimeout?: boolean
 }
 
 /**
@@ -407,6 +416,15 @@ function connectToDaemonOnce(
               const error = new DaemonCallTimeoutError(method, requestTimeoutMs, pendingCall.stallSample)
               if (lastIdentityRefusal) Object.assign(error, { cause: lastIdentityRefusal })
               rej(error)
+              // 39440 — a caller that gave up must look gone to the daemon, or a response written after the
+              // deadline lands in a socket nobody reads and the rows it carried are retired unseen.
+              if (opts?.destroyOnCallTimeout === true && explicitTimeoutMs === undefined) {
+                log.warn?.(
+                  `${method} timed out after ${requestTimeoutMs}ms; destroying the connection so the daemon sees the caller left`,
+                )
+                socket.destroy()
+                return
+              }
               // A caller-owned long-poll deadline is not daemon-health evidence.
               if (explicitTimeoutMs === undefined && ++timeouts >= 3) {
                 log.warn?.(`${timeouts} consecutive timeouts, destroying connection`)

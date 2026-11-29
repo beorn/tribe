@@ -66,6 +66,7 @@ import {
 } from "tribe-wire/lib/socket"
 import { protocolVersionMismatchMessage } from "../../../../wire/src/lib/protocol-mismatch.ts"
 import { detectRole, resolveProjectId, type TribeRole } from "tribe-wire/lib/config"
+import { deliverResponseThenAcknowledge } from "./deliver-response-then-acknowledge.ts"
 import { createTribeContext, type MessageInsertedInfo, type TribeContext } from "../context.ts"
 import {
   fetchEvent,
@@ -903,6 +904,9 @@ export function withDispatcher<
       credentials: { readonly authority: unknown; readonly idToken: unknown },
       capability: AuthenticatedSessionCapability,
       connId: string,
+      /** 39440 — supplied by the socket path only: mailbox acknowledgements the
+       * caller must receive before they retire rows. */
+      onDelivered?: (acknowledge: () => void) => void,
     ): Promise<
       | { result: Awaited<ReturnType<typeof handleToolCall>> }
       | { errorCode: number; errorMessage: string; errorData: Record<string, unknown> }
@@ -949,7 +953,11 @@ export function withDispatcher<
                 advance: capability.peek ? false : undefined,
                 receipt: capability.peek ? false : undefined,
               },
-              { ...DAEMON_HANDLER_OPTS, callerDeliveryAlive: () => callerDeliveryAlive(callerSocket) },
+              {
+                ...DAEMON_HANDLER_OPTS,
+                callerDeliveryAlive: () => callerDeliveryAlive(callerSocket),
+                ...(onDelivered === undefined ? {} : { onDelivered }),
+              },
               connId,
             ),
           }
@@ -1015,7 +1023,11 @@ export function withDispatcher<
                 ...(capability.args.to === undefined ? {} : { to: capability.args.to }),
                 ...(capability.args.limit === undefined ? {} : { limit: capability.args.limit }),
               },
-              { ...DAEMON_HANDLER_OPTS, callerDeliveryAlive: () => callerDeliveryAlive(callerSocket) },
+              {
+                ...DAEMON_HANDLER_OPTS,
+                callerDeliveryAlive: () => callerDeliveryAlive(callerSocket),
+                ...(onDelivered === undefined ? {} : { onDelivered }),
+              },
               connId,
             ),
           }
@@ -2647,10 +2659,16 @@ export function withDispatcher<
      * calls observed timing out, so the transport whose slowness was reported
      * was the one the log could not see.
      */
-    async function handleRequest(req: JsonRpcRequest, connId: string): Promise<string> {
+    async function handleRequest(
+      req: JsonRpcRequest,
+      connId: string,
+      /** 39440 — the socket path's delivery queue: acknowledgements queued by a
+       * handler run only after the response was accepted by that socket. */
+      deliverOnWrite?: Array<() => void>,
+    ): Promise<string> {
       const startedAt = Date.now()
       try {
-        return await dispatchRequest(req, connId)
+        return await dispatchRequest(req, connId, deliverOnWrite)
       } finally {
         // Clients give up on a fixed 10s timer (wire client.ts) and can report
         // only that the call did not return, so from the outside every wedge
@@ -2668,10 +2686,30 @@ export function withDispatcher<
       }
     }
 
-    async function dispatchRequest(req: JsonRpcRequest, connId: string): Promise<string> {
+    async function dispatchRequest(
+      req: JsonRpcRequest,
+      connId: string,
+      deliverOnWrite?: Array<() => void>,
+    ): Promise<string> {
       const { method, params, id } = req
       const p = (params ?? {}) as Record<string, unknown>
       const callerSocket = captureCallerTransport(connId)
+      // 39440 — a mailbox acknowledgement whose rows the caller must receive.
+      // With a socket-backed caller it runs after the response write; MCP
+      // `tools/call` and identity-only calls have no socket here and keep the
+      // immediate behaviour.
+      const onDelivered =
+        deliverOnWrite === undefined
+          ? undefined
+          : (acknowledge: () => void): void => {
+              deliverOnWrite.push(acknowledge)
+            }
+      /** 39440 — run a mailbox acknowledgement now (no socket / MCP) or after
+       * the response write (socket-backed caller). */
+      const deliverAck = (acknowledge: () => void): void => {
+        if (onDelivered === undefined) acknowledge()
+        else onDelivered(acknowledge)
+      }
 
       // Touch lastActivityAt for THIS client on every inbound request —
       // drives the idle column in `tribe sessions` / `tribe health`.
@@ -4443,7 +4481,9 @@ export function withDispatcher<
               callerDeliveryAlive(callerSocket) &&
               readActionableLagRows(db, target.sessionName) === 0
             ) {
-              stmts.touchMailboxAttentionRead.run({ $recipient: target.sessionName, $now: Date.now() })
+              deliverAck(() => {
+                stmts.touchMailboxAttentionRead.run({ $recipient: target.sessionName, $now: Date.now() })
+              })
             }
             return makeResponse(id, {
               ...status,
@@ -4521,6 +4561,7 @@ export function withDispatcher<
               { authority: p.authority, idToken: p.idToken },
               { kind: "inbox-ack", limit: p.limit, peek: p.peek === true },
               connId,
+              onDelivered,
             )
             if (!("result" in outcome)) {
               return makeError(id, outcome.errorCode, outcome.errorMessage, outcome.errorData)
@@ -4557,6 +4598,7 @@ export function withDispatcher<
                 ...(typeof p.stale_ms === "number" ? { staleMs: p.stale_ms } : {}),
               },
               connId,
+              onDelivered,
             )
             if (!("result" in outcome)) {
               return makeError(id, outcome.errorCode, outcome.errorMessage, outcome.errorData)
@@ -4607,6 +4649,7 @@ export function withDispatcher<
                 ...(typeof p.close_evidence === "string" ? { closeEvidence: p.close_evidence } : {}),
               },
               connId,
+              onDelivered,
             )
             if (!("result" in outcome)) {
               return makeError(id, outcome.errorCode, outcome.errorMessage, outcome.errorData)
@@ -4636,6 +4679,7 @@ export function withDispatcher<
               { authority: p.authority, idToken: p.idToken },
               { kind: "pending-claim", ...(claim !== undefined ? { claim } : { unclaim }) },
               connId,
+              onDelivered,
             )
             if (!("result" in outcome)) {
               return makeError(id, outcome.errorCode, outcome.errorMessage, outcome.errorData)
@@ -4679,6 +4723,7 @@ export function withDispatcher<
               { authority: p.authority, idToken: p.idToken },
               { kind: "fetch-read", args: fetchArgs },
               connId,
+              onDelivered,
             )
             if (!("result" in outcome)) {
               return makeError(id, outcome.errorCode, outcome.errorMessage, outcome.errorData)
@@ -4754,7 +4799,10 @@ export function withDispatcher<
             const last = rows.at(-1)
             // 24284 — acknowledge only a drain whose caller can still receive it.
             if (last && p.peek !== true && callerDeliveryAlive(callerSocket)) {
-              stmts.advanceMailboxCursor.run({ $recipient: sessionName, $seq: last.rowid, $now: Date.now() })
+              const drainedTo = last.rowid
+              deliverAck(() => {
+                stmts.advanceMailboxCursor.run({ $recipient: sessionName, $seq: drainedTo, $now: Date.now() })
+              })
             }
             return makeResponse(id, {
               ...readInboxStatus(sessionName),
@@ -4789,7 +4837,9 @@ export function withDispatcher<
             // reading. The explicit operator form observes another mailbox
             // and must never forge that seat's receipt.
             if (method === "cli_inbox_wait_by_launch_v1") {
-              stmts.touchMailboxAttentionRead.run({ $recipient: sessionName, $now: Date.now() })
+              deliverAck(() => {
+                stmts.touchMailboxAttentionRead.run({ $recipient: sessionName, $now: Date.now() })
+              })
             }
             return makeResponse(id, result)
           }
@@ -4817,7 +4867,10 @@ export function withDispatcher<
             if (client?.role === "member") {
               // Attribute the read to the authenticated caller, never to an
               // explicit target supplied in params.
-              stmts.touchMailboxAttentionRead.run({ $recipient: client.name, $now: Date.now() })
+              const memberName = client.name
+              deliverAck(() => {
+                stmts.touchMailboxAttentionRead.run({ $recipient: memberName, $now: Date.now() })
+              })
             }
             const publicResult: Record<string, unknown> = { ...result }
             delete publicResult.baseline_seq
@@ -5054,10 +5107,32 @@ export function withDispatcher<
 
       const parse = createLineParser((msg: JsonRpcMessage) => {
         if (!isRequest(msg)) return
+        // 39440 — a mailbox acknowledgement queued by the handler runs only
+        // after this response's bytes were accepted by the caller's socket. A
+        // one-shot CLI that hit its 10 s daemon-call deadline has closed (and
+        // with destroyOnCallTimeout destroyed) its connection: the write fails,
+        // and the rows it never saw stay unread instead of retiring silently.
+        const acknowledgeOnDelivery: Array<() => void> = []
         // Slow-method timing covers this path and the MCP tools/call path.
-        void handleRequest(msg, connId)
+        void handleRequest(msg, connId, acknowledgeOnDelivery)
           .then((response) => {
-            return sock.destroyed ? undefined : sock.write(response)
+            deliverResponseThenAcknowledge(sock, response, acknowledgeOnDelivery, {
+              onWithheld: (reason) => {
+                log.warn?.("operation.acknowledgement-withheld", {
+                  ...connectionLogIdentity(clients.get(connId), connId),
+                  operation: operationLogName(msg.method),
+                  pending_acknowledgements: acknowledgeOnDelivery.length,
+                  reason,
+                })
+              },
+              onAcknowledgeFailed: (error) => {
+                log.error?.("operation.acknowledgement-failed", {
+                  ...connectionLogIdentity(clients.get(connId), connId),
+                  operation: operationLogName(msg.method),
+                  error,
+                })
+              },
+            })
           })
           .catch((error: unknown) => {
             log.error?.(`request ${msg.method} failed on connection ${connId}`, { error })

@@ -3851,8 +3851,11 @@ function createTestSocket(): TestSocket {
     destroyed: false,
     writable: true,
     writes: [] as string[],
-    write(payload: string | Uint8Array) {
+    // A real socket reports the flush through the callback; the dispatcher
+    // acknowledges the mailbox from there (39440), so the fake must honour it.
+    write(payload: string | Uint8Array, callback?: (error?: Error | null) => void) {
       this.writes.push(String(payload))
+      callback?.()
       return true
     },
     destroy() {
