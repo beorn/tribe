@@ -10,14 +10,18 @@
  *   returns a backoff hint for the caller's next attempt;
  * - a recovery sends the clearing edge (when an incident was raised) and resets the count.
  *
- * The count lives in this process only: no state file, no service. A restart starts it again, so a failure that
- * outlives a restart is raised again after `threshold` more failures. A raise or clear that could not be delivered
- * is logged and owed again on the next failure or recovery, never dropped.
+ * The count lives in this process only: no state file, no service. The incident does not, so on its first use for an
+ * emitter a reporter reads the rail's own complete open-incident snapshot for that emitter and seeds each open one as
+ * already raised (@cto 05b57ac5): after a restart the cure still sends its clear and a vanished subject is still swept,
+ * instead of an incident staying open for good. A snapshot that cannot be read is said and read again on the next
+ * call, never taken to mean nothing is open. A raise or clear that could not be delivered is logged and owed again on
+ * the next failure or recovery, never dropped.
  *
  * A repo that cannot depend on tribe-wire keeps a local copy with a comment naming this module as the reference.
  */
-import { incidentKey, type IncidentIdentity } from "./incident.ts"
+import { incidentKey, type EmitterIncidentSnapshot, type IncidentIdentity } from "./incident.ts"
 import {
+  readTribeIncidents,
   sendTribeIncident,
   tribeIncidentSendFailure,
   type TribeIncidentSend,
@@ -56,12 +60,14 @@ export type RepeatedFailureReporter = Readonly<{
   reportRepeatedFailure: (failure: RepeatedFailure) => Promise<RepeatedFailureOutcome>
   /** The condition cured: clear a raised incident and reset the count. True when nothing more is owed. */
   reportRecovered: (recovery: RepeatedFailureRecovery) => Promise<boolean>
-  /** The subjects this process counts for one emitter and condition, so a caller can recover the ones now gone. */
-  heldSubjects: (emitter: string, condition: string) => readonly string[]
+  /** The subjects counted or open for one emitter and condition, so a caller can recover the ones now gone. */
+  heldSubjects: (emitter: string, condition: string) => Promise<readonly string[]>
 }>
 
 export type RepeatedFailureDependencies = Readonly<{
   send?: (send: TribeIncidentSend) => Promise<TribeIncidentSendResult>
+  /** The rail's complete open-incident snapshot for one emitter; readTribeIncidents by default. */
+  read?: (emitter: string) => Promise<EmitterIncidentSnapshot>
   /** Where each failure and each undelivered edge is said; stderr by default. */
   log?: (line: string) => void
 }>
@@ -76,8 +82,39 @@ function backoffFor(count: number, threshold: number): number {
 /** A reporter with its own count; the module's exports share one per process. */
 export function createRepeatedFailureReporter(deps: RepeatedFailureDependencies = {}): RepeatedFailureReporter {
   const send = deps.send ?? ((edge) => sendTribeIncident(edge))
+  const read = deps.read ?? ((emitter) => readTribeIncidents(emitter))
   const log = deps.log ?? ((line) => void process.stderr.write(`${line}\n`))
   const held = new Map<string, Held>()
+  const seeded = new Set<string>()
+
+  /** Seed the emitter's open incidents once; false while the rail's snapshot cannot be read. */
+  async function seed(emitter: string): Promise<boolean> {
+    if (seeded.has(emitter)) return true
+    let snapshot: EmitterIncidentSnapshot
+    try {
+      snapshot = await read(emitter)
+    } catch (error) {
+      log(
+        `could not read the open incidents for ${emitter}, so one raised before this process started may be open: ` +
+          `${error instanceof Error ? error.message : String(error)}; reading again on the next call`,
+      )
+      return false
+    }
+    for (const row of snapshot.pending) {
+      const key = incidentKey(row.identity)
+      if (held.has(key)) continue
+      // Raised before this process: counted at the threshold, so the next failure raises nothing new.
+      held.set(key, {
+        identity: row.identity,
+        owner: row.recipient,
+        count: REPEATED_FAILURE_THRESHOLD,
+        detail: row.summary ?? `raised before this process started (opened ${row.opened_at})`,
+        raised: true,
+      })
+    }
+    seeded.add(emitter)
+    return true
+  }
 
   async function deliver(edge: TribeIncidentSend, key: string): Promise<boolean> {
     try {
@@ -96,6 +133,8 @@ export function createRepeatedFailureReporter(deps: RepeatedFailureDependencies 
   return {
     async reportRepeatedFailure(failure) {
       const threshold = failure.threshold ?? REPEATED_FAILURE_THRESHOLD
+      // Unseeded still counts: the rail upserts one incident per key, so a raise it already holds is not a second.
+      await seed(failure.emitter)
       const identity = { emitter: failure.emitter, subject: failure.subject, condition: failure.condition }
       const key = incidentKey(identity)
       const prior = held.get(key)
@@ -130,8 +169,10 @@ export function createRepeatedFailureReporter(deps: RepeatedFailureDependencies 
     async reportRecovered(recovery) {
       const identity = { emitter: recovery.emitter, subject: recovery.subject, condition: recovery.condition }
       const key = incidentKey(identity)
+      const known = await seed(recovery.emitter)
       const entry = held.get(key)
-      if (entry === undefined) return true
+      // Not counted here: nothing is owed only when the rail's snapshot was read and holds nothing open for it.
+      if (entry === undefined) return known
       if (!entry.raised) {
         // Cured before it was ever raised: nobody was told, so nothing is owed.
         held.delete(key)
@@ -155,7 +196,8 @@ export function createRepeatedFailureReporter(deps: RepeatedFailureDependencies 
       return cleared
     },
 
-    heldSubjects(emitter, condition) {
+    async heldSubjects(emitter, condition) {
+      await seed(emitter)
       return [...held.values()]
         .filter((entry) => entry.identity.emitter === emitter && entry.identity.condition === condition)
         .map((entry) => entry.identity.subject)
