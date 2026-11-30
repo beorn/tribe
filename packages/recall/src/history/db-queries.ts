@@ -388,6 +388,11 @@ export interface MessageSearchOptions {
   mode?: SearchMode
   /** Hook mode only: count the total too (default false). Exact mode always counts. */
   withTotal?: boolean
+  /**
+   * Synonym variants folded into one MATCH as OR terms, so a query's expansion costs no extra pass (@ag/recall/29622,
+   * @cto 2026-11-30). Each variant is its own FTS5 expression; hook mode never passes one.
+   */
+  variants?: string[]
 }
 
 export type MessageSearchHit = MessageRecord & {
@@ -511,6 +516,24 @@ function collapseNullUuidCopies<
 /** Ranked rows from OFFSET 0 so uuid-NULL copies collapse before the page slice (29964). No hook 1000 clamp. */
 const EXACT_NULL_UUID_OVERFETCH_K = 4
 
+/**
+ * The one MATCH expression a query and its synonym variants share: each variant is its own FTS5 expression, OR'd with
+ * the anchor, so expansion costs the same single pass the anchor costs (@ag/recall/29622, @cto 2026-11-30).
+ */
+function foldedFtsQuery(query: string, variants: string[] | undefined): string {
+  if (variants === undefined || variants.length === 0) return toFts5Query(query)
+  return [query, ...variants].map((term) => `(${toFts5Query(term)})`).join(" OR ")
+}
+
+/**
+ * Only SQLite rejecting the match expression is a fold problem worth retrying the anchor for. A database failure
+ * (a missing table, a lock, a disk error) is the caller's to see, not something a retry may paper over.
+ */
+function isFtsQueryRejection(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /fts5|malformed match|syntax error|unterminated string|no such column/i.test(message)
+}
+
 function exactCopyOverFetch(limit: number, offset: number): number {
   return Math.max(1, offset + limit) * EXACT_NULL_UUID_OVERFETCH_K
 }
@@ -596,8 +619,41 @@ export function ftsSearchWithSnippet(
   capped?: RecallSkip
 } {
   if (options.mode === "hook") return hookMessageSearch(db, query, options)
+  try {
+    return exactMessageSearch(db, query, options)
+  } catch (error) {
+    if (options.variants === undefined || options.variants.length === 0 || !isFtsQueryRejection(error)) throw error
+    // A folded synonym expression SQLite rejects must not take the anchor down with it: the anchor is searched alone
+    // and the receipt names the variants that were dropped (@ag/recall/29622). One pass in the normal case.
+    const { variants, ...anchor } = options
+    const fallback = exactMessageSearch(db, query, anchor)
+    return {
+      ...fallback,
+      capped: {
+        kind: "query-rejected",
+        phase: "synonym_messages",
+        anchor: variants.join(" | "),
+        message:
+          `recall messages: the folded synonym expression was rejected (` +
+          `${error instanceof Error ? error.message : String(error)}); the anchor was searched alone, ` +
+          `so synonym matches are missing`,
+      } satisfies RecallSkip,
+    }
+  }
+}
+
+/** Exact mode itself: hold the candidates, then rank exactly the held ids (see ftsSearchWithSnippet). */
+function exactMessageSearch(
+  db: Database,
+  query: string,
+  options: MessageSearchOptions,
+): {
+  results: MessageSearchHit[]
+  total: number
+  capped?: RecallSkip
+} {
   const { limit = 50, offset = 0, snippetTokens = 64 } = options
-  const ftsQuery = toFts5Query(query)
+  const ftsQuery = foldedFtsQuery(query, options.variants)
   const filter = messageFilterSql(options)
   const where = `WHERE messages_fts MATCH ? AND ${filter.sql}`
   const overFetch = exactCopyOverFetch(limit, offset)
@@ -1134,6 +1190,8 @@ export interface ContentSearchOptions {
   snippetTokens?: number // Snippet window size (default 64)
   /** "hook" counts nothing (@ag/tribe/25071 row 2); "exact", the default, also counts the total. */
   mode?: SearchMode
+  /** Synonym variants folded into one MATCH as OR terms (@ag/recall/29622); see MessageSearchOptions.variants. */
+  variants?: string[]
 }
 
 export type ContentSearchHit = ContentRecord & { snippet: string; rank: number }
@@ -1160,6 +1218,35 @@ export function searchAll(
   db: Database,
   query: string,
   options: ContentSearchOptions = {},
+): { results: ContentSearchHit[]; total: number | null; skipped?: RecallSkip[] } {
+  try {
+    return contentSearch(db, query, options)
+  } catch (error) {
+    if (options.variants === undefined || options.variants.length === 0 || !isFtsQueryRejection(error)) throw error
+    // Same isolation as the messages leg: the anchor is searched alone and the receipt names the dropped variants
+    // (@ag/recall/29622). One pass in the normal case.
+    const { variants, ...anchor } = options
+    return {
+      ...contentSearch(db, query, anchor),
+      skipped: [
+        {
+          kind: "query-rejected",
+          phase: "synonym_project_content",
+          anchor: variants.join(" | "),
+          message:
+            `recall project content: the folded synonym expression was rejected (` +
+            `${error instanceof Error ? error.message : String(error)}); the anchor was searched alone, ` +
+            `so synonym matches are missing`,
+        } satisfies RecallSkip,
+      ],
+    }
+  }
+}
+
+function contentSearch(
+  db: Database,
+  query: string,
+  options: ContentSearchOptions,
 ): { results: ContentSearchHit[]; total: number | null } {
   const {
     limit = 50,
@@ -1177,7 +1264,7 @@ export function searchAll(
   if (sinceTime !== undefined && untilTime !== undefined && sinceTime > untilTime) {
     throw new Error("--since is after --until")
   }
-  const ftsQuery = toFts5Query(query)
+  const ftsQuery = foldedFtsQuery(query, options.variants)
 
   const params: (string | number)[] = [ftsQuery]
   let typeClause = ""

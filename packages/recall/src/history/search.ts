@@ -520,6 +520,10 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
   // Hook mode (@ag/tribe/25071 row 2): the window's matches ranked under a cap instead of every match, no counts, and
   // neither the project content nor the synonym variants (@ag/recall/three-dark-search-paths Phase 3).
   const hook = mode === "hook"
+  // A query's synonym expansion rides the one MATCH each lexical leg runs (@ag/recall/29622); hook mode expands
+  // nothing, and a phase-limited run expands nothing either, as before (Phase 3).
+  const queryVariants = hook || options.phases !== undefined ? null : expandQueryVariants(query)
+  const foldedVariants = queryVariants?.slice(0, 4)
   // A phase outside `options.phases` is neither run nor timed; absent, every phase runs (Phase 3, @cto 7f55e4f2).
   const runs = (name: RecallPhase): boolean => options.phases === undefined || options.phases.includes(name)
   const skipped: RecallSkip[] = []
@@ -581,6 +585,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       projectFilter,
       snippetTokens,
       mode,
+      ...(foldedVariants ? { variants: foldedVariants } : {}),
     }
 
     // Project knowledge is searched by normal mode. The hook's vault phase
@@ -592,6 +597,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       snippetTokens,
       types: ["bead", "session_memory", "project_memory", "doc", "claude_md", "llm_research"] as ContentType[],
       mode,
+      ...(foldedVariants ? { variants: foldedVariants } : {}),
     }
     const vaultDb = options.vaultDb ?? null
     // The vault semantic leg (@ag/recall/three-dark-search-paths slice 3): opt-in, never in hook mode. Its module
@@ -650,6 +656,11 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     const messageResults = candidates.messages
     const projectContentResults = candidates.projectContent
     const vault = candidates.vault
+    // A leg whose folded synonym expression SQLite rejected already degraded to the anchor alone; say so here
+    // (@ag/recall/29622).
+    // The content leg reports a rejected folded expression through its own receipt; a leg that did not run has none.
+    const contentLegSkips = (projectContentResults as { skipped?: typeof skipped }).skipped
+    for (const legSkip of contentLegSkips ?? []) skipped.push(legSkip)
     let vaultMatches = vault?.matches ?? []
     const msgMs = phases.messages ?? 0
     hookSearch = messageResults.hook
@@ -682,83 +693,10 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       )
     }
 
-    // Query expansion: search with synonym variants for broader recall. Not in hook mode (Phase 3).
-    const SYNONYM_RANK_PENALTY = 5 // Penalize synonym matches to rank below exact matches
-    const queryVariants = hook ? null : expandQueryVariants(query)
-    let synonymMsgCount = 0
-    let synonymContentCount = 0
-
-    if (queryVariants && options.phases === undefined) {
-      log(`query expansion: "${query}" → ${queryVariants.length} variants`)
-      // Synonyms rescue a thin result. A leg whose base already returned the caller's limit skips its variants, said
-      // out loud: on a full base they can only reorder or cost time (@cto c1f60e15, design delta A). The line names
-      // the variants, since searching one directly is how a caller sees its rows: a higher limit raises the base
-      // fetch too, so a broad query still fills it.
-      const variantList = queryVariants.slice(0, 4).join(" | ")
-      const baseFull = (phase: string, returned: number): boolean => {
-        if (returned < limit) return false
-        const message =
-          `recall ${phase} skipped: base returned ${returned} for limit ${limit}; ` +
-          `search a synonym variant directly to see its matches: ${variantList}`
-        skipped.push({ kind: "base-full", phase, anchor: query, message })
-        log(message)
-        return true
-      }
-      const messagesFull = baseFull("synonym_messages", messageResults.results.length)
-      const contentFull = baseFull("synonym_project_content", projectContentResults.results.length)
-      // Collect IDs already found to avoid duplicates
-      const seenMsgIds = new Set(messageResults.results.map((r) => r.id))
-      const seenContentIds = new Set(projectContentResults.results.map((r) => r.id))
-
-      for (const variant of messagesFull && contentFull ? [] : queryVariants.slice(0, 4)) {
-        if (legStarted) await nextTurn()
-        const began = clock()
-        try {
-          if (!messagesFull) {
-            try {
-              const varMsgs = retrieveCandidates({ db, query: variant, messages: { ...messageOpts, limit } }).messages
-              for (const r of varMsgs.results) {
-                if (!seenMsgIds.has(r.id)) {
-                  seenMsgIds.add(r.id)
-                  r.rank += SYNONYM_RANK_PENALTY
-                  messageResults.results.push(r)
-                  synonymMsgCount++
-                }
-              }
-            } catch (error) {
-              skipped.push(rejectedQuerySkip("synonym_messages", variant, error))
-              continue
-            }
-          }
-
-          // Keep messages already found if the content leg rejects this variant.
-          if (!contentFull) {
-            try {
-              const varProject = retrieveCandidates({
-                db,
-                query: variant,
-                projectContent: { ...projectContentOpts, limit },
-              }).projectContent
-              for (const r of varProject.results) {
-                if (!seenContentIds.has(r.id)) {
-                  seenContentIds.add(r.id)
-                  r.rank += SYNONYM_RANK_PENALTY
-                  projectContentResults.results.push(r)
-                  synonymContentCount++
-                }
-              }
-            } catch (error) {
-              skipped.push(rejectedQuerySkip("synonym_project_content", variant, error))
-            }
-          }
-        } finally {
-          phases.synonyms = (phases.synonyms ?? 0) + clock() - began
-        }
-      }
-
-      if (synonymMsgCount > 0 || synonymContentCount > 0) {
-        log(`query expansion: added ${synonymMsgCount} messages + ${synonymContentCount} content from synonyms`)
-      }
+    // Synonym expansion is folded into the one MATCH each lexical leg already runs, so a query costs the same
+    // single pass with or without variants (@ag/recall/29622, @cto 2026-11-30). Hook mode expands nothing.
+    if (foldedVariants) {
+      log(`query expansion: "${query}" → ${String(foldedVariants.length)} variants folded into one MATCH`)
     }
 
     // The lexical search ends after the synonym variants; the leg settles only then, so its load can run during

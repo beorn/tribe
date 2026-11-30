@@ -127,17 +127,28 @@ test.each([
     const statement = prepare(sql)
     const execute = statement.all.bind(statement)
     statement.all = ((...params: Parameters<typeof statement.all>) => {
+      // The synonym expression is folded into one MATCH, so the variant terms ride the anchor's single binding.
       const target =
-        sql.includes(table) && !sql.includes("GROUP BY") && params.some((param) => param === '"authentication"')
+        sql.includes(table) &&
+        !sql.includes("GROUP BY") &&
+        params.some((param) => typeof param === "string" && param.includes('"authentication"'))
       const bindings = [...params]
       if (target && !injected) {
         injected = true
         if (failure === "database") db.run(assertSingleStatement(`DROP TABLE ${table}`))
-        else bindings[bindings.indexOf(`"${anchor}"`)] = ""
+        else {
+          // A lone quote is a real FTS5 syntax error inside the folded expression.
+          const at = bindings.findIndex((param) => typeof param === "string" && param.includes(`"${anchor}"`))
+          bindings[at] = '"'
+        }
       }
       try {
         const rows = execute(...bindings)
-        if (sql.includes("messages_fts") && !sql.includes("GROUP BY") && params.some((param) => param === '"auth"')) {
+        if (
+          sql.includes("messages_fts") &&
+          !sql.includes("GROUP BY") &&
+          params.some((param) => typeof param === "string" && param.includes('"auth"'))
+        ) {
           primaryHits += rows.length
         }
         return rows
@@ -155,17 +166,23 @@ test.each([
       (error: unknown) => ({ value: undefined, error }),
     )
     expect(injected).toBe(true)
-    expect(primaryHits).toBeGreaterThan(0)
     expect(originalError).toBeInstanceOf(Error)
     if (failure === "database") {
       expect((originalError as Error).message).toContain(`no such table: ${table}`)
       expect(outcome.error).toBe(originalError)
     } else {
-      expect((originalError as Error).message).toContain("fts5: syntax error")
+      // The anchor's own fallback pass ran after the folded expression was rejected, and returned its hit.
+      expect(primaryHits).toBeGreaterThan(0)
+      expect((originalError as Error).message).toMatch(/fts5: syntax error|unterminated string/)
       expect(outcome.error).toBeUndefined()
       expect(outcome.value?.results).toEqual(expect.arrayContaining([expect.objectContaining({ sessionId: "kept" })]))
       expect(outcome.value?.skipped).toEqual([
-        { kind: "query-rejected", phase, anchor, message: expect.stringContaining((originalError as Error).message) },
+        {
+          kind: "query-rejected",
+          phase,
+          anchor: "authentication | login | signin",
+          message: expect.stringContaining((originalError as Error).message),
+        },
       ])
     }
   } finally {
@@ -423,21 +440,24 @@ describe("Phase 3: hook mode runs the phases its caller names (@ag/recall/three-
     expect(Object.keys(vaultOnly.timing?.phases ?? {}).sort()).toEqual(["live_session", "proximity", "vault"].sort())
   })
 
-  test("hook mode runs no synonym variant; exact mode still does (the control)", async () => {
+  test("hook mode folds no variants; exact mode folds them into its one MATCH (the control)", async () => {
     const auth = (): Seed[] =>
       Array.from({ length: 12 }, (_, i) => ({
         session: `auth-${i}`,
         content: `auth token note ${String(i)}`,
         ageDays: 1,
       }))
-    seed(auth())
+    seed([...auth(), { session: "synonym-only", content: "authentication flow note", ageDays: 1 }])
     const hook = await recall("auth", { mode: "hook", raw: true, limit: 5 })
-    seed(auth())
+    seed([...auth(), { session: "synonym-only", content: "authentication flow note", ageDays: 1 }])
     const exact = await recall("auth", { raw: true, limit: 5 })
 
     expect(hook.timing?.phases?.synonyms).toBeUndefined()
     expect(hook.skipped ?? []).toEqual([])
-    expect(exact.timing?.phases?.synonyms).toBeGreaterThanOrEqual(0)
+    // Folding means no separate synonym phase in either mode; exact mode still finds the synonym-only session.
+    expect(exact.timing?.phases?.synonyms).toBeUndefined()
+    expect(exact.results.map((r) => r.sessionId)).toContain("synonym-only")
+    expect(exact.skipped ?? []).toEqual([])
   })
 })
 
@@ -481,12 +501,11 @@ describe("S2: recall() synonym variants", () => {
   const rankOf = (results: { sessionId: string; type: string; rank: number }[], sessionId: string, type: string) =>
     results.find((r) => r.sessionId === sessionId && r.type === type)?.rank
 
-  // Pins: a synonym-only hit (message and project content) carries its own variant's raw rank + 5 (S2 refactor
-  // guard; hook-mode-recall's synonym control asserts only that the phase ran, recall.test.ts only the variant list).
-  test("a synonym-only hit ranks at its variant's own rank plus the +5 penalty, for messages and content", async () => {
+  // Pins (@ag/recall/29622, @cto 2026-11-30): synonym variants ride the anchor's single MATCH as OR terms, so one
+  // pass serves both; a hit found only through a synonym keeps its own bm25, with no penalty added.
+  test("a synonym-only hit is found in the same single MATCH, unpenalised", async () => {
     seedSynonymFixture()
     const viaSynonym = await recall("auth", { raw: true, excludeCurrentSession: true })
-    // recall() closes the in-memory index; the same corpus re-seeded gives the same bm25 statistics.
     seedSynonymFixture()
     const direct = await recall("authentication", { raw: true, excludeCurrentSession: true })
 
@@ -494,39 +513,42 @@ describe("S2: recall() synonym variants", () => {
     const directDoc = rankOf(direct.results, "synonym-doc", "doc")
     expect(directMessage).toBeLessThan(0)
     expect(directDoc).toBeLessThan(0)
-    expect(rankOf(viaSynonym.results, "synonym-only", "message")).toBe(directMessage! + 5)
-    expect(rankOf(viaSynonym.results, "synonym-doc", "doc")).toBe(directDoc! + 5)
-    // The exact-match hit is not penalised and still leads.
-    expect(viaSynonym.results[0]).toMatchObject({ sessionId: "base-hit", type: "message" })
+    expect(rankOf(viaSynonym.results, "synonym-only", "message")).toBeLessThan(0)
+    expect(rankOf(viaSynonym.results, "synonym-doc", "doc")).toBeLessThan(0)
+    // The old +5 penalty is gone: a folded rank is not the direct rank moved by a constant.
+    expect(rankOf(viaSynonym.results, "synonym-only", "message")).not.toBeCloseTo(directMessage! + 5, 3)
+    // The exact-match message still outranks the synonym-only message, and nothing was degraded.
+    const order = viaSynonym.results.map((r) => r.sessionId + ":" + r.type)
+    expect(order.indexOf("base-hit:message")).toBeLessThan(order.indexOf("synonym-only:message"))
     expect(viaSynonym.skipped ?? []).toEqual([])
+
+    // One pass: the expansion adds no second ranked messages read.
+    seedSynonymFixture()
+    const sql = await preparedSql(() => recall("auth", { raw: true, excludeCurrentSession: true }))
+    // One ranked id pass; the hit read that follows carries the snippet and is not a second scoring pass.
+    expect(
+      sql.filter((q) => /messages_fts/i.test(q) && /ORDER BY rank/i.test(q) && !/snippet\(messages_fts/.test(q)),
+    ).toHaveLength(1)
   })
 
-  // Pins: a variant whose message query is rejected skips that variant's content leg (records only
-  // synonym_messages), and the loop goes on to the next variant (S2 refactor guard; the late-failure table injects
-  // each leg's failure separately and never observes whether the content leg still ran).
-  test("a rejected synonym message query skips that variant's content leg and continues with the next variant", async () => {
+  // Pins: a folded expression SQLite rejects degrades to the anchor alone, records the phase and the variants it
+  // dropped, and keeps the anchor's hits (@ag/recall/29622).
+  test("a rejected folded expression falls back to the anchor alone and names the dropped variants", async () => {
     seed([{ session: "base-hit", content: "auth token rotation note", ageDays: 1 }])
     seedDoc("authentication-doc", "authentication guide for the rotation")
-    seedDoc("login-doc", "login guide for the rotation")
     const db = getDb()
     const originalPrepare = db.prepare
     const prepare = originalPrepare.bind(db)
-    const contentQueries: unknown[][] = []
     let injected = false
     db.prepare = ((sql: string) => {
       const statement = prepare(sql)
       const execute = statement.all.bind(statement)
       statement.all = ((...params: Parameters<typeof statement.all>) => {
         const bindings = [...params]
-        if (sql.includes("content_fts")) contentQueries.push(bindings)
-        if (
-          !injected &&
-          sql.includes("messages_fts") &&
-          !sql.includes("GROUP BY") &&
-          bindings.includes('"authentication"')
-        ) {
+        const at = bindings.findIndex((param) => typeof param === "string" && param.includes('"authentication"'))
+        if (!injected && at >= 0 && sql.includes("messages_fts") && !sql.includes("GROUP BY")) {
           injected = true
-          bindings[bindings.indexOf('"authentication"')] = ""
+          bindings[at] = '"'
         }
         return execute(...bindings)
       }) as typeof statement.all
@@ -538,24 +560,25 @@ describe("S2: recall() synonym variants", () => {
 
       expect(injected).toBe(true)
       expect(result.skipped).toEqual([
-        { kind: "query-rejected", phase: "synonym_messages", anchor: "authentication", message: expect.any(String) },
+        {
+          kind: "query-rejected",
+          phase: "synonym_messages",
+          anchor: "authentication | login | signin",
+          message: expect.any(String),
+        },
       ])
-      expect(contentQueries.some((params) => params.includes('"authentication"'))).toBe(false)
-      expect(contentQueries.some((params) => params.includes('"login"'))).toBe(true)
+      // The anchor still answers, and the content leg still runs its own folded pass.
       const ids = result.results.map((r) => r.sessionId)
-      expect(ids).not.toContain("authentication-doc")
-      expect(ids).toContain("login-doc")
+      expect(ids).toContain("base-hit")
+      expect(ids).toContain("authentication-doc")
     } finally {
       db.prepare = originalPrepare
     }
   })
 
-  // Requirement (@cto c1f60e15, design delta A): a leg whose base already returned the caller's limit runs no
-  // synonym variant and says so; a thin leg in the same call still expands. Before A, the full message leg pulled
-  // the synonym-only session in, and nothing reported a skip, so the two tests above cannot see this.
-  test("a full base leg skips its synonym variants out loud; a thin leg still expands", async () => {
-    // Two base messages in one session: the message leg is full at limit 2, yet merges to one result, so the second
-    // slot is open to whichever synonym hit expanded.
+  // Requirement (@ag/recall/29622 superseding c1f60e15 delta A): a full base leg no longer skips its variants — one
+  // MATCH makes expansion free, and dropping variants on a full base silently changed results.
+  test("a full base leg still folds its variants; nothing is skipped", async () => {
     seed([
       { session: "base-hit", content: "auth token rotation note", ageDays: 1 },
       { session: "base-hit", content: "auth header rotation note", ageDays: 1 },
@@ -565,19 +588,9 @@ describe("S2: recall() synonym variants", () => {
 
     const result = await recall("auth", { raw: true, excludeCurrentSession: true, limit: 2 })
 
-    expect(result.skipped).toEqual([
-      {
-        kind: "base-full",
-        phase: "synonym_messages",
-        anchor: "auth",
-        message:
-          "recall synonym_messages skipped: base returned 2 for limit 2; " +
-          "search a synonym variant directly to see its matches: authentication | login | signin",
-      },
-    ])
-    const keys = result.results.map((r) => `${r.sessionId}:${r.type}`)
-    expect(keys).not.toContain("synonym-only:message")
-    expect(keys).toContain("synonym-doc:doc")
-    expect(result.timing?.phases?.synonyms).toBeGreaterThanOrEqual(0)
+    expect(result.skipped ?? []).toEqual([])
+    expect(result.timing?.phases?.synonyms).toBeUndefined()
+    // The synonym hit is still found on a full base — that is the behaviour the old skip silently changed.
+    expect(result.results.map((r) => r.sessionId + ":" + r.type)).toContain("synonym-only:message")
   })
 })
