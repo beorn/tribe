@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Socket, createServer, type Server } from "node:net"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { connectToDaemon, type DaemonClient } from "../src/client.ts"
 import { createLineParser } from "../src/parser.ts"
@@ -57,10 +57,21 @@ describe("39440 — a timed-out one-shot call destroys its connection", () => {
     server = spawned.server
     client = await connectToDaemon(socketPath, { callTimeoutMs: 40, destroyOnCallTimeout: true })
 
-    await expect(client.call("cli_self_inbox_v1", { peek: false })).rejects.toMatchObject({
-      code: "TRIBE_DAEMON_CALL_TIMEOUT",
-    })
-    expect(client.socket.destroyed).toBe(true)
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      await expect(client.call("cli_self_inbox_v1", { peek: false })).rejects.toMatchObject({
+        code: "TRIBE_DAEMON_CALL_TIMEOUT",
+      })
+      expect(client.socket.destroyed).toBe(true)
+      expect(warn.mock.calls).toEqual([
+        [
+          expect.stringMatching(/WARN tribe-client:client$/u),
+          "cli_self_inbox_v1 timed out after 40ms; destroying the connection so the daemon sees the caller left",
+        ],
+      ])
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it("keeps a long-lived adapter's connection across one generic timeout (default unchanged)", async () => {
