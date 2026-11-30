@@ -427,7 +427,7 @@ try {
     )
     expect(attempt.connected, `a hab-launched client started its own daemon: ${attempt.detail}`).toBe(false)
     expect(attempt.detail).toContain(habitat)
-    expect(attempt.detail).toContain("hh-hab up wire")
+    expect(attempt.detail).toContain("Wire service owner")
     expect(existsSync(socketPath), "no daemon bound the socket hab handed the client").toBe(false)
   }, 30_000)
 
@@ -468,7 +468,7 @@ writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify(outcome))
     )
     expect(outcome.action).toBe("spawn-failed")
     expect(outcome.error).toContain(habitat)
-    expect(outcome.error).toContain("hh-hab up wire")
+    expect(outcome.error).toContain("Wire service owner")
   }, 30_000)
 
   it("the daemon's own door refuses a binder outside hab when hab owned the socket last, and admits hab's", async () => {

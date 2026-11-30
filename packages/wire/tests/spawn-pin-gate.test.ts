@@ -161,12 +161,11 @@ describe("pin sidecar round-trip", () => {
 })
 
 describe("socket owner — hab's socket is never taken by a standalone daemon (24906)", () => {
-  // An unnamed habplan's launch: no HAB_SESSION_HABITAT_NAME, which hab writes only for a named habplan. The gate
-  // requires HAB_LAUNCH_REQUIRED_MARKERS, not every HAB_SESSION_MARKER, so this launch is still refused.
+  // Hosted provider children carry the habitat root and launch id. The
+  // instruction anchor and habitat name are optional for this decision.
   const habLaunch = {
     HAB_SESSION_HABITAT_ROOT: "/hh/main.hab",
     HAB_SESSION_LAUNCH_ID: "launch-under-hab",
-    HAB_SESSION_INSTRUCTION_ANCHOR: "/hh/main.hab.tsx",
   }
 
   test("a binder's owner comes from its own env: hab:<service> under a hab service, else standalone", () => {
@@ -197,13 +196,13 @@ describe("socket owner — hab's socket is never taken by a standalone daemon (2
   })
 
   test("a client launched by hab never starts a daemon — with or without TRIBE_SOCKET (33946)", () => {
-    // The seat's real shape: all three markers, TRIBE_SOCKET unset (hh.hab.tsx exports it for the wire
-    // service, not for ordinary seats). A reboot wiped the socket and its pin sidecar, and this call
+    // A managed seat can inherit the default socket path. A reboot wiped
+    // the socket and its pin sidecar, and this call
     // minted a standalone daemon with no identity verifier because the old gate keyed on TRIBE_SOCKET.
     const seat = evaluateHabLaunchedClient({ env: { ...habLaunch }, socketPath: "/run/user/3001/tribe.sock" })
     expect(seat.allow).toBe(false)
     expect(seat.reason).toContain("/hh/main.hab")
-    expect(seat.reason).toContain("hh-hab up wire")
+    expect(seat.reason).toContain("Wire service owner")
 
     const handed = evaluateHabLaunchedClient({
       env: { ...habLaunch, TRIBE_SOCKET: "/run/user/3001/tribe.sock" },

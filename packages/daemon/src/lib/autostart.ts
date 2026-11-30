@@ -25,6 +25,7 @@ import { createLogger } from "loggily"
 import { spawnStandaloneDaemonSupervisor } from "tribe-wire"
 import { resolveAutostart, type TribeAutostart } from "./autostart-config.ts"
 import { resolveSocketPath as resolveTribeSocketPath } from "tribe-wire/lib/socket"
+import { evaluateHabLaunchedClient } from "tribe-wire/lib/spawn-pin-gate"
 import { fileURLToPath } from "node:url"
 
 // Diagnostic output goes through loggily — never `process.stderr.write`.
@@ -201,6 +202,13 @@ export async function ensureTribeDaemonIfConfigured(deps: EnsureDaemonDeps = {})
   }
 
   if (alive) return { action: "noop", reason: "already-alive" }
+
+  const launch = evaluateHabLaunchedClient({ env: process.env, socketPath })
+  if (!launch.allow) {
+    const log = deps.log ?? defaultLog
+    log(launch.reason)
+    return { action: "spawn-failed", error: launch.reason }
+  }
 
   if (Date.now() >= deadline) return { action: "timed-out" }
 

@@ -225,7 +225,8 @@ export function evaluateSocketOwnerForSocket(socketPath: string, binderOwner: So
 
 /**
  * A client hab launched never starts a daemon: hab owns the daemon it declares and brings it back.
- * The proof is every marker a hab launch always carries (HAB_LAUNCH_REQUIRED_MARKERS).
+ * The habitat root and launch id identify a managed seat, including hosted
+ * provider children that lack the instruction anchor (39586).
  *
  * 33946: the marker test is the whole proof, and TRIBE_SOCKET is NOT one of the markers. On
  * 2026-11-12 a reboot wiped /run/user/3001 (socket and pin sidecar) while hab's wire unit was still
@@ -248,7 +249,7 @@ export function evaluateHabLaunchedClient(input: {
   if (env[HAB_SERVICE_NAME_ENV]?.trim()) return { allow: true, reason: null }
   return {
     allow: false,
-    reason: `this process was launched by hab (habitat ${env[HAB_SESSION_HABITAT_ROOT_ENV]}), which owns the daemon for ${socketPath} — not starting one here; start it with: hh-hab up wire (24906)`,
+    reason: `Wire daemon unavailable at ${socketPath}. The Wire service owner for habitat ${env[HAB_SESSION_HABITAT_ROOT_ENV]} must restore it.`,
   }
 }
 

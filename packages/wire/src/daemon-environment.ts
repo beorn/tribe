@@ -37,14 +37,13 @@ export const HAB_SESSION_MARKERS = [
 ] as const
 
 /**
- * The markers EVERY hab launch carries, which a gate that needs proof of a hab launch requires all of. Hab writes
- * HAB_SESSION_HABITAT_NAME only when its habplan is named (hab-inventory, hab-core service-run-env), so a gate that
- * required it would let an unnamed habplan's client start its own daemon on hab's socket (24906).
+ * A managed seat is identified by its habitat root and launch id, the same pair
+ * Hab uses for session custody. The instruction anchor and habitat name are
+ * launch metadata that need not reach a provider's child process.
  */
 export const HAB_LAUNCH_REQUIRED_MARKERS = [
   HAB_SESSION_HABITAT_ROOT_ENV,
   HAB_SESSION_LAUNCH_ID_ENV,
-  HAB_SESSION_INSTRUCTION_ANCHOR_ENV,
 ] as const satisfies readonly (typeof HAB_SESSION_MARKERS)[number][]
 
 /** The declared roster, inline and by file; the daemon's roster reader and the standalone sanitizer both read them. */

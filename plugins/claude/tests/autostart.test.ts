@@ -4,7 +4,7 @@
  * fixture directories and injected dependencies; nothing spawns a real daemon.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "vitest"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type Server as NetServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -32,6 +32,7 @@ beforeEach(() => {
   delete process.env.TRIBE_NO_DAEMON
 })
 afterEach(() => {
+  vi.unstubAllEnvs()
   if (originalEnv === undefined) delete process.env.TRIBE_NO_DAEMON
   else process.env.TRIBE_NO_DAEMON = originalEnv
 })
@@ -194,6 +195,25 @@ describe("ensureTribeDaemonIfConfigured", () => {
     expect(outcome.action).toBe("spawned")
     if (outcome.action === "spawned") expect(outcome.pid).toBe(12345)
     expect(spawned).toBe(1)
+  })
+
+  test("reports an unavailable habitat Wire socket without starting a replacement", async () => {
+    const socketPath = "/fixture/habitat/run/wire.sock"
+    vi.stubEnv("HAB_SESSION_HABITAT_ROOT", "/fixture/habitat")
+    vi.stubEnv("HAB_SESSION_LAUNCH_ID", "hosted-seat")
+    vi.stubEnv("HAB_SESSION_INSTRUCTION_ANCHOR", undefined)
+    vi.stubEnv("HAB_SERVICE_NAME", undefined)
+    vi.stubEnv("TRIBE_SOCKET", socketPath)
+    const probe = vi.fn(async () => false)
+    const spawn = vi.fn(() => ({ ok: true, pid: 1 }) satisfies SpawnResult)
+    const log = vi.fn()
+
+    const outcome = await ensureTribeDaemonIfConfigured({ resolveMode: () => "daemon", probe, spawn, log })
+
+    expect(probe).toHaveBeenCalledWith(socketPath)
+    expect(spawn).not.toHaveBeenCalled()
+    expect(outcome).toMatchObject({ action: "spawn-failed", error: expect.stringContaining(socketPath) })
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("unavailable"))
   })
 
   test("does not spawn when probe reports alive", async () => {
