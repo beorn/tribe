@@ -23,6 +23,7 @@ import {
   type DeliveryLedgerCoverage,
   type DeliveryLedgerState,
   type DeliveryWakeFailure,
+  type DeliveryWakeQueued,
 } from "./delivery-ledger.ts"
 
 /** @cto 9a077460 - strictly above this duplicateDelivery rate, with enough volume. */
@@ -86,6 +87,11 @@ export type SeatDeliveryReport = {
    * report can name WHY a pushed row never started a turn. Empty when none.
    */
   wakeFailures: DeliveryWakeFailure[]
+  /**
+   * #39832 - newest-first wakes the host queued behind a running turn. Not
+   * failures: the host holds them and starts them when the turn ends.
+   */
+  wakeQueued: DeliveryWakeQueued[]
 }
 
 export type SeatDeliveryCost = {
@@ -202,6 +208,7 @@ export function buildSeatDeliveryReport(state: DeliveryLedgerState, now: number)
     pageEdges: null,
     cost: buildSeatCost(counters, state.costSinceMs ?? state.windowStartMs, state.updatedAtMs),
     wakeFailures: state.wakeFailures ?? [],
+    wakeQueued: state.wakeQueued ?? [],
   }
 }
 
@@ -341,6 +348,14 @@ export function formatFleetDeliveryReport(report: FleetDeliveryReport): string {
         `  ${seat.pane}  ${seat.deliveries} delivered (${seat.newDeliveries} new, ${seat.duplicateDeliveries} duplicate, ${rate}) - ${formatBytes(seat.duplicateBytes)} duplicate bytes - ${seat.suppressed} suppressed - restarts ${seat.coverage.restarts} - window ${window}${flags.length > 0 ? `  [${flags.join(" ")}]` : ""}`,
       )
       lines.push(`      ${formatSeatCost(seat.cost, seat.windowStartMs)}`)
+      const [newestWakeQueued] = seat.wakeQueued
+      if (newestWakeQueued !== undefined) {
+        // #39832 - a QUEUED wake is not a failure: say where it went, or a busy
+        // seat reads as a broken one.
+        lines.push(
+          `      queued hosted wakes: ${seat.wakeQueued.length}; newest ${newestWakeQueued.rowId} at ${new Date(newestWakeQueued.atMs).toISOString()}: ${newestWakeQueued.cause}`,
+        )
+      }
       const [newestWakeFailure] = seat.wakeFailures
       if (newestWakeFailure !== undefined) {
         // #37430 - NO SILENT ERRORS: a hosted wake that failed leaves this line,

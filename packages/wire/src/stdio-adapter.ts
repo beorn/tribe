@@ -94,6 +94,7 @@ import {
   DELIVERY_LEDGER_WINDOW_MS,
   openDeliveryLedgerWindow,
   recordDeliveryWakeFailure,
+  recordDeliveryWakeQueued,
   resumeDeliveryLedger,
   saveDeliveryLedger,
   type DeliveryLedgerState,
@@ -133,6 +134,14 @@ const proxyAc = new AbortController()
 const timers = createTimers(proxyAc.signal)
 
 const HOSTED_WAKE_TIMEOUT_MS = 30_000
+/**
+ * #39832 - `hab run --input` exits 6 with WAKE_QUEUED when the host holds the
+ * input behind a running turn (ag 38607/39520; the one exit that means QUEUED,
+ * never "not delivered"). This adapter is the exit-only caller those codes
+ * exist for: a queued wake is not a failed one, so it is recorded as queued and
+ * never counted among failed wakes.
+ */
+const HOSTED_WAKE_QUEUED_EXIT = 6
 const hostedWakeArgv = (() => {
   const raw = process.env.TRIBE_HOSTED_WAKE_ARGV
   if (raw === undefined) return undefined
@@ -236,7 +245,10 @@ function deliverHostedWake(): void {
       done()
     })
     wake.once("close", (code, signal) => {
-      if (code !== 0) {
+      if (code === HOSTED_WAKE_QUEUED_EXIT) {
+        process.stderr.write(`tribe hosted wake: ${myName} message ${id} queued behind a running turn (WAKE_QUEUED)\n`)
+        recordHostedWakeQueued(id, `exit 6, WAKE_QUEUED${stderr ? `: ${stderr.trim()}` : ""}`)
+      } else if (code !== 0) {
         fail(
           `exit ${String(code)}, signal ${String(signal)}, timeout ${HOSTED_WAKE_TIMEOUT_MS}ms${stderr ? `: ${stderr.trim()}` : ""}`,
         )
@@ -1994,6 +2006,14 @@ function persistDeliveryLedger(now: number): void {
  * home (25231): the stderr line is then the only record, and the report says so
  * by showing no failure rows, never an invented zero.
  */
+function recordHostedWakeQueued(rowId: string, cause: string): void {
+  const now = Date.now()
+  ensureDeliveryLedger(now)
+  if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
+  deliveryLedgerState = recordDeliveryWakeQueued(deliveryLedgerState, { rowId, cause, atMs: now })
+  persistDeliveryLedger(now)
+}
+
 function recordHostedWakeFailure(rowId: string, cause: string): void {
   const now = Date.now()
   ensureDeliveryLedger(now)

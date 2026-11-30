@@ -15,7 +15,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { formatDeliveryWakeHealth } from "../src/cli/read.ts"
-import { openDeliveryLedgerWindow, recordDeliveryWakeFailure, saveDeliveryLedger } from "../src/lib/delivery-ledger.ts"
+import {
+  openDeliveryLedgerWindow,
+  recordDeliveryWakeFailure,
+  recordDeliveryWakeQueued,
+  saveDeliveryLedger,
+} from "../src/lib/delivery-ledger.ts"
 
 const NOW = Date.parse("2026-11-21T12:30:00.000Z")
 
@@ -76,6 +81,45 @@ describe("tribe health names failed hosted wakes (#37430)", () => {
     expect(lines).toContain("newest-row")
     expect(lines).not.toContain("older-row")
     expect(lines).not.toContain("@dev/quiet")
+  })
+
+  // #39832: a wake the host QUEUED behind a running turn is a busy seat, not a broken one. It must be
+  // named as queued and must never enter the failed count.
+  it("names a queued wake apart from failed wakes, never in the failed count", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-health-wake-"))
+    const failedSeat = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/failed",
+      now: NOW - 60_000,
+    })
+    saveDeliveryLedger(
+      join(dir, "tribe-delivery-v2-failed.json"),
+      recordDeliveryWakeFailure(failedSeat, { rowId: "failed-row", cause: "exit 3", atMs: NOW - 1_000 }),
+    )
+    const queuedSeat = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/busy",
+      now: NOW - 60_000,
+    })
+    saveDeliveryLedger(
+      join(dir, "tribe-delivery-v2-busy.json"),
+      recordDeliveryWakeQueued(queuedSeat, {
+        rowId: "queued-row",
+        cause: "exit 6, WAKE_QUEUED: input queued behind a running turn",
+        atMs: NOW - 1_000,
+      }),
+    )
+
+    const lines = formatDeliveryWakeHealth(emptyEnv(dir), NOW).join("\n")
+    expect(lines).toContain("Failed hosted wakes (a pushed row never started a turn):")
+    expect(lines).toContain("@dev/failed: 1 failed hosted wake(s)")
+    expect(lines).toContain("Queued hosted wakes (held by the host until the running turn ends; not failures):")
+    expect(lines).toContain("@dev/busy: 1 queued hosted wake(s)")
+    expect(lines).toContain("queued-row")
+    expect(lines).not.toContain("@dev/busy: 1 failed")
+    expect(lines).not.toContain("@dev/busy: 0 failed")
   })
 
   it("is silent when no seat recorded a failure", () => {

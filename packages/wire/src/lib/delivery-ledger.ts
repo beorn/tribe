@@ -82,6 +82,15 @@ export type DeliveryWakeFailure = {
 /** Bounded: the ledger is a diagnostic, not a log. The newest failures win. */
 export const DELIVERY_WAKE_FAILURE_CAP = 5
 
+/**
+ * #39832 - a hosted wake the host QUEUED behind a running turn: `hab run`
+ * exited 6 with WAKE_QUEUED (ag's own contract, 38607/39520). It is NOT a
+ * failure - the host holds it and starts it when the turn ends - so it is
+ * recorded apart from `wakeFailures` and the readers say which of the two
+ * happened. One busy seat must never read as a broken one.
+ */
+export type DeliveryWakeQueued = DeliveryWakeFailure
+
 export type DeliveryLedgerState = {
   version: typeof DELIVERY_LEDGER_VERSION
   pane: string
@@ -110,6 +119,11 @@ export type DeliveryLedgerState = {
    * file written before this field still reads as a complete window, not a gap.
    */
   wakeFailures?: DeliveryWakeFailure[]
+  /**
+   * #39832 - newest-first wakes the host queued behind a running turn, kept
+   * apart from failures so a busy seat is not counted as a broken one.
+   */
+  wakeQueued?: DeliveryWakeQueued[]
   coverage: DeliveryLedgerCoverage
 }
 
@@ -277,6 +291,10 @@ function parseWakeFailures(value: unknown): DeliveryWakeFailure[] {
  * persists the returned state through the same atomic save as the counters, so
  * a failure and the window it belongs to are one write.
  */
+function parseWakeQueued(value: unknown): DeliveryWakeQueued[] {
+  return parseWakeFailures(value)
+}
+
 export function recordDeliveryWakeFailure(
   state: DeliveryLedgerState,
   failure: DeliveryWakeFailure,
@@ -286,6 +304,18 @@ export function recordDeliveryWakeFailure(
     ...(state.wakeFailures ?? []),
   ]
   return { ...state, wakeFailures: next.slice(0, DELIVERY_WAKE_FAILURE_CAP) }
+}
+
+/**
+ * #39832 - append one wake the host QUEUED behind a running turn. Same write
+ * and cap as a failure, a different meaning: it will start when the turn ends.
+ */
+export function recordDeliveryWakeQueued(state: DeliveryLedgerState, queued: DeliveryWakeQueued): DeliveryLedgerState {
+  const next: DeliveryWakeQueued[] = [
+    { rowId: queued.rowId, cause: queued.cause, atMs: queued.atMs },
+    ...(state.wakeQueued ?? []),
+  ]
+  return { ...state, wakeQueued: next.slice(0, DELIVERY_WAKE_FAILURE_CAP) }
 }
 
 /**
@@ -364,6 +394,7 @@ export function loadDeliveryLedger(path: string): DeliveryLedgerLoad {
         pendingBallSummary: parsePendingBallSummary(parsed.pendingBallSummary),
         costSinceMs: typeof parsed.costSinceMs === "number" ? parsed.costSinceMs : null,
         wakeFailures: parseWakeFailures((parsed as { wakeFailures?: unknown }).wakeFailures),
+        wakeQueued: parseWakeQueued((parsed as { wakeQueued?: unknown }).wakeQueued),
         coverage: { restarts, gap, gapReason },
       },
       coverage: { restarts, gap, gapReason },
@@ -445,6 +476,7 @@ export function openDeliveryLedgerWindow(input: {
       // still unread, so dropping the record at the 4h roll would hide exactly
       // the case an operator is chasing.
       wakeFailures: existing.wakeFailures ?? [],
+      wakeQueued: existing.wakeQueued ?? [],
       costSinceMs: null,
       coverage: { restarts: 0, gap: false, gapReason: "none" },
     }
@@ -458,6 +490,7 @@ export function openDeliveryLedgerWindow(input: {
     counters: zeroCounters(),
     pendingBallSummary: null,
     wakeFailures: [],
+    wakeQueued: [],
     costSinceMs: null,
     coverage: { restarts: 0, gap: coverage.gap, gapReason: coverage.gapReason },
   }

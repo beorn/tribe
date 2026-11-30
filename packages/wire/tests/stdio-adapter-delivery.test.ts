@@ -774,6 +774,60 @@ setTimeout(() => process.exit(0), 1200);\n`,
     expect(calls.map((call) => call.id)).toEqual([firstId, secondId])
   })
 
+  // @failure 39832: `hab run --input` exit 6 (WAKE_QUEUED) means the host HOLD the wake behind a running
+  // turn, not that delivery failed. Exit-only callers record failures, so this adapter must record it as
+  // queued - a busy seat never reads as a broken one in `tribe health`.
+  // @level l2 @consumer real stdio adapter, wake child exiting 6, per-pane delivery ledger.
+  it("hosted wake records exit 6 as queued, never as a failed wake", async () => {
+    const socketPath = join(tmpDir, "tribe.sock")
+    const capture = join(tmpDir, "wake-calls.jsonl")
+    const wakeScript = join(tmpDir, "wake.mjs")
+    writeFileSync(
+      wakeScript,
+      `import { appendFileSync } from 'node:fs';
+appendFileSync(process.argv[2], JSON.stringify({ pid: process.pid, id: process.argv[4] }) + String.fromCharCode(10));
+console.error('hab run: WAKE_QUEUED: input held in the host queue until that turn ends');
+process.exit(6);\n`,
+    )
+    const id = "11111111-2222-4333-8444-555555555555"
+    const ledgerDir = join(tmpDir, "kpi")
+    daemon = await spawnFakeDaemon(socketPath, {
+      fetchAttention: {
+        actionable_unread: [{ id, type: "request", from: "@chief", to: "@agent/test", content: "private" }],
+      },
+    })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_DELIVERY_LEDGER_DIR: ledgerDir,
+        TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    const stderr = collectStderrText(child)
+    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+    await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+    daemon.clients[0]?.write(makeNotification("wakeup", {}))
+    const ledgerPath = deliveryLedgerPath({ pane: "@agent/test", env: { TRIBE_DELIVERY_LEDGER_DIR: ledgerDir } })
+    expect(ledgerPath).not.toBeNull()
+    await waitForCondition(
+      () => (ledgerPath === null ? false : (loadDeliveryLedger(ledgerPath).state?.wakeQueued?.length ?? 0) > 0),
+      "queued hosted wake recorded in the delivery ledger",
+      { timeoutMs: 10_000 },
+    )
+    const state = ledgerPath === null ? undefined : loadDeliveryLedger(ledgerPath).state
+    expect(state?.wakeFailures ?? []).toHaveLength(0)
+    expect(state?.wakeQueued?.[0]).toMatchObject({ rowId: id })
+    expect(state?.wakeQueued?.[0]?.cause).toContain("WAKE_QUEUED")
+    await waitForCondition(() => stderr().includes("queued behind a running turn"), "queued line on stderr")
+    expect(stderr()).not.toContain(`message ${id} failed:`)
+  })
+
   // @failure 26564: configured push is not confirmed push; malformed register ACK must leave stdio/tools usable.
   // @level l2 @consumer native MCP delivery capability and startup confirmation
   it.each([

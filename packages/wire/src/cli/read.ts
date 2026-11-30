@@ -1363,15 +1363,30 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
   if (!read.dirExists) return [`  Wake failures: no ledger directory at ${dir} yet - nothing recorded`]
   const fleet = buildFleetDeliveryReport({ states: read.states, gaps: read.gaps, now, source: dir })
   const lines: string[] = []
+  const failed: string[] = []
+  const queued: string[] = []
   for (const seat of fleet.seats) {
     const newest = seat.wakeFailures[0]
-    if (newest === undefined) continue
-    lines.push(
-      `    ${seat.pane}: ${seat.wakeFailures.length} failed hosted wake(s); newest ${newest.rowId} at ${new Date(newest.atMs).toISOString()}: ${newest.cause}`,
-    )
+    if (newest !== undefined) {
+      failed.push(
+        `    ${seat.pane}: ${seat.wakeFailures.length} failed hosted wake(s); newest ${newest.rowId} at ${new Date(newest.atMs).toISOString()}: ${newest.cause}`,
+      )
+    }
+    const newestQueued = seat.wakeQueued[0]
+    if (newestQueued !== undefined) {
+      // #39832 - the host holds a queued wake and starts it when the turn ends:
+      // this is a busy seat, never a failed delivery, so it is never counted in
+      // the "failed" line above.
+      queued.push(
+        `    ${seat.pane}: ${seat.wakeQueued.length} queued hosted wake(s); newest ${newestQueued.rowId} at ${new Date(newestQueued.atMs).toISOString()}: ${newestQueued.cause}`,
+      )
+    }
   }
-  if (lines.length === 0) return []
-  return ["  Failed hosted wakes (a pushed row never started a turn):", ...lines]
+  if (failed.length > 0) lines.push("  Failed hosted wakes (a pushed row never started a turn):", ...failed)
+  if (queued.length > 0) {
+    lines.push("  Queued hosted wakes (held by the host until the running turn ends; not failures):", ...queued)
+  }
+  return lines
 }
 
 async function cmdHealth(opts?: { json?: boolean; full?: boolean }): Promise<void> {
