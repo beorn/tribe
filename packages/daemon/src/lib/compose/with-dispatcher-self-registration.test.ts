@@ -4454,19 +4454,27 @@ describe("24284 — a transport that closes while the read is in flight must not
       await registerSeat(harness, client.connId)
       await vi.advanceTimersByTimeAsync(30_001) // Expire the production verifier cache.
       gate.pause()
-      const startedAt = Date.now()
-      const pending = harness.dispatcher.handleRequest(
-        {
-          jsonrpc: "2.0",
-          id: "wait-deferred-admission",
-          method: "cli_inbox_wait_by_launch_v1",
-          params: { launch_id: "sid-dev7", id_token: token, timeout_ms: 30_000 },
-        },
-        client.connId,
-      )
-      await vi.advanceTimersByTimeAsync(1_000)
+      const verifierDeadlineMs = 8_000
+      let completed = false
+      const pending = harness.dispatcher
+        .handleRequest(
+          {
+            jsonrpc: "2.0",
+            id: "wait-deferred-admission",
+            method: "cli_inbox_wait_by_launch_v1",
+            params: { launch_id: "sid-dev7", id_token: token, timeout_ms: 30_000 },
+          },
+          client.connId,
+        )
+        .then((response) => {
+          completed = true
+          return response
+        })
+      await vi.advanceTimersByTimeAsync(verifierDeadlineMs - 1)
+      expect(completed).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(completed).toBe(true)
       const response = JSON.parse(await pending)
-      expect(Date.now() - startedAt).toBe(1_000)
       expect(response).toMatchObject({
         error: { code: -32003, data: { kind: "unauthenticated", reason: "identity-undecided" } },
       })
