@@ -284,8 +284,12 @@ export async function readStdin(): Promise<string> {
  * A step skipped rather than waited on is said out loud, never silent (@ag/tribe/25071): today the project-source
  * refresh, when the index writer or SQLite's write lock is held. Recall ran on the library path.
  */
-/** The recall calls a wall can cut (inject-core.ts): call A on the vault, call B on the prompt. */
-const WALL_CUT_STEPS = ["recall_vault", "recall"] as const
+/** The anchor and the two searches that share the prompt hook's wall budget. */
+const WALL_CUT_STEPS = ["anchor", "recall_vault", "recall"] as const
+
+// Leave time to format and report the result. In the #39760 cohort the largest gap between reported
+// elapsed time and the timed steps was 40 ms.
+const PROMPT_HOOK_OUTPUT_RESERVE_MS = 50
 
 /**
  * What the hook's own row says about one decision (29480): why nothing was injected, what was searched in how long,
@@ -320,6 +324,7 @@ function warnSkippedSteps(
 
 export async function cmdHook(): Promise<void> {
   // Return drain promises so failures bypass the hook catch and remain nonzero.
+  const startedAt = performance.now()
   const startTime = Date.now()
   // Each step's wall time, carried on every row below, so a slow run names its slow step (@ag/tribe/25071 row 1).
   const steps: Record<string, number> = {}
@@ -407,7 +412,7 @@ export async function cmdHook(): Promise<void> {
     // createDeadlineRecall below.
 
     // A hard wall clock on recall, run in a Worker this process leaves behind when it exits (@ag/tribe/25071 stopgap).
-    const deadlineRecall = createDeadlineRecall()
+    const deadlineRecall = createDeadlineRecall({ startedAt, outputReserveMs: PROMPT_HOOK_OUTPUT_RESERVE_MS })
     let result: Awaited<ReturnType<typeof hookRecall>>
     try {
       result = await hookRecall(prompt, { steps, recall: deadlineRecall })

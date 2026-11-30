@@ -1,22 +1,32 @@
 /**
  * The Worker the prompt hook's recall runs in, so a deadline can leave it behind (@ag/tribe/25071 stopgap). Recall is
- * synchronous SQLite; on the hook's own thread no timer could fire until it returned. Answers `{ id, ok, result }`
- * or `{ id, ok: false, busy, message }`. Loaded only by recall-deadline.ts.
+ * synchronous SQLite, as is the anchor's glossary read. This Worker handles both under the same caller deadline.
+ * Loaded only by recall-deadline.ts.
  */
 import { setSuppressConsole } from "loggily"
 import { IndexWriterBusyError } from "../history/db.ts"
 import type { RecallOptions } from "../history/recall-shared.ts"
 import { recall } from "../history/search.ts"
+import { deriveVaultAnchor } from "../history/vault-glossary.ts"
 
 // Silence console sinks in the worker so recall logging never leaks to stderr (25392).
 setSuppressConsole(true)
 
 declare const self: Worker
 
-self.onmessage = async (event: MessageEvent<{ id: number; query: string; options: RecallOptions }>) => {
-  const { id, query, options } = event.data
+self.onmessage = async (
+  event: MessageEvent<
+    { id: number } & ({ query: string; options: RecallOptions } | { prompt: string; vaultDb: string })
+  >,
+) => {
+  const request = event.data
+  const { id } = request
   try {
-    postMessage({ id, ok: true, result: await recall(query, options) })
+    if ("prompt" in request) {
+      postMessage({ id, ok: true, anchor: deriveVaultAnchor(request.prompt, request.vaultDb) })
+    } else {
+      postMessage({ id, ok: true, result: await recall(request.query, request.options) })
+    }
   } catch (error) {
     postMessage({
       id,

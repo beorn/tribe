@@ -8,8 +8,10 @@ import { Database } from "bun:sqlite"
 
 declare const self: Worker
 
-self.onmessage = (event: MessageEvent<{ id: number; query: string }>) => {
-  const { id, query } = event.data
+self.onmessage = (event: MessageEvent<{ id: number } & ({ query: string } | { prompt: string })>) => {
+  const request = event.data
+  const { id } = request
+  const query = "prompt" in request ? request.prompt : request.query
   if (query.startsWith("sqlite:")) {
     // A recursive count that keeps SQLite busy in one native call for roughly the requested time.
     const rows = Number.parseInt(query.slice("sqlite:".length), 10) * 20_000
@@ -23,5 +25,9 @@ self.onmessage = (event: MessageEvent<{ id: number; query: string }>) => {
   } else {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(query))
   }
-  postMessage({ id, ok: true, result: { query, provenance: "unknown", synthesis: null, results: [], durationMs: 0 } })
+  if ("prompt" in request) {
+    postMessage({ id, ok: true, anchor: null })
+  } else {
+    postMessage({ id, ok: true, result: { query, provenance: "unknown", synthesis: null, results: [], durationMs: 0 } })
+  }
 }

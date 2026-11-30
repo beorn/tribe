@@ -18,6 +18,7 @@ import { IndexWriterBusyError } from "../history/db.ts"
 import type { RecallOptions, RecallResult } from "../history/recall-shared.ts"
 import { RECALL_WALL_MS } from "../history/recall-budget.ts"
 import type { recall } from "../history/search.ts"
+import { deriveVaultAnchor, type VaultAnchor } from "../history/vault-glossary.ts"
 
 /** Recall outlived its deadline; the message is the line the hook says in its output. */
 export class RecallDeadlineError extends Error {
@@ -28,32 +29,39 @@ export class RecallDeadlineError extends Error {
 }
 
 export type DeadlineRecall = typeof recall & {
+  deriveVaultAnchor(prompt: string, vaultDb: string | null): Promise<VaultAnchor | null>
   /** Terminate the Worker. Safe to call more than once; later calls reject with the deadline's error. */
   close(): void
 }
 
-type WorkerAnswer =
-  | { id: number; ok: true; result: RecallResult }
-  | { id: number; ok: false; busy: boolean; message: string }
+type WorkerRequest = { query: string; options: RecallOptions } | { prompt: string; vaultDb: string }
+type WorkerSuccess = { id: number; ok: true } & ({ result: RecallResult } | { anchor: VaultAnchor | null })
+type WorkerAnswer = WorkerSuccess | { id: number; ok: false; busy: boolean; message: string }
 
 /**
- * `recall`, run in a Worker under ONE deadline shared by every call on it: the first query and the glossary fallback
- * together get `deadlineMs`, not each. The clock starts at the first call.
+ * The anchor and both searches share one deadline. The prompt hook supplies its monotonic start time
+ * so setup spends the same budget. Standalone callers start the clock at their first request.
  */
-export function createDeadlineRecall(opts: { deadlineMs?: number; workerUrl?: URL | string } = {}): DeadlineRecall {
+export function createDeadlineRecall(
+  opts: { deadlineMs?: number; startedAt?: number; outputReserveMs?: number; workerUrl?: URL | string } = {},
+): DeadlineRecall {
   const deadlineMs = opts.deadlineMs ?? RECALL_WALL_MS
+  const workMs = deadlineMs - (opts.outputReserveMs ?? 0)
   const workerUrl = opts.workerUrl ?? new URL("./recall-worker.ts", import.meta.url)
-  const pending = new Map<number, { resolve: (result: RecallResult) => void; reject: (error: Error) => void }>()
+  const pending = new Map<number, { resolve: (answer: WorkerSuccess) => void; reject: (error: Error) => void }>()
   let worker: Worker | undefined
-  let deadlineAt: number | undefined
+  let deadlineAt = opts.startedAt === undefined ? undefined : opts.startedAt + workMs
   let expired = false
   let nextId = 0
 
-  const close = (): void => {
+  const stop = (error: Error): void => {
     expired = true
+    for (const waiter of pending.values()) waiter.reject(error)
+    pending.clear()
     worker?.terminate()
     worker = undefined
   }
+  const close = (): void => stop(new RecallDeadlineError(deadlineMs))
 
   const start = (): Worker => {
     const started = new Worker(workerUrl)
@@ -61,47 +69,63 @@ export function createDeadlineRecall(opts: { deadlineMs?: number; workerUrl?: UR
       const answer = event.data
       const waiter = pending.get(answer.id)
       if (!waiter) return
+      if (deadlineAt !== undefined && performance.now() >= deadlineAt) {
+        close()
+        return
+      }
       pending.delete(answer.id)
-      if (answer.ok) waiter.resolve(answer.result)
+      if (answer.ok) waiter.resolve(answer)
       else if (answer.busy) waiter.reject(new IndexWriterBusyError(answer.message))
       else waiter.reject(new Error(`recall failed in its worker: ${answer.message}`))
     }
     started.onerror = (event: ErrorEvent) => {
-      const error = new Error(`the recall worker failed: ${event.message}`)
-      for (const waiter of pending.values()) waiter.reject(error)
-      pending.clear()
+      stop(new Error(`the recall worker failed: ${event.message}`))
     }
     return started
   }
 
-  const call = (query: string, options: RecallOptions = {}): Promise<RecallResult> => {
-    if (expired) return Promise.reject(new RecallDeadlineError(deadlineMs))
+  const send = async (request: WorkerRequest): Promise<WorkerSuccess> => {
+    const deadline = (deadlineAt ??= performance.now() + workMs)
+    if (expired || performance.now() >= deadline) {
+      close()
+      throw new RecallDeadlineError(deadlineMs)
+    }
     worker ??= start()
-    const deadline = (deadlineAt ??= Date.now() + deadlineMs)
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) {
+      close()
+      throw new RecallDeadlineError(deadlineMs)
+    }
     const id = nextId++
     const running = worker
-    return new Promise<RecallResult>((resolve, reject) => {
-      const timer = setTimeout(
-        () => {
-          pending.delete(id)
-          close()
-          reject(new RecallDeadlineError(deadlineMs))
-        },
-        Math.max(0, deadline - Date.now()),
-      )
+    return new Promise<WorkerSuccess>((resolve, reject) => {
+      const timer = setTimeout(close, Math.ceil(remaining))
       pending.set(id, {
-        resolve: (result) => {
+        resolve: (answer) => {
           clearTimeout(timer)
-          resolve(result)
+          resolve(answer)
         },
         reject: (error) => {
           clearTimeout(timer)
           reject(error)
         },
       })
-      running.postMessage({ id, query, options })
+      running.postMessage({ id, ...request })
     })
   }
 
-  return Object.assign(call, { close })
+  const call = async (query: string, options: RecallOptions = {}): Promise<RecallResult> => {
+    const answer = await send({ query, options })
+    if (!("result" in answer)) throw new Error("the recall worker returned an anchor for a search")
+    return answer.result
+  }
+
+  const resolveAnchor = async (prompt: string, vaultDb: string | null): Promise<VaultAnchor | null> => {
+    if (vaultDb === null) return deriveVaultAnchor(prompt, null)
+    const answer = await send({ prompt, vaultDb })
+    if (!("anchor" in answer)) throw new Error("the recall worker returned a search result for an anchor")
+    return answer.anchor
+  }
+
+  return Object.assign(call, { close, deriveVaultAnchor: resolveAnchor })
 }

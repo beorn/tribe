@@ -30,7 +30,7 @@ import {
 } from "./prompt-filter.ts"
 import { mergeRecallResults, recall } from "../history/search.ts"
 import type { RecallOptions, RecallPhase, RecallResult } from "../history/recall-shared.ts"
-import { deriveVaultAnchor } from "../history/vault-glossary.ts"
+import { deriveVaultAnchor, type VaultAnchor } from "../history/vault-glossary.ts"
 import type { VaultQuery } from "../history/vault-fts.ts"
 import { RecallDeadlineError } from "./recall-deadline.ts"
 import { RECALL_WALL_MS } from "../history/recall-budget.ts"
@@ -167,11 +167,11 @@ export interface RunInjectDeltaOptions {
    * never reached can no longer search nothing silently (@cto 456e6e77).
    */
   vaultDb: string | null
-  /** Test seam for isolating recall/project-source dependencies. */
+  /** The prompt worker and tests can supply their own anchor and recall implementations. */
   deps?: {
     recall?: typeof recall
     ensureProjectSourcesIndexed?: unknown
-    deriveVaultAnchor?: typeof deriveVaultAnchor
+    deriveVaultAnchor?: (prompt: string, vaultDb: string | null) => VaultAnchor | null | Promise<VaultAnchor | null>
   }
 }
 
@@ -395,7 +395,20 @@ async function runRecallInjection(
   // is to search, not to explain the skip); any other short prompt needs an identifier, by its regex shape
   // (prompt-filter.ts) or by the anchor's.
   const promptHasSalience = timeStep(steps, "classify", () => hasSalience(prompt))
-  const anchor = timeStep(steps, "anchor", () => deriveVaultAnchorImpl(prompt, vaultDb))
+  let anchor: VaultAnchor | null
+  try {
+    anchor = await timeStepAsync(steps, "anchor", () => Promise.resolve(deriveVaultAnchorImpl(prompt, vaultDb)))
+  } catch (error) {
+    if (!(error instanceof RecallDeadlineError)) throw error
+    const line = `${error.message}: the vault anchor did not finish`
+    return {
+      skipped: false,
+      additionalContext: line,
+      newKeys: [],
+      turn: store.turn(),
+      skippedSteps: { anchor: line },
+    }
+  }
   const questionShape = /[?]|^\s*(?:what|which|where|how|why|when|who)\b/i.test(prompt)
 
   if (!questionShape && prompt.length < LONG_PROMPT_BYPASS_LENGTH && !promptHasSalience && !anchor?.identifier) {

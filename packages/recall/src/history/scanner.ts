@@ -28,6 +28,7 @@ import { recall, parseTimeToMs } from "./search.ts"
 import { getVaultDbPath } from "./vault-fts.ts"
 import { SYNTHESIS_PROMPT, raceLlmModels, formatResultsForLlm, type LlmRaceModelResult } from "./synthesize.ts"
 import { CLAUDE_SESSION_ID_ENV } from "tribe-wire/lib/session-identity-env"
+import type { DeadlineRecall } from "../lib/recall-deadline.ts"
 
 // ============================================================================
 // Transcript extraction
@@ -112,7 +113,7 @@ export interface HookResult {
  */
 export async function hookRecall(
   prompt: string,
-  opts: { steps?: Record<string, number>; recall?: typeof recall } = {},
+  opts: { steps?: Record<string, number>; recall?: typeof recall | DeadlineRecall } = {},
 ): Promise<HookResult> {
   const claudeSessionId = process.env[CLAUDE_SESSION_ID_ENV]
   const seenFile = claudeSessionId ? path.join(os.tmpdir(), `recall-hook-seen-${claudeSessionId}.json`) : null
@@ -122,7 +123,14 @@ export async function hookRecall(
     // The hook line's --vault-db, resolved here at the hook's boundary and handed to every recall call: its recall
     // runs in a Worker the binding never reached (@cto 456e6e77).
     vaultDb: getVaultDbPath(),
-    ...(opts.recall === undefined ? {} : { deps: { recall: opts.recall } }),
+    ...(opts.recall === undefined
+      ? {}
+      : {
+          deps: {
+            recall: opts.recall,
+            ...("deriveVaultAnchor" in opts.recall ? { deriveVaultAnchor: opts.recall.deriveVaultAnchor } : {}),
+          },
+        }),
   })
   return hookResultFromCore(core)
 }

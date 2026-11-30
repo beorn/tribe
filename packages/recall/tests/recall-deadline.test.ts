@@ -39,6 +39,9 @@ describe("the vault rides the recall call, so the deadline Worker searches it", 
           content: "Jev keeps the memory system's notes.",
         },
       ])
+      await expect(recall.deriveVaultAnchor("what is the Jev memory system?", vaultDb)).resolves.toMatchObject({
+        query: "Jev memory system",
+      })
       const result = await recall("Jev", { mode: "hook", raw: true, limit: 5, vaultDb })
       expect(result.results.map((r) => `${r.type}:${r.sessionId}`)).toEqual(["vault:@i/search/27897-memory-system.md"])
     } finally {
@@ -81,6 +84,29 @@ describe("25071 stopgap: recall that outlives its deadline is skipped, loudly", 
       await recall("400", {})
       await expect(recall("400", {})).rejects.toBeInstanceOf(RecallDeadlineError)
       expect(performance.now() - started).toBeLessThan(900)
+    } finally {
+      recall.close()
+    }
+  })
+
+  test("work before the first worker call spends the same budget", async () => {
+    const recall = createDeadlineRecall({
+      deadlineMs: 300,
+      startedAt: performance.now() - 600,
+      workerUrl: BLOCKS,
+    })
+    try {
+      await expect(recall("0", {})).rejects.toBeInstanceOf(RecallDeadlineError)
+    } finally {
+      recall.close()
+    }
+  })
+
+  test("anchor work also spends the budget available to search", async () => {
+    const recall = createDeadlineRecall({ deadlineMs: 1000, workerUrl: BLOCKS })
+    try {
+      await expect(recall.deriveVaultAnchor("600", "/fixture/vault.db")).resolves.toBeNull()
+      await expect(recall("600")).rejects.toBeInstanceOf(RecallDeadlineError)
     } finally {
       recall.close()
     }

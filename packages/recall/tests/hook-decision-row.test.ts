@@ -18,13 +18,13 @@ const JEV = "how does the Jev memory system and smarter linting work?"
 const anchor = { query: "Jev memory system", identifier: "Jev" }
 
 /** One hook decision through the real runInjectDelta and the hook's own mapping, as its log row would carry it. */
-async function decisionRow(): Promise<Record<string, unknown>> {
+async function decisionRow(deriveVaultAnchor = () => anchor): Promise<Record<string, unknown>> {
   const core = await runInjectDelta(JEV, createMemorySeenStore(), {
     vaultDb: "/fixture/vault/.km/state.db",
     deps: {
       recall: recallMock as unknown as typeof import("../src/history/search.ts").recall,
       ensureProjectSourcesIndexed: vi.fn(),
-      deriveVaultAnchor: () => anchor,
+      deriveVaultAnchor,
     },
   })
   return hookDecisionFields(hookResultFromCore(core))
@@ -66,6 +66,17 @@ describe("the hook's own row names why nothing was injected", () => {
         recall_vault:
           'recall skipped: over the 1.5 s wall (25071): the vault search for "Jev memory system" did not finish, so nothing was searched after it',
       },
+    })
+  })
+
+  test("the wall can cut the anchor before either search", async () => {
+    const row = await decisionRow(() => {
+      throw new RecallDeadlineError(1500)
+    })
+    expect(recallMock).not.toHaveBeenCalled()
+    expect(row).toMatchObject({
+      wall_cut: ["anchor"],
+      skipped_steps: { anchor: "recall skipped: over the 1.5 s wall (25071): the vault anchor did not finish" },
     })
   })
 })
