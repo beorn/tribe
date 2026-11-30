@@ -698,7 +698,14 @@ setTimeout(() => process.exit(0), 35000);\n`,
         ledgerPath === null ? undefined : loadDeliveryLedger(ledgerPath).state?.wakeFailures?.[0]
       expect(recordedWakeFailure).toMatchObject({ rowId: id })
       if (mode === "failure") expect(recordedWakeFailure?.cause).toContain("EXPECTED_WAKE_REFUSAL")
-      expect(readFileSync(capture, "utf8").trim().split("\n")).toHaveLength(1)
+      // #39832 - the two rows added above wait their turn instead of being dropped, so count the
+      // attempts for THIS id: the failing id is still reported exactly once.
+      const attempts = readFileSync(capture, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { argv: string[] })
+        .filter((call) => call.argv[1] === id)
+      expect(attempts).toHaveLength(1)
       expect(
         daemon.requests
           .filter((row) => row.method === "tribe.fetch")
@@ -713,6 +720,59 @@ setTimeout(() => process.exit(0), 35000);\n`,
     },
     45_000,
   )
+
+  // @failure 39832: a wake that arrives while another wake's child still holds the seat must not be
+  // dropped. Distinct rows are delivered one after another - the host queues the next behind the running
+  // turn - so every wake the seat was told about ends up either opening a turn or holding a queue row.
+  // @level l2 @consumer real stdio adapter, two actionable rows across two wakeups, held wake child.
+  it("hosted wake delivers the next distinct row while another delivery is in flight", async () => {
+    const socketPath = join(tmpDir, "tribe.sock")
+    const capture = join(tmpDir, "wake-calls.jsonl")
+    const wakeScript = join(tmpDir, "wake.mjs")
+    writeFileSync(
+      wakeScript,
+      `import { appendFileSync } from 'node:fs';
+appendFileSync(process.argv[2], JSON.stringify({ pid: process.pid, id: process.argv[4] }) + String.fromCharCode(10));
+setTimeout(() => process.exit(0), 1200);\n`,
+    )
+    const firstId = "11111111-2222-4333-8444-555555555555"
+    const secondId = "66666666-2222-4333-8444-555555555555"
+    const rows: Array<Record<string, unknown>> = [
+      { id: firstId, type: "request", from: "@chief", to: "@agent/test", content: "first private request" },
+    ]
+    daemon = await spawnFakeDaemon(socketPath, { fetchAttention: { actionable_unread: rows } })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
+        DEBUG_LOG: join(tmpDir, "adapter.log"),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+    await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+    daemon.clients[0]?.write(makeNotification("wakeup", {}))
+    await waitForCondition(() => existsSync(capture), "first hosted wake child started")
+    // While the first child still holds the seat, a SECOND row arrives (the pre-fix adapter dropped it
+    // here, with no turn, no queue row and no error).
+    rows.push({ id: secondId, type: "query", from: "@chief", to: "@agent/test", content: "second private request" })
+    daemon.clients[0]?.write(makeNotification("wakeup", {}))
+    await waitForCondition(
+      () => readFileSync(capture, "utf8").trim().split("\n").length >= 2,
+      "second distinct wake delivered after the held one",
+      { timeoutMs: 10_000 },
+    )
+    const calls = readFileSync(capture, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { id: string })
+    expect(calls.map((call) => call.id)).toEqual([firstId, secondId])
+  })
 
   // @failure 26564: configured push is not confirmed push; malformed register ACK must leave stdio/tools usable.
   // @level l2 @consumer native MCP delivery capability and startup confirmation

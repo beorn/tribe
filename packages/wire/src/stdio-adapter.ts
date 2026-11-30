@@ -154,13 +154,30 @@ const hostedWakeArgv = (() => {
   )
   return undefined
 })()
-let hostedWakeInFlight = false
+// #39832 - one held wake must not swallow the next. A `hab run --input` child
+// lives as long as the turn it opened, so a boolean "in flight" flag dropped
+// every other wake that arrived while that turn ran: no turn opened for it, no
+// queue row, no error. Distinct rows are delivered one after another instead;
+// when the seat is busy between them the host queues the next wake behind the
+// running turn (`hab run` exits 6, WAKE_QUEUED, and the failure record below
+// states it). The same row is never queued twice.
+const hostedWakePending: string[] = []
+let hostedWakeInFlight: string | undefined
 
 function wakeHostedSeat(row: NonNullable<TribeFetchResult["events"]>[number]): void {
-  if (!hostedWakeArgv || !joined || hostedWakeInFlight || proxyAc.signal.aborted || row.settled === true) return
+  if (!hostedWakeArgv || !joined || proxyAc.signal.aborted || row.settled === true) return
   if (!["request", "query", "assign", "verdict"].includes(String(row.type))) return
   const id = typeof row.id === "string" ? row.id.trim() : ""
   if (!isWakeReadDirectiveId(id)) return
+  if (hostedWakeInFlight === id || hostedWakePending.includes(id)) return
+  hostedWakePending.push(id)
+  deliverHostedWake()
+}
+
+function deliverHostedWake(): void {
+  if (hostedWakeArgv === undefined || proxyAc.signal.aborted || hostedWakeInFlight !== undefined) return
+  const id = hostedWakePending.shift()
+  if (id === undefined) return
   const env: NodeJS.ProcessEnv = {}
   for (const key of [
     "PATH",
@@ -179,8 +196,15 @@ function wakeHostedSeat(row: NonNullable<TribeFetchResult["events"]>[number]): v
     if (value !== undefined) env[key] = value
   }
   env[TRIBE_NAME_ENV] = myName
-  hostedWakeInFlight = true
+  hostedWakeInFlight = id
   let reported = false
+  let finished = false
+  const done = (): void => {
+    if (finished) return
+    finished = true
+    hostedWakeInFlight = undefined
+    deliverHostedWake()
+  }
   const fail = (cause: string): void => {
     if (reported) return
     reported = true
@@ -207,18 +231,21 @@ function wakeHostedSeat(row: NonNullable<TribeFetchResult["events"]>[number]): v
     wake.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-1_024)
     })
-    wake.once("error", (error) => fail(error.message))
+    wake.once("error", (error) => {
+      fail(error.message)
+      done()
+    })
     wake.once("close", (code, signal) => {
-      hostedWakeInFlight = false
       if (code !== 0) {
         fail(
           `exit ${String(code)}, signal ${String(signal)}, timeout ${HOSTED_WAKE_TIMEOUT_MS}ms${stderr ? `: ${stderr.trim()}` : ""}`,
         )
       }
+      done()
     })
   } catch (error) {
-    hostedWakeInFlight = false
     fail(error instanceof Error ? error.message : String(error))
+    done()
   }
 }
 
