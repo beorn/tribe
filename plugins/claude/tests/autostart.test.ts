@@ -214,6 +214,8 @@ describe("ensureTribeDaemonIfConfigured", () => {
     expect(spawn).not.toHaveBeenCalled()
     expect(outcome).toMatchObject({ action: "spawn-failed", error: expect.stringContaining(socketPath) })
     expect(log).toHaveBeenCalledWith(expect.stringContaining("unavailable"))
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("@gate/wire-managed-socket-owned"))
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("hh-hab up wire"))
   })
 
   test("does not spawn when probe reports alive", async () => {

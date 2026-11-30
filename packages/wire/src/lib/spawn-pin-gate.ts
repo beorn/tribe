@@ -249,7 +249,10 @@ export function evaluateHabLaunchedClient(input: {
   if (env[HAB_SERVICE_NAME_ENV]?.trim()) return { allow: true, reason: null }
   return {
     allow: false,
-    reason: `Wire daemon unavailable at ${socketPath}. The Wire service owner for habitat ${env[HAB_SESSION_HABITAT_ROOT_ENV]} must restore it.`,
+    reason:
+      `@gate/wire-managed-socket-owned: Wire daemon unavailable at ${socketPath}. ` +
+      `Contact the Wire service owner for habitat ${env[HAB_SESSION_HABITAT_ROOT_ENV]}. ` +
+      "If Hab supervises Wire, restore it with: hh-hab up wire",
   }
 }
 
