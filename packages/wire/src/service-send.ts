@@ -13,7 +13,7 @@ import {
 } from "./launch-seat.ts"
 import { mcpJsonContent } from "./cli/mcp-json-content.ts"
 import { HAB_ID_TOKEN_ENV, readIdentityTokenFromEnvironment, readUnverifiedTokenClaims } from "./lib/identity-token.ts"
-import { resolveSocketPath } from "./paths.ts"
+import { resolveSocketTarget } from "./paths.ts"
 import { withDaemonCall, type DaemonCallOutcome } from "./util.ts"
 import type { DaemonClient } from "./client.ts"
 
@@ -55,7 +55,7 @@ export function tribeDaemonCalls(
     env?: Readonly<NodeJS.ProcessEnv>
   } = {},
 ): TribeDaemonCalls {
-  const socketPath = opts.socketPath ?? resolveSocketPath()
+  const socket = resolveSocketTarget(opts.socketPath)
   const deadlineMs = opts.deadlineMs ?? TRIBE_DAEMON_DEADLINE_MS
   const authenticatedCall = async (method: string, params: Readonly<Record<string, unknown>>): Promise<SendOutcome> => {
     let sender: LaunchSender
@@ -65,9 +65,9 @@ export function tribeDaemonCalls(
       return { kind: "error", message: error instanceof Error ? error.message : String(error) }
     }
     const outcome = await withDaemonCall(
-      { socketPath, deadlineMs, callTimeoutMs: deadlineMs, reading: method },
+      { ...socket, deadlineMs, callTimeoutMs: deadlineMs, reading: method },
       async (client) => {
-        await registerLaunchSender(client, sender, { producer, socketPath })
+        await registerLaunchSender(client, sender, { producer, socketPath: socket.socketPath })
         return client.call(method, params)
       },
     )
@@ -77,12 +77,12 @@ export function tribeDaemonCalls(
   }
   return {
     pendingFor: (owner) =>
-      withDaemonCall({ socketPath, deadlineMs, reading: "tribe.pending" }, (client) =>
+      withDaemonCall({ ...socket, deadlineMs, reading: "tribe.pending" }, (client) =>
         client.call("tribe.pending", { owner }),
       ),
     pendingForEmitter: (emitter) => authenticatedCall("tribe.pending", { emitter }),
     members: () =>
-      withDaemonCall({ socketPath, deadlineMs, reading: "tribe.members" }, (client) =>
+      withDaemonCall({ ...socket, deadlineMs, reading: "tribe.members" }, (client) =>
         client.call("tribe.members", { all: true }),
       ),
     sendAs: (params) => authenticatedCall("tribe.send", params),
@@ -219,7 +219,9 @@ export function describeDaemonOutcome(outcome: SendOutcome): string {
     case "timeout":
       return `timed out after ${seconds(outcome.afterMs)} reading ${outcome.reading}`
     case "no-daemon":
-      return "no daemon (socket refused or absent)"
+      return outcome.socketPath === undefined
+        ? "no daemon (socket refused or absent)"
+        : `no daemon at ${outcome.socketPath} (${outcome.socketSource ?? "socket source unavailable"})`
     case "error":
       return outcome.message
     case "refused":
@@ -244,10 +246,10 @@ export async function resolveLaunchSeatFromEnvironment(
   if (!target.ok) {
     return { kind: "error", message: target.reason }
   }
-  const socketPath = opts.socketPath ?? resolveSocketPath()
+  const socket = resolveSocketTarget(opts.socketPath)
   const deadlineMs = opts.deadlineMs ?? TRIBE_DAEMON_DEADLINE_MS
   return withDaemonCall(
-    { socketPath, deadlineMs, callTimeoutMs: deadlineMs, reading: "cli_inbox_status_by_launch_v1" },
+    { ...socket, deadlineMs, callTimeoutMs: deadlineMs, reading: "cli_inbox_status_by_launch_v1" },
     (client) =>
       resolveLaunchSeat((method, params) => client.call(method, params), {
         launchId: target.launchId,

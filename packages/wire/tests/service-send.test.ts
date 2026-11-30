@@ -15,7 +15,7 @@ import { createServer, type Server } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { safeRemoveSync } from "removely"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   describeDaemonOutcome,
   launchSender,
@@ -363,6 +363,30 @@ describe("the one sender registers as what its launch's token names (25074 3d-1c
     expect(malformed.kind).toBe("error")
     expect(malformed.kind === "error" ? malformed.message : "").toMatch(/not a three-part JWT/)
     expect(calls).toEqual([])
+  })
+})
+
+describe("an absent daemon names the socket dialed and its source (#39598)", () => {
+  it.each([
+    { source: "TRIBE_SOCKET", override: true },
+    { source: "default $XDG_RUNTIME_DIR/tribe.sock", override: false },
+  ])("names the path from $source", async ({ source, override }) => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "tribe-absent-"))
+    cleanups.push(() => safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true }))
+    const socketPath = join(root, override ? "configured.sock" : "tribe.sock")
+    vi.stubEnv("XDG_RUNTIME_DIR", root)
+    vi.stubEnv("TRIBE_SOCKET", override ? socketPath : undefined)
+    try {
+      const calls = tribeDaemonCalls("absent-daemon-test", { deadlineMs: 750 })
+      vi.stubEnv("TRIBE_SOCKET", join(root, "later.sock"))
+
+      const outcome = await calls.members()
+
+      expect(outcome.kind).toBe("no-daemon")
+      expect(describeDaemonOutcome(outcome)).toBe(`no daemon at ${socketPath} (${source})`)
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })
 

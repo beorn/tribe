@@ -23,7 +23,7 @@ import {
 } from "../barrels/records.ts"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import { connectToDaemon, type DaemonClient } from "../barrels/client.ts"
-import { resolveSocketPath } from "./socket.ts"
+import { resolveSocketPath, resolveSocketTarget } from "../paths.ts"
 import {
   describeDaemonOutcome,
   launchSender,
@@ -177,9 +177,9 @@ export function fitTribeMessage(key: string, body: string, dir: string): { body:
 type HeldErrorOutcome = Readonly<{ kind: "error"; message: string; code?: string }>
 type HeldOutcome = Exclude<SendOutcome, { kind: "error" }> | HeldErrorOutcome
 
-function outcomeFromThrown(error: unknown): HeldOutcome {
+function outcomeFromThrown(error: unknown, socket: ReturnType<typeof resolveSocketTarget>): HeldOutcome {
   const code = (error as NodeJS.ErrnoException).code
-  if (code === "ECONNREFUSED" || code === "ENOENT") return { kind: "no-daemon" }
+  if (code === "ECONNREFUSED" || code === "ENOENT") return { kind: "no-daemon", ...socket }
   // A timeout keeps how long it waited and what it was reading; describeDaemonOutcome writes the sentence (33937).
   if (code === "TRIBE_DAEMON_CALL_TIMEOUT") {
     const timedOut = error as { method: string; timeoutMs: number }
@@ -228,13 +228,14 @@ async function callHeld(
   method: string,
   params: Readonly<Record<string, unknown>>,
   timeoutMs: number,
+  socket: ReturnType<typeof resolveSocketTarget>,
 ): Promise<HeldOutcome> {
   try {
     const value = await client.call(method, params, { timeoutMs })
     const refusal = (mcpJsonContent(value) as { readonly error?: unknown } | null)?.error
     return typeof refusal === "string" && refusal.length > 0 ? { kind: "refused", refusal } : { kind: "ok", value }
   } catch (error) {
-    return outcomeFromThrown(error)
+    return outcomeFromThrown(error, socket)
   }
 }
 
@@ -257,7 +258,8 @@ export async function withTribeIncidentSession<T>(
   options: TribeIncidentSendOptions,
   fn: (session: TribeIncidentSession) => Promise<T>,
 ): Promise<T> {
-  const socketPath = options.socketPath ?? resolveSocketPath()
+  const socket = resolveSocketTarget(options.socketPath)
+  const { socketPath } = socket
   const timeoutMs = options.timeoutMs ?? TRIBE_INCIDENT_SEND_TIMEOUT_MS
   let client: DaemonClient | undefined
   let transport: TribeIncidentTransport | undefined
@@ -292,7 +294,7 @@ export async function withTribeIncidentSession<T>(
     const held = client
     if (held === undefined) return { kind: "error", message: "held transport missing after open" }
     reconnectState.lastCallReconnected = false
-    const first = await callHeld(held, method, params, callTimeoutMs)
+    const first = await callHeld(held, method, params, callTimeoutMs, socket)
     if (!isDeadHeldOutcome(first)) return first
     if (reconnectState.reconnects >= maxReconnects) {
       return {
@@ -316,13 +318,13 @@ export async function withTribeIncidentSession<T>(
     } catch (error) {
       client?.close()
       client = undefined
-      const retryOpen = outcomeFromThrown(error)
+      const retryOpen = outcomeFromThrown(error, socket)
       return {
         kind: "error",
         message: `held transport died again on retry: ${describeDaemonOutcome(retryOpen)}`,
       }
     }
-    const retry = await callHeld(client, method, params, callTimeoutMs)
+    const retry = await callHeld(client, method, params, callTimeoutMs, socket)
     if (isDeadHeldOutcome(retry)) {
       return {
         kind: "error",
@@ -342,7 +344,7 @@ export async function withTribeIncidentSession<T>(
     } catch (error) {
       client?.close()
       client = undefined
-      openFailure = outcomeFromThrown(error)
+      openFailure = outcomeFromThrown(error, socket)
     }
     if (openFailure === undefined && transport === undefined) {
       throw new Error("withTribeIncidentSession: open reported success without a held transport")
@@ -438,7 +440,8 @@ export async function withPendingTribeTokenSession<T>(
   options: TribeIncidentSendOptions,
   fn: (session: TribeIncidentSession) => Promise<T>,
 ): Promise<T> {
-  const socketPath = options.socketPath ?? resolveSocketPath()
+  const socket = resolveSocketTarget(options.socketPath)
+  const { socketPath } = socket
   const timeoutMs = options.timeoutMs ?? TRIBE_INCIDENT_SEND_TIMEOUT_MS
   let client: DaemonClient | undefined
   let transport: TribeIncidentTransport | undefined
@@ -450,14 +453,14 @@ export async function withPendingTribeTokenSession<T>(
       const held = client
       const idToken = sender.idToken
       transport = {
-        sendAs: (params, callTimeoutMs) => callHeld(held, "tribe.send", { ...params, idToken }, callTimeoutMs),
+        sendAs: (params, callTimeoutMs) => callHeld(held, "tribe.send", { ...params, idToken }, callTimeoutMs, socket),
         pendingForEmitter: (emitter, callTimeoutMs) =>
-          callHeld(held, "tribe.pending", { emitter, idToken }, callTimeoutMs),
+          callHeld(held, "tribe.pending", { emitter, idToken }, callTimeoutMs, socket),
       }
     } catch (error) {
       client?.close()
       client = undefined
-      openFailure = outcomeFromThrown(error)
+      openFailure = outcomeFromThrown(error, socket)
     }
     if (openFailure === undefined && transport === undefined) {
       throw new Error("withPendingTribeTokenSession: open reported success without a held transport")

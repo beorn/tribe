@@ -14,11 +14,12 @@ export type DaemonCallOutcome<T> =
   | { kind: "ok"; value: T }
   /** How long the caller waited and what it was reading; describeDaemonOutcome writes the sentence (33937). */
   | { kind: "timeout"; afterMs: number; reading: string }
-  | { kind: "no-daemon" }
+  | { kind: "no-daemon"; socketPath?: string; socketSource?: string }
   | { kind: "error"; message: string }
 
 export type WithDaemonCallOpts = {
   socketPath: string
+  socketSource?: string
   /** Hard deadline for the whole connect+call+close cycle. */
   deadlineMs: number
   /** The daemon call this read is for, as a timeout names it (e.g. `tribe.pending`). */
@@ -72,7 +73,13 @@ export async function withDaemonCall<T>(
     closeClient()
     if (daemonClient.isDaemonCallTimeoutError(err)) return { ...timeout, afterMs: err.timeoutMs }
     const code = (err as NodeJS.ErrnoException).code
-    if (code === "ECONNREFUSED" || code === "ENOENT") return { kind: "no-daemon" }
+    if (code === "ECONNREFUSED" || code === "ENOENT") {
+      return {
+        kind: "no-daemon",
+        socketPath: opts.socketPath,
+        socketSource: opts.socketSource ?? "explicit socket path",
+      }
+    }
     return { kind: "error", message: err instanceof Error ? err.message : String(err) }
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle)
