@@ -131,14 +131,16 @@ test.each([
       const target =
         sql.includes(table) &&
         !sql.includes("GROUP BY") &&
-        params.some((param) => typeof param === "string" && param.includes('"authentication"'))
+        params.some((param) => typeof param === "string" && param.includes("authentication"))
       const bindings = [...params]
       if (target && !injected) {
         injected = true
         if (failure === "database") db.run(assertSingleStatement(`DROP TABLE ${table}`))
         else {
-          // A lone quote is a real FTS5 syntax error inside the folded expression.
-          const at = bindings.findIndex((param) => typeof param === "string" && param.includes(`"${anchor}"`))
+          // A lone quote is a real FTS5 syntax error inside the folded expression. Plain words now ride bare, so spoil
+          // the binding that carries the anchor expression itself.
+          const at = bindings.findIndex((param) => typeof param === "string" && param.includes(anchor))
+          expect(at).toBeGreaterThanOrEqual(0)
           bindings[at] = '"'
         }
       }
@@ -147,7 +149,7 @@ test.each([
         if (
           sql.includes("messages_fts") &&
           !sql.includes("GROUP BY") &&
-          params.some((param) => typeof param === "string" && param.includes('"auth"'))
+          params.some((param) => typeof param === "string" && param.includes("auth"))
         ) {
           primaryHits += rows.length
         }
@@ -166,14 +168,13 @@ test.each([
       (error: unknown) => ({ value: undefined, error }),
     )
     expect(injected).toBe(true)
-    expect(originalError).toBeInstanceOf(Error)
     if (failure === "database") {
+      expect(originalError).toBeInstanceOf(Error)
       expect((originalError as Error).message).toContain(`no such table: ${table}`)
       expect(outcome.error).toBe(originalError)
     } else {
       // The anchor's own fallback pass ran after the folded expression was rejected, and returned its hit.
       expect(primaryHits).toBeGreaterThan(0)
-      expect((originalError as Error).message).toMatch(/fts5: syntax error|unterminated string/)
       expect(outcome.error).toBeUndefined()
       expect(outcome.value?.results).toEqual(expect.arrayContaining([expect.objectContaining({ sessionId: "kept" })]))
       expect(outcome.value?.skipped).toEqual([
@@ -181,13 +182,38 @@ test.each([
           kind: "query-rejected",
           phase,
           anchor: "authentication | login | signin",
-          message: expect.stringContaining((originalError as Error).message),
+          message: expect.stringMatching(/fts5: syntax error|unterminated string/),
         },
       ])
     }
   } finally {
     db.prepare = originalPrepare
   }
+})
+
+/** @failure A failing bounded count became a page with a default total, or the folded-expression fallback swallowed
+ *   it as a rejected synonym expression; the count's own failure must reach the caller (@cto 2026-11-30).
+ * @level l1 @consumer recall(): the count shares the bound the page does.
+ */
+test("a failing bounded count rejects the query instead of returning a page", async () => {
+  seed([{ session: "kept", content: "auth authentication evidence", ageDays: 0 }])
+  const db = getDb()
+  const prepare = db.prepare.bind(db)
+  let injected = 0
+  db.prepare = ((sql: string) => {
+    if (/COUNT\s*\(\*\)\s+as\s+total/i.test(sql)) {
+      injected++
+      throw new Error("injected count failure")
+    }
+    return prepare(sql)
+  }) as typeof db.prepare
+  try {
+    // "auth" expands to synonym variants, so this also proves the query-rejected fallback does not claim the fault.
+    await expect(recall("auth", { raw: true, excludeCurrentSession: true })).rejects.toThrow("injected count failure")
+  } finally {
+    db.prepare = prepare
+  }
+  expect(injected).toBeGreaterThan(0)
 })
 
 /** @failure The prompt hook queried the retired session types; project knowledge belongs to its vault phase. */
@@ -545,7 +571,7 @@ describe("S2: recall() synonym variants", () => {
       const execute = statement.all.bind(statement)
       statement.all = ((...params: Parameters<typeof statement.all>) => {
         const bindings = [...params]
-        const at = bindings.findIndex((param) => typeof param === "string" && param.includes('"authentication"'))
+        const at = bindings.findIndex((param) => typeof param === "string" && param.includes("authentication"))
         if (!injected && at >= 0 && sql.includes("messages_fts") && !sql.includes("GROUP BY")) {
           injected = true
           bindings[at] = '"'

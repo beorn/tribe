@@ -674,8 +674,10 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
           `[window matches ranked ${hookSearch.survivors}, cap ${hookSearch.candidateLimit}]`,
       )
     } else {
+      const bounded = (messageResults as { countedBounded?: boolean }).countedBounded === true
       log(
-        `FTS5 messages: ${String(messageResults.total)} total (raw, before null-uuid copy collapse), ` +
+        `FTS5 messages: ${bounded ? `more than ${String(messageResults.total)}` : String(messageResults.total)} total ` +
+          `(raw, before null-uuid copy collapse)${bounded ? ", bounded by the candidate cap" : ""}, ` +
           `${messageResults.results.length} returned (${msgMs}ms)`,
       )
     }

@@ -313,8 +313,17 @@ export function insertWrite(
  */
 export function ftsPhrase(token: string): string {
   const cleaned = token.replace(/[?!.,;]+$/, "")
+  // A plain word needs no quotes, and a bare term costs far less to match than a quoted one: on the live index the
+  // same six-term OR cost 7.2 s of CPU quoted and 1.4-2.0 s bare (@ag/recall/29622, @cto 2026-11-30). Identical
+  // results hold only for letters and digits with no FTS5 operator in them, so everything else stays quoted.
+  if (PLAIN_FTS_TERM.test(cleaned) && !FTS5_KEYWORDS.has(cleaned.toLowerCase())) return cleaned
   return `"${cleaned.replace(/"/g, '""')}"`
 }
+
+/** Letters and digits only: no FTS5 syntax character can appear, so quoting adds cost without changing the match. */
+const PLAIN_FTS_TERM = /^[A-Za-z0-9]+$/
+/** FTS5 reads these bare as operators, so they must stay quoted to keep their literal meaning. */
+const FTS5_KEYWORDS = new Set(["and", "or", "not", "near"])
 
 /**
  * A query as FTS5 syntax: each non-stopword positive token an exact phrase, a `"quoted phrase"` kept whole,
@@ -597,7 +606,7 @@ export function ftsSearchWithSnippet(
   db: Database,
   query: string,
   options?: MessageSearchOptions & { mode?: "exact" },
-): { results: MessageSearchHit[]; total: number; capped?: RecallSkip }
+): { results: MessageSearchHit[]; total: number; countedBounded?: boolean; capped?: RecallSkip }
 export function ftsSearchWithSnippet(
   db: Database,
   query: string,
@@ -615,6 +624,7 @@ export function ftsSearchWithSnippet(
 ): {
   results: MessageSearchHit[]
   total: number | null
+  countedBounded?: boolean
   hook?: HookMessageSearch
   capped?: RecallSkip
 } {
@@ -650,6 +660,7 @@ function exactMessageSearch(
 ): {
   results: MessageSearchHit[]
   total: number
+  countedBounded?: boolean
   capped?: RecallSkip
 } {
   const { limit = 50, offset = 0, snippetTokens = 64 } = options
@@ -684,7 +695,7 @@ function exactMessageSearch(
     ORDER BY rank, m.id ASC
   `
   const params = [ftsQuery, ...filter.params]
-  const { total, ranked, overflow } = db.transaction(() => {
+  const { total, countedBounded, ranked, overflow } = db.transaction(() => {
     // The hold, the count and both ranked reads share one transaction, so the page is ranked against one snapshot.
     const held = holdMessageCandidates(db, ftsQuery, filter, { toolName: options.toolName, candidateLimit })
     const counted = countMessages(db, ftsQuery, filter)
@@ -710,7 +721,7 @@ function exactMessageSearch(
           `transaction, so this is a defect, not a race`,
       )
     }
-    return { total: counted, ranked: hits, overflow: held.overflow }
+    return { total: counted.total, countedBounded: counted.bounded, ranked: hits, overflow: held.overflow }
   })()
   const distinct = collapseNullUuidCopies(ranked)
   const results = distinct.slice(offset, offset + limit)
@@ -720,9 +731,11 @@ function exactMessageSearch(
         phase: "messages",
         anchor: query,
         message:
-          `recall messages ranked the newest ${String(candidateLimit)} of ${String(total)} matches: ` +
+          `recall messages ranked the newest ${String(candidateLimit)} of ` +
+          (countedBounded ? `more than ${String(total)}` : String(total)) +
+          ` matches: ` +
           `results are approximate (29622); narrow with --since/--until, --session, --tool or --project ` +
-          `to rank every match`,
+          `to rank and count every match`,
       }
     : ranked.length === overFetch && distinct.length < pageNeed
       ? {
@@ -736,7 +749,7 @@ function exactMessageSearch(
         }
       : undefined
 
-  return { results, total, ...(capped ? { capped } : {}) }
+  return { results, total, countedBounded, ...(capped ? { capped } : {}) }
 }
 
 /** Every match that meets the filter, counted: exact mode's total, and hook mode's only when asked for. */
@@ -744,15 +757,19 @@ function countMessages(
   db: Database,
   ftsQuery: string,
   filter: { sql: string; params: (string | number)[]; countFrom: string },
-): number {
+  limit: number = MESSAGE_RANK_CANDIDATE_LIMIT,
+): { total: number; bounded: boolean } {
+  // Counting every match of a broad query cost 7.2 s of CPU on the live index (925,046 matches), so the count is
+  // held to the same bound as the page and says so above it: exact below the bound, "more than <bound>" above
+  // (@ag/recall/29622, @cto 2026-11-30). A guessed total is never printed.
   const row = db
     .prepare(
-      assertSingleStatement(`SELECT COUNT(*) as total
-       ${filter.countFrom}
-       WHERE messages_fts MATCH ? AND ${filter.sql}`),
+      assertSingleStatement(`SELECT COUNT(*) as total FROM (
+         SELECT 1 ${filter.countFrom}
+         WHERE messages_fts MATCH ? AND ${filter.sql} LIMIT ?)`),
     )
-    .get(ftsQuery, ...filter.params) as { total: number }
-  return row.total
+    .get(ftsQuery, ...filter.params, limit + 1) as { total: number }
+  return row.total > limit ? { total: limit, bounded: true } : { total: row.total, bounded: false }
 }
 
 /**
@@ -821,7 +838,7 @@ function hookMessageSearch(
         }
       : {}),
   }
-  const total = withTotal ? countMessages(db, ftsQuery, filter) : null
+  const total = withTotal ? countMessages(db, ftsQuery, filter).total : null
 
   const top = collapsed.slice(offset, offset + limit)
   if (top.length === 0) return { results: [], total, hook }

@@ -68,19 +68,51 @@ describe("exact messages hold candidates before ranking (@ag/recall/29622)", () 
     db.close()
   })
 
-  test("over the cap the receipt names the bound and how to widen, the count stays exact, and the cut is the oldest ids", () => {
+  test("over the cap the receipt names the bound and how to widen, and the total is bounded rather than guessed", () => {
     const n = MESSAGE_RANK_CANDIDATE_LIMIT + 1
     const { db } = seed(n)
     const page = ftsSearchWithSnippet(db, TOKEN, { limit: 10 })
-    expect(page.total).toBe(n)
+    // The count is held to the same bound as the page (@cto 2026-11-30): N here means "more than N", never a guess.
+    expect(page.total).toBe(MESSAGE_RANK_CANDIDATE_LIMIT)
+    expect(page.countedBounded).toBe(true)
     expect(page.capped?.kind).toBe("candidate-cap")
     expect(page.capped?.phase).toBe("messages")
-    expect(page.capped?.message).toContain(`newest ${String(MESSAGE_RANK_CANDIDATE_LIMIT)} of ${String(n)}`)
+    // The count is bounded too, so the receipt says "more than N" rather than naming a total it never counted.
+    expect(page.capped?.message).toContain(
+      `newest ${String(MESSAGE_RANK_CANDIDATE_LIMIT)} of more than ${String(MESSAGE_RANK_CANDIDATE_LIMIT)}`,
+    )
+    expect(page.capped?.message).toContain(`more than ${String(MESSAGE_RANK_CANDIDATE_LIMIT)}`)
     expect(page.capped?.message).toContain("--since/--until")
     // The page is still a full, distinct page from the held window; only the bound moved, not the contract (@cto
     // 2026-11-30: over the cap the receipt must be present and the count right).
     expect(page.results).toHaveLength(10)
     expect(new Set(page.results.map((r) => r.id)).size).toBe(10)
+    db.close()
+  })
+
+  test("a failing bounded count rejects loudly and never returns a default total", () => {
+    const { db } = seed(5)
+    const prepare = db.prepare.bind(db)
+    const injected: string[] = []
+    db.prepare = ((sql: string) => {
+      if (/COUNT\s*\(\*\)\s+as\s+total/i.test(sql)) {
+        injected.push(sql)
+        throw new Error("injected count failure")
+      }
+      return prepare(sql)
+    }) as typeof db.prepare
+    try {
+      // Exact mode always counts, so its page never resolves without the count it promised (@cto 2026-11-30).
+      expect(() => ftsSearchWithSnippet(db, TOKEN, { limit: 10 })).toThrow("injected count failure")
+      // Hook mode counts nothing unless asked; asked, the same failure surfaces.
+      expect(() => ftsSearchWithSnippet(db, TOKEN, { limit: 10, mode: "hook" })).not.toThrow()
+      expect(() => ftsSearchWithSnippet(db, TOKEN, { limit: 10, mode: "hook", withTotal: true })).toThrow(
+        "injected count failure",
+      )
+    } finally {
+      db.prepare = prepare
+    }
+    expect(injected).toHaveLength(2)
     db.close()
   })
 })

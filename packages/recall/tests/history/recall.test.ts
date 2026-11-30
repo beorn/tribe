@@ -147,12 +147,22 @@ describe("parseTimeToMs", () => {
 // ============================================================================
 
 describe("toFts5Query", () => {
-  test("simple word is quoted", () => {
-    expect(toFts5Query("hello")).toBe('"hello"')
+  // A plain word rides bare and costs a fraction of a quoted phrase to match; only characters FTS5 could read as
+  // syntax stay quoted (@ag/recall/29622, @cto 2026-11-30).
+  test("a plain word is a bare term", () => {
+    expect(toFts5Query("hello")).toBe("hello")
   })
 
-  test("multiple words each get quoted", () => {
-    expect(toFts5Query("hello world")).toBe('"hello" "world"')
+  test("several plain words are bare terms", () => {
+    expect(toFts5Query("hello world")).toBe("hello world")
+  })
+
+  test("anything with FTS5 syntax, punctuation or a bare operator stays a quoted phrase", () => {
+    expect(toFts5Query("node.js")).toBe('"node.js"')
+    expect(toFts5Query("AND")).toBe('"AND"')
+    expect(toFts5Query("near")).toBe('"near"')
+    expect(toFts5Query("café")).toBe('"café"')
+    expect(toFts5Query("a*b")).toBe('"a*b"')
   })
 
   test("quoted phrases are preserved as FTS5 phrases", () => {
@@ -160,11 +170,11 @@ describe("toFts5Query", () => {
   })
 
   test("negation with - prefix adds NOT", () => {
-    expect(toFts5Query("-exclude")).toBe('NOT "exclude"')
+    expect(toFts5Query("-exclude")).toBe("NOT exclude")
   })
 
   test("mixed query: words, negation, and quoted phrases", () => {
-    expect(toFts5Query('hello -bad "exact phrase"')).toBe('"hello" NOT "bad" "exact phrase"')
+    expect(toFts5Query('hello -bad "exact phrase"')).toBe('hello NOT bad "exact phrase"')
   })
 
   test("dots are quoted", () => {
@@ -188,7 +198,7 @@ describe("toFts5Query", () => {
   })
 
   test("multiple spaces are collapsed", () => {
-    expect(toFts5Query("hello   world")).toBe('"hello" "world"')
+    expect(toFts5Query("hello   world")).toBe("hello world")
   })
 
   test("single quoted phrase only", () => {
@@ -200,38 +210,39 @@ describe("toFts5Query", () => {
   })
 
   test("word followed by quoted phrase", () => {
-    expect(toFts5Query('search "inline edit"')).toBe('"search" "inline edit"')
+    expect(toFts5Query('search "inline edit"')).toBe('search "inline edit"')
   })
 
   test("trailing question marks are stripped", () => {
-    expect(toFts5Query("what is this?")).toBe('"what" "is" "this"')
+    // Every token is a stopword, so the literal query survives; the trailing "?" is gone, so all three ride bare.
+    expect(toFts5Query("what is this?")).toBe("what is this")
   })
 
   test("trailing exclamation marks are stripped and trailing stopword is dropped", () => {
-    expect(toFts5Query("fix this!")).toBe('"fix"')
+    expect(toFts5Query("fix this!")).toBe("fix")
   })
 
   test("trailing commas are stripped", () => {
-    expect(toFts5Query("hello, world")).toBe('"hello" "world"')
+    expect(toFts5Query("hello, world")).toBe("hello world")
   })
 
   test("natural language question strips stopwords and keeps content tokens", () => {
-    expect(toFts5Query("how does inline edit work?")).toBe('"inline" "edit" "work"')
-    expect(toFts5Query("why did the daemon die on restart?")).toBe('"daemon" "die" "restart"')
+    expect(toFts5Query("how does inline edit work?")).toBe("inline edit work")
+    expect(toFts5Query("why did the daemon die on restart?")).toBe("daemon die restart")
   })
 
   test("all-stopword positive terms with negation, quoted stopword phrases, and code verbs", () => {
-    expect(toFts5Query("what -bad")).toBe('"what" NOT "bad"')
-    expect(toFts5Query("what -bad daemon")).toBe('"daemon" NOT "bad"')
-    expect(toFts5Query('what -bad "daemon restart"')).toBe('"daemon restart" NOT "bad"')
-    expect(toFts5Query('"what is this" -the')).toBe('"what is this" NOT "the"')
-    expect(toFts5Query("make new user")).toBe('"make" "new" "user"')
+    expect(toFts5Query("what -bad")).toBe("what NOT bad")
+    expect(toFts5Query("what -bad daemon")).toBe("daemon NOT bad")
+    expect(toFts5Query('what -bad "daemon restart"')).toBe('"daemon restart" NOT bad')
+    expect(toFts5Query('"what is this" -the')).toBe('"what is this" NOT the')
+    expect(toFts5Query("make new user")).toBe("make new user")
   })
 
   test("punctuation-only token stays an empty phrase under implicit join and question matches indexed source", async () => {
     const { Database } = await import("bun:sqlite")
     const { initSchema, ftsSearchWithSnippet, insertMessage, upsertSession } = await import("../../src/history/db")
-    expect(toFts5Query("token ? next")).toBe('"token" "" "next"')
+    expect(toFts5Query("token ? next")).toBe('token "" next')
     const db = new Database(":memory:")
     initSchema(db)
     const now = Date.now()
@@ -282,15 +293,60 @@ describe("toFts5Query", () => {
   })
 
   test("single quotes are safely quoted", () => {
-    expect(toFts5Query("i'm getting errors")).toBe('"i\'m" "getting" "errors"')
+    expect(toFts5Query("i'm getting errors")).toBe('"i\'m" getting errors')
   })
 
   test("angle brackets are safely quoted", () => {
-    expect(toFts5Query("fix <error> handling")).toBe('"fix" "<error>" "handling"')
+    expect(toFts5Query("fix <error> handling")).toBe('fix "<error>" handling')
   })
 
   test("hyphens in tokens are safely quoted", () => {
     expect(toFts5Query("km-tui")).toBe('"km-tui"')
+  })
+
+  test("a bare term matches exactly what its quoted form did; every differing case stays quoted", async () => {
+    const { Database } = await import("bun:sqlite")
+    const { initSchema, insertMessage, upsertSession } = await import("../../src/history/db")
+    const db = new Database(":memory:")
+    initSchema(db)
+    const now = Date.now()
+    upsertSession(db, "s1", "/test", "/tmp/s1.jsonl", now, now, 8, "s1")
+    const contents = [
+      "hello world",
+      "node.js works",
+      "AND gates open",
+      "café latte",
+      "CamelCase Word",
+      "a*b star",
+      "km-tui tool",
+      "near shore",
+    ]
+    contents.forEach((content, i) => insertMessage(db, `u${i}`, "s1", "user", content, null, null, now + i))
+    const matchSet = (expression: string) =>
+      new Set(
+        (
+          db.prepare("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?").all(expression) as { rowid: number }[]
+        ).map((row) => row.rowid),
+      )
+    const same = (left: Set<number>, right: Set<number>) => [...left].sort().join(",") === [...right].sort().join(",")
+    // Letters and digits only: the cheaper bare form must return the identical set the quoted form did, case and
+    // unicode folding included (@cto 2026-11-30). A mismatch here means a bare term was allowed too wide.
+    for (const word of ["hello", "world", "works", "star", "tool", "CamelCase", "gates"]) {
+      const bare = toFts5Query(word)
+      expect(bare).not.toContain('"')
+      expect(same(matchSet(bare), matchSet(`"${word}"`))).toBe(true)
+    }
+    // Non-ASCII stays quoted by the conservative ASCII-only rule, and the quotes change nothing there either.
+    expect(toFts5Query("café")).toBe('"café"')
+    expect(same(matchSet('"café"'), matchSet("café"))).toBe(true)
+    // Punctuation and bare operators: the unquoted form is rejected or means something else, so the phrase stays.
+    for (const token of ["node.js", "AND", "km-tui"]) {
+      expect(toFts5Query(token)).toBe(`"${token}"`)
+      expect(() => matchSet(token)).toThrow()
+    }
+    // `near` and `a*b` are valid FTS5 syntax bare, but as operators or prefixes; the literal-reading phrase stays.
+    for (const token of ["near", "a*b"]) expect(toFts5Query(token)).toBe(`"${token}"`)
+    db.close()
   })
 })
 
