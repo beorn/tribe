@@ -74,7 +74,8 @@ describe("exact messages read in two phases (CTO 1cfcaba5)", () => {
     }) as typeof db.prepare)
     ftsSearchWithSnippet(db, TOKEN, { limit: 2 })
     spy.mockRestore()
-    expect(seen).toEqual([true, true, true])
+    // The unranked hold (one prose pass and one tool pass), the count, then phase A and phase B.
+    expect(seen).toEqual([true, true, true, true, true])
     db.close()
   })
 
@@ -83,7 +84,8 @@ describe("exact messages read in two phases (CTO 1cfcaba5)", () => {
     const prepare = db.prepare.bind(db)
     const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
       const stmt = prepare(sql)
-      if (!sql.includes("json_each")) return stmt
+      // Only the hit read carries the snippet; both phase A and phase B carry the held-id filter.
+      if (!sql.includes("snippet(messages_fts")) return stmt
       const all = stmt.all.bind(stmt) as (...p: unknown[]) => unknown[]
       return Object.assign(Object.create(stmt), { all: (...params: unknown[]) => all(...params).slice(0, -1) })
     }) as typeof db.prepare)

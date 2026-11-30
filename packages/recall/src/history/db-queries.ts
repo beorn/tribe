@@ -9,7 +9,7 @@ import * as path from "path"
 import * as fs from "fs"
 import type { SessionRecord, MessageRecord, ContentType, ContentRecord, SessionIndexEntry } from "./types.ts"
 import { PROJECTS_DIR } from "./db-schema.ts"
-import { HOOK_CANDIDATE_LIMIT } from "./recall-budget.ts"
+import { HOOK_CANDIDATE_LIMIT, MESSAGE_RANK_CANDIDATE_LIMIT } from "./recall-budget.ts"
 import {
   isStopword,
   type CollapsedCopyLocation,
@@ -515,6 +515,56 @@ function exactCopyOverFetch(limit: number, offset: number): number {
   return Math.max(1, offset + limit) * EXACT_NULL_UUID_OVERFETCH_K
 }
 
+/** The eligible ids held before scoring, and whether the cap cut the window (@ag/recall/29622). */
+interface HeldMessageCandidates {
+  held: { id: number; session_id: string }[]
+  proseHeld: number
+  toolsHeld: number
+  /** True when at least one further eligible match exists beyond the cap. */
+  overflow: boolean
+}
+
+/**
+ * Hold eligible message ids before per-document scoring: one unranked, index-driven pass over the caller's existing
+ * filters (project, window, type, tool, session), newest first, capped. Exact mode and hook mode share this single
+ * statement of the bound (@ag/recall/29622, @cto 2026-11-30); only their caps differ.
+ */
+function holdMessageCandidates(
+  db: Database,
+  ftsQuery: string,
+  filter: { sql: string; params: (string | number)[] },
+  options: { toolName?: string; candidateLimit: number },
+): HeldMessageCandidates {
+  const { candidateLimit } = options
+  const selectCandidates = (toolFilter: string, take: number): { id: number; session_id: string }[] =>
+    db
+      .prepare(
+        assertSingleStatement(`SELECT m.id AS id, m.session_id AS session_id
+       FROM messages_fts f
+       JOIN messages m ON f.rowid = m.id
+       JOIN sessions s ON m.session_id = s.id
+       WHERE messages_fts MATCH ? AND ${filter.sql} ${toolFilter}
+       ORDER BY f.rowid DESC LIMIT ?`),
+      )
+      .all(ftsQuery, ...filter.params, take) as { id: number; session_id: string }[]
+  // The extra eligible ID witnesses overflow without COUNT or ranking it. An explicit tool
+  // lookup must not spend its candidate capacity on prose.
+  const prose = options.toolName ? [] : selectCandidates("AND m.tool_name IS NULL", candidateLimit + 1)
+  const tools =
+    prose.length > candidateLimit
+      ? []
+      : selectCandidates(options.toolName ? "" : "AND m.tool_name IS NOT NULL", candidateLimit + 1 - prose.length)
+  const candidates = [...prose, ...tools]
+  const held = candidates.slice(0, candidateLimit)
+  const proseHeld = Math.min(prose.length, held.length)
+  return {
+    held,
+    proseHeld,
+    toolsHeld: held.length - proseHeld,
+    overflow: candidates.length > candidateLimit,
+  }
+}
+
 export function ftsSearchWithSnippet(
   db: Database,
   query: string,
@@ -552,10 +602,13 @@ export function ftsSearchWithSnippet(
   const where = `WHERE messages_fts MATCH ? AND ${filter.sql}`
   const overFetch = exactCopyOverFetch(limit, offset)
   const pageNeed = offset + limit
+  const candidateLimit = Math.max(MESSAGE_RANK_CANDIDATE_LIMIT, overFetch)
 
   // Two phases (CTO 1cfcaba5; D7/D8: one SELECT building every match's hit columns was p95 2.6 s, ids alone 169 ms).
-  // Phase A ranks ids (same MATCH, filter, ORDER BY rank, m.id); phase B builds hit columns for exactly those ids, so
-  // bm25 scores and order are unchanged. One read transaction holds both; a phase B that differs is a named error.
+  // Phase A ranks exactly the held ids: an unranked, index-driven pass holds them first, so bm25 never scores the whole
+  // match set and the page stays exact whenever every match was held (@ag/recall/29622, @cto 2026-11-30). Phase B
+  // builds hit columns for exactly those ids, so bm25 scores and order are unchanged. One read transaction holds both;
+  // a phase B that differs is a named error.
   const fromWhere = `
     ${MESSAGE_SESSION_FROM_SQL}
     ${where}`
@@ -563,7 +616,8 @@ export function ftsSearchWithSnippet(
     SELECT m.id AS id, ${MESSAGE_RANK_SQL} as rank
     ${filter.countFrom}
     ${where}
-    ORDER BY rank, m.id ASC LIMIT ? OFFSET ?
+      AND +f.rowid IN (SELECT value FROM json_each(?))
+    ORDER BY rank, m.id ASC LIMIT ? OFFSET 0
   `
   // Unary + keeps one MATCH cursor (as hookMessageSearch): a bare rowid IN would re-run the MATCH per id.
   const hitsQuery = `
@@ -574,11 +628,18 @@ export function ftsSearchWithSnippet(
     ORDER BY rank, m.id ASC
   `
   const params = [ftsQuery, ...filter.params]
-  const { total, ranked } = db.transaction(() => {
+  const { total, ranked, overflow } = db.transaction(() => {
+    // The hold, the count and both ranked reads share one transaction, so the page is ranked against one snapshot.
+    const held = holdMessageCandidates(db, ftsQuery, filter, { toolName: options.toolName, candidateLimit })
     const counted = countMessages(db, ftsQuery, filter)
-    const ids = (db.prepare(assertSingleStatement(idsQuery)).all(...params, overFetch, 0) as { id: number }[]).map(
-      (row) => row.id,
-    )
+    const ids =
+      held.held.length === 0
+        ? []
+        : (
+            db
+              .prepare(assertSingleStatement(idsQuery))
+              .all(...params, JSON.stringify(held.held.map((row) => row.id)), overFetch) as { id: number }[]
+          ).map((row) => row.id)
     const hits =
       ids.length === 0
         ? []
@@ -593,12 +654,21 @@ export function ftsSearchWithSnippet(
           `transaction, so this is a defect, not a race`,
       )
     }
-    return { total: counted, ranked: hits }
+    return { total: counted, ranked: hits, overflow: held.overflow }
   })()
   const distinct = collapseNullUuidCopies(ranked)
   const results = distinct.slice(offset, offset + limit)
-  const capped: RecallSkip | undefined =
-    ranked.length === overFetch && distinct.length < pageNeed
+  const capped: RecallSkip | undefined = overflow
+    ? {
+        kind: "candidate-cap",
+        phase: "messages",
+        anchor: query,
+        message:
+          `recall messages ranked the newest ${String(candidateLimit)} of ${String(total)} matches: ` +
+          `results are approximate (29622); narrow with --since/--until, --session, --tool or --project ` +
+          `to rank every match`,
+      }
+    : ranked.length === overFetch && distinct.length < pageNeed
       ? {
           kind: "candidate-cap",
           phase: "messages",
@@ -650,28 +720,10 @@ function hookMessageSearch(
     line?: number | null
     content?: string | null
   }
-  const selectCandidates = (toolFilter: string, candidateLimit: number): Candidate[] =>
-    db
-      .prepare(
-        assertSingleStatement(`SELECT m.id AS id, m.session_id AS session_id
-       FROM messages_fts f
-       JOIN messages m ON f.rowid = m.id
-       JOIN sessions s ON m.session_id = s.id
-       WHERE messages_fts MATCH ? AND ${filter.sql} ${toolFilter}
-       ORDER BY f.rowid DESC LIMIT ?`),
-      )
-      .all(ftsQuery, ...filter.params, candidateLimit) as Candidate[]
-  // The extra eligible ID witnesses overflow without COUNT or ranking it. An
-  // explicit tool lookup must not spend its candidate capacity on prose.
-  const prose = options.toolName ? [] : selectCandidates("AND m.tool_name IS NULL", HOOK_CANDIDATE_LIMIT + 1)
-  const tools =
-    prose.length > HOOK_CANDIDATE_LIMIT
-      ? []
-      : selectCandidates(options.toolName ? "" : "AND m.tool_name IS NOT NULL", HOOK_CANDIDATE_LIMIT + 1 - prose.length)
-  const candidates = [...prose, ...tools]
-  const held = candidates.slice(0, HOOK_CANDIDATE_LIMIT)
-  const proseHeld = Math.min(prose.length, held.length)
-  const toolsHeld = held.length - proseHeld
+  const { held, proseHeld, toolsHeld, overflow } = holdMessageCandidates(db, ftsQuery, filter, {
+    toolName: options.toolName,
+    candidateLimit: HOOK_CANDIDATE_LIMIT,
+  })
   // Keep one MATCH cursor: a bare rowid IN becomes one xFilter per held ID,
   // discarding BM25's cached global phrase frequencies each time. Unary +
   // leaves integer membership intact but keeps it outside FTS's constraints.
@@ -699,7 +751,7 @@ function hookMessageSearch(
     candidateLimit: HOOK_CANDIDATE_LIMIT,
     survivors: collapsed.length,
     // Loud, because a cut window is the one case where hook can differ from exact (@cto 4b15f0bc).
-    ...(candidates.length > HOOK_CANDIDATE_LIMIT
+    ...(overflow
       ? {
           capped: {
             kind: "candidate-cap",

@@ -446,10 +446,13 @@ describe("25071 row 2: the budget is stated once, as named constants", () => {
     const budget = await import("../../src/history/recall-budget.ts")
     expect(budget.RECALL_WALL_MS).toBe(1500)
     expect(budget.HOOK_CANDIDATE_LIMIT).toBe(1000)
+    expect(budget.MESSAGE_RANK_CANDIDATE_LIMIT).toBe(20_000)
     // The all-time candidate set's widening, its floor and its survivor minimum went with it (re-ruling 516d4c10);
     // the cost of one pass went with the phases it budgeted, the synonym variants and the glossary fallback (Phase 3).
     // The 1 s target is prose in this module, not an export; RECALL_WALL_MS is what a call is bounded by.
-    expect(Object.keys(budget).sort()).toEqual(["HOOK_CANDIDATE_LIMIT", "RECALL_WALL_MS"].sort())
+    expect(Object.keys(budget).sort()).toEqual(
+      ["HOOK_CANDIDATE_LIMIT", "MESSAGE_RANK_CANDIDATE_LIMIT", "RECALL_WALL_MS"].sort(),
+    )
   })
 })
 
