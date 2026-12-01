@@ -54,11 +54,14 @@ function installLiveStatistics(db: Database): void {
   db.exec("ANALYZE sqlite_schema")
 }
 
-/** The plan of the real phase B statement, taken from a real search rather than a copy of its text. */
+/** The plan of the real phase B statement, taken from a real search rather than a copy of its text. Other
+ * prepared statements read json_each too (the exact-mode id hold), so the selector also names duplicate_line. */
 function phaseBPlan(db: Database): string {
   const spy = vi.spyOn(db, "prepare")
   ftsSearchWithSnippet(db, TOKEN, { limit: 2 })
-  const sql = spy.mock.calls.map(([text]) => String(text)).find((text) => text.includes("json_each"))
+  const sql = spy.mock.calls
+    .map(([text]) => String(text))
+    .find((text) => text.includes("json_each") && text.includes("duplicate_line"))
   spy.mockRestore()
   if (sql === undefined) throw new Error("no phase B statement was prepared")
   const rows = db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all() as { detail: string }[]
