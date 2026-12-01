@@ -4,7 +4,7 @@
 
 import { randomUUID } from "node:crypto"
 import type { TribeContext } from "./context.ts"
-import { AUTO_TRACK_TYPES_SET, SETTLES_REQUEST_TYPES_SET, type TribeStatements } from "./database.ts"
+import { AUTO_TRACK_TYPES_SET, SETTLES_REQUEST_TYPES_SET } from "./database.ts"
 import { sessionAuthority, type SessionAuthority } from "./identity-verifier.ts"
 import {
   describeSettlementConflict,
