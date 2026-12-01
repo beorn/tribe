@@ -57,7 +57,7 @@ export type TribeIncidentSend = Readonly<{
   ifCurrent?: readonly Readonly<{ recipient: string; message_id: string }>[]
 }>
 
-/** Shared transport input; incident callers supply tracking, plain notifies supply none. */
+/** Shared transport input; incident callers supply tracking, plain requests and notifies supply none. */
 export type TribeMessageSend = Readonly<
   {
     to: string
@@ -68,7 +68,7 @@ export type TribeMessageSend = Readonly<
   } & (
     | {
         type: "request"
-        incident: IncidentIdentity & { active?: boolean }
+        incident?: IncidentIdentity & { active?: boolean }
         incidentData?: unknown
         ifCurrent?: readonly Readonly<{ recipient: string; message_id: string }>[]
       }
@@ -558,7 +558,7 @@ export async function sendTribeMessage(
     type: send.type,
     summary: send.summary,
     message_id: messageId,
-    ...(send.type === "request"
+    ...(send.type === "request" && send.incident !== undefined
       ? {
           incident: send.incident,
           ...(send.incidentData === undefined ? {} : { incident_data: send.incidentData }),
