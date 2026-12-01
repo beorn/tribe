@@ -3193,9 +3193,6 @@ export const healthMonitorPlugin: TribePluginApi = {
     let chiefPresenceSampleCount = 0
     const bridgeLostMemory = createBridgeLostMemory()
     const procReadPinnedTold = new Map<string, string>()
-    if (api.listOpenIncidents === undefined) {
-      log.error?.("proc-read-pinned paging disarmed: this daemon's plugin API exposes no open incidents")
-    }
     // 25663/27825: a paced reload takes at most the deadline derived from the expected roster (the window grows with
     // it), so the grace must outlast that plus one tick; the config check refuses a roster past what the grace holds.
     const declaredRoster = api.getExpectedMemberCount?.()
@@ -3205,8 +3202,8 @@ export const healthMonitorPlugin: TribePluginApi = {
       tickMs: pollIntervalSec * BRIDGE_LOST_TICK_POLLS * 1000,
     })
     currentBridgeLostArming =
-      bridgeLostParsed.armed && (api.getSeatTransportFacts === undefined || api.listOpenIncidents === undefined)
-        ? { armed: false, reason: "this daemon's plugin API exposes no seat transport facts or open incidents" }
+      bridgeLostParsed.armed && api.getSeatTransportFacts === undefined
+        ? { armed: false, reason: "this daemon's plugin API exposes no seat transport facts" }
         : bridgeLostParsed
     if (currentBridgeLostArming.armed) {
       log.info?.(

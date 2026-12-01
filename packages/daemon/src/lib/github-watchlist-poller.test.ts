@@ -67,27 +67,8 @@ function makeFakeApi(): {
   const sent: RecordedSend[] = []
   const openIncidents = new Map<string, { subject: string; recipient: string }>()
   const api: WatchlistRouterApi = {
-    send(recipient, content, type, _beadId, classification, incident) {
-      sent.push({ recipient, content, type, classification, incident })
-      if (incident) {
-        const key = `${incident.emitter}:${incident.subject}:${incident.condition}`
-        if (incident.active === false) {
-          openIncidents.delete(key)
-        } else {
-          openIncidents.set(key, { subject: incident.subject, recipient })
-        }
-      }
-    },
-    listOpenIncidents(emitter, condition) {
-      const prefix = `${emitter}:`
-      const suffix = `:${condition}`
-      const result: Array<{ subject: string; recipient: string }> = []
-      for (const [key, value] of openIncidents.entries()) {
-        if (key.startsWith(prefix) && key.endsWith(suffix)) {
-          result.push(value)
-        }
-      }
-      return result
+    send(recipient, content, type, _beadId, classification) {
+      sent.push({ recipient, content, type, classification })
     },
   }
   return { api, sent, openIncidents }

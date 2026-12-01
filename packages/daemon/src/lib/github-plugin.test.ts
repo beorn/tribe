@@ -51,7 +51,7 @@ import {
   type WorkflowIncidentRouterApi,
   type WorkflowRun,
 } from "./github-plugin.ts"
-import { readOpenIncidents, sendMessage } from "./messaging.ts"
+import { sendMessage } from "./messaging.ts"
 
 const auth401: PollError = { repo: "beorn/bearly", message: "GitHub API 401: Bad credentials" }
 const forbidden403: PollError = { repo: "beorn/termless", message: "GitHub API 403: Resource not accessible" }
@@ -573,8 +573,7 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
         broadcasts.push({ content, type, classification })
         sendMessage(daemonCtx, "*", content, type, beadId, undefined, "broadcast", classification ?? {})
       },
-      listOpenIncidents: (emitter, condition) => readOpenIncidents(stmts, emitter, condition),
-      send(recipient, content, type, beadId, classification, incident) {
+      send(recipient, content, type, beadId, classification) {
         sendMessage(
           daemonCtx,
           recipient,
@@ -584,7 +583,7 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
           undefined,
           recipient === "*" ? "broadcast" : "direct",
           classification ?? {},
-          incident === undefined ? {} : { incident },
+          {},
         )
       },
     }
@@ -611,9 +610,6 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       message_id: string
       summary: string | null
     }>
-
-  const openIncidents = () =>
-    readOpenIncidents(stmts, GITHUB_WORKFLOW_INCIDENT_EMITTER, GITHUB_WORKFLOW_INCIDENT_CONDITION)
 
   const captureObservations = () => {
     const rows: Array<Record<string, unknown>> = []
@@ -683,7 +679,6 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
     router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 757, conclusion: "success", head_branch: "main" }))
     expect(observations).toHaveLength(5)
     expect(observations[4]).toMatchObject({ subject: "beorn/yrd/ci@main", state: "resolved", owner: OWNER })
-    expect(openIncidents()).toEqual([])
     expect(ballsFor(OWNER)).toEqual([])
   })
 
@@ -1001,7 +996,7 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
     const { api, broadcasts } = daemonApi()
     const router = createWorkflowIncidentRouter(api, { incidentOwner: undefined })
     router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 900, conclusion: "failure", head_branch: "main" }))
-    expect(openIncidents()).toEqual([])
+    expect(ballsFor(OWNER)).toEqual([])
     expect(broadcasts).toHaveLength(1)
     expect(broadcasts[0]?.classification).toEqual({
       delivery: "pull",
@@ -1024,7 +1019,6 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       }),
     )
 
-    expect(openIncidents()).toEqual([])
     expect(ballsFor(OWNER)).toEqual([])
     expect(broadcasts).toEqual([
       {

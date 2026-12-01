@@ -28,7 +28,7 @@
  */
 
 import { createLogger } from "loggily"
-import { logSessionLeft, readOpenIncidents, sendMessage } from "../messaging.ts"
+import { logSessionLeft, sendMessage } from "../messaging.ts"
 import { cleanupOldData, continueCleanupDrain, reapStaleTransportRows, activeLaunchIds } from "../session.ts"
 import { judgeLaunchParentSafely } from "../session-transport-state.ts"
 import { resolveRetentionConfig, runRetentionSweep, type RetentionConfig } from "../retention.ts"
@@ -95,7 +95,7 @@ function defaultBuildPluginApi<T extends RuntimeShape>(t: T, opts: RuntimeOpts<T
   const { stmts, daemonCtx, daemonSessionId, registry } = t
   const { clients } = registry
   return {
-    send(recipient, content, type, beadId, classification, incident) {
+    send(recipient, content, type, beadId, classification) {
       sendMessage(
         daemonCtx,
         recipient,
@@ -105,10 +105,7 @@ function defaultBuildPluginApi<T extends RuntimeShape>(t: T, opts: RuntimeOpts<T
         undefined,
         recipient === "*" ? "broadcast" : "direct",
         classification ?? {},
-        // A watcher's incident identity reaches the ball tracker here. Absent
-        // it, the tracker keys on the message id and every tick is a new
-        // obligation — the shape stage 2(d) exists to end.
-        incident === undefined ? {} : { incident },
+        {},
       )
     },
     broadcast(content, type, beadId, classification) {
@@ -145,9 +142,6 @@ function defaultBuildPluginApi<T extends RuntimeShape>(t: T, opts: RuntimeOpts<T
     },
     getSeatTransportFacts() {
       return t.dispatcher.seatTransportFacts()
-    },
-    listOpenIncidents(emitter, condition) {
-      return readOpenIncidents(stmts, emitter, condition)
     },
   }
 }

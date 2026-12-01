@@ -184,7 +184,6 @@ describe("health monitor managed process source", () => {
       getActiveSessions,
       getUnreadDms: vi.fn(() => ({ count: 20, oldestTs: Date.now() - 33_000 })),
       getSeatTransportFacts,
-      listOpenIncidents: vi.fn(() => []),
       getExpectedMemberCount: () => 2,
     } as unknown as TribeClientApi
     // No lock walk or real subprocess can mutate the test runner's checkout.
@@ -252,7 +251,6 @@ describe("health monitor managed process source", () => {
           exited: new Map(),
           unreachable: new Map(),
         })),
-        listOpenIncidents: vi.fn(() => []),
         getExpectedMemberCount: () => 2,
       } as unknown as TribeClientApi
       vi.spyOn(Bun, "spawn").mockImplementation((argv) => {

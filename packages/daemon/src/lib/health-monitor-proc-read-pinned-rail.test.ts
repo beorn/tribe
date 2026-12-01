@@ -9,9 +9,10 @@
  */
 
 import type { Database } from "bun:sqlite"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { safeRemoveSync } from "removely"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 let stdoutSpy: ReturnType<typeof vi.spyOn> | undefined
@@ -32,7 +33,7 @@ import {
   runProcReadPinnedTick,
 } from "./health-monitor-plugin.ts"
 import type { CanonicalProcessObservation } from "./health-process-source.ts"
-import { readOpenIncidents, sendMessage } from "./messaging.ts"
+import { sendMessage } from "./messaging.ts"
 import type { TribeClientApi } from "./plugin-api.ts"
 
 const since = "2026-09-24T12:00:00.000Z"
@@ -67,10 +68,10 @@ describe("proc-read-pinned on the daemon's real incident rail", () => {
   })
   afterEach(() => {
     db.close()
-    rmSync(dir, { force: true, recursive: true })
+    safeRemoveSync(dir, { within: tmpdir() })
   })
 
-  /** with-runtime.ts's send and listOpenIncidents; every other member is unused by this tick and refuses loudly. */
+  /** with-runtime.ts's send; every other member is unused by this tick and refuses loudly. */
   function daemonApi(): TribeClientApi {
     const daemonCtx = createTribeContext({
       claudeSessionId: null,
@@ -92,8 +93,7 @@ describe("proc-read-pinned on the daemon's real incident rail", () => {
       getSessionNames: unused,
       getUnreadDms: unused,
       hasRecentMessage: unused,
-      listOpenIncidents: (emitter, condition) => readOpenIncidents(stmts, emitter, condition),
-      send(recipient, content, type, beadId, classification, incident) {
+      send(recipient, content, type, beadId, classification) {
         sendMessage(
           daemonCtx,
           recipient,
@@ -103,7 +103,7 @@ describe("proc-read-pinned on the daemon's real incident rail", () => {
           undefined,
           recipient === "*" ? "broadcast" : "direct",
           classification ?? {},
-          incident === undefined ? {} : { incident },
+          {},
         )
       },
     } as TribeClientApi
@@ -114,7 +114,6 @@ describe("proc-read-pinned on the daemon's real incident rail", () => {
     (stmts.selectPendingForRecipient.all({ $recipient: recipient }) as Array<{ request_id: string }>).map(
       (row) => row.request_id,
     )
-  const openIncidents = () => readOpenIncidents(stmts, PROC_READ_PINNED_EMITTER, PROC_READ_PINNED_CONDITION)
 
   it("a production-shaped read at the threshold emits one firing observation for @chief with zero legacy incident balls", () => {
     const lines: Array<Record<string, unknown>> = []
@@ -124,7 +123,6 @@ describe("proc-read-pinned on the daemon's real incident rail", () => {
     })
     runProcReadPinnedTick(daemonApi(), incomplete([read]), new Map(), sinceMs + PROC_READ_PINNED_AFTER_MS)
 
-    expect(openIncidents()).toEqual([])
     expect(ballsFor(PROC_READ_PINNED_OWNER)).toEqual([])
     expect(messageCount()).toBe(0)
     expect(lines).toEqual([
@@ -163,7 +161,6 @@ describe("proc-read-pinned on the daemon's real incident rail", () => {
     runProcReadPinnedTick(api, incomplete([read]), told, sinceMs + PROC_READ_PINNED_AFTER_MS)
     runProcReadPinnedTick(api, incomplete([]), told, sinceMs + PROC_READ_PINNED_AFTER_MS + 30_000)
 
-    expect(openIncidents()).toEqual([])
     expect(ballsFor(PROC_READ_PINNED_OWNER)).toEqual([])
     expect(told.size).toBe(0)
     expect(lines.map((l) => l.state)).toEqual(["firing", "resolved"])

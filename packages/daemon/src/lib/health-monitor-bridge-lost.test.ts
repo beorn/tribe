@@ -31,7 +31,7 @@ afterEach(() => {
 import { RELOAD_DEADLINE_MS, reloadDeadlineMs as deriveReloadDeadlineMs } from "tribe-wire/lib/reload-pacing"
 import { createTribeContext } from "./context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
-import { readOpenIncidents, sendMessage } from "./messaging.ts"
+import { sendMessage } from "./messaging.ts"
 import type { TribeClientApi } from "./plugin-api.ts"
 import {
   BRIDGE_LOST_CONDITION,
@@ -445,18 +445,8 @@ describe("runBridgeLostTick on the daemon's durable ball tracker", () => {
       throw new Error("not used by the bridge-lost tick")
     }
     return {
-      send: (recipient, content, type, beadId, classification, incident) =>
-        void sendMessage(
-          ctx,
-          recipient,
-          content,
-          type,
-          beadId,
-          undefined,
-          "direct",
-          classification ?? {},
-          incident === undefined ? {} : { incident },
-        ),
+      send: (recipient, content, type, beadId, classification) =>
+        void sendMessage(ctx, recipient, content, type, beadId, undefined, "direct", classification ?? {}, {}),
       broadcast: fail,
       claimDedup: fail,
       hasRecentMessage: fail,
@@ -472,7 +462,6 @@ describe("runBridgeLostTick on the daemon's durable ball tracker", () => {
           unreachable: new Map(facts.unreachable),
         }
       },
-      listOpenIncidents: (emitter, condition) => readOpenIncidents(stmts, emitter, condition),
     }
   }
 
@@ -518,19 +507,9 @@ describe("runBridgeLostTick on the daemon's durable ball tracker", () => {
     expect(observations.filter((o) => o.subject === "@dev/3").map((o) => o.state)).toEqual(["firing", "resolved"])
   })
 
-  test("a disarmed monitor sends nothing, and another watcher's incidents are not read as bridge-lost", () => {
+  test("a disarmed monitor sends nothing", () => {
     const api = daemonApi(() => facts({ missing: [lost("@dev/3")] }))
     runBridgeLostTick(api, { armed: false, reason: "test" }, memory([["@dev/3", 0]]), T0)
     expect(openFor("@chief")).toEqual([])
-
-    api.send(
-      "@chief",
-      "wedged",
-      "notify",
-      undefined,
-      {},
-      { emitter: "tribe-health", subject: "@dev/4", condition: "transport-wedged" },
-    )
-    expect(readOpenIncidents(stmts, BRIDGE_LOST_EMITTER, BRIDGE_LOST_CONDITION)).toEqual([])
   })
 })

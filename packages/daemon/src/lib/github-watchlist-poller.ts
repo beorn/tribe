@@ -61,9 +61,7 @@ export interface WatchlistFetchResult<T> {
   readonly pollIntervalSec?: number
 }
 
-export type WatchlistRouterApi = Pick<TribeClientApi, "send"> & {
-  readonly listOpenIncidents: NonNullable<TribeClientApi["listOpenIncidents"]>
-}
+export type WatchlistRouterApi = Pick<TribeClientApi, "send">
 
 export interface WatchlistPollerOptions {
   readonly watchlistPath: string

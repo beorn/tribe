@@ -808,9 +808,7 @@ export function formatGitHubPluginStartLine(
   return `event types: ${eventTypes.join(", ")}, workflow notify: ${workflowNotify}, ${ownerClause}`
 }
 
-export type WorkflowIncidentRouterApi = Pick<TribeClientApi, "broadcast" | "send"> & {
-  listOpenIncidents: NonNullable<TribeClientApi["listOpenIncidents"]>
-}
+export type WorkflowIncidentRouterApi = Pick<TribeClientApi, "broadcast" | "send">
 
 export interface WorkflowIncidentRouterOptions {
   incidentOwner?: string
@@ -993,14 +991,8 @@ export const githubPlugin: TribePluginApi = {
     const workflowRouter = createWorkflowIncidentRouter(
       {
         broadcast: (content, type, beadId, classification) => api.broadcast(content, type, beadId, classification),
-        listOpenIncidents: (emitter, condition) => {
-          if (api.listOpenIncidents === undefined) {
-            throw new Error("githubPlugin requires TribeClientApi.listOpenIncidents for workflow incident routing")
-          }
-          return api.listOpenIncidents(emitter, condition)
-        },
-        send: (recipient, content, type, beadId, classification, incident) =>
-          api.send(recipient, content, type, beadId, classification, incident),
+        send: (recipient, content, type, beadId, classification) =>
+          api.send(recipient, content, type, beadId, classification),
       },
       { incidentOwner, incidentWatchers, workflowNotify },
     )
@@ -1036,14 +1028,8 @@ export const githubPlugin: TribePluginApi = {
       watchlistPath,
       cursorStore: watchlistCursorStore,
       api: {
-        send: (recipient, content, type, beadId, classification, incident) =>
-          api.send(recipient, content, type, beadId, classification, incident),
-        listOpenIncidents: (emitter, condition) => {
-          if (api.listOpenIncidents === undefined) {
-            throw new Error("githubPlugin requires TribeClientApi.listOpenIncidents for watchlist incident routing")
-          }
-          return api.listOpenIncidents(emitter, condition)
-        },
+        send: (recipient, content, type, beadId, classification) =>
+          api.send(recipient, content, type, beadId, classification),
       },
       pollHealth,
       fetchJson: <T>(path: string) => ghFetchWithMeta<T>(path, githubHeaders),
