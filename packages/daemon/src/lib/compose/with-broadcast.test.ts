@@ -380,7 +380,7 @@ describe("withBroadcast fanout admission: G9 self-inbox wakeups and 28200 daemon
     }
   })
 
-  test("pushes incident edges once, suppresses quiet recipient frames and cursor credit, and keeps watch history live", async () => {
+  test("suppresses legacy incident recipient frames and cursor credit while keeping watch history live (#31086)", async () => {
     const fanout = focusSeatFanout(true)
     const watchWrites: string[] = []
     const seat = fanout.registry.clients.get("conn-seat")!
@@ -406,20 +406,13 @@ describe("withBroadcast fanout admission: G9 self-inbox wakeups and 28200 daemon
       )
 
     try {
-      // The notify edge must reach a focus seat even though type alone would
-      // otherwise suppress it; row semantics decide admission.
       await fanout.broadcast.toConnected(incident("opened", 1, "notify", true))
-      expect(fanout.writes).toHaveLength(1)
-      expect(watchWrites).toHaveLength(1)
-      expect(fanout.delivered.mock.calls.map(([args]) => args.$id)).toEqual(expect.arrayContaining(["seat", "watch"]))
-
-      fanout.delivered.mockClear()
       await fanout.broadcast.toConnected(incident("repeat", 2, "request", false))
       await fanout.broadcast.toConnected(incident("clear", 3, "request", false))
 
-      expect(fanout.writes).toHaveLength(1)
+      expect(fanout.writes).toHaveLength(0)
       expect(watchWrites).toHaveLength(3)
-      expect(fanout.delivered.mock.calls.map(([args]) => args.$id)).toEqual(["watch", "watch"])
+      expect(fanout.delivered.mock.calls.map(([args]) => args.$id)).toEqual(["watch", "watch", "watch"])
       expect(fanout.pullWrites).toEqual([])
     } finally {
       fanout.dispose()

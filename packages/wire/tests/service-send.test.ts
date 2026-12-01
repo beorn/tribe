@@ -185,7 +185,7 @@ describe("the one sender registers as what its launch's token names (25074 3d-1c
       socketPath,
       deadlineMs: 1000,
       env: { HAB_ID_TOKEN: launchToken("longproc-reading:probe", "longproc-reading", "service") },
-    }).pendingForEmitter("longproc-reading")
+    }).sendAs({ to: "@chief", message: "m" })
     expect(describeDaemonOutcome(outcome)).toContain(refusal)
     expect(calls.map((call) => call.method)).toEqual(["register"])
   })
@@ -202,41 +202,9 @@ describe("the one sender registers as what its launch's token names (25074 3d-1c
       socketPath,
       deadlineMs: 5000,
       env: { HAB_ID_TOKEN: launchToken("component-ci-reader:launch", "component-ci-reader", "service") },
-    }).pendingForEmitter("component-ci-reader")
+    }).sendAs({ to: "@chief", message: "m" })
     expect(outcome.kind).toBe("ok")
-    expect(calls.map((call) => call.method)).toEqual(["register", "register", "tribe.members", "tribe.pending"])
-  })
-
-  // 28044 AC1: handler tests cannot prove that a one-shot caller registers before its emitter read.
-  it("registers the service launch before reading its complete emitter snapshot", async () => {
-    const { socketPath, calls } = await fakeDaemon()
-    const token = launchToken("longproc-alerts:launch", "longproc-alerts", "service")
-    const outcome = await tribeDaemonCalls("longproc-alerts", {
-      socketPath,
-      env: { HAB_ID_TOKEN: token },
-    }).pendingForEmitter("longproc-alerts")
-    expect(outcome.kind).toBe("ok")
-    expect(calls.map((call) => call.method)).toEqual(["register", "tribe.members", "tribe.pending"])
-    expect(calls[0]?.params).toMatchObject({ name: "longproc-alerts", idToken: token })
-    expect(calls[2]?.params).toEqual({ emitter: "longproc-alerts" })
-  })
-
-  it("refuses a tokenless emitter read before making any daemon call", async () => {
-    const { socketPath, calls } = await fakeDaemon()
-    const outcome = await tribeDaemonCalls("longproc-alerts", { socketPath, env: {} }).pendingForEmitter(
-      "longproc-alerts",
-    )
-    expect(outcome.kind === "error" ? outcome.message : "").toMatch(/longproc-alerts: no identity token.*HAB_ID_TOKEN/)
-    expect(calls).toEqual([])
-  })
-
-  it("preserves an in-band emitter read refusal instead of reporting an empty snapshot", async () => {
-    const { socketPath } = await fakeDaemon()
-    const outcome = await tribeDaemonCalls("refused-emitter", {
-      socketPath,
-      env: { HAB_ID_TOKEN: launchToken("refused-emitter:launch", "refused-emitter", "service") },
-    }).pendingForEmitter("refused-emitter")
-    expect(outcome).toEqual({ kind: "refused", refusal: "incident policy refuses read for refused-emitter" })
+    expect(calls.map((call) => call.method)).toEqual(["register", "register", "tribe.members", "tribe.send"])
   })
 
   // One row per producer (@cto 6fd50bd0): the register name is the launch's own, the token's actor, never the
@@ -448,11 +416,6 @@ describe("a timed-out read says how long it waited and what it was reading (3393
    */
   it.each([
     ["members", "tribe.members", (calls: ReturnType<typeof tribeDaemonCalls>) => calls.members()],
-    [
-      "pendingForEmitter",
-      "tribe.pending",
-      (calls: ReturnType<typeof tribeDaemonCalls>) => calls.pendingForEmitter("x"),
-    ],
     [
       "sendAs",
       "tribe.send",

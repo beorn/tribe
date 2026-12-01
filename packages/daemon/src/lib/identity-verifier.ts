@@ -91,60 +91,11 @@ export type IdentityVerdict = (
 export type IdentityVerifyOptions = { readonly fresh?: boolean }
 export type IdentityVerifier = (token: string, options?: IdentityVerifyOptions) => Promise<IdentityVerdict>
 
-export type IncidentOperation = "read" | "raise" | "clear"
-/**
- * A policy's answer in full (#38898, @cto 73deda0b). `via` names the verified actor a grant was made through when it
- * is not the emitter itself (a service that runs the emitter as its child); the incident's message row records it, so
- * the journal never claims the emitter authenticated itself. `refusal` is the policy's own reason for a refusal, which
- * the daemon reports in place of its generic one. A bare boolean is the same answer with neither.
- */
-export type IncidentGrant = { readonly allow: boolean; readonly via?: string; readonly refusal?: string }
-export type IncidentPolicy = {
-  readonly emitters: readonly string[]
-  /**
-   * Whether this identity may act on this emitter. A module that authorizes in its own process (28921) answers with a
-   * promise; a composing layer that still holds the policy in process answers with a boolean. Callers await it.
-   */
-  readonly authorize: (
-    identity: Extract<IdentityVerdict, { result: "verified" }>,
-    emitter: string,
-    operation: IncidentOperation,
-  ) => boolean | IncidentGrant | Promise<boolean | IncidentGrant>
-}
-
-/**
- * One fresh child's answer to an authorize request (28921 review): the verdict and the emitter list the module named
- * IN THAT SAME ANSWER. Membership is read from here, never from a snapshot, so a promotion that REMOVES an emitter
- * refuses the very next operation instead of granting it from cached bytes.
- */
-export type LoadedIncidentAuthorization = IncidentGrant & {
-  readonly emitters: readonly string[]
-}
-
-/**
- * What the daemon's OWN `readIncidentPolicy()` hands back (28921 review): the composing module's policy, read through
- * the spawned child. `emitters` is cached data for a sync health getter and never decides a grant; `authorize` asks
- * the CURRENT module and answers with the list IT used, so one call decides membership and the verdict together.
- */
-export type LoadedIncidentPolicy = {
-  /** The list as of the last successful fresh call. Cached data: it may feed a sync health getter, never a grant. */
-  readonly emitters: readonly string[]
-  /** A policy fault seen when this policy was last read, carried as HEALTH data only (28921 review). */
-  readonly fault?: string
-  readonly authorize: (
-    identity: Extract<IdentityVerdict, { result: "verified" }>,
-    emitter: string,
-    operation: IncidentOperation,
-  ) => Promise<LoadedIncidentAuthorization>
-}
-
 export interface LoadedIdentityVerifier {
   readonly path: string
   readonly verify: IdentityVerifier
   /** Whether the module declares that its verified verdicts carry `gen`. */
   readonly suppliesGen: boolean
-  /** Read and validate the host policy per operation; faults never prevent unrelated traffic. */
-  readonly readIncidentPolicy?: () => LoadedIncidentPolicy
 }
 
 export interface BoundedIdentityVerifierOptions {
@@ -294,7 +245,6 @@ export function boundedIdentityVerifier(
   return {
     path: loaded.path,
     suppliesGen: loaded.suppliesGen,
-    ...(loaded.readIncidentPolicy === undefined ? {} : { readIncidentPolicy: loaded.readIncidentPolicy }),
     verify: async (token: string, verifyOptions?: IdentityVerifyOptions): Promise<IdentityVerdict> => {
       const cached = verifyOptions?.fresh === true ? undefined : fresh(token)
       if (cached !== undefined) return cached
@@ -379,7 +329,6 @@ export interface LoadedVerifierModule {
   readonly path: string
   readonly verify: IdentityVerifier
   readonly suppliesGen: boolean
-  readonly readIncidentPolicy: () => IncidentPolicy
 }
 
 /**
@@ -412,30 +361,10 @@ export async function loadVerifierModule(path: string): Promise<LoadedVerifierMo
   if (suppliesGen !== undefined && typeof suppliesGen !== "boolean") {
     refuse(`exports IDENTITY_VERIFIER_SUPPLIES_GEN ${JSON.stringify(suppliesGen)}, not a boolean`)
   }
-  const readIncidentPolicy = (): IncidentPolicy => {
-    const fail = (reason: string): never => {
-      throw new Error(`incident policy ${path}: ${reason}`)
-    }
-    const policy = module.INCIDENT_POLICY as Partial<IncidentPolicy> | null | undefined
-    if (
-      !policy ||
-      !Array.isArray(policy.emitters) ||
-      policy.emitters.length === 0 ||
-      policy.emitters.some(
-        (emitter) => typeof emitter !== "string" || emitter.trim() !== emitter || emitter.length === 0,
-      ) ||
-      new Set(policy.emitters).size !== policy.emitters.length ||
-      typeof policy.authorize !== "function"
-    ) {
-      return fail("INCIDENT_POLICY must declare distinct emitter names and an authorize function")
-    }
-    return policy as IncidentPolicy
-  }
   return {
     path,
     verify: async (token) => checkedVerdict(await (verify as (token: string) => unknown)(token), path),
     suppliesGen: suppliesGen === true,
-    readIncidentPolicy,
   }
 }
 
@@ -457,27 +386,11 @@ const CHILD_REAP_GRACE_MS = 1_000
 const CHILD_DRAIN_GRACE_MS = 500
 const CHILD_MAX_OUTPUT_BYTES = 64 * 1024
 
-export type VerifierChildRequest =
-  | { readonly op: "hello" }
-  | { readonly op: "verify"; readonly token: string }
-  | {
-      readonly op: "authorize"
-      readonly identity: Extract<IdentityVerdict, { result: "verified" }>
-      readonly emitter: string
-      readonly operation: IncidentOperation
-    }
+export type VerifierChildRequest = { readonly op: "hello" } | { readonly op: "verify"; readonly token: string }
 
 type HelloAnswer = {
   readonly interface?: unknown
   readonly suppliesGen?: unknown
-  readonly emitters?: unknown
-  readonly policyFault?: unknown
-}
-type AuthorizeAnswer = {
-  readonly allow?: unknown
-  readonly via?: unknown
-  readonly refusal?: unknown
-  readonly emitters?: unknown
 }
 
 /** Exactly one JSON value on stdout, or undefined: a chatty or truncated child is a fault, never a verdict. */
@@ -496,28 +409,6 @@ function exactlyOneJsonValue(stdout: string): unknown | undefined {
 function firstStderrLine(stderr: string): string {
   const line = stderr.split("\n").find((candidate) => candidate.trim() !== "")
   return line === undefined ? "(no stderr)" : line.trim()
-}
-
-function childEmitters(answer: { readonly emitters?: unknown }): readonly string[] | null {
-  const emitters = answer.emitters
-  if (!Array.isArray(emitters) || emitters.length === 0) return null
-  const named = emitters.filter((emitter): emitter is string => typeof emitter === "string" && emitter !== "")
-  return named.length === emitters.length ? named : null
-}
-
-/**
- * The fault a policy answer NAMES, or an unusable policy, ALWAYS naming the path; null when the policy is usable
- * (28921 review). The message is used verbatim by whichever operation reads the current module, so it is not
- * re-prefixed — the path appears exactly once.
- */
-function policyFaultOf(
-  answer: { readonly emitters?: unknown; readonly policyFault?: unknown },
-  path: string,
-): string | null {
-  if (typeof answer.policyFault === "string" && answer.policyFault !== "") return answer.policyFault
-  return childEmitters(answer) === null
-    ? `incident policy ${path}: the module declares no usable INCIDENT_POLICY`
-    : null
 }
 
 /** One bounded, captured child call. The request travels on stdin so a token never reaches the process table. */
@@ -587,15 +478,6 @@ export async function loadIdentityVerifier(path: string): Promise<LoadedIdentity
       `answers interface ${JSON.stringify(hello.interface)}, this daemon speaks ${IDENTITY_VERIFIER_INTERFACE_VERSION}`,
     )
   }
-  const bootEmitters = childEmitters(hello)
-  // A broken incident policy is NOT a boot refusal: identity verification stays available and the policy fault is
-  // named where it is used (28044 AC1). The child reported it in the same hello.
-  const bootPolicyFault = policyFaultOf(hello, path)
-  // The emitter LIST is cached data (it feeds a sync health getter); a grant is always decided by ONE fresh child,
-  // and that answer carries the list it used. Both are refreshed by ANY successful fresh call, and the fault clears
-  // with them, so a repaired policy stops being reported as broken (28921 review).
-  let emitters = bootEmitters ?? []
-  let policyFault = bootPolicyFault
   const call = async (
     request: VerifierChildRequest,
     trackCompletion?: (read: ReadBoundedProcessCompletion) => void,
@@ -622,66 +504,6 @@ export async function loadIdentityVerifier(path: string): Promise<LoadedIdentity
     suppliesGen: hello.suppliesGen === true,
     verify: (token) => trackedVerify(token).promise,
     [TRACKED_VERIFY]: trackedVerify,
-    readIncidentPolicy: (): LoadedIncidentPolicy => {
-      // Never throws (28921 review): a boot-time fault is carried as health data, and the operation path re-reads
-      // the CURRENT module, so a repaired policy is adopted on the next call instead of refused forever.
-      return {
-        // Getters, not copied values: a caller that holds this policy across calls sees what the LAST fresh child
-        // reported, never the boot snapshot (28921 review).
-        get emitters() {
-          return emitters
-        },
-        get fault() {
-          return policyFault ?? undefined
-        },
-        authorize: async (
-          identity,
-          emitter: string,
-          operation: IncidentOperation,
-        ): Promise<LoadedIncidentAuthorization> => {
-          let answer: AuthorizeAnswer
-          try {
-            // Observation metadata is not an authorization fact and never crosses that request.
-            const { diagnostic: _diagnostic, ...authorityIdentity } = identity
-            answer = (await call({
-              op: "authorize",
-              identity: authorityIdentity,
-              emitter,
-              operation,
-            })) as AuthorizeAnswer
-          } catch (error) {
-            // A policy that fails NOW becomes the CURRENT fault (28921 review, @cto SHOULD 1): this operation is
-            // refused either way, so the health line must not go on reading healthy while grants refuse.
-            const message = error instanceof Error ? error.message : String(error)
-            if (message.includes(`incident policy ${path}:`)) policyFault = message
-            throw error
-          }
-          const reported = childEmitters(answer)
-          // The verdict and the list come from THIS answer (28921 review): an answer with no usable list cannot
-          // decide membership, so it is refused by name rather than granted from the boot snapshot.
-          if (reported === null) {
-            throw new Error(`identity verifier ${path}: the authorize answer carried no emitter list`)
-          }
-          if (reported.length !== emitters.length || reported.some((n, i) => n !== emitters[i])) {
-            log.warn?.(
-              `identity verifier ${path}: its incident policy now names ${reported.join(", ")} where this daemon ` +
-                `cached ${emitters.join(", ")} at boot; this verdict came from the current module and the cached ` +
-                `copy now follows it, so the health line's membership check picks it up at its next read`,
-            )
-            emitters = reported
-          }
-          // A fresh verdict proves the CURRENT policy is usable, so a boot-time fault must stop being reported.
-          policyFault = null
-          // The child validated both (#38898): each is a non-empty string or absent.
-          return {
-            allow: answer.allow === true,
-            ...(typeof answer.via === "string" ? { via: answer.via } : {}),
-            ...(typeof answer.refusal === "string" ? { refusal: answer.refusal } : {}),
-            emitters: reported,
-          }
-        },
-      }
-    },
   }
   return loaded
 }

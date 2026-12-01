@@ -265,40 +265,12 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             description:
               "Broadcast/list only: owed by none until claimed (pending claim); a recipient's status + ref declines; unclaimed expiry is yours.",
           },
-          incident: {
-            type: "object",
-            properties: {
-              emitter: { type: "string", minLength: 1, description: "The watcher that observed the condition." },
-              subject: { type: "string", minLength: 1, description: "What the condition is about, e.g. a seat name." },
-              condition: { type: "string", minLength: 1, description: "Which condition holds, e.g. transport-wedged." },
-              active: { type: "boolean", description: "Omit or true while the condition holds; false clears it." },
-            },
-            required: ["emitter", "subject", "condition"],
-            description:
-              "Watcher rail: one standing ball per live emitter/subject/condition, upserted on repeat. One recipient; exclusive with request. See /tribe.",
-          },
-          incident_data: { description: "Opaque JSON stored with an incident observation." },
-          if_current: {
-            type: "array",
-            description:
-              "Expected {recipient, message_id} holdings for the incident identity ([] = none); a mismatch returns sent:false with conflict and mutates nothing.",
-            items: {
-              type: "object",
-              required: ["recipient", "message_id"],
-              properties: { recipient: { type: "string", minLength: 1 }, message_id: { type: "string", minLength: 1 } },
-            },
-          },
         },
         required: ["to", "message"],
       },
       outputSchema: OBJ(
         {
           sent: { type: "boolean", description: "True on successful send." },
-          conflict: {
-            type: "object",
-            additionalProperties: true,
-            description: "Incident if_current mismatch: expected and current holdings; nothing was sent.",
-          },
           id: { type: "string", description: "Message id assigned by the daemon." },
           ids: {
             type: "array",
@@ -459,17 +431,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             "#34150: tracked broadcast nobody owes until claimed (recipient list or *); claim with tribe pending --claim",
         },
         {
-          name: "incident",
-          flags: "--incident <emitter:subject:condition>",
-          description:
-            "Watcher rail: hold ONE standing obligation for this live condition instead of one per tick. Repeats upsert onto the same ball; pair with --incident-cleared to close it",
-        },
-        {
-          name: "incident-cleared",
-          flags: "--incident-cleared",
-          description: "The condition named by --incident no longer holds: close its ball (no operator verb needed)",
-        },
-        {
           name: "verbose",
           flags: "-v, --verbose",
           description: "Emit verbose diagnostic details on refusal or delivery failure",
@@ -511,12 +472,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             description: "With expired: only rows a live pending request still backs (deadline passed, still open).",
           },
           owner: { type: "string", description: "Owner seat name (default: the caller)." },
-          emitter: {
-            type: "string",
-            minLength: 1,
-            description:
-              "Complete open-incident snapshot for this emitter across every recipient; needs emitter authority; exclusive with the other selectors.",
-          },
           stale_ms: { type: "number", description: "Only requests opened more than this many milliseconds ago." },
           prune: {
             type: "boolean",
@@ -607,11 +562,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           description: "With --expired: only rows still backed by a live pending request (needs a decision)",
         },
         { name: "owner", flags: "-o, --owner <name>", description: "Owner session name (default: caller)" },
-        {
-          name: "emitter",
-          flags: "--emitter <name>",
-          description: "Complete authenticated incident snapshot for this emitter",
-        },
         {
           name: "stale",
           flags: "-s, --stale <duration>",

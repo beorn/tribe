@@ -91,10 +91,8 @@ export function shouldDeliver(
   },
   filter: SessionFilter | undefined,
 ): boolean {
-  // Quiet observations are journal/tracker state, even without a session filter.
-  if (info.isIncident === true && info.wakesOwner !== true) return false
-  // Incident edges interrupt their owner regardless of the ordinary notification diet.
-  if (info.wakesOwner === true) return true
+  // Legacy incident rows are journal history only and never push-deliver.
+  if (info.isIncident === true) return false
   if (!filter) return true // No session row yet — default-allow
   const mode = filter.filter_mode || "normal"
   if (mode === "ambient") return true

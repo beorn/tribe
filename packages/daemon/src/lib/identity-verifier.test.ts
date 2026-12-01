@@ -87,223 +87,6 @@ describe("loadIdentityVerifier", () => {
     },
   )
 
-  /** @failure A policy that faulted at boot is refused FOREVER, so a landing that repairs it never takes effect
-   *          without a daemon restart.
-   * @level   l2
-   * @consumer Incident policy recovery after a landing (28921 review).
-   */
-  it("recovers incident policy on the next call when a promotion repairs a policy that faulted at boot", async () => {
-    const path = moduleAt(
-      "policy-repair.ts",
-      `export const IDENTITY_VERIFIER_INTERFACE = 1
-       export async function verifyIdentity() { return { result: "absent" } }
-       export const INCIDENT_POLICY = { emitters: ["workmon"], authorize: true }`,
-    )
-    const verifier = await loadIdentityVerifier(path)
-    const broken = verifier.readIncidentPolicy!()
-    expect(broken.fault).toContain(`incident policy ${path}`)
-    // Membership and the verdict come from ONE fresh answer (28921 review), so a broken policy refuses the
-    // OPERATION by name instead of answering a list that could grant it.
-    await expect(
-      broken.authorize({ result: "verified", actor: "workmon", kind: "service", sid: "sid" }, "workmon", "read"),
-    ).rejects.toThrow(`incident policy ${path}`)
-
-    // The promotion repairs the module at the path the daemon already holds; the daemon does not restart.
-    // Optional diagnostics are observations, never identity facts supplied to a policy's authorization decision.
-    writeFileSync(
-      path,
-      `export const IDENTITY_VERIFIER_INTERFACE = 1
-       export async function verifyIdentity() { return { result: "absent" } }
-       export const INCIDENT_POLICY = {
-         emitters: ["workmon"],
-         authorize: (identity, emitter) => identity.actor === emitter && !("diagnostic" in identity),
-       }`,
-    )
-    const repaired = verifier.readIncidentPolicy!()
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
-    try {
-      expect(
-        await repaired.authorize(
-          { result: "verified", actor: "workmon", kind: "service", sid: "sid", diagnostic: { stage: "observed" } },
-          "workmon",
-          "read",
-        ),
-      ).toEqual({ allow: true, emitters: ["workmon"] })
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringMatching(/WARN tribe:identity-verifier$/),
-          expect.stringContaining("its incident policy now names workmon where this daemon cached  at boot"),
-        ],
-      ])
-    } finally {
-      warn.mockRestore()
-    }
-    // The successful fresh answer IS what clears the boot fault: a repaired policy stops being reported broken.
-    expect(repaired.fault).toBeUndefined()
-  })
-
-  /** @failure A policy that breaks AFTER boot refuses grants while the health line still reads healthy, because a
-   *          fault is only ever cleared from a successful call and never recorded from a failing one.
-   * @level   l2
-   * @consumer The incident policy health line across a landing (28921 review, @cto SHOULD 1).
-   */
-  it("records a policy fault that appears AFTER boot, so health never reads healthy while grants refuse", async () => {
-    const path = moduleAt(
-      "policy-breaks-later.ts",
-      `export const IDENTITY_VERIFIER_INTERFACE = 1
-       export async function verifyIdentity() { return { result: "absent" } }
-       export const INCIDENT_POLICY = {
-         emitters: ["workmon"],
-         authorize: (identity, emitter) => identity.actor === emitter,
-       }`,
-    )
-    const verifier = await loadIdentityVerifier(path)
-    const policy = verifier.readIncidentPolicy!()
-    expect(policy.fault).toBeUndefined()
-    expect(
-      await policy.authorize({ result: "verified", actor: "workmon", kind: "service", sid: "sid" }, "workmon", "read"),
-    ).toEqual({ allow: true, emitters: ["workmon"] })
-
-    // The landing breaks the module at the path the daemon already holds; the daemon does not restart.
-    writeFileSync(
-      path,
-      `export const IDENTITY_VERIFIER_INTERFACE = 1
-       export async function verifyIdentity() { return { result: "absent" } }
-       export const INCIDENT_POLICY = { emitters: ["workmon"], authorize: true }`,
-    )
-    await expect(
-      policy.authorize({ result: "verified", actor: "workmon", kind: "service", sid: "sid" }, "workmon", "read"),
-    ).rejects.toThrow(`incident policy ${path}`)
-    // The refusal must be visible to the health line, not only to the caller that refused.
-    expect(policy.fault).toContain(`incident policy ${path}`)
-  })
-
-  /** @failure A grant's via or a refusal's reason is lost crossing the child, so the journal cannot name the real
-   *          actor and the refusal cannot name the policy line that would admit it; or a malformed grant is read
-   *          as a verdict.
-   * @level   l2 — real loader, verifier child and parent normalization.
-   * @consumer The incident dispatcher's via record and refusal text (#38898, @cto 73deda0b).
-   */
-  it("carries an authorize answer's via and refusal through the child, and refuses a malformed one by name", async () => {
-    const path = moduleAt(
-      "policy-via.ts",
-      `export const IDENTITY_VERIFIER_INTERFACE = 1
-       export async function verifyIdentity() { return { result: "absent" } }
-       export const INCIDENT_POLICY = {
-         emitters: ["workmon"],
-         authorize: (identity, emitter) =>
-           identity.actor === emitter ? true
-           : identity.actor === "runner" ? { allow: true, via: "runner" }
-           : identity.actor === "bad-via" ? { allow: true, via: 42 }
-           : { allow: false, refusal: "not in runs." + emitter },
-       }`,
-    )
-    const policy = (await loadIdentityVerifier(path)).readIncidentPolicy!()
-    const as = (actor: string) => ({ result: "verified" as const, actor, kind: "service" as const, sid: "sid" })
-    expect(await policy.authorize(as("workmon"), "workmon", "raise")).toEqual({ allow: true, emitters: ["workmon"] })
-    expect(await policy.authorize(as("runner"), "workmon", "raise")).toEqual({
-      allow: true,
-      via: "runner",
-      emitters: ["workmon"],
-    })
-    expect(await policy.authorize(as("other"), "workmon", "raise")).toEqual({
-      allow: false,
-      refusal: "not in runs.workmon",
-      emitters: ["workmon"],
-    })
-    await expect(policy.authorize(as("bad-via"), "workmon", "raise")).rejects.toThrow(
-      "authorize answered via 42: via must be a non-empty string",
-    )
-  })
-
-  /** @failure Membership is decided from the emitter list read at boot, so a landing that ADDS an emitter is
-   *          refused before the current module is ever asked.
-   * @level   l2
-   * @consumer The incident refusal path across a promotion (28921 review).
-   */
-  it("adopts an emitter ADDED by a promotion, so membership is never decided from the boot snapshot", async () => {
-    const current = join(dir, "membership-pointer")
-    const write = (landing: string, emitters: readonly string[]) => {
-      mkdirSync(join(dir, landing), { recursive: true })
-      writeFileSync(
-        join(dir, landing, "verifier.ts"),
-        `export const IDENTITY_VERIFIER_INTERFACE = 1
-         export async function verifyIdentity() { return { result: "absent" } }
-         export const INCIDENT_POLICY = {
-           emitters: ${JSON.stringify(emitters)},
-           authorize: (identity, emitter) => identity.actor === emitter,
-         }`,
-      )
-    }
-    write("membership-a", ["longproc-reading"])
-    write("membership-b", ["longproc-reading", "coordination-watch"])
-    symlinkSync(join(dir, "membership-a"), current)
-
-    const verifier = await loadIdentityVerifier(join(current, "verifier.ts"))
-    const policy = verifier.readIncidentPolicy!()
-    expect(policy.emitters).toEqual(["longproc-reading"])
-
-    // The promotion: the pointer moves. The boot snapshot is now stale and must not decide membership.
-    unlinkSync(current)
-    symlinkSync(join(dir, "membership-b"), current)
-
-    // The SAME fresh answer carries the current list and the verdict (28921 review).
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
-    try {
-      expect(
-        await policy.authorize(
-          { result: "verified", actor: "coordination-watch", kind: "service", sid: "sid" },
-          "coordination-watch",
-          "read",
-        ),
-      ).toEqual({ allow: true, emitters: ["longproc-reading", "coordination-watch"] })
-      expect(warn.mock.calls).toEqual([
-        [
-          expect.stringMatching(/WARN tribe:identity-verifier$/),
-          expect.stringContaining(
-            "its incident policy now names longproc-reading, coordination-watch where this daemon cached longproc-reading at boot",
-          ),
-        ],
-      ])
-    } finally {
-      warn.mockRestore()
-    }
-    expect(policy.emitters).toEqual(["longproc-reading", "coordination-watch"])
-  })
-
-  /** @failure Broken incident policy stops identity verification or silently grants managed access.
-   * @level l1
-   * @consumer Managed incident operations and unrelated Tribe traffic (28044 AC1).
-   */
-  it.each([
-    ["absent", ""],
-    ["malformed", "export const INCIDENT_POLICY = { emitters: ['longproc-reading'], authorize: true }"],
-  ])(
-    "keeps identity verification available with %s incident policy and names the policy fault",
-    async (name, policy) => {
-      const path = moduleAt(
-        `policy-${name}.ts`,
-        `export const IDENTITY_VERIFIER_INTERFACE = 1
-      export async function verifyIdentity() { return { result: "absent" } }
-      ${policy}`,
-      )
-      const verifier = await loadIdentityVerifier(path)
-      expect(await verifier.verify("ordinary-token")).toEqual({ result: "absent" })
-      // 28921 review: the fault is HEALTH data on the accessor and is named on the OPERATION path, so a policy
-      // repaired at the next landing recovers on the next call instead of being refused forever.
-      const loadedPolicy = verifier.readIncidentPolicy!()
-      expect(loadedPolicy.emitters).toEqual([])
-      expect(loadedPolicy.fault).toContain(`incident policy ${path}`)
-      await expect(
-        loadedPolicy.authorize(
-          { result: "verified", actor: "longproc-reading", kind: "service", sid: "s" },
-          "longproc-reading",
-          "read",
-        ),
-      ).rejects.toThrow(`incident policy ${path}`)
-    },
-  )
-
   /** @failure The daemon runs the verifier it imported at boot, so a promotion that changes the verifier never
    *          reaches the next connect without a wire restart — the 28921 defect, and the second undeclared
    *          dependency ("its argv-named verifier") that made wire's `ag` pin load-bearing.
@@ -312,7 +95,7 @@ describe("loadIdentityVerifier", () => {
    */
   it("adopts a changed verifier on the NEXT CALL, through a promotion pointer, with no restart", async () => {
     const current = join(dir, "pointer")
-    const write = (landing: string, token: string, emitter: string) => {
+    const write = (landing: string, token: string) => {
       mkdirSync(join(dir, landing), { recursive: true })
       writeFileSync(
         join(dir, landing, "verifier.ts"),
@@ -321,12 +104,11 @@ describe("loadIdentityVerifier", () => {
            return token === ${JSON.stringify(token)}
              ? { result: "verified", actor: "@dev/7", sid: "sid-${landing}" }
              : { result: "absent" }
-         }
-         export const INCIDENT_POLICY = { emitters: [${JSON.stringify(emitter)}], authorize: () => true }`,
+         }`,
       )
     }
-    write("landing-a", "token-a", "workmon")
-    write("landing-b", "token-b", "longproc-reading")
+    write("landing-a", "token-a")
+    write("landing-b", "token-b")
     symlinkSync(join(dir, "landing-a"), current)
 
     const verifier = await loadIdentityVerifier(join(current, "verifier.ts"))
@@ -339,39 +121,6 @@ describe("loadIdentityVerifier", () => {
 
     expect(await verifier.verify("token-a")).toEqual({ result: "absent" })
     expect(await verifier.verify("token-b")).toMatchObject({ result: "verified", sid: "sid-landing-b" })
-  })
-
-  /** @failure An authorization decision is served from a copy of the host policy read when the daemon started.
-   * @level   l1
-   * @consumer The daemon's per-operation incident authorization (28044 AC1).
-   */
-  it("decides authorization in the CURRENT module and reports the emitter list it actually used", async () => {
-    const path = moduleAt(
-      "policy-current.ts",
-      `export const IDENTITY_VERIFIER_INTERFACE = 1
-       export async function verifyIdentity() { return { result: "absent" } }
-       export const INCIDENT_POLICY = {
-         emitters: ["longproc-reading"],
-         authorize: (identity, emitter, operation) => identity.actor === emitter && operation === "read",
-       }`,
-    )
-    const verifier = await loadIdentityVerifier(path)
-    const policy = verifier.readIncidentPolicy!()
-    expect(policy.emitters).toEqual(["longproc-reading"])
-    // Membership and the verdict arrive in the SAME answer (28921 review), so a caller never reconciles a grant
-    // against a list read at a different moment.
-    const grant = (
-      identity: Parameters<typeof policy.authorize>[0],
-      operation: Parameters<typeof policy.authorize>[2],
-    ) => policy.authorize(identity, "longproc-reading", operation)
-    expect(await grant({ result: "verified", actor: "longproc-reading", kind: "service", sid: "s" }, "read")).toEqual({
-      allow: true,
-      emitters: ["longproc-reading"],
-    })
-    expect(
-      (await grant({ result: "verified", actor: "longproc-reading", kind: "service", sid: "s" }, "raise")).allow,
-    ).toBe(false)
-    expect((await grant({ result: "verified", actor: "someone-else", sid: "s" }, "read")).allow).toBe(false)
   })
 
   it("reports a verifier that cannot even load as a named fault, never as an absent verdict", async () => {

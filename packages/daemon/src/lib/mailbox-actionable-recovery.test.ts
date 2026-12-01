@@ -833,130 +833,8 @@ describe("19442 mailbox-cursor actionable recovery", () => {
     expect(fetched.attention?.pending_balls_summary?.newest_overdue_due_at).toBe(newDue)
   })
 
-  it("eleven open requests still wake and place a new incident ahead of requests in the preview", () => {
-    const live = connectAs("sess-eleven-incident-owner", NAME)
-    const chief = connectAs("sess-eleven-incident-chief", "@chief")
-    const watcher = connectAs("sess-eleven-incident-watcher", "@dev/13")
-
-    for (let i = 0; i < 11; i++) {
-      const sent = parseToolJson(
-        handleToolCall(
-          chief,
-          "tribe.send",
-          {
-            to: NAME,
-            message: `please answer request ${i}`,
-            type: "request",
-            request: `eleven-req-${i}`,
-          },
-          opts,
-        ),
-      ) as { request_id: string }
-      db.prepare("UPDATE pending_request SET opened_at = ? WHERE request_id = ?").run(
-        now - (20 - i) * 60_000,
-        sent.request_id,
-      )
-    }
-
-    const incident = parseToolJson(
-      handleToolCall(
-        watcher,
-        "tribe.send",
-        {
-          to: NAME,
-          message: "service health incident active",
-          summary: "active: service-health",
-          incident: { emitter: "watcher", subject: "service-health", condition: "active" },
-        },
-        opts,
-      ),
-    ) as { id: string; request_id: string }
-
-    const fetched = fetchJson(live, opts).json
-    expect(fetched.attention?.pending_balls).toHaveLength(10)
-    // F22 (@cto c14bce06): incidents lead the preview, so the incident is shown first and two requests are withheld.
-    expect(fetched.attention?.pending_balls?.[0]?.request_id).toBe(incident.request_id)
-    expect(fetched.attention?.pending_balls_summary).toEqual({
-      total: 12,
-      owed_count: 12,
-      acknowledged_incident_count: 0,
-      oldest_age_ms: expect.any(Number),
-      truncated: true,
-      newest_overdue_due_at: null,
-      withheld: {
-        total: 2,
-        by_kind: { request: 2, incident: 0 },
-      },
-    })
-    expect(fetched.events?.some((event) => event.id === incident.id)).toBe(true)
-    expect(fetched.attention?.actionable_unread?.length).toBeGreaterThan(0)
-  })
-
-  it("keeps a fresh peer request visible when ten older incidents fill the attention preview", () => {
-    const live = connectAs("sess-priority-owner", NAME)
-    const watcher = connectAs("sess-priority-watcher", "@fleet")
-    const chief = connectAs("sess-priority-chief", "@chief")
-
-    const incidentIds = Array.from({ length: 10 }, (_, i) => {
-      const sent = parseToolJson(
-        handleToolCall(
-          watcher,
-          "tribe.send",
-          {
-            to: NAME,
-            message: `stopped seat ${i} is not draining`,
-            incident: {
-              emitter: "wait-watch",
-              subject: `@dev/${i}`,
-              condition: "stopped-not-draining",
-            },
-          },
-          opts,
-        ),
-      ) as { request_id: string }
-      db.prepare("UPDATE pending_request SET opened_at = ? WHERE request_id = ?").run(
-        now - (18 - i) * 60_000,
-        sent.request_id,
-      )
-      return sent.request_id
-    })
-    const peer = parseToolJson(
-      handleToolCall(
-        chief,
-        "tribe.send",
-        {
-          to: NAME,
-          message: "please answer this peer request",
-          type: "request",
-          request: "peer-request",
-        },
-        opts,
-      ),
-    ) as { request_id: string }
-    db.prepare("UPDATE pending_request SET opened_at = ? WHERE request_id = ?").run(now - 8 * 60_000, peer.request_id)
-
-    const fetched = fetchJson(live, opts).json
-    expect(fetched.attention?.pending_balls?.map((ball) => ball.request_id)).toEqual([
-      ...incidentIds.slice(0, 9),
-      peer.request_id,
-    ])
-    expect(fetched.attention?.pending_balls_summary).toEqual({
-      total: 11,
-      owed_count: 11,
-      acknowledged_incident_count: 0,
-      oldest_age_ms: expect.any(Number),
-      truncated: true,
-      newest_overdue_due_at: null,
-      withheld: {
-        total: 1,
-        by_kind: { request: 0, incident: 1 },
-      },
-    })
-  })
-
   // F22 (#32907, @cto c14bce06 + 48c36541): one comparator ranks a seat's owed balls for both `tribe pending` and the
-  // default fetch's pending_balls: kind (incidents, then requests/queries/assigns), then status (expired, unanswered,
-  // active), then oldest first.
+  // default fetch's pending_balls: status (expired, unanswered, active), then oldest first.
   function sendBall(from: TribeContext, args: Record<string, unknown>, openedAgoMs: number): string {
     const sent = parseToolJson(handleToolCall(from, "tribe.send", { to: NAME, ...args }, opts)) as {
       request_id: string
@@ -964,105 +842,22 @@ describe("19442 mailbox-cursor actionable recovery", () => {
     db.prepare("UPDATE pending_request SET opened_at = ? WHERE request_id = ?").run(now - openedAgoMs, sent.request_id)
     return sent.request_id
   }
-  function sendIncident(from: TribeContext, subject: string, openedAgoMs: number): string {
-    const incident = { emitter: "wait-watch", subject, condition: "stopped-not-draining" }
-    return sendBall(from, { message: `${subject} is not draining`, incident }, openedAgoMs)
-  }
 
-  it("ranks a mixed pile incidents first, then requests, expired before active, oldest first, in pending and fetch", () => {
+  it("ranks a mixed pile expired before active, oldest first, in pending and fetch", () => {
     const live = connectAs("sess-f22-owner", NAME)
-    const watcher = connectAs("sess-f22-watcher", "@fleet")
     const chief = connectAs("sess-f22-chief", "@chief")
 
     const request = sendBall(chief, { message: "a request", type: "request", request: "f22-request" }, 9 * 60_000)
     const query = sendBall(chief, { message: "a query", type: "query", request: "f22-query" }, 8 * 60_000)
     const assign = sendBall(chief, { message: "an assign", type: "assign", request: "f22-assign" }, 7 * 60_000)
-    const youngIncident = sendIncident(watcher, "@dev/young", 2 * 60_000)
-    const oldIncident = sendIncident(watcher, "@dev/old", 5 * 60_000)
     const expired = sendBall(chief, { message: "overdue", type: "request", request: "f22-expired" }, 4 * 60_000)
     db.prepare("UPDATE pending_request SET expires_at = ? WHERE request_id = ?").run(now - 60_000, expired)
 
-    const expected = [oldIncident, youngIncident, expired, request, query, assign]
+    const expected = [expired, request, query, assign]
     const pending = parseToolJson(handleToolCall(live, "tribe.pending", {}, opts)) as { pending?: AttentionBall[] }
     expect(pending.pending?.map((ball) => ball.request_id)).toEqual(expected)
     const fetched = fetchJson(live, opts).json
     expect(fetched.attention?.pending_balls?.map((ball) => ball.request_id)).toEqual(expected)
-  })
-
-  it("reserves preview slots for requests but never leaves one empty: 10 incidents plus 2 requests shows 8 plus 2", () => {
-    const live = connectAs("sess-f22-reserve-owner", NAME)
-    const watcher = connectAs("sess-f22-reserve-watcher", "@fleet")
-    const chief = connectAs("sess-f22-reserve-chief", "@chief")
-
-    const incidentIds = Array.from({ length: 10 }, (_, i) => sendIncident(watcher, `@dev/r${i}`, (30 - i) * 60_000))
-    const requests = [
-      sendBall(chief, { message: "first", type: "request", request: "f22-r1" }, 3 * 60_000),
-      sendBall(chief, { message: "second", type: "query", request: "f22-r2" }, 2 * 60_000),
-    ]
-
-    const fetched = fetchJson(live, opts).json
-    expect(fetched.attention?.pending_balls?.map((ball) => ball.request_id)).toEqual([
-      ...incidentIds.slice(0, 8),
-      ...requests,
-    ])
-    expect(fetched.attention?.pending_balls_summary?.withheld).toEqual({
-      total: 2,
-      by_kind: { request: 0, incident: 2 },
-    })
-  })
-
-  it("keeps an incident pending-only even when its message type is actionable", () => {
-    const live = connectAs("sess-actionable-incident-owner", NAME)
-    const watcher = connectAs("sess-actionable-incident-watcher", "@fleet")
-    const sent = parseToolJson(
-      handleToolCall(
-        watcher,
-        "tribe.send",
-        {
-          to: NAME,
-          message: "watcher used the wrong actionable message type",
-          type: "request",
-          incident: {
-            emitter: "wait-watch",
-            subject: NAME,
-            condition: "expired-unanswered",
-          },
-        },
-        opts,
-      ),
-    ) as { request_id: string }
-
-    const fetched = fetchJson(live, opts).json
-    expect(fetched.attention?.actionable_unread).toEqual([])
-    expect(fetched.attention?.pending_balls).toEqual([
-      expect.objectContaining({ request_id: sent.request_id, request_kind: "incident" }),
-    ])
-    expect(fetched.attention?.pending_balls_summary).toMatchObject({
-      total: 1,
-      owed_count: 1,
-      acknowledged_incident_count: 0,
-    })
-
-    parseToolJson(
-      handleToolCall(
-        live,
-        "tribe.send",
-        {
-          to: "@fleet",
-          message: "Checked, next review in one minute",
-          type: "status",
-          ref: sent.request_id,
-          expires_in_ms: 60_000,
-        },
-        opts,
-      ),
-    )
-    expect(fetchJson(live, opts).json.attention?.pending_balls_summary).toMatchObject({
-      total: 1,
-      owed_count: 0,
-      acknowledged_incident_count: 1,
-    })
-    expect(stmts.getUnreadDms.get({ $name: NAME })).toMatchObject({ count: 0 })
   })
 
   it("delivery acknowledgement cannot erase an explicitly tracked verdict obligation", () => {
@@ -1628,100 +1423,5 @@ describe("19442 mailbox-cursor actionable recovery", () => {
 
     const fetchRes = fetchJson(b, opts)
     expect(fetchRes.json.attention?.actionable_unread?.map((e) => e.id)).toContain("req-1")
-  })
-
-  it.each(["tail", "reconcile"] as const)(
-    "keeps incident balls pending but out of unread attention after %s repair and drain",
-    (repairMode) => {
-      const owner = connectAs(`sess-${repairMode}-owner`, NAME)
-      const watcher = connectAs(`sess-${repairMode}-watcher`, "wait-watch")
-      const sent = parseToolJson(
-        handleToolCall(
-          watcher,
-          "tribe.send",
-          {
-            to: NAME,
-            message: "seat is deliberately parked",
-            incident: {
-              emitter: "wait-watch",
-              subject: "seat @dev/9",
-              condition: "busy-not-draining",
-            },
-          },
-          opts,
-        ),
-      ) as { request_id: string }
-      stmts.advanceMailboxCursor.run({ $recipient: NAME, $seq: 9999, $now: Date.now() })
-
-      const repair = parseToolJson(handleToolCall(owner, "tribe.repair", { inbox_cursor: repairMode }, opts))
-      if (repairMode === "reconcile") {
-        // 21757 — refused loudly; nothing moves.
-        expect(String(repair.error)).toMatch(/reconcile does nothing and is refused/u)
-      } else {
-        expect(repair.mailbox_cursor_before).toBe(9999)
-        expect(repair.mailbox_cursor_after).toBe(9999)
-        expect(repair.mailbox_reconciled).toBe(false)
-      }
-      expect(
-        (
-          db.prepare("SELECT last_actionable_seq FROM mailbox_cursors WHERE recipient = ?").get(NAME) as {
-            last_actionable_seq: number
-          }
-        ).last_actionable_seq,
-      ).toBe(9999)
-
-      const drained = fetchJson(owner, opts).json
-      expect(drained.attention?.actionable_unread).toEqual([])
-      expect(drained.attention?.pending_balls).toEqual([
-        expect.objectContaining({ request_id: sent.request_id, request_kind: "incident" }),
-      ])
-      expect(readAttentionProjection(owner, NAME).actionableCount).toBe(0)
-    },
-  )
-
-  it("keeps a typed request incident in history but out of attention and repeat drain after its edge is read", () => {
-    const owner = connectAs("sess-request-incident-owner", NAME)
-    const watcher = connectAs("sess-request-incident-watcher", "wait-watch")
-    const incident = {
-      emitter: "wait-watch",
-      subject: "seat @dev/9",
-      condition: "busy-not-draining",
-    }
-    const send = (message: string, active = true) =>
-      parseToolJson(
-        handleToolCall(
-          watcher,
-          "tribe.send",
-          {
-            to: NAME,
-            message,
-            type: "request",
-            summary: incident.condition,
-            incident: { ...incident, active },
-          },
-          opts,
-        ),
-      ) as { id: string }
-
-    const opened = send("initial observation")
-    const firstDrain = fetchJson(owner, opts).json
-    expect(firstDrain.events?.map((event) => event.id)).toContain(opened.id)
-    expect(firstDrain.attention?.actionable_unread).toEqual([])
-
-    const repeated = [send("second observation"), send("third observation")]
-    const cleared = send("condition cleared", false)
-    const incidentIds = [opened.id, ...repeated.map((message) => message.id), cleared.id]
-
-    // The open edge was acknowledged above. The three quiet observations
-    // must not reappear in the model's next default drain.
-    const afterQuietRows = fetchJson(owner, opts).json
-    expect(afterQuietRows.events).toEqual([])
-    expect(afterQuietRows.attention?.actionable_unread).toEqual([])
-    expect((stmts.getUnreadDms.get({ $name: NAME }) as { count: number }).count).toBe(0)
-    expect(readAttentionProjection(owner, NAME).actionableCount).toBe(0)
-    expect(afterQuietRows.attention?.pending_balls).toEqual([])
-
-    const history = fetchJson(owner, opts, { ids: incidentIds }).json
-    expect(history.events?.map((event) => event.id)).toEqual(incidentIds)
   })
 })

@@ -1910,12 +1910,9 @@ const ballFactRequestIndexSql = (table: "messages" | "messages_archive"): string
 const directReplyIndexSql = (table: "messages" | "messages_archive"): string =>
   `CREATE INDEX IF NOT EXISTS idx_${table}_direct_reply ON ${table}(reply, sender) WHERE kind = 'direct' AND reply IS NOT NULL`
 
-/** What wakes an idle owner's inbox-wait: an incident edge, or an ordinary actionable type.
- * getLatestInboxWaitMessage also applies edge OR noOpenIncidentAttentionPredicateSql, so this type-or-edge
- * predicate together with that exclusion means edge OR (actionable AND NOT incident), matching live insertion.
- * An edge is not attention: it never enters actionable_unread. */
+/** What wakes an idle owner's inbox-wait: an ordinary actionable type. */
 export function wakePredicateSql(alias: string): string {
-  return `(${alias}.type IN (${ACTIONABLE_TYPES_SQL}) OR ${alias}.wakes_owner = 1)`
+  return `${alias}.type IN (${ACTIONABLE_TYPES_SQL})`
 }
 
 /** Incident observations are emitter-owned state, never recipient-actionable work.
@@ -3392,12 +3389,11 @@ export function createStatements(db: Database) {
             WHERE m.recipient = $name
               AND m.kind = 'direct'
               AND m.sender != $name
-              AND (m.wakes_owner = 1 OR ${noOpenIncidentAttentionPredicateSql("m")})
+              AND ${noOpenIncidentAttentionPredicateSql("m")}
               AND ${unretiredAttentionPredicateSql("m")}
               AND (
                 $unacknowledged_only = 0
                 OR m.request IS NULL
-                OR m.is_incident = 1
                 OR EXISTS (
                   SELECT 1 FROM pending_request AS p
                   WHERE p.request_id = m.request AND p.recipient = m.recipient
@@ -3655,8 +3651,8 @@ export function createStatements(db: Database) {
 			AND (m.recipient = $name OR m.recipient = '*')
 			AND m.kind != 'event'
 			AND m.sender != $name
-			-- Quiet incident observations remain journal/tracker state in every subscription mode.
-			AND NOT (m.is_incident = 1 AND m.wakes_owner = 0)
+			-- Legacy incident observations remain journal/tracker history, never inbox-waking rows.
+			AND m.is_incident = 0
 			AND (
 				$filter_mode = 'ambient'
 				-- Focus diets FLEET traffic, never your own mail. A row addressed

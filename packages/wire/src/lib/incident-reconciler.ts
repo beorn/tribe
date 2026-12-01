@@ -6,8 +6,9 @@
 import { incidentKey, type EmitterIncidentSnapshot } from "../barrels/records.ts"
 import {
   tribeIncidentSendFailure,
-  type readTribeIncidents,
-  type sendTribeIncident,
+  type TribeIncidentReadFn,
+  type TribeIncidentSendFn,
+  type TribeIncidentSendOptions,
   type TribeIncidentSend,
 } from "./incident-send.ts"
 
@@ -158,9 +159,9 @@ export function nextLedger<Family extends string>(
 export async function reconcileIncidentSend<Send extends TribeIncidentSend>(input: {
   emitter: string
   snapshot: EmitterIncidentSnapshot
-  readIncidents: typeof readTribeIncidents
-  sendIncident: typeof sendTribeIncident
-  sendOptions?: Parameters<typeof sendTribeIncident>[1]
+  readIncidents: TribeIncidentReadFn
+  sendIncident: TribeIncidentSendFn
+  sendOptions?: TribeIncidentSendOptions
   plan(snapshot: EmitterIncidentSnapshot): Send | undefined
 }): Promise<{
   snapshot: EmitterIncidentSnapshot
@@ -210,9 +211,9 @@ export async function reconcileAlertSends(input: {
   /** Historical measurement policy can preserve an identity but cannot reopen it. */
   heldKeys?: ReadonlySet<string>
   snapshot: EmitterIncidentSnapshot
-  readIncidents: typeof readTribeIncidents
-  sendIncident: typeof sendTribeIncident
-  sendOptions?: Parameters<typeof sendTribeIncident>[1]
+  readIncidents: TribeIncidentReadFn
+  sendIncident: TribeIncidentSendFn
+  sendOptions?: TribeIncidentSendOptions
   prepare?: (send: AlertSend) => AlertSend
   accepted?: (send: AlertSend) => void
 }) {

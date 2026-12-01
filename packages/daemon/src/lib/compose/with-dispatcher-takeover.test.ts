@@ -2711,7 +2711,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
         },
       },
       (ctx) => {
-        sendMessage(
+        const sent = sendMessage(
           ctx,
           "@chief",
           issue,
@@ -2722,8 +2722,16 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
           {
             summary: issue,
           },
-          { incident: { emitter: "wire", subject: "identity-verifier", condition: "fault" } },
         )
+        ctx.stmts.openIncidentRequest.run({
+          $request_id: "wire:identity-verifier:fault",
+          $recipient: "@chief",
+          $sender: ctx.getName(),
+          $opened_at: sent.ts,
+          $expires_at: null,
+          $message_id: sent.id,
+          $fanout: "first",
+        })
       },
     )
     cleanup = harness.dispose

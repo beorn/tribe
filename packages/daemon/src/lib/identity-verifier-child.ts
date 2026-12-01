@@ -22,14 +22,7 @@
  */
 import { existsSync } from "node:fs"
 import { isAbsolute } from "node:path"
-import {
-  CHILD_STDERR_MARKER,
-  IDENTITY_VERIFIER_INTERFACE_VERSION,
-  loadVerifierModule,
-  type IdentityVerdict,
-  type IncidentPolicy,
-  type IncidentOperation,
-} from "./identity-verifier.ts"
+import { CHILD_STDERR_MARKER, IDENTITY_VERIFIER_INTERFACE_VERSION, loadVerifierModule } from "./identity-verifier.ts"
 
 function fail(reason: string): never {
   process.stderr.write(`${CHILD_STDERR_MARKER}${reason}\n`)
@@ -67,20 +60,9 @@ export async function answer(request: unknown, modulePath: string): Promise<unkn
   const moduleLoadMs = performance.now() - moduleStartedAt
   switch (op) {
     case "hello": {
-      // A broken incident policy must NOT take identity verification down with it (28044 AC1): hello answers either
-      // the emitter list or the named policy fault, and the daemon keeps serving verified registrations either way.
-      let emitters: readonly string[] | null = null
-      let policyFault: string | null = null
-      try {
-        emitters = loaded.readIncidentPolicy().emitters
-      } catch (error) {
-        policyFault = error instanceof Error ? error.message : String(error)
-      }
       return {
         interface: IDENTITY_VERIFIER_INTERFACE_VERSION,
         suppliesGen: loaded.suppliesGen,
-        emitters,
-        policyFault,
       }
     }
     case "verify": {
@@ -91,49 +73,8 @@ export async function answer(request: unknown, modulePath: string): Promise<unkn
         ? verdict
         : { ...verdict, diagnostic: { ...verdict.diagnostic, moduleLoadMs } }
     }
-    case "authorize": {
-      const { identity, emitter, operation } = request as {
-        readonly identity?: unknown
-        readonly emitter?: unknown
-        readonly operation?: unknown
-      }
-      if (typeof emitter !== "string" || emitter === "") fail("an authorize request needs a non-empty emitter")
-      if (operation !== "read" && operation !== "raise" && operation !== "clear") {
-        fail(`an authorize request needs operation read|raise|clear, not ${JSON.stringify(operation)}`)
-      }
-      let policy: IncidentPolicy
-      try {
-        policy = loaded.readIncidentPolicy()
-      } catch (error) {
-        fail(error instanceof Error ? error.message : String(error))
-      }
-      const answered = await policy.authorize(
-        identity as Extract<IdentityVerdict, { result: "verified" }>,
-        emitter,
-        operation as IncidentOperation,
-      )
-      // #38898: a boolean, or a grant naming its via and its refusal reason. A grant whose fields are not what the
-      // contract says is the module's fault, refused by name, never a verdict with the field dropped.
-      if (typeof answered === "boolean") return { allow: answered, emitters: policy.emitters }
-      const grant = answered as { readonly allow?: unknown; readonly via?: unknown; readonly refusal?: unknown } | null
-      if (grant === null || typeof grant !== "object" || typeof grant.allow !== "boolean") {
-        fail(`authorize answered ${JSON.stringify(answered)}: expected a boolean or { allow: boolean, via?, refusal? }`)
-      }
-      for (const field of ["via", "refusal"] as const) {
-        const value = grant[field]
-        if (value !== undefined && (typeof value !== "string" || value.trim() === "")) {
-          fail(`authorize answered ${field} ${JSON.stringify(value)}: ${field} must be a non-empty string`)
-        }
-      }
-      return {
-        allow: grant.allow,
-        ...(grant.via === undefined ? {} : { via: grant.via }),
-        ...(grant.refusal === undefined ? {} : { refusal: grant.refusal }),
-        emitters: policy.emitters,
-      }
-    }
     default:
-      fail(`unknown op ${JSON.stringify(op)}: expected hello, verify or authorize`)
+      fail(`unknown op ${JSON.stringify(op)}: expected hello or verify`)
   }
 }
 

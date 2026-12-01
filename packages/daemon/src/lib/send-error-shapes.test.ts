@@ -13,13 +13,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import { createTribeContext, type TribeContext } from "./context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
-import { planAlertSends } from "../../../wire/src/lib/incident-reconciler.ts"
 import { handleToolCall, type ActiveSessionInfo, type HandlerOpts } from "./handlers.ts"
-import { parseExpectedMembers, type DeclaredRoster } from "./membership-declared-roster.ts"
+import { type DeclaredRoster } from "./membership-declared-roster.ts"
 import { registerSession } from "./session.ts"
 
 const PROJECT_ID = "send-error-shapes"
-const VALID_HASH = "cd".repeat(32)
 
 function makeContext(
   db: Database,
@@ -264,60 +262,6 @@ describe("24994: canonical one-line error shape for tribe.send", () => {
     })
   })
 
-  // dark-work exit 6 (2026-11-26 16:38Z, @chief dde669d2): the shared reconciler cleared or moved an incident with a
-  // 22-character body under an authored summary, so the minimum above refused every clear; the ball stayed open and the
-  // gather failed loud on each run. Drives the reconciler's own planned edges through tribe.send, not a copied string.
-  describe("the standing-incident reconciler's clearing and moving edges carry the ask in the body", () => {
-    const key = "dark-work:Owner4h:@dev/3"
-    const opened = {
-      key,
-      class: "Owner4h",
-      subject: "Owner4h",
-      condition: "@dev/3",
-      revision: "r1",
-      summary: "Quiet work items",
-      body: "2 items; oldest 5 h. Commit, write a Continue-from, or record a valid wait on each one.",
-    }
-    const ledger = { reassertedAt: null, open: { [key]: { class: "Owner4h", to: "@dev/3", revision: "r1" } } }
-
-    it.each([
-      ["a cleared finding", [] as (typeof opened & { to: string })[]],
-      ["a finding moved to another owner", [{ ...opened, to: "@dev/luna3", revision: "r2" }]],
-    ])("%s closes the ball it names", (_label, alerts) => {
-      const watcher = makeContext(db, stmts, "sess-dark-work", "dark-work")
-      const opts = makeOpts([liveInfo("sess-dev3", "@dev/3"), liveInfo("sess-luna3", "@dev/luna3")])
-      const identity = { emitter: "dark-work", subject: "Owner4h", condition: "@dev/3" }
-      const open = parseToolJson(
-        handleToolCall(
-          watcher,
-          "tribe.send",
-          { to: "@dev/3", message: opened.body, type: "request", summary: opened.summary, incident: identity },
-          opts,
-        ),
-      )
-      expect(open).toMatchObject({ sent: true })
-
-      const clear = planAlertSends("dark-work", alerts, ledger, new Set()).find((send) => send.cleared)
-      if (clear === undefined) throw new Error("the reconciler planned no clearing edge")
-      const sent = parseToolJson(
-        handleToolCall(
-          watcher,
-          "tribe.send",
-          {
-            to: clear.to,
-            message: clear.body,
-            type: "request",
-            summary: clear.summary,
-            incident: { ...identity, active: false },
-          },
-          opts,
-        ),
-      )
-      expect(sent.error).toBeUndefined()
-      expect(sent).toMatchObject({ sent: true, tracker: { closed: 1 } })
-    })
-  })
-
   it("pins summary-required refusal to one line for LLM senders omitting summary", () => {
     const sender = makeContext(db, stmts, "sess-llm", "@dev/7", "claude-uuid-1234")
     const sent = parseToolJson(
@@ -414,7 +358,7 @@ describe("24994: canonical one-line error shape for tribe.send", () => {
       )
     })
 
-    it.each([true, false, "yes", null])("rejects removed incident muting field %s before storing anything", (value) => {
+    it("pins removed incident option refusal before storing anything (#31086)", () => {
       const sender = makeContext(db, stmts, "sess-dev7", "@dev/7")
       const sent = parseToolJson(
         handleToolCall(
@@ -424,22 +368,14 @@ describe("24994: canonical one-line error shape for tribe.send", () => {
             to: "@chief",
             message: "incident",
             summary: "incident",
-            incident: { emitter: "test", subject: "test", condition: "test", suppress_after_evidence: value },
+            incident: { emitter: "test", subject: "test", condition: "test" },
           },
           makeOpts(),
         ),
       )
-      expect(sent.error).toBe("tribe.send: invalid incident.suppress_after_evidence - field has been removed")
+      expect(sent.error).toContain("removed")
       expect((db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n).toBe(0)
       expect((db.query("SELECT COUNT(*) AS n FROM pending_request").get() as { n: number }).n).toBe(0)
-    })
-
-    it("pins invalid incident shape", () => {
-      const sender = makeContext(db, stmts, "sess-dev7", "@dev/7")
-      const sent = parseToolJson(
-        handleToolCall(sender, "tribe.send", { to: "@chief", message: "hi", incident: "not-an-object" }, makeOpts()),
-      )
-      expect(sent.error).toBe("tribe.send: invalid incident - must be an object {emitter, subject, condition, active?}")
     })
   })
 })

@@ -199,7 +199,7 @@ describe("push filter and pull predicate agree on every subscription case", () =
     }
   })
 
-  it("refuses quiet incidents in every mode but admits incident edges and ordinary requests", () => {
+  it("refuses legacy incidents in every mode while admitting ordinary requests (#31086)", () => {
     const quietRequest: Row = { kind: "direct", topic: null, type: "request", isIncident: true, wakesOwner: false }
     const quietNotify: Row = { kind: "direct", topic: null, type: "notify", isIncident: true, wakesOwner: false }
     const edgeNotify: Row = { kind: "direct", topic: null, type: "notify", isIncident: true, wakesOwner: true }
@@ -210,7 +210,7 @@ describe("push filter and pull predicate agree on every subscription case", () =
     for (const [label, row, expected] of [
       ["quiet request", quietRequest, false],
       ["quiet notify", quietNotify, false],
-      ["edge notify", edgeNotify, true],
+      ["legacy edge notify", edgeNotify, false],
       ["ordinary request", ordinaryRequest, true],
     ] as const) {
       for (const filter of everyMode) {

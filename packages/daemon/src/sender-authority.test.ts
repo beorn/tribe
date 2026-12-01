@@ -86,16 +86,15 @@ const opts = (): HandlerOpts => ({
  * Existing envelope tests label authority but never require it for an emitter read.
  * Exercise the existing pending boundary and real SQLite session, without a test-only seam.
  */
-describe("emitter incident read authority (28044)", () => {
-  test("a claimed longproc-reading name cannot read authoritative incident state", () => {
+describe("emitter incident read authority (28044 / #31086)", () => {
+  test("tribe.pending --emitter is removed while explicit recipient diagnostics remain available", () => {
     const claimed = sender("claimed-longproc", "longproc-reading", "claimed")
     const result = handleToolCall(claimed, "tribe.pending", { emitter: "longproc-reading" }, opts()) as {
       content: Array<{ text: string }>
     }
     const body = JSON.parse(result.content[0]!.text) as { readonly error?: unknown }
 
-    expect(body.error).toEqual(expect.stringMatching(/verified/i))
-    expect(body.error).toContain("longproc-reading")
+    expect(body.error).toEqual(expect.stringMatching(/removed/i))
     expect(body).not.toHaveProperty("pending")
 
     // Explicit recipient diagnostics remain available to the same claimed caller.

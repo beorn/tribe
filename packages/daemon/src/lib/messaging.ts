@@ -9,12 +9,10 @@ import { sessionAuthority, type SessionAuthority } from "./identity-verifier.ts"
 import {
   describeSettlementConflict,
   foldSettlementFacts,
-  incidentKey,
   parseBallOutcomeFact,
   type BallOutcomeFactRow,
   type BallSettlementFact,
   type BallSettlementReason,
-  type IncidentIdentity,
 } from "tribe-wire"
 import { isExplicitTribePersonaName } from "tribe-wire/lib/persona-name"
 import type { LaunchParentComparison } from "./session-transport-state.ts"
@@ -172,118 +170,6 @@ export type BallTracker = {
    * checked ownership and the current due; the one UPDATE lands in the receipt's transaction.
    */
   redue?: { requestId: string; recipient: string; previousExpiresAt: number | null; expiresAt: number }
-  /**
-   * Ambient incident identity — habwire stage 2(d), "one ball per incident".
-   *
-   * A watcher that fires on every tick would otherwise mint one obligation per
-   * OBSERVATION. Supplying an identity derives the tracked request id from
-   * `emitter:subject:condition` instead of the message id, so repeated
-   * observations of ONE live condition upsert into ONE ball: the open pile
-   * becomes a projection of current conditions rather than a log of sightings.
-   *
-   * `active: false` is the clearing edge — the watcher reporting that the
-   * condition no longer holds. It closes that ball with no operator verb.
-   *
-   * This adds no lifecycle owner: it is a new TRIGGER for the existing
-   * `pending_request` open/close transitions, which remain the only place a
-   * ball begins or ends.
-   */
-  incident?: IncidentIdentity & { active?: boolean }
-  /** Opaque JSON observation data, outside the stable incident identity. */
-  incidentData?: unknown
-  /** #38898: the verified actor the host policy granted this incident through, when not the emitter itself. */
-  incidentVia?: string
-  /** Complete expected holdings for this identity, compared in the mutation transaction. */
-  ifCurrent?: readonly IncidentHolding[]
-}
-
-export type IncidentHolding = { readonly recipient: string; readonly message_id: string }
-
-export function parseIncidentCurrent(value: unknown): IncidentHolding[] {
-  if (!Array.isArray(value)) throw new Error("if_current must be an array of {recipient, message_id} holdings")
-  const recipients = new Set<string>()
-  return value.map((row: unknown) => {
-    if (typeof row !== "object" || row === null) throw new Error("if_current holdings must be objects")
-    const { recipient, message_id } = row as Record<string, unknown>
-    if (
-      typeof recipient !== "string" ||
-      recipient.trim().length === 0 ||
-      typeof message_id !== "string" ||
-      message_id.trim().length === 0
-    ) {
-      throw new Error("if_current holdings require non-empty recipient and message_id strings")
-    }
-    if (recipients.has(recipient)) {
-      throw new Error(`if_current contains duplicate recipient ${JSON.stringify(recipient)}`)
-    }
-    recipients.add(recipient)
-    return { recipient, message_id }
-  })
-}
-
-/** Rolled back inside the writer, projected as a normal conflict outcome at the tool boundary. */
-export class IncidentCurrentConflict extends Error {
-  constructor(
-    readonly requestId: string,
-    readonly expected: readonly IncidentHolding[],
-    readonly current: readonly IncidentHolding[],
-  ) {
-    super(`incident ${requestId} changed since its snapshot`)
-  }
-}
-
-/** One JSON-value boundary for RPC and lower-level writers; no lossy JSON.stringify coercions. */
-export function serializeIncidentData(value: unknown): string | null {
-  if (value === undefined) return null
-  const ancestors = new Set<object>()
-  const validate = (item: unknown): void => {
-    if (item === null || typeof item === "string" || typeof item === "boolean") return
-    if (typeof item === "number" && Number.isFinite(item)) return
-    if (typeof item !== "object" || item === null || ancestors.has(item)) {
-      throw new Error("incident_data must be a finite, acyclic JSON value")
-    }
-    if (
-      !Array.isArray(item) &&
-      Object.getPrototypeOf(item) !== Object.prototype &&
-      Object.getPrototypeOf(item) !== null
-    ) {
-      throw new Error("incident_data must contain only JSON objects, arrays and primitives")
-    }
-    ancestors.add(item)
-    if (Array.isArray(item)) for (const entry of item) validate(entry)
-    else {
-      for (const key of Reflect.ownKeys(item)) {
-        if (typeof key !== "string") throw new Error("incident_data must contain only JSON string keys")
-        validate((item as Record<string, unknown>)[key])
-      }
-    }
-    ancestors.delete(item)
-  }
-  validate(value)
-  return JSON.stringify(value)
-}
-
-type IncidentTransition = "opened" | "changed" | "repeated" | "cleared"
-
-/** Read the standing condition inside sendMessage's transaction, beside the upsert it classifies. */
-function incidentTransitionForSend(
-  ctx: TribeContext,
-  input: {
-    kind: MessageKind
-    requestId: string | null
-    active: boolean
-    recipient: string
-    summary: string | null
-  },
-): IncidentTransition | undefined {
-  if (input.kind !== "direct" || input.requestId === null) return undefined
-  if (!input.active) return "cleared"
-  const standing = ctx.stmts.selectIncidentCondition.get({
-    $request_id: input.requestId,
-    $recipient: input.recipient,
-  }) as { summary: string | null } | null
-  if (standing === null) return "opened"
-  return standing.summary === input.summary ? "repeated" : "changed"
 }
 
 export const DEFAULT_BALL_TTL_MS_BY_CLASS = {
@@ -774,10 +660,6 @@ export function sendMessage(
   attentionRequired: boolean
   tracker?: { request_id: string; closed: number }
   deduplicated?: boolean
-  incident?: {
-    transition: IncidentTransition
-    wakesOwner: boolean
-  }
 } {
   const id = classification.messageId ?? randomUUID()
   const ts = Date.now()
@@ -809,36 +691,7 @@ export function sendMessage(
   if (typeof explicitRequest === "string" && explicitRequest.length === 0) {
     throw new Error("tracked request id must be non-empty")
   }
-  // Stage 2(d): an incident identity replaces the message id as the tracked
-  // request id, which is what turns repeated observations into one upserted
-  // ball. Accepting both an identity and an explicit id would leave two
-  // answers to "which obligation is this" — refuse rather than pick one.
-  const incident = ballTracker.incident
-  if (ballTracker.incidentData !== undefined && incident === undefined) {
-    throw new Error("incident_data requires an incident identity")
-  }
-  const incidentData = serializeIncidentData(ballTracker.incidentData)
-  const expectedHoldings = ballTracker.ifCurrent === undefined ? undefined : parseIncidentCurrent(ballTracker.ifCurrent)
-  if (expectedHoldings !== undefined && incident === undefined) {
-    throw new Error("if_current requires an incident identity")
-  }
-  if (incident !== undefined && explicitRequest !== undefined && explicitRequest !== null) {
-    throw new Error(
-      "a tracked send may carry an incident identity or an explicit request id, not both: the incident identity IS the request id",
-    )
-  }
-  // Built before the transaction so a malformed identity fails loud without
-  // persisting a message whose obligation could not be keyed.
-  const incidentRequestId = incident === undefined ? null : incidentKey(incident)
-  const incidentActive = incident?.active ?? true
-  const requestId =
-    incidentRequestId !== null
-      ? incidentActive
-        ? incidentRequestId
-        : null
-      : explicitRequest === true
-        ? id
-        : (explicitRequest ?? (autoTrackActionable ? id : null))
+  const requestId = explicitRequest === true ? id : (explicitRequest ?? (autoTrackActionable ? id : null))
   const correlationRequest = classification.correlationRequest?.trim()
   if (classification.correlationRequest !== undefined && !correlationRequest) {
     throw new Error("correlation request id must be non-empty")
@@ -885,37 +738,6 @@ export function sendMessage(
   // after this transaction commits.
   const persist = ctx.db.transaction(() => {
     const openedOwners: string[] = []
-    if (expectedHoldings !== undefined && incidentRequestId !== null) {
-      // Authorization has already run at dispatch. Accepted UUID retries win before comparing an old snapshot,
-      // including when retention has moved their observation into the archive.
-      const accepted = ctx.stmts.selectMessageById.get({ $id: id }) as {
-        rowid: number
-        ts: number
-        attention_required: number
-      } | null
-      if (accepted !== null) {
-        return {
-          rowid: accepted.rowid,
-          ts: accepted.ts,
-          attentionRequired: accepted.attention_required === 1,
-          openedOwners,
-          deduplicated: true as const,
-          tracker: undefined,
-          correlatedReply: null,
-          refBoundOpenRequest: null,
-          wakesOwner: false,
-          incident: { transition: "repeated" as const, wakesOwner: false },
-        }
-      }
-      const current = (
-        ctx.stmts.selectPendingSettlementsForRequest.all({ $request_id: incidentRequestId }) as PendingSettlementRow[]
-      ).map((row) => ({ recipient: row.recipient, message_id: row.message_id }))
-      const keys = (holdings: readonly IncidentHolding[]) =>
-        holdings.map((row) => JSON.stringify([row.recipient, row.message_id])).sort()
-      if (JSON.stringify(keys(expectedHoldings)) !== JSON.stringify(keys(current))) {
-        throw new IncidentCurrentConflict(incidentRequestId, expectedHoldings, current)
-      }
-    }
     const {
       pendingReply,
       canonicalReplyId,
@@ -930,17 +752,6 @@ export function sendMessage(
       correlationRef,
     })
     let tracker = initialTracker
-    // 25662 P3 3: an incident send that opens its ball, or changes its condition (the summary), is an edge that wakes
-    // the owner's inbox-wait. Decided here, in the same transaction as the upsert below, so a concurrent repeat
-    // cannot read a half-written row. A repeat of the same condition and the clear never wake.
-    const incidentTransition = incidentTransitionForSend(ctx, {
-      kind: resolvedKind,
-      requestId: incidentRequestId,
-      active: incidentActive,
-      recipient: ballTracker.owner ?? recipient,
-      summary: classification.summary ?? null,
-    })
-    const wakesOwner = incidentTransition === "opened" || incidentTransition === "changed"
     const senderAuthority = senderAuthorityOf(ctx, sender)
     // #38796 (@cto 7767f5fe): a verified persona seat's untopic'd push notify broadcast
     // (e.g. stop-the-line pause / all-clear / fleet rule change) sets attention_required=1
@@ -978,10 +789,10 @@ export function sendMessage(
       $correlated_reply_requester: correlatedReply?.requester ?? null,
       $summary: classification.summary ?? null,
       $attention_required: classification.attentionRequired === true || verifiedPersonaBroadcast ? 1 : 0,
-      $wakes_owner: wakesOwner ? 1 : 0,
-      $is_incident: incident === undefined ? 0 : 1,
-      $incident_data: incidentData,
-      $incident_via: incident === undefined ? null : (ballTracker.incidentVia ?? null),
+      $wakes_owner: 0,
+      $is_incident: 0,
+      $incident_data: null,
+      $incident_via: null,
       $between_personas: isExplicitTribePersonaName(sender) && isExplicitTribePersonaName(recipient) ? 1 : 0,
       $sender_authority: senderAuthority,
     })
@@ -999,8 +810,6 @@ export function sendMessage(
         tracker: undefined,
         correlatedReply: null,
         refBoundOpenRequest: null,
-        wakesOwner: false,
-        ...(incidentRequestId === null ? {} : { incident: { transition: "repeated" as const, wakesOwner: false } }),
       }
     }
     const rowid = Number(result.lastInsertRowid)
@@ -1042,7 +851,7 @@ export function sendMessage(
     // snapshots remain handleSend's responsibility; direct rows are complete
     // before this transaction returns.
     if (resolvedKind === "direct") {
-      if (requestId && ballTracker.solicitation === true && incidentRequestId === null) {
+      if (requestId && ballTracker.solicitation === true) {
         ctx.stmts.insertSolicitationMeta.run({
           $request_id: requestId,
           $sender: sender,
@@ -1059,8 +868,7 @@ export function sendMessage(
         })
         if (opened.changes > 0) openedOwners.push(ballTracker.owner ?? recipient)
       } else if (requestId) {
-        const openRequest = incidentRequestId === null ? ctx.stmts.openPendingRequest : ctx.stmts.openIncidentRequest
-        const opened = openRequest.run({
+        const opened = ctx.stmts.openPendingRequest.run({
           $request_id: requestId,
           $recipient: ballTracker.owner ?? recipient,
           $sender: sender,
@@ -1072,31 +880,12 @@ export function sendMessage(
         // 30029: a direct row that actually opens a ball reports its owner through the
         // same pendingOwners fact broadcasts use, so the wait manager can wake the
         // owner whatever the row's type. A conflict that opens nothing reports nothing.
-        if (incidentRequestId === null && opened.changes > 0) {
+        if (opened.changes > 0) {
           openedOwners.push(ballTracker.owner ?? recipient)
-        }
-      }
-      // Stage 2(d) clearing edge: the watcher reports the condition no longer
-      // holds, so the standing obligation ends without an operator verb. This
-      // reuses the ordinary ball-close transition — an incident is closed the
-      // same way a replied-to request is, so there is still exactly one place
-      // a ball ends. `closePendingRequestAll` because the condition cleared
-      // for every owner of that identity, not just one.
-      if (incidentRequestId !== null && !incidentActive) {
-        // 29289: the retire happens inside settlePendingRows, so it covers every closure and not only
-        // this one; it is not called here.
-        const rows = ctx.stmts.selectPendingSettlementsForRequest.all({
-          $request_id: incidentRequestId,
-        }) as PendingSettlementRow[]
-        tracker = {
-          request_id: incidentRequestId,
-          closed: settlePendingRows(ctx, rows, "incident-cleared", sender, ts),
         }
       }
       // A daemon boundary settles expired rows before this send path runs.
       // An ordinary still-open request is closed by a final-type reply here.
-      // Incident-keyed rows stay until the emitter's --incident-cleared edge
-      // (pending --close already refuses the same kind).
       if (canonicalReplyId && pendingReply?.request_kind !== "incident") {
         tracker = settleDirectReply(ctx, canonicalReplyId, pendingReply, sender, ts)
       }
@@ -1142,9 +931,7 @@ export function sendMessage(
       correlatedReply,
       refBoundOpenRequest,
       openedOwners,
-      wakesOwner,
       deduplicated: false as const,
-      ...(incidentTransition === undefined ? {} : { incident: { transition: incidentTransition, wakesOwner } }),
     }
   })
   const {
@@ -1156,8 +943,6 @@ export function sendMessage(
     refBoundOpenRequest,
     openedOwners,
     deduplicated,
-    wakesOwner,
-    incident: incidentOutcome,
   } = persist()
   if (deduplicated) {
     return {
@@ -1166,7 +951,6 @@ export function sendMessage(
       rowid,
       attentionRequired,
       deduplicated: true,
-      ...(incidentOutcome === undefined ? {} : { incident: incidentOutcome }),
     }
   }
   ctx.onMessageInserted?.({
@@ -1186,8 +970,8 @@ export function sendMessage(
     ...(openedOwners.length > 0 ? { pendingOwners: openedOwners } : {}),
     correlatedReply,
     refBoundOpenRequest,
-    wakesOwner: wakesOwner === true,
-    isIncident: incident !== undefined,
+    wakesOwner: false,
+    isIncident: false,
     attentionRequired,
   })
   return {
@@ -1196,7 +980,6 @@ export function sendMessage(
     rowid,
     attentionRequired,
     ...(tracker ? { tracker } : {}),
-    ...(incidentOutcome === undefined ? {} : { incident: incidentOutcome }),
   }
 }
 

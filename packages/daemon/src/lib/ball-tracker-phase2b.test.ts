@@ -16,7 +16,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createTribeContext, type TribeContext } from "./context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
 import { handleToolCall, type HandlerOpts } from "./handlers.ts"
-import { incidentKey } from "tribe-wire"
 import { MAX_BALL_TTL_MS } from "./messaging.ts"
 import { resolveRetentionConfig, runRetentionSweep } from "./retention.ts"
 import { registerSession } from "./session.ts"
@@ -1090,49 +1089,6 @@ describe("ball-tracker Phase 2b — broadcast and multi-target fanout", () => {
       })
     })
 
-    it("31092: an incident ball takes the receipt; a repeat keeps that quiet-until and past it the owner is re-alarmed once", () => {
-      const raise = () =>
-        parseToolJson(
-          handleToolCall(
-            chief,
-            "tribe.send",
-            {
-              to: "@agent/1",
-              type: "notify",
-              message: "@agent/1 transport-wedged",
-              incident: { emitter: "watch", subject: "@agent/1", condition: "transport-wedged" },
-            },
-            opts(),
-          ),
-        ) as { request_id?: string; incident?: { transition: string } }
-      const incidentId = raise().request_id!
-      expect(dueOf(incidentId)).toBeNull()
-
-      const before = Date.now()
-      const res = receipt(agent1, incidentId, { expires_in_ms: 600_000 })
-      expect(res.error).toBeUndefined()
-      const quietUntil = dueOf(incidentId)!
-      expect(quietUntil).toBeGreaterThanOrEqual(before + 600_000)
-      expect(res.applied_due).toEqual({ request_id: incidentId, previous_expires_at: null, expires_at: quietUntil })
-
-      // The monitor keeps asserting while the owner works: the repeat neither wipes the quiet-until nor pages.
-      expect(raise().incident?.transition).toBe("repeated")
-      expect(dueOf(incidentId)).toBe(quietUntil)
-
-      vi.useFakeTimers({ toFake: ["Date"] })
-      try {
-        vi.setSystemTime(quietUntil + 1)
-        parseToolJson(handleToolCall(agent1, "tribe.pending", {}, opts()))
-        expect(expiredEvents()).toBe(1)
-        // Every repeat repoints the ball's message; the quiet-until that passed is one alarm, not one per tick.
-        raise()
-        parseToolJson(handleToolCall(agent1, "tribe.pending", {}, opts()))
-        expect(expiredEvents()).toBe(1)
-      } finally {
-        vi.useRealTimers()
-      }
-    })
-
     it("a deduplicated retry of a re-due receipt writes nothing and echoes no applied due", () => {
       openBall("redue-retry")
       const messageId = randomUUID()
@@ -1177,26 +1133,6 @@ describe("ball-tracker Phase 2b — broadcast and multi-target fanout", () => {
       } finally {
         vi.useRealTimers()
       }
-    })
-
-    it("31092: a legacy request row promoted to an incident drops its request deadline, so it is owed at once", () => {
-      const identity = { emitter: "watch", subject: "@agent/1", condition: "legacy-promoted" }
-      const incidentId = incidentKey(identity)
-      openBall(incidentId)
-      expect(dueOf(incidentId)).not.toBeNull()
-
-      parseToolJson(
-        handleToolCall(
-          chief,
-          "tribe.send",
-          { to: "@agent/1", type: "notify", message: "@agent/1 legacy-promoted", incident: identity },
-          opts(),
-        ),
-      )
-      const row = db
-        .prepare("SELECT request_kind, expires_at FROM pending_request WHERE request_id = ? AND recipient = ?")
-        .get(incidentId, "@agent/1") as { request_kind: string; expires_at: number | null }
-      expect(row).toEqual({ request_kind: "incident", expires_at: null })
     })
 
     it("31092: a re-due after expiry is accepted, and its new due alarms again when it passes", () => {

@@ -54,9 +54,6 @@ import {
   type PendingSettlementRow,
   type SenderAuthority,
   isTerminalSessionLeftReason,
-  serializeIncidentData,
-  parseIncidentCurrent,
-  IncidentCurrentConflict,
   settleExpiredSolicitations,
 } from "./messaging.ts"
 import { ACTIONABLE_TYPES_SET, AUTO_TRACK_TYPES_SET } from "./database.ts"
@@ -70,7 +67,6 @@ import {
   type StaleTransportReapReport,
   type TransportRowClassifyContext,
 } from "./session.ts"
-import { incidentConditionSummary, incidentKey, parseIncidentKey, type IncidentIdentity } from "tribe-wire"
 import { gatherCodePin } from "./code-pin.ts"
 import { CONNECTED_PULL_READ_CEILING_MS, parseDbGrowthWarningBytes, projectHealthCadence } from "./health-cadence.ts"
 import { registeredTrustTierForTopic, senderMayUseRegisteredTrustTopic, type SessionRoster } from "./trust.ts"
@@ -363,14 +359,6 @@ export type HandlerOpts = {
   identityVerifierPath?: string | null
   /** 25074 3c-2a — whether the loaded verifier declares `gen` on its verified verdicts; null with no verifier. */
   identityVerifierSuppliesGen?: boolean | null
-  /** Per-call receipt created only after current launch and host policy authorization. `via` is the verified actor
-   * the policy granted it through when that actor is not the emitter itself (#38898); the incident's row records it. */
-  incidentAuthorization?: {
-    readonly emitter: string
-    readonly operation: "read" | "raise" | "clear"
-    readonly via?: string
-  }
-  requiredIncidentEmitters?: readonly string[]
   /** An active verifier fault issue, restored from its durable incident after a restart. */
   getIdentityVerifierFault?: () => string | null
   /** Daemon-local refusals at the tokenless by-launch inbox boundary. */
@@ -754,24 +742,6 @@ export function handleToolCall(
 ): ToolResult | Promise<ToolResult> {
   const missing = missingRequiredArgument(ctx, name, a, opts)
   if (missing !== null) return missing
-  const incident = a.incident as { emitter?: unknown; active?: unknown } | undefined
-  const rawEmitter =
-    name === TRIBE_COORD_METHODS.pending ? a.emitter : name === TRIBE_COORD_METHODS.send ? incident?.emitter : undefined
-  const emitter = typeof rawEmitter === "string" ? rawEmitter.trim() : rawEmitter
-  const emitterRead = name === TRIBE_COORD_METHODS.pending && emitter !== undefined
-  const managedWrite = typeof emitter === "string" && (opts.requiredIncidentEmitters ?? []).includes(emitter)
-  if (emitterRead || managedWrite) {
-    const operation = emitterRead ? "read" : incident?.active === false ? "clear" : "raise"
-    if (
-      typeof emitter !== "string" ||
-      opts.incidentAuthorization?.emitter !== emitter ||
-      opts.incidentAuthorization.operation !== operation
-    ) {
-      return jsonResult({
-        error: `incident ${JSON.stringify(emitter)} requires current verified identity and host incident policy authorization`,
-      })
-    }
-  }
   // Class-default deadlines are daemon-owned escalation; a sender can only
   // override their duration. Every RPC boundary records elapsed deadlines
   // before projecting attention, but ownership remains active until an actual
@@ -1043,89 +1013,10 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
     }
     expiresInMs = a.expires_in_ms
   }
-  // Stage 2(d) incident identity. A watcher passes the identity of the
-  // condition it observed instead of letting the tracker key on the message
-  // id, so N observations hold ONE obligation. Validation is a typed refusal
-  // with the supported shape named, never a throw across the RPC boundary.
-  let incident: (IncidentIdentity & { active?: boolean }) | undefined
-  if (a.incident !== undefined) {
-    const raw = a.incident
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      return jsonResult({
-        error: "tribe.send: invalid incident - must be an object {emitter, subject, condition, active?}",
-      })
-    }
-    const fields = raw as Record<string, unknown>
-    for (const field of ["emitter", "subject", "condition"] as const) {
-      if (typeof fields[field] !== "string" || (fields[field] as string).trim().length === 0) {
-        return jsonResult({
-          error: `tribe.send: invalid incident.${field} - must be a non-empty string`,
-        })
-      }
-    }
-    if (fields.active !== undefined && typeof fields.active !== "boolean") {
-      return jsonResult({
-        error: "tribe.send: invalid incident.active - must be a boolean",
-      })
-    }
-    if (Object.hasOwn(fields, "suppress_after_evidence")) {
-      return jsonResult({
-        error: "tribe.send: invalid incident.suppress_after_evidence - field has been removed",
-      })
-    }
-    if (requestFlag || requestId !== null) {
-      return jsonResult({
-        error: "tribe.send: invalid options - pass incident or request, not both",
-      })
-    }
-    if (recipients === "*" || Array.isArray(recipients)) {
-      return jsonResult({
-        error: "tribe.send: invalid recipient - incident requires exactly one recipient",
-      })
-    }
-    try {
-      // Reuses the canonical builder so the wire and the daemon can never
-      // disagree about what a well-formed identity is.
-      incidentKey(fields as unknown as IncidentIdentity)
-    } catch (error) {
-      return jsonResult({ error: `tribe.send: invalid incident - ${(error as Error).message}` })
-    }
-    incident = {
-      emitter: (fields.emitter as string).trim(),
-      subject: (fields.subject as string).trim(),
-      condition: (fields.condition as string).trim(),
-      ...(fields.active === undefined ? {} : { active: fields.active as boolean }),
-    }
-  }
-  let ifCurrent: BallTracker["ifCurrent"]
-  if (
-    incident !== undefined &&
-    (opts.requiredIncidentEmitters ?? []).includes(incident.emitter) &&
-    a.if_current === undefined
-  ) {
+  if (a.incident !== undefined || a.if_current !== undefined || a.incident_data !== undefined) {
     return jsonResult({
-      error: `tribe.send: managed incident ${JSON.stringify(incident.emitter)} requires if_current holdings`,
-    })
-  }
-  if (a.if_current !== undefined) {
-    if (incident === undefined) return jsonResult({ error: "tribe.send: if_current requires an incident identity" })
-    try {
-      ifCurrent = parseIncidentCurrent(a.if_current)
-    } catch (error) {
-      return jsonResult({ error: `tribe.send: ${error instanceof Error ? error.message : String(error)}` })
-    }
-  }
-  if (a.incident_data !== undefined) {
-    if (incident === undefined) return jsonResult({ error: "tribe.send: incident_data requires an incident identity" })
-    try {
-      serializeIncidentData(a.incident_data)
-    } catch (error) {
-      return jsonResult({ error: `tribe.send: ${error instanceof Error ? error.message : String(error)}` })
-    }
-  }
-  if (incident !== undefined && a.expires_in_ms !== undefined) {
-    return jsonResult({
-      error: "tribe.send: invalid options - expires_in_ms cannot be combined with incident",
+      error:
+        "tribe.send: incident, incident_data, and if_current have been removed (#31086); alert via Hab log rules or plain type=request",
     })
   }
   const sender = ctx.getName()
@@ -1145,11 +1036,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   const hasImplicitOwner = Array.isArray(recipients)
     ? recipients.some((recipient) => recipient !== sender)
     : recipients !== "*" && recipients !== sender
-  const willTrack =
-    trackWithMessageId ||
-    requestId !== null ||
-    (incident !== undefined && incident.active !== false) ||
-    (hasImplicitOwner && AUTO_TRACK_TYPES_SET.has(msgType))
+  const willTrack = trackWithMessageId || requestId !== null || (hasImplicitOwner && AUTO_TRACK_TYPES_SET.has(msgType))
   // 27735 B (@cto bd599f15): an owner may re-set its own open ball's due through a TAKING receipt (status + ref,
   // addressed to the ball's requester). Every other untracked send still refuses expires_in_ms.
   let redue: BallTracker["redue"]
@@ -1197,13 +1084,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   // callers still get the derived fallback so legacy CLI/human sends remain
   // ergonomic.
   const summaryDerived = summaryArg.length === 0
-  // 25662 row 18A: an incident's summary is its wake edge, so one sent without a summary takes its identity, never
-  // its body; a body that leads with a count would otherwise wake the owner on every send.
-  const summary = !summaryDerived
-    ? summaryArg
-    : incident !== undefined
-      ? incidentConditionSummary(incident)
-      : deriveSummary(sanitized)
+  const summary = !summaryDerived ? summaryArg : deriveSummary(sanitized)
   // A request, assign, query or verdict that says only "ok" while the summary says everything ships a ball nobody can
   // act on — the recipient reads the summary in the wake and finds nothing behind it. status/notify owe no answer, so a
   // short body stays legitimate for them.
@@ -1226,10 +1107,8 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   }
   const observedAt = Date.now()
   const transport = ownerTransportObservationProjector(ctx, opts, observedAt, true)
-  // An incident edge stays a tracked ball but promises no answer, so the 24581
-  // mailbox-readability gate does not apply to it (@cto 2026-09-16, 24644).
   const resolveRecipient = (recipient: string, tracked: boolean): DirectDeliveryResolution =>
-    resolveDirectDelivery(recipient, transport, opts.resolveDelivery, tracked && incident === undefined, delivery)
+    resolveDirectDelivery(recipient, transport, opts.resolveDelivery, tracked, delivery)
   if (Array.isArray(recipients)) {
     return handleMultiSend({
       ctx,
@@ -1307,48 +1186,26 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
       ...(resolution.detail ? { detail: resolution.detail } : {}),
     })
   }
-  let result: ReturnType<typeof sendMessage>
-  try {
-    result = sendMessage(
-      ctx,
-      recipients,
-      sanitized,
-      msgType,
-      a.bead as string | undefined,
-      a.ref as string | undefined,
-      "direct",
-      classification,
-      {
-        request: trackWithMessageId ? true : (requestId ?? undefined),
-        owner: resolution.state === "bounced" ? resolution.to : undefined,
-        reply: replyId ?? undefined,
-        fanout: fanoutArg,
-        solicitation: solicitationArg === true ? true : undefined,
-        expiresInMs,
-        owners: broadcastOwners,
-        incident,
-        incidentData: a.incident_data,
-        ...(incident !== undefined && opts.incidentAuthorization?.via !== undefined
-          ? { incidentVia: opts.incidentAuthorization.via }
-          : {}),
-        ifCurrent,
-        ...(redue === undefined ? {} : { redue }),
-      },
-    )
-  } catch (error) {
-    if (error instanceof IncidentCurrentConflict) {
-      return jsonResult({
-        sent: false,
-        conflict: {
-          kind: "incident-current-changed",
-          request_id: error.requestId,
-          expected: error.expected,
-          current: error.current,
-        },
-      })
-    }
-    throw error
-  }
+  const result = sendMessage(
+    ctx,
+    recipients,
+    sanitized,
+    msgType,
+    a.bead as string | undefined,
+    a.ref as string | undefined,
+    "direct",
+    classification,
+    {
+      request: trackWithMessageId ? true : (requestId ?? undefined),
+      owner: resolution.state === "bounced" ? resolution.to : undefined,
+      reply: replyId ?? undefined,
+      fanout: fanoutArg,
+      solicitation: solicitationArg === true ? true : undefined,
+      expiresInMs,
+      owners: broadcastOwners,
+      ...(redue === undefined ? {} : { redue }),
+    },
+  )
   if (redue !== undefined && !result.deduplicated) {
     log.info?.(
       `re-due ${redue.requestId} (owner ${redue.recipient}) by receipt ${result.id}: ` +
@@ -1356,15 +1213,10 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
         new Date(redue.expiresAt).toISOString(),
     )
   }
-  // An incident reports its identity as the request id so the caller can see
-  // which standing obligation this observation landed on — the same key a
-  // later clearing edge must carry.
   const effectiveRequestId =
-    incident !== undefined
-      ? incidentKey(incident)
-      : trackWithMessageId || (requestId === null && hasImplicitOwner && AUTO_TRACK_TYPES_SET.has(msgType))
-        ? result.id
-        : requestId
+    trackWithMessageId || (requestId === null && hasImplicitOwner && AUTO_TRACK_TYPES_SET.has(msgType))
+      ? result.id
+      : requestId
   if (!result.deduplicated) {
     persistDeadLetter(ctx, resolution, sanitized, a, classification, effectiveRequestId)
   }
@@ -1403,7 +1255,6 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
     id: result.id,
     ...(effectiveRequestId ? { request_id: effectiveRequestId } : {}),
     ...(ballFact ? { ball: ballFact } : {}),
-    ...(result.incident ? { incident: result.incident } : {}),
     delivery: deliveryReport([{ recipient: recipients, resolution }], transport)[0],
     ...(replyReport.tracker ? { tracker: replyReport.tracker } : {}),
     ...(result.deduplicated ? { deduplicated: true } : {}),
@@ -3301,69 +3152,10 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
         "tribe.pending: --evidence requires nonblank attestation text for one incident --close; read, prune and batch operations do not accept evidence.",
     })
   }
-  if (typeof a.emitter === "string") {
-    const emitter = a.emitter.trim()
-    if (
-      a.owner !== undefined ||
-      a.all === true ||
-      a.expired === true ||
-      a.owed === true ||
-      a.stale_ms !== undefined ||
-      a.close !== undefined ||
-      a.prune === true
-    ) {
-      return jsonResult({
-        error: `tribe.pending: emitter ${JSON.stringify(emitter)} requires a complete read; owner/all/expired/owed/stale/close/prune are mutually exclusive with emitter`,
-      })
-    }
-    try {
-      const pending = ctx.db.transaction(() => {
-        const rows = ctx.stmts.selectAllPendingRequestsWithContent.all() as Array<
-          PendingBallRow & { backing_message_id: string | null; incident_data: string | null }
-        >
-        return rows.flatMap((row) => {
-          if (row.request_kind !== "incident") return []
-          const identity = parseIncidentKey(row.request_id)
-          if (identity?.emitter !== emitter) return []
-          if (row.backing_message_id !== row.message_id) {
-            throw new Error(
-              `referenced observation ${JSON.stringify(row.message_id)} is missing from messages and messages_archive`,
-            )
-          }
-          let incidentData: unknown = null
-          let incidentDataInvalid = false
-          if (row.incident_data !== null) {
-            try {
-              incidentData = JSON.parse(row.incident_data)
-              serializeIncidentData(incidentData)
-            } catch {
-              // One corrupt stored observation must not cost the caller every
-              // other row in the snapshot. The row stays, with the gap named.
-              incidentData = null
-              incidentDataInvalid = true
-            }
-          }
-          return [
-            {
-              request_id: row.request_id,
-              identity,
-              recipient: row.recipient,
-              sender: row.sender,
-              opened_at: new Date(row.opened_at).toISOString(),
-              message_id: row.message_id,
-              summary: row.summary,
-              incident_data: incidentData,
-              ...(incidentDataInvalid ? { incident_data_invalid: true as const } : {}),
-            },
-          ]
-        })
-      })()
-      return jsonResult({ scope: "emitter", emitter, count: pending.length, pending })
-    } catch (error) {
-      return jsonResult({
-        error: `tribe.pending emitter ${JSON.stringify(emitter)} could not read ${ctx.db.filename}: ${error instanceof Error ? error.message : String(error)}`,
-      })
-    }
+  if (a.emitter !== undefined) {
+    return jsonResult({
+      error: "tribe.pending: --emitter has been removed (#31086); incident holdings live in Hab local alert stores",
+    })
   }
   // Ball-tracker pending-query (@km/tribe/message-ball-tracker Phase 2a):
   // return open requests addressed to the given recipient (the "owner" of
@@ -6728,7 +6520,7 @@ function handleFetch(ctx: TribeContext, a: ToolArgs, opts?: HandlerOpts): ToolRe
           (row.recipient === "*" &&
             (projectedAttentionIds.has(row.id) || (row.attention_required === 1 && row.request == null)))) &&
         row.sender !== currentName &&
-        (ACTIONABLE_TYPES_SET.has(row.type) || row.attention_required === 1 || row.wakes_owner === 1)
+        (ACTIONABLE_TYPES_SET.has(row.type) || row.attention_required === 1)
       ) {
         lastAttention = Math.max(lastAttention, row.rowid)
         returnedAttentionIds.push(row.id)
@@ -6776,7 +6568,7 @@ function handleFetch(ctx: TribeContext, a: ToolArgs, opts?: HandlerOpts): ToolRe
           (row.recipient === currentName || (row.recipient === "*" && row.attention_required === 1)) &&
           row.sender !== currentName &&
           row.body_archived !== 1 &&
-          (ACTIONABLE_TYPES_SET.has(row.type) || row.attention_required === 1 || row.wakes_owner === 1),
+          (ACTIONABLE_TYPES_SET.has(row.type) || row.attention_required === 1),
       )
       .map((row) => row.id)
     if (readIds.length > 0) {

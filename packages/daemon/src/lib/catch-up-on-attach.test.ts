@@ -110,10 +110,10 @@ describe("readCatchUp", () => {
     expect(readCatchUp(db, SESSION_ID, NAME).anyActionable).toBe(true)
   })
 
-  it("reads the owner-waking edge even when its type is quiet", () => {
+  it("does not treat a legacy incident wakes_owner=1 row as actionable (#31086)", () => {
     seat()
     row({ id: "edge", type: "incident", wakesOwner: 1 })
-    expect(readCatchUp(db, SESSION_ID, NAME).anyActionable).toBe(true)
+    expect(readCatchUp(db, SESSION_ID, NAME).anyActionable).toBe(false)
   })
 
   it("reads a row that settles this seat's own request", () => {

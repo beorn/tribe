@@ -1132,27 +1132,6 @@ describe("createInboxWaitManager", () => {
       )
       stmts.advanceMailboxCursor.run({ $recipient: "@requester", $seq: takingLive.rowid, $now: Date.now() })
 
-      // Open an incident before arming so a repeat during the armed wait has `isIncident: true, wakesOwner: false`:
-      const incOpen = sendMessage(
-        responder,
-        "@requester",
-        "incident open",
-        "response",
-        undefined,
-        undefined,
-        "direct",
-        { summary: "same condition" },
-        {
-          incident: {
-            emitter: "health-monitor",
-            subject: "@requester",
-            condition: "check",
-            active: true,
-          },
-        },
-      )
-      stmts.advanceMailboxCursor.run({ $recipient: "@requester", $seq: incOpen.rowid, $now: Date.now() })
-
       const armedWait = manager.wait("@requester", "conn-21547-armed", 1_000, {
         wakeOnCorrelatedReply: true,
       })
@@ -1169,7 +1148,7 @@ describe("createInboxWaitManager", () => {
       manager.onMessageInserted(
         message({
           id: "evt-resp-21547",
-          rowid: incOpen.rowid + 100,
+          rowid: takingLive.rowid + 100,
           type: "response",
           kind: "event",
           sender: "@responder",
@@ -1179,31 +1158,24 @@ describe("createInboxWaitManager", () => {
       manager.onMessageInserted(
         message({
           id: "bcast-resp-21547",
-          rowid: incOpen.rowid + 101,
+          rowid: takingLive.rowid + 101,
           type: "response",
           kind: "broadcast",
           sender: "@responder",
           recipient: "*",
         }),
       )
-      // Negative control D: quiet incident repeat (`wakes_owner = 0, is_incident = 1, type = 'response'`) does not wake.
-      sendMessage(
-        responder,
-        "@requester",
-        "incident repeat",
-        "response",
-        undefined,
-        undefined,
-        "direct",
-        { summary: "same condition" },
-        {
-          incident: {
-            emitter: "health-monitor",
-            subject: "@requester",
-            condition: "check",
-            active: true,
-          },
-        },
+      // Negative control D: legacy incident row (`isIncident: true, type = 'response'`) does not wake.
+      manager.onMessageInserted(
+        message({
+          id: "inc-resp-21547",
+          rowid: takingLive.rowid + 102,
+          type: "response",
+          kind: "direct",
+          sender: "@responder",
+          recipient: "@requester",
+          isIncident: true,
+        }),
       )
       await Promise.resolve()
       expect(armedSettled).toBeUndefined()

@@ -671,15 +671,8 @@ describe("Prompt hook latency reader & paging (25304)", () => {
     const expectedKey = incidentKey(expectedIncident)
 
     const api = {
-      send: (
-        recipient: string,
-        content: string,
-        type: string,
-        beadId?: string,
-        classification?: any,
-        incident?: any,
-      ) => {
-        sendMessage(ctx, recipient, content, type, beadId, undefined, "direct", classification ?? {}, { incident })
+      send: (recipient: string, content: string, type: string, beadId?: string, classification?: any) => {
+        sendMessage(ctx, recipient, content, type, beadId, undefined, "direct", classification ?? {})
       },
       claimDedup: () => true,
       broadcast: () => {},

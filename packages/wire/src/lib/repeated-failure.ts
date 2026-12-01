@@ -20,13 +20,7 @@
  * A repo that cannot depend on tribe-wire keeps a local copy with a comment naming this module as the reference.
  */
 import { incidentKey, type EmitterIncidentSnapshot, type IncidentIdentity } from "./incident.ts"
-import {
-  readTribeIncidents,
-  sendTribeIncident,
-  tribeIncidentSendFailure,
-  type TribeIncidentSend,
-  type TribeIncidentSendResult,
-} from "./incident-send.ts"
+import { tribeIncidentSendFailure, type TribeIncidentSend, type TribeIncidentSendResult } from "./incident-send.ts"
 
 /** Consecutive failures of one condition before it is raised. */
 export const REPEATED_FAILURE_THRESHOLD = 3
@@ -65,9 +59,9 @@ export type RepeatedFailureReporter = Readonly<{
 }>
 
 export type RepeatedFailureDependencies = Readonly<{
-  send?: (send: TribeIncidentSend) => Promise<TribeIncidentSendResult>
-  /** The rail's complete open-incident snapshot for one emitter; readTribeIncidents by default. */
-  read?: (emitter: string) => Promise<EmitterIncidentSnapshot>
+  send: (send: TribeIncidentSend) => Promise<TribeIncidentSendResult>
+  /** The alert store's complete open-alert snapshot for one emitter. */
+  read: (emitter: string) => Promise<EmitterIncidentSnapshot>
   /** Where each failure and each undelivered edge is said; stderr by default. */
   log?: (line: string) => void
 }>
@@ -79,10 +73,10 @@ function backoffFor(count: number, threshold: number): number {
   return Math.min(REPEATED_FAILURE_BASE_BACKOFF_MS * 2 ** (count - threshold), REPEATED_FAILURE_MAX_BACKOFF_MS)
 }
 
-/** A reporter with its own count; the module's exports share one per process. */
-export function createRepeatedFailureReporter(deps: RepeatedFailureDependencies = {}): RepeatedFailureReporter {
-  const send = deps.send ?? ((edge) => sendTribeIncident(edge))
-  const read = deps.read ?? ((emitter) => readTribeIncidents(emitter))
+/** A reporter with its own count; callers supply their alert store's `read` and `send`. */
+export function createRepeatedFailureReporter(deps: RepeatedFailureDependencies): RepeatedFailureReporter {
+  const send = deps.send
+  const read = deps.read
   const log = deps.log ?? ((line) => void process.stderr.write(`${line}\n`))
   const held = new Map<string, Held>()
   const seeded = new Set<string>()
@@ -204,12 +198,3 @@ export function createRepeatedFailureReporter(deps: RepeatedFailureDependencies 
     },
   }
 }
-
-const shared = createRepeatedFailureReporter()
-
-/** Count one failure in this process; at the threshold upsert one incident to its owner (@cto a64c2ce9). */
-export const reportRepeatedFailure = shared.reportRepeatedFailure
-/** Clear a raised incident and reset its count; true when nothing more is owed. */
-export const reportRecovered = shared.reportRecovered
-/** The subjects this process counts for one emitter and condition. */
-export const heldSubjects = shared.heldSubjects

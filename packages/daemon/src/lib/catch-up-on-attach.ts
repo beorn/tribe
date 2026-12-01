@@ -85,7 +85,7 @@ function prepared(db: Database): Statements {
         SELECT COUNT(*) AS rows,
                COALESCE(MAX(rowid), 0) AS newest_rowid,
                COALESCE(MAX(ts), 0) AS newest_ts,
-               COALESCE(MAX(CASE WHEN wakes_owner = 1 OR type IN (${ACTIONABLE_TYPES_SQL}) OR (kind = 'broadcast' AND attention_required = 1) THEN 1 ELSE 0 END), 0)
+               COALESCE(MAX(CASE WHEN (type IN (${ACTIONABLE_TYPES_SQL}) AND is_incident = 0) OR (kind = 'broadcast' AND attention_required = 1) THEN 1 ELSE 0 END), 0)
                  AS any_actionable
         ${undelivered}
       `),

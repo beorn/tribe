@@ -25,7 +25,6 @@ import {
   type TribeMessageType as MessageType,
 } from "../command-descriptors.ts"
 import { resolveDbPath } from "../lib/config.ts"
-import { INCIDENT_KEY_SEPARATOR, parseIncidentKey, type IncidentIdentity } from "../lib/incident.ts"
 import { formatMarkdown, generateRetro, parseDuration } from "../lib/retro.ts"
 import {
   readIdentityTokenFromEnvironment,
@@ -161,10 +160,6 @@ type SendPayloadInput = {
   fanout?: Fanout
   expiresInMs?: number
   solicitation?: boolean
-  /** Raw `--incident emitter:subject:condition` value. */
-  incident?: string
-  /** `--incident-cleared`: the condition no longer holds. */
-  incidentCleared?: boolean
   /** Verbose output on refusal or delivery failure. */
   verbose?: boolean
   /** CLI control only; never forwarded to the daemon payload. */
@@ -184,7 +179,6 @@ type SendPayload = {
   fanout?: Fanout
   expires_in_ms?: number
   solicitation?: boolean
-  incident?: IncidentIdentity & { active?: boolean }
 }
 
 export function buildSendPayload(input: SendPayloadInput): SendPayload {
@@ -202,24 +196,6 @@ export function buildSendPayload(input: SendPayloadInput): SendPayload {
   if (input.fanout) payload.fanout = input.fanout
   if (input.expiresInMs !== undefined) payload.expires_in_ms = input.expiresInMs
   if (input.solicitation) payload.solicitation = true
-  if (input.incident !== undefined) {
-    // Parsed here rather than split inline so the CLI and the daemon share one
-    // definition of a well-formed identity. A bad key fails at the CLI with the
-    // shape named, instead of reaching the daemon as a mystery refusal.
-    const identity = parseIncidentKey(input.incident)
-    if (identity === null) {
-      throw new Error(
-        `--incident must be emitter${INCIDENT_KEY_SEPARATOR}subject${INCIDENT_KEY_SEPARATOR}condition with all three parts non-empty (got ${JSON.stringify(input.incident)})`,
-      )
-    }
-    payload.incident = input.incidentCleared === true ? { ...identity, active: false } : identity
-  } else if (input.incidentCleared === true) {
-    // Clearing needs to know WHAT cleared; silently ignoring this would look
-    // like a successful close while the ball stayed open.
-    throw new Error(
-      "--incident-cleared requires --incident <emitter:subject:condition> naming the condition that cleared",
-    )
-  }
   return payload
 }
 
@@ -966,14 +942,12 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
   const anonymousWouldTrack =
     input.reply !== undefined ||
     input.request !== undefined ||
-    input.incident !== undefined ||
-    input.incidentCleared === true ||
     type === "request" ||
     type === "query" ||
     type === "assign"
   if (input.anonymous && anonymousWouldTrack) {
     const error =
-      "tribe.send: invalid options - --anonymous is limited to untracked messages; it cannot be combined with reply/request/incident tracking or request, query, or assign types."
+      "tribe.send: invalid options - --anonymous is limited to untracked messages; it cannot be combined with reply/request tracking or request, query, or assign types."
     console.error(error)
     if (input.json) await writeJsonStdout({ error })
     process.exit(2)
@@ -984,8 +958,7 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
     (input.request !== undefined && input.request !== false) ||
     type === "request" ||
     type === "query" ||
-    type === "assign" ||
-    input.incident !== undefined
+    type === "assign"
   let ownedPending: PendingListResult | undefined
   // The pre-send read warns when the id is not the caller's to close; the
   // post-send sentence is rendered from the daemon's `ball` fact (30160).
@@ -1343,8 +1316,6 @@ export function registerSendCommands(program: Command): void {
   const sendFanout = cliOption(SEND_CLI, "fanout")
   const sendExpiresInMs = cliOption(SEND_CLI, "expires-in-ms")
   const sendSolicitation = cliOption(SEND_CLI, "solicitation")
-  const sendIncident = cliOption(SEND_CLI, "incident")
-  const sendIncidentCleared = cliOption(SEND_CLI, "incident-cleared")
   const sendVerbose = cliOption(SEND_CLI, "verbose")
   const sendJson = cliOption(SEND_CLI, "json")
   program
@@ -1363,8 +1334,6 @@ export function registerSendCommands(program: Command): void {
     .option(sendFanout.flags, sendFanout.description)
     .option(sendExpiresInMs.flags, sendExpiresInMs.description)
     .option(sendSolicitation.flags, sendSolicitation.description)
-    .option(sendIncident.flags, sendIncident.description)
-    .option(sendIncidentCleared.flags, sendIncidentCleared.description)
     .option(sendVerbose.flags, sendVerbose.description)
     .option(sendJson.flags, sendJson.description)
     .configureOutput({
@@ -1398,8 +1367,6 @@ export function registerSendCommands(program: Command): void {
           fanout?: string
           expiresInMs?: string
           solicitation?: boolean
-          incident?: string
-          incidentCleared?: boolean
           verbose?: boolean
           json?: boolean
         },
@@ -1476,20 +1443,6 @@ export function registerSendCommands(program: Command): void {
           console.error(`tribe.send: invalid --expires-in-ms '${opts.expiresInMs}' — expected an integer`)
           process.exit(2)
         }
-        // Validated here as well as in buildSendPayload so a malformed key
-        // exits 2 with the shape named, rather than surfacing as a stack trace.
-        if (opts.incident !== undefined && parseIncidentKey(opts.incident) === null) {
-          console.error(
-            `tribe.send: invalid --incident '${opts.incident}' — expected emitter${INCIDENT_KEY_SEPARATOR}subject${INCIDENT_KEY_SEPARATOR}condition with all three parts non-empty`,
-          )
-          process.exit(2)
-        }
-        if (opts.incidentCleared === true && opts.incident === undefined) {
-          console.error(
-            "tribe.send: invalid options - --incident-cleared requires --incident <emitter:subject:condition> naming the condition that cleared",
-          )
-          process.exit(2)
-        }
         void cmdSend({
           to,
           message: message.join(" "),
@@ -1504,8 +1457,6 @@ export function registerSendCommands(program: Command): void {
           fanout: opts.fanout as Fanout | undefined,
           expiresInMs,
           solicitation: opts.solicitation,
-          incident: opts.incident,
-          incidentCleared: opts.incidentCleared,
           verbose: opts.verbose,
           json: opts.json,
         })

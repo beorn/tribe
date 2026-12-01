@@ -350,7 +350,7 @@ export function createInboxWaitManager(
       if (
         waiter.wakeOnCorrelatedReply &&
         (directResponseForWaiter ||
-          ((info.isIncident !== true || info.wakesOwner === true) &&
+          (info.isIncident !== true &&
             CORRELATED_REPLY_TYPES_SET.has(info.type) &&
             (settlesRequestOpenedBy(info, waiter.session) || info.refBoundOpenRequest?.requester === waiter.session)))
       ) {
@@ -363,10 +363,8 @@ export function createInboxWaitManager(
       // while the seat remains armed — CTO residual 2026-07-25 on 21420
       // (@dev/3 sat in inbox-wait while type=assign had already landed).
       // Self-sends are excluded (same filter as getUnreadDms: sender != name).
-      // 25662 P3 3: an incident edge wakes the same way (wakePredicateSql is the SQL half of this test).
       if (
-        (info.wakesOwner === true ||
-          info.pendingOwners?.includes(waiter.session) === true ||
+        (info.pendingOwners?.includes(waiter.session) === true ||
           attentionBroadcastForWaiter ||
           (ACTIONABLE_TYPES.has(info.type) && info.isIncident !== true)) &&
         info.sender !== waiter.session

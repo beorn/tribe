@@ -32,8 +32,6 @@ export const TRIBE_DAEMON_DEADLINE_MS = 10_000
 export interface TribeDaemonCalls {
   /** `tribe.pending {owner}` — the open balls `owner` must answer; needs no identity. */
   pendingFor(owner: string): Promise<DaemonCallOutcome<unknown>>
-  /** Complete emitter snapshot, authenticated on this launch's token; never a recipient diagnostic read. */
-  pendingForEmitter(emitter: string): Promise<SendOutcome>
   /** `tribe.members {all: true}` — every session row the daemon has, disconnected included; needs no identity. */
   members(): Promise<DaemonCallOutcome<unknown>>
   /** Register as this launch's token names (see {@link launchSender}), then `tribe.send` with these params VERBATIM. */
@@ -82,7 +80,6 @@ export function tribeDaemonCalls(
       withDaemonCall({ ...socket, deadlineMs, reading: "tribe.pending" }, (client) =>
         client.call("tribe.pending", { owner }),
       ),
-    pendingForEmitter: (emitter) => authenticatedCall("tribe.pending", { emitter }),
     members: () =>
       withDaemonCall({ ...socket, deadlineMs, reading: "tribe.members" }, (client) =>
         client.call("tribe.members", { all: true }),

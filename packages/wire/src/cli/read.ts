@@ -37,7 +37,6 @@ import { withCliDaemonClient } from "./daemon-client.ts"
 import { JSON_TO_FILE_RECOVERY, jsonDestinationProblem, writeJsonStdout, writeJsonToFile } from "./json-output.ts"
 import { TRIBE_FETCH_DEFAULT_LIMIT, TRIBE_FETCH_MAX_LIMIT, fetchLimitOutOfRangeMessage } from "../lib/fetch-limits.ts"
 import { mcpJsonContent } from "./mcp-json-content.ts"
-import { parseEmitterIncidentSnapshot } from "../lib/incident.ts"
 import { warnIfSelfTransportDown } from "./self-transport-warning.ts"
 import {
   resolveCheckoutCodeIdentity,
@@ -51,7 +50,7 @@ import { HAB_ID_TOKEN_ENV, readIdentityTokenFromEnvironment } from "../lib/ident
 import { HAB_SERVICE_NAME_ENV } from "../lib/hab-session-env.ts"
 import { deliveryLedgerDir } from "../lib/delivery-ledger.ts"
 import { buildFleetDeliveryReport, readDeliveryLedgers } from "../lib/delivery-report.ts"
-import { describeDaemonOutcome, launchSender, registerLaunchSender, tribeDaemonCalls } from "../service-send.ts"
+import { launchSender, registerLaunchSender } from "../service-send.ts"
 import { readLaunchInboxTargetFromEnvironment } from "../launch-seat.ts"
 
 const PENDING_CLI = visibleCliProjectionForMcp("pending")
@@ -919,48 +918,11 @@ async function cmdPending(
   json: boolean,
   staleMs: number | undefined,
   close: string | undefined,
-  emitter?: string,
   evidence?: string,
   jsonToFile?: string,
   claim?: string,
   unclaim?: string,
 ): Promise<void> {
-  if (emitter !== undefined) {
-    const outcome = await tribeDaemonCalls(`tribe pending emitter ${JSON.stringify(emitter)}`).pendingForEmitter(
-      emitter,
-    )
-    if (outcome.kind !== "ok") {
-      console.error(
-        `tribe pending emitter ${JSON.stringify(emitter)} at ${resolveSocketPath()}: ${describeDaemonOutcome(outcome)}`,
-      )
-      process.exitCode = 2
-      return
-    }
-    let payload
-    try {
-      payload = parseEmitterIncidentSnapshot(mcpJsonContent(outcome.value), emitter)
-    } catch (error) {
-      console.error(
-        `tribe pending emitter ${JSON.stringify(emitter)} at ${resolveSocketPath()}: invalid emitter snapshot (${error instanceof Error ? error.message : String(error)}); expected matching scope and emitter, count matching pending length, and complete canonical incident rows with observation metadata. Run 'tribe doctor' before retrying.`,
-      )
-      process.exitCode = 2
-      return
-    }
-    if (jsonToFile !== undefined) {
-      await writeJsonToFile(payload, jsonToFile, { verb: "pending", rows: payload.pending.length, cursor: null })
-      return
-    }
-    if (json) await writeJsonStdout(payload, 2)
-    else {
-      console.log(`${payload.count} open incident holding(s) for emitter ${emitter}.`)
-      for (const row of payload.pending) {
-        console.log(
-          `  ${row.request_id}  from ${row.sender}  to ${row.recipient}  ${row.summary ?? "(no summary)"}  (msg ${row.message_id})`,
-        )
-      }
-    }
-    return
-  }
   const args: Record<string, unknown> = {}
   if (all) args.all = true
   if (expired) args.expired = true
@@ -3280,7 +3242,6 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
     )
 
   const pendingOwner = cliOption(PENDING_CLI, "owner")
-  const pendingEmitter = cliOption(PENDING_CLI, "emitter")
   const pendingAll = cliOption(PENDING_CLI, "all")
   const pendingJson = cliOption(PENDING_CLI, "json")
   const pendingExpired = cliOption(PENDING_CLI, "expired")
@@ -3307,7 +3268,6 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
     .option(pendingExpired.flags, pendingExpired.description)
     .option(pendingOwed.flags, pendingOwed.description)
     .option(pendingOwner.flags, pendingOwner.description)
-    .option(pendingEmitter.flags, pendingEmitter.description)
     .option(pendingStale.flags, pendingStale.description)
     .option(pendingClose.flags, pendingClose.description)
     .option(pendingClaim.flags, pendingClaim.description)
@@ -3321,7 +3281,6 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
         owed?: boolean
         json?: boolean
         owner?: string
-        emitter?: string
         stale?: string
         close?: string
         evidence?: string
@@ -3331,30 +3290,10 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
       }) => {
         if (
           opts.evidence !== undefined &&
-          (!opts.close ||
-            opts.emitter !== undefined ||
-            opts.all ||
-            opts.expired ||
-            opts.owed ||
-            opts.stale !== undefined)
+          (!opts.close || opts.all || opts.expired || opts.owed || opts.stale !== undefined)
         ) {
           console.error(
             "tribe pending: --evidence requires one incident --close; read operations do not accept evidence",
-          )
-          process.exitCode = 2
-          return
-        }
-        if (
-          opts.emitter !== undefined &&
-          (opts.owner !== undefined ||
-            opts.all ||
-            opts.expired ||
-            opts.owed ||
-            opts.stale !== undefined ||
-            opts.close !== undefined)
-        ) {
-          console.error(
-            "tribe pending: --emitter requires a complete read; --owner/--all/--expired/--owed/--stale/--close are incompatible",
           )
           process.exitCode = 2
           return
@@ -3394,7 +3333,6 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
           !!opts.json,
           stale,
           opts.close,
-          opts.emitter,
           opts.evidence,
           opts.jsonToFile,
           opts.claim,

@@ -28,7 +28,7 @@ import {
   type ActiveSessionInfo,
   type HandlerOpts,
 } from "./handlers.ts"
-import { logEvent, sendMessage } from "./messaging.ts"
+import { logEvent, sendMessage, settlePendingRows, type PendingSettlementRow } from "./messaging.ts"
 import { cleanupOldData, registerSession } from "./session.ts"
 
 const DAY = 24 * 60 * 60 * 1000
@@ -50,6 +50,40 @@ function makeOpts(active: ActiveSessionInfo[] = []): HandlerOpts {
 function parseToolJson(result: ReturnType<typeof handleToolCall>): ToolJson {
   const text = (result as { content: Array<{ text: string }> }).content[0]?.text ?? "{}"
   return JSON.parse(text) as ToolJson
+}
+
+/** Seed a legacy `request_kind = 'incident'` ball directly for read-compat and retention-GC tests (#31086). */
+function seedLegacyIncidentBall(
+  ctx: ReturnType<typeof createTribeContext>,
+  recipient: string,
+  content: string,
+  incident: { emitter: string; subject: string; condition: string },
+  classification: { messageId?: string; summary?: string } = {},
+) {
+  const sent = sendMessage(ctx, recipient, content, "notify", undefined, undefined, "direct", classification)
+  if (!sent.deduplicated) {
+    ctx.db.prepare("UPDATE messages SET is_incident = 1, request = ? WHERE id = ?").run(incidentKey(incident), sent.id)
+    ctx.stmts.openIncidentRequest.run({
+      $request_id: incidentKey(incident),
+      $recipient: recipient,
+      $sender: ctx.getName(),
+      $opened_at: sent.ts,
+      $expires_at: null,
+      $message_id: sent.id,
+      $fanout: "first",
+    })
+  }
+  return sent
+}
+
+/** Clear a seeded legacy incident ball through the daemon's own settlement helper (#31086). */
+function clearLegacyIncidentBall(
+  ctx: ReturnType<typeof createTribeContext>,
+  incident: { emitter: string; subject: string; condition: string },
+) {
+  const id = incidentKey(incident)
+  const rows = ctx.stmts.selectPendingSettlementsForRequest.all({ $request_id: id }) as PendingSettlementRow[]
+  return { tracker: { request_id: id, closed: settlePendingRows(ctx, rows, "incident-cleared", ctx.getName()) } }
 }
 
 describe("pending-ball GC (@km/tribe/20008)", () => {
@@ -593,19 +627,7 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       const owner = makeContext(db, stmts)
       const incident = { emitter: "health-monitor", subject: "@dev/5", condition: "transport-wedged" }
       const incidentId = incidentKey(incident)
-      sendMessage(
-        emitter,
-        "@chief",
-        "transport remains wedged",
-        "notify",
-        undefined,
-        undefined,
-        "direct",
-        {},
-        {
-          incident,
-        },
-      )
+      seedLegacyIncidentBall(emitter, "@chief", "transport remains wedged", incident)
       const listed = parseToolJson(handleToolCall(owner, "tribe.pending", {}, makeOpts())) as {
         pending: Array<Record<string, unknown>>
       }
@@ -682,17 +704,7 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       const id = incidentKey(incident)
       const evidence = "  nightly run-42 at descendant head abc123; no matching red bucket\nrecorded by closer  "
       const raise = (messageId: string) =>
-        sendMessage(
-          emitter,
-          ownerName,
-          "red observed",
-          "notify",
-          undefined,
-          undefined,
-          "direct",
-          { messageId },
-          { incident },
-        )
+        seedLegacyIncidentBall(emitter, ownerName, "red observed", incident, { messageId })
       const first = raise("28159-first")
       openBall(stmts, { id: "keep-ordinary", recipient: ownerName, openedAt: Date.now() })
       for (const close_evidence of [undefined, " \n\t "]) {
@@ -746,7 +758,7 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       const emitter = makeContext(db, stmts, "health-monitor")
       const incident = { emitter: "health-monitor", subject: "service-b", condition: "red" }
       const id = incidentKey(incident)
-      sendMessage(emitter, "@chief", "red observed", "notify", undefined, undefined, "direct", {}, { incident })
+      seedLegacyIncidentBall(emitter, "@chief", "red observed", incident)
       db.exec(
         "CREATE TRIGGER fail_settlement BEFORE INSERT ON messages WHEN NEW.type = 'event.ball.settled' BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END",
       )
@@ -777,7 +789,7 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       )
       const incident = { emitter: "quota-wall", subject: "xai bjorn@stabell.org 7d", condition: "warn" }
       const incidentId = incidentKey(incident)
-      sendMessage(emitter, "@chief", "xai weekly at 90%", "notify", undefined, undefined, "direct", {}, { incident })
+      seedLegacyIncidentBall(emitter, "@chief", "xai weekly at 90%", incident)
 
       const reply = sendMessage(
         owner,
@@ -847,17 +859,7 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       expect(String(close.error)).toContain("--incident-cleared")
       expect(openIds(stmts, "@chief")).toEqual([incidentId])
 
-      const cleared = sendMessage(
-        emitter,
-        "@chief",
-        "warn cleared",
-        "notify",
-        undefined,
-        undefined,
-        "direct",
-        {},
-        { incident: { ...incident, active: false } },
-      )
+      const cleared = clearLegacyIncidentBall(emitter, incident)
       expect(cleared.tracker?.closed).toBe(1)
       expect(openIds(stmts, "@chief")).toEqual([])
     } finally {
@@ -1428,20 +1430,8 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       cleanupOldData(sender)
 
       const incident = { emitter: "test-monitor", subject: "yrd-runner", condition: "absent" }
-      sendMessage(sender, "@chief", "runner absent", "notify", undefined, undefined, "direct", {}, { incident })
-      sendMessage(
-        sender,
-        "@chief",
-        "runner recovered",
-        "notify",
-        undefined,
-        undefined,
-        "direct",
-        {},
-        {
-          incident: { ...incident, active: false },
-        },
-      )
+      seedLegacyIncidentBall(sender, "@chief", "runner absent", incident)
+      clearLegacyIncidentBall(sender, incident)
 
       track("late-answer", "answered after deadline")
       db.prepare("UPDATE pending_request SET expires_at = ? WHERE request_id = 'late-answer'").run(Date.now() - 1)
@@ -1885,17 +1875,7 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       const emitter = makeContext(db, stmts, "@agent/monitor")
       const incident = { emitter: "test-monitor", subject: "@agent/9", condition: "dark-work" }
       const incidentId = incidentKey(incident)
-      sendMessage(
-        emitter,
-        "@agent/9",
-        "old condition remains",
-        "notify",
-        undefined,
-        undefined,
-        "direct",
-        {},
-        { incident },
-      )
+      seedLegacyIncidentBall(emitter, "@agent/9", "old condition remains", incident)
       db.prepare("UPDATE pending_request SET opened_at = ? WHERE request_id = ? AND recipient = ?").run(
         now - 60 * 60_000,
         incidentId,

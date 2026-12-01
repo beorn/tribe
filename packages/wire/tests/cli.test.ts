@@ -1294,41 +1294,6 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
     expect(stdout).toMatch(/all owners/i)
   })
 
-  // 28044 AC1: the CLI must authenticate this selector and refuse stale/contradictory results;
-  // wire-client tests cannot prove command routing, stdout or process exit status.
-  it("pending --emitter authenticates the selector and preserves an explicit empty snapshot", async () => {
-    const snapshot = { scope: "emitter", emitter: "longproc-alerts", count: 0, pending: [] }
-    const { result, calls } = await runManagedPendingCliAgainst(
-      () => ({ result: { content: [{ text: JSON.stringify(snapshot) }] } }),
-      {
-        args: ["pending", "--emitter", "longproc-alerts", "--json"],
-        token: launchToken("longproc-alerts:launch", "longproc-alerts", "service"),
-      },
-    )
-    expect(result).toMatchObject({ code: 0, stdout: `${JSON.stringify(snapshot, null, 2)}\n`, stderr: "" })
-    expect(calls.map((call) => call.method)).toEqual(["register", "tribe.members", "tribe.pending"])
-    expect(calls[2]?.params).toEqual({ emitter: "longproc-alerts" })
-  })
-
-  it("pending --emitter rejects a contradictory snapshot and incompatible recipient selectors", async () => {
-    const { result } = await runManagedPendingCliAgainst(
-      () => ({
-        result: {
-          content: [{ text: JSON.stringify({ scope: "emitter", emitter: "another-emitter", count: 0, pending: [] }) }],
-        },
-      }),
-      {
-        args: ["pending", "--emitter", "longproc-alerts", "--json"],
-        token: launchToken("longproc-alerts:launch", "longproc-alerts", "service"),
-      },
-    )
-    expect(result).toMatchObject({ code: 2, stdout: "" })
-    expect(result.stderr).toMatch(/longproc-alerts.*invalid emitter snapshot/)
-    const conflict = runCli(["pending", "--emitter", "longproc-alerts", "--owner", "@chief", "--json"])
-    expect(conflict.code).toBe(2)
-    expect(conflict.stderr).toMatch(/--emitter.*complete read/)
-  })
-
   it("managed pending reads name a stale daemon and exit through the CLI error contract", async () => {
     const { result, calls } = await runManagedPendingCliAgainst((request) => ({
       error: { code: -32601, message: `Method not found: ${request.method}` },

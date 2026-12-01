@@ -1415,34 +1415,7 @@ export function withDispatcher<
       recallVaultRefusal: t.config.vaultDbRefusal ?? null,
       identityVerifierPath: hooks.identityVerifier?.path ?? null,
       identityVerifierSuppliesGen: hooks.identityVerifier ? hooks.identityVerifier.suppliesGen : null,
-      requiredIncidentEmitters: t.config.requiredIncidentEmitters,
-      getIdentityVerifierFault: () => {
-        const required = t.config.requiredIncidentEmitters ?? []
-        if (required.length > 0) {
-          try {
-            const verifier = hooks.identityVerifier
-            if (!verifier?.readIncidentPolicy) {
-              throw new Error(`incident policy ${verifier?.path ?? "(no verifier)"}: required export unavailable`)
-            }
-            const policy = verifier.readIncidentPolicy()
-            // A fault seen WHEN THE POLICY WAS READ is health data only (28921 review): the incident path re-reads
-            // the current module per call, so this line names a snapshot rather than gating any operation.
-            if (policy.fault !== undefined) {
-              // The fault already names the path (identity-verifier.ts policyFaultOf), so it is thrown verbatim.
-              throw new Error(policy.fault)
-            }
-            const absent = required.filter((emitter) => !policy.emitters.includes(emitter))
-            if (absent.length > 0) {
-              throw new Error(`incident policy ${verifier.path}: missing required emitters ${absent.join(", ")}`)
-            }
-          } catch (error) {
-            return [identityVerifierFaultIssue, error instanceof Error ? error.message : String(error)]
-              .filter(Boolean)
-              .join("; ")
-          }
-        }
-        return identityVerifierFaultIssue
-      },
+      getIdentityVerifierFault: () => identityVerifierFaultIssue,
       getTokenlessByLaunchRefusals: () => tokenlessByLaunchRefusals,
       // tribe.stop actuator — absent (handler refuses loudly) unless the
       // composing daemon supplied its shutdown.
@@ -3899,18 +3872,6 @@ export function withDispatcher<
           case TRIBE_COORD_METHODS.pending: {
             const client = clients.get(connId)
             let ctx = client?.ctx ?? daemonCtx
-            const incident = p.incident as { emitter?: unknown; active?: unknown } | undefined
-            const rawEmitter =
-              method === TRIBE_COORD_METHODS.pending
-                ? p.emitter
-                : method === TRIBE_COORD_METHODS.send
-                  ? incident?.emitter
-                  : undefined
-            const emitter = typeof rawEmitter === "string" ? rawEmitter.trim() : rawEmitter
-            const emitterRead = method === TRIBE_COORD_METHODS.pending && emitter !== undefined
-            let incidentAuthorization: HandlerOpts["incidentAuthorization"]
-            const managedWrite =
-              typeof emitter === "string" && (t.config.requiredIncidentEmitters ?? []).includes(emitter)
             const sessionlessAuth = Object.hasOwn(p, "idToken")
             const sessionlessToken = typeof p.idToken === "string" && p.idToken.length > 0 ? p.idToken : undefined
             const sessionlessSend = sessionlessAuth && method === TRIBE_COORD_METHODS.send
@@ -3928,11 +3889,7 @@ export function withDispatcher<
               }
               if (sessionlessSend) {
                 const sendType = typeof p.type === "string" ? p.type : "notify"
-                const typeRefusalApplies =
-                  incident === undefined
-                    ? sendType !== "notify" && sendType !== "status"
-                    : !["request", "notify", "status"].includes(sendType)
-                if (typeRefusalApplies) {
+                if (sendType !== "notify" && sendType !== "status") {
                   return makeError(
                     id,
                     -32003,
@@ -3974,86 +3931,6 @@ export function withDispatcher<
                 onMessageInserted,
                 sessionlessLaunch: { sid: current.verdict.sid, gen },
               })
-              if (emitterRead || managedWrite) {
-                const verifier = hooks.identityVerifier
-                const policyPath = verifier?.path ?? "(no --identity-verifier configured)"
-                const refuseIncident = (reason: string) =>
-                  makeError(
-                    id,
-                    -32003,
-                    `managed incident ${JSON.stringify(emitter)} refused by incident policy ${policyPath}: ${reason}`,
-                  )
-                if (typeof emitter !== "string" || emitter.length === 0) {
-                  return refuseIncident("emitter must be a nonempty string")
-                }
-                if (!verifier?.readIncidentPolicy) {
-                  return refuseIncident("required INCIDENT_POLICY export is unavailable")
-                }
-                let policy: ReturnType<NonNullable<LoadedIdentityVerifier["readIncidentPolicy"]>>
-                try {
-                  policy = verifier.readIncidentPolicy()
-                } catch (error) {
-                  return refuseIncident(error instanceof Error ? error.message : String(error))
-                }
-                const operation = emitterRead ? "read" : incident?.active === false ? "clear" : "raise"
-                try {
-                  // ONE fresh child answers both (28921 review): membership is read from THIS answer, never from
-                  // the boot snapshot, so a promotion that ADDS an emitter is adopted and one that REMOVES an
-                  // emitter refuses the very next operation.
-                  const grant = await policy.authorize(current.verdict, emitter, operation)
-                  if (!grant.emitters.includes(emitter)) {
-                    return refuseIncident("emitter is not managed by this host policy")
-                  }
-                  if (grant.allow !== true) {
-                    // #38898: the policy's own reason names the line that would admit this actor.
-                    return refuseIncident(grant.refusal ?? "verified identity is not authorized for this emitter")
-                  }
-                  incidentAuthorization = { emitter, operation, ...(grant.via === undefined ? {} : { via: grant.via }) }
-                } catch (error) {
-                  return refuseIncident(error instanceof Error ? error.message : String(error))
-                }
-              }
-            } else if (emitterRead || managedWrite) {
-              const verifier = hooks.identityVerifier
-              const policyPath = verifier?.path ?? "(no --identity-verifier configured)"
-              const refuseIncident = (reason: string) =>
-                makeError(
-                  id,
-                  -32003,
-                  `managed incident ${JSON.stringify(emitter)} refused by incident policy ${policyPath}: ${reason}`,
-                )
-              if (typeof emitter !== "string" || emitter.length === 0) {
-                return refuseIncident("emitter must be a nonempty string")
-              }
-              if (!verifier?.readIncidentPolicy) return refuseIncident("required INCIDENT_POLICY export is unavailable")
-              let policy: ReturnType<NonNullable<LoadedIdentityVerifier["readIncidentPolicy"]>>
-              try {
-                policy = verifier.readIncidentPolicy()
-              } catch (error) {
-                return refuseIncident(error instanceof Error ? error.message : String(error))
-              }
-              const authority = db
-                .prepare("SELECT verified_id_token FROM sessions WHERE id = ?")
-                .get(ctx.sessionId) as { verified_id_token: string | null } | null
-              const current = await verifyOneShotToken(undefined, authority?.verified_id_token, connId)
-              if (!("verdict" in current)) return refuseIncident(current.errorMessage)
-              const operation = emitterRead ? "read" : incident?.active === false ? "clear" : "raise"
-              try {
-                // ONE fresh child answers both (28921 review): membership is read from THIS answer, never from the
-                // boot snapshot, so a promotion that ADDS an emitter is adopted and one that REMOVES an emitter
-                // refuses the very next operation.
-                const grant = await policy.authorize(current.verdict, emitter, operation)
-                if (!grant.emitters.includes(emitter)) {
-                  return refuseIncident("emitter is not managed by this host policy")
-                }
-                if (grant.allow !== true) {
-                  // #38898: the policy's own reason names the line that would admit this actor.
-                  return refuseIncident(grant.refusal ?? "verified identity is not authorized for this emitter")
-                }
-                incidentAuthorization = { emitter, operation, ...(grant.via === undefined ? {} : { via: grant.via }) }
-              } catch (error) {
-                return refuseIncident(error instanceof Error ? error.message : String(error))
-              }
             }
             if (
               hooks.identityVerifier &&
@@ -4116,7 +3993,6 @@ export function withDispatcher<
               client && client.role !== "pending"
                 ? {
                     ...DAEMON_HANDLER_OPTS,
-                    incidentAuthorization,
                     declareTransportDelivery(delivery?: "push" | "pull") {
                       const registered = clients.get(connId)
                       if (!registered || registered.role === "pending" || registered.ctx.sessionId !== ctx.sessionId) {
@@ -4131,7 +4007,6 @@ export function withDispatcher<
                   }
                 : {
                     ...DAEMON_HANDLER_OPTS,
-                    ...(incidentAuthorization === undefined ? {} : { incidentAuthorization }),
                   }
             const result = await handleToolCall(ctx, method, toolParams, opts, connId)
             const current = clients.get(connId)
