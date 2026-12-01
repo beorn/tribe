@@ -140,14 +140,18 @@ async function fakeDaemon(
               ? { content: [{ text: JSON.stringify({ error: "tribe.send: invalid incident - subject is empty" }) }] }
               : { content: [{ text: JSON.stringify({ sent: true }) }] }
         } else if (request.method === "tribe.pending") {
+          const payload =
+            typeof params["close"] === "string"
+              ? params["close"] === "refuse-close"
+                ? { error: "tribe.pending: close refused for refuse-close" }
+                : { scope: "owner", owner: params["owner"], closed: 1 }
+              : params["emitter"] === "refused-emitter"
+                ? { error: "incident policy refuses read for refused-emitter" }
+                : { scope: "emitter", emitter: params["emitter"], count: 0, pending: [] }
           result = {
             content: [
               {
-                text: JSON.stringify(
-                  params["emitter"] === "refused-emitter"
-                    ? { error: "incident policy refuses read for refused-emitter" }
-                    : { scope: "emitter", emitter: params["emitter"], count: 0, pending: [] },
-                ),
+                text: JSON.stringify(payload),
               },
             ],
           }
@@ -304,6 +308,34 @@ describe("the one sender registers as what its launch's token names (25074 3d-1c
     expect(outcome).toEqual({ kind: "refused", refusal: "tribe.send: invalid incident - subject is empty" })
   })
 
+  it("closeAs registers on the launch token, calls tribe.pending {owner, close}, and surfaces in-band refusals", async () => {
+    const { socketPath, calls } = await fakeDaemon()
+    const token = launchToken("controller-down-alarm:launch", "controller-down-alarm", "service")
+
+    const closed = await tribeDaemonCalls("controller-down-alarm", {
+      socketPath,
+      env: { HAB_ID_TOKEN: token },
+    }).closeAs("@chief", "controller-down:hab:unit:habd")
+
+    expect(closed.kind).toBe("ok")
+    expect(calls.map((call) => call.method)).toEqual(["register", "tribe.members", "tribe.pending"])
+    expect(calls[0]?.params).toMatchObject({ name: "controller-down-alarm", idToken: token })
+    expect(calls[2]?.params).toEqual({ owner: "@chief", close: "controller-down:hab:unit:habd" })
+
+    const refused = await tribeDaemonCalls("controller-down-alarm", {
+      socketPath,
+      env: { HAB_ID_TOKEN: token },
+    }).closeAs("@chief", "refuse-close")
+
+    expect(refused).toEqual({ kind: "refused", refusal: "tribe.pending: close refused for refuse-close" })
+
+    const tokenless = await tribeDaemonCalls("controller-down-alarm", { socketPath, env: {} }).closeAs(
+      "@chief",
+      "controller-down:hab:unit:habd",
+    )
+    expect(tokenless.kind === "error" ? tokenless.message : "").toMatch(/controller-down-alarm: no identity token/)
+  })
+
   it("a tokenless standalone caller of launchSender fails by name, with no daemon to ask", () => {
     expect(() => launchSender("standalone-tool", {})).toThrow(
       /^standalone-tool: no identity token \(HAB_ID_TOKEN\) to send as; run it from a hab seat, or as the hab service/,
@@ -425,6 +457,11 @@ describe("a timed-out read says how long it waited and what it was reading (3393
       "sendAs",
       "tribe.send",
       (calls: ReturnType<typeof tribeDaemonCalls>) => calls.sendAs({ to: "@chief", message: "m" }),
+    ],
+    [
+      "closeAs",
+      "tribe.pending",
+      (calls: ReturnType<typeof tribeDaemonCalls>) => calls.closeAs("@chief", "controller-down:hab:unit:habd"),
     ],
   ])("%s names the wait and the call", async (_name, call, run) => {
     const socketPath = await silentDaemon()

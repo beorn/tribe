@@ -38,6 +38,8 @@ export interface TribeDaemonCalls {
   members(): Promise<DaemonCallOutcome<unknown>>
   /** Register as this launch's token names (see {@link launchSender}), then `tribe.send` with these params VERBATIM. */
   sendAs(params: Readonly<Record<string, unknown>>): Promise<SendOutcome>
+  /** Register as this launch's token names, then `tribe.pending {owner, close}` to withdraw a request ball. */
+  closeAs(owner: string, requestId: string): Promise<SendOutcome>
 }
 
 /**
@@ -86,6 +88,7 @@ export function tribeDaemonCalls(
         client.call("tribe.members", { all: true }),
       ),
     sendAs: (params) => authenticatedCall("tribe.send", params),
+    closeAs: (owner, requestId) => authenticatedCall("tribe.pending", { owner, close: requestId }),
   }
 }
 
