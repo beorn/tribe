@@ -83,13 +83,7 @@ export type EventClassification = {
 
 export interface TribeClientApi {
   /** Direct message to a single recipient (name) or the daemon's dispatcher. */
-  send(
-    recipient: string,
-    content: string,
-    type: string,
-    beadId?: string,
-    classification?: EventClassification,
-  ): void
+  send(recipient: string, content: string, type: string, beadId?: string, classification?: EventClassification): void
 
   /** Broadcast to all connected sessions (recipient = '*'). */
   broadcast(content: string, type: string, beadId?: string, classification?: EventClassification): void
