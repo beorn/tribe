@@ -32,6 +32,7 @@ import {
 } from "./github-watchlist-poller.ts"
 import { resolveGitHubWatchlistPath, type GitHubWatchEntry } from "tribe-wire/lib/github-watchlist"
 import { createTimers } from "./timers.ts"
+import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
 import { startSingleFlightTicker } from "./single-flight-ticker.ts"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"
 
@@ -870,7 +871,20 @@ export function createWorkflowIncidentRouter(
             .some((inc) => inc.subject === subject)
         if (isFailingWorkflowConclusion(run.conclusion)) {
           const summary = `${repo} ${run.name} failing on ${run.head_branch}`
-          if (!isOpen()) tellWatchers(content, "github:workflow:failure", summary)
+          const wasOpen = isOpen()
+          if (!wasOpen) {
+            process.stdout.write(
+              formatAlertObservationLine({
+                emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
+                subject,
+                condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
+                state: "firing",
+                owner: incidentOwner,
+                summary,
+              }),
+            )
+            tellWatchers(content, "github:workflow:failure", summary)
+          }
           api.send(
             incidentOwner,
             content,
@@ -893,6 +907,16 @@ export function createWorkflowIncidentRouter(
         if (run.conclusion === "success") {
           if (isOpen()) {
             const summary = `${repo} ${run.name} passed on ${run.head_branch}`
+            process.stdout.write(
+              formatAlertObservationLine({
+                emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
+                subject,
+                condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
+                state: "resolved",
+                owner: incidentOwner,
+                summary,
+              }),
+            )
             tellWatchers(content, "github:workflow:success", summary)
             api.send(
               incidentOwner,

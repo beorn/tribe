@@ -33,6 +33,15 @@ const PARTICIPANT = "@ext/beorn-mac"
 const GRANT_ID = "4b1e7c52-0000-4000-8000-00000000beef"
 const CHIEF = "@chief"
 
+let stdoutSpy: ReturnType<typeof vi.spyOn> | undefined
+beforeEach(() => {
+  stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+})
+afterEach(() => {
+  stdoutSpy?.mockRestore()
+  stdoutSpy = undefined
+})
+
 type Grant = { sid: string; generation: number; state: "active" | "revoked"; exp: number }
 
 /** Hab's grant state, as the injected verifier sees it (ruling 1's liveness branch). */

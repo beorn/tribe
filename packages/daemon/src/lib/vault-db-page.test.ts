@@ -62,15 +62,31 @@ describe("the refused-vault page (25149)", () => {
 
     pageVaultDbRefusal(ctx, null)
     expect(openBalls()).toHaveLength(0)
+    // Edge-only (@cto 58deaf4e): two raises + one resolve produce exactly 2 alert observation lines.
     expect(stdoutLines.map((line) => JSON.parse(line))).toEqual([
-      expect.objectContaining({ service: "wire", signal: "vault-db-missing", path: REFUSAL.path }),
-      expect.objectContaining({ service: "wire", signal: "vault-db-missing", path: REFUSAL.path }),
-      expect.objectContaining({ service: "wire", signal: "vault-db-ok" }),
+      expect.objectContaining({
+        service: "wire",
+        emitter: "wire",
+        subject: "vault-db",
+        condition: "missing",
+        state: "firing",
+        level: "error",
+        path: REFUSAL.path,
+      }),
+      expect.objectContaining({
+        service: "wire",
+        emitter: "wire",
+        subject: "vault-db",
+        condition: "missing",
+        state: "resolved",
+        level: "info",
+      }),
     ])
   })
 
   it("an ordinary boot with nothing open sends nothing", () => {
     pageVaultDbRefusal(ctx, null)
     expect(messageCount()).toBe(0)
+    expect(stdoutLines).toEqual([])
   })
 })

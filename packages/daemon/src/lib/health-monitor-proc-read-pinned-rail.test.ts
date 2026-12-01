@@ -12,7 +12,16 @@ import type { Database } from "bun:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+let stdoutSpy: ReturnType<typeof vi.spyOn> | undefined
+beforeEach(() => {
+  stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+})
+afterEach(() => {
+  stdoutSpy?.mockRestore()
+  stdoutSpy = undefined
+})
 import { createTribeContext } from "./context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
 import {

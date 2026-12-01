@@ -146,11 +146,12 @@ export function createHookLatencySampler(
 
       const ALL_CONDITIONS: HookLatencyCondition[] = ["hook-kill", "hook-budget-exceeded"]
       for (const condition of ALL_CONDITIONS) {
+        const wasOpen = isConditionOpen(condition)
         if (currentActive.has(condition)) {
-          pageHookLatency(api, stats, { owner, subject, budgetMs, condition })
+          pageHookLatency(api, stats, { owner, subject, budgetMs, condition, alreadyOpen: wasOpen })
           activeConditions.add(condition)
         } else {
-          if (isConditionOpen(condition)) {
+          if (wasOpen) {
             clearHookLatencyIncident(api, condition, { owner, subject, budgetMs })
             activeConditions.delete(condition)
           }

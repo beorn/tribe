@@ -31,6 +31,7 @@ import {
 } from "tribe-wire/lib/reload-pacing"
 import { cpuPressureReading, type CpuPressureReading } from "./cpu-pressure.ts"
 import { createTimers } from "./timers.ts"
+import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
 import { startSingleFlightTicker, type SingleFlightRunner, type SingleFlightStats } from "./single-flight-ticker.ts"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"
 import {
@@ -1563,12 +1564,29 @@ export function runBridgeLostTick(
   if (!arming.armed || api.getSeatTransportFacts === undefined || api.listOpenIncidents === undefined) return
   const transport = api.getSeatTransportFacts()
   const openIncidents = api.listOpenIncidents(BRIDGE_LOST_EMITTER, BRIDGE_LOST_CONDITION)
+  const openSubjects = new Set(openIncidents.map((incident) => incident.subject))
   for (const action of checkBridgeLost({ ...transport, openIncidents }, now, memory, arming.config)) {
     log.info?.(`bridge-lost ${action.kind} -> ${action.recipient}: ${action.content}`)
     const type = `health:${BRIDGE_LOST_CONDITION}`
     if (action.kind === "broadcast" || action.incident === undefined) {
       api.broadcast(action.content, type, undefined, { delivery: "push", topic: type, summary: action.summary })
     } else {
+      const wasOpen = openSubjects.has(action.incident.subject)
+      const isEdge = action.kind === "raise" ? !wasOpen : wasOpen
+      if (isEdge) {
+        process.stdout.write(
+          formatAlertObservationLine({
+            emitter: action.incident.emitter,
+            subject: action.incident.subject,
+            condition: action.incident.condition,
+            state: action.kind === "raise" ? "firing" : "resolved",
+            owner: action.recipient,
+            summary: action.summary,
+          }),
+        )
+        if (action.kind === "raise") openSubjects.add(action.incident.subject)
+        else openSubjects.delete(action.incident.subject)
+      }
       api.send(
         action.recipient,
         action.content,
@@ -1687,9 +1705,26 @@ export function runProcReadPinnedTick(
 ): void {
   if (api.listOpenIncidents === undefined) return
   const openIncidents = api.listOpenIncidents(PROC_READ_PINNED_EMITTER, PROC_READ_PINNED_CONDITION)
+  const openSubjects = new Set(openIncidents.map((incident) => incident.subject))
   const type = `health:${PROC_READ_PINNED_CONDITION}`
   for (const action of checkPinnedProcReads(observation, now, openIncidents, told)) {
     log.info?.(`proc-read-pinned ${action.kind} -> ${action.recipient}: ${action.summary}`)
+    const wasOpen = openSubjects.has(action.incident.subject)
+    const isEdge = action.kind === "raise" ? !wasOpen : wasOpen
+    if (isEdge) {
+      process.stdout.write(
+        formatAlertObservationLine({
+          emitter: action.incident.emitter,
+          subject: action.incident.subject,
+          condition: action.incident.condition,
+          state: action.kind === "raise" ? "firing" : "resolved",
+          owner: action.recipient,
+          summary: action.summary,
+        }),
+      )
+      if (action.kind === "raise") openSubjects.add(action.incident.subject)
+      else openSubjects.delete(action.incident.subject)
+    }
     api.send(
       action.recipient,
       action.content,

@@ -72,6 +72,7 @@
     "./lib/delivery-report": "./src/lib/delivery-report.ts",
     "./lib/delivery-ledger": "./src/lib/delivery-ledger.ts",
     "./lib/github-watchlist": "./src/lib/github-watchlist.ts",
+    "./lib/alert-observation": "./src/lib/alert-observation.ts",
     "./http": "./src/http-adapter.ts"
   },
   "publishConfig": {
@@ -239,6 +240,10 @@
         "types": "./dist/lib/github-watchlist.d.mts",
         "import": "./dist/lib/github-watchlist.mjs"
       },
+      "./lib/alert-observation": {
+        "types": "./dist/lib/alert-observation.d.mts",
+        "import": "./dist/lib/alert-observation.mjs"
+      },
       "./http": {
         "types": "./dist/http-adapter.d.mts",
         "import": "./dist/http-adapter.mjs"
@@ -307,6 +312,7 @@
       "src/lib/delivery-ledger.ts",
       "src/lib/delivery-report.ts",
       "src/lib/github-watchlist.ts",
+      "src/lib/alert-observation.ts",
       "src/http-adapter.ts"
     ],
     "format": "esm",

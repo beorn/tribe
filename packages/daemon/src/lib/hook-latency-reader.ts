@@ -22,6 +22,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { createLogger } from "loggily"
 import { RECORD_PREVIOUS_SEGMENT_SUFFIX } from "tribe-injection-envelope"
 import type { TribeClientApi } from "./plugin-api.ts"
+import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
 
 const log = createLogger("tribe:hook-latency")
 
@@ -101,6 +102,8 @@ export interface PageHookLatencyOptions {
   subject?: string
   budgetMs?: number
   condition?: HookLatencyCondition
+  /** True when this condition is already open; suppresses repeat structured log lines on per-tick upserts (@cto 58deaf4e). */
+  alreadyOpen?: boolean
 }
 
 export interface PageHookLatencyResult {
@@ -479,6 +482,18 @@ export function pageHookLatency(
 
   const { summary, content, condition } = formatHookLatencyPage(stats, options)
   const isKill = condition === "hook-kill"
+  if (!options?.alreadyOpen) {
+    process.stdout.write(
+      formatAlertObservationLine({
+        emitter: HOOK_LATENCY_EMITTER,
+        subject,
+        condition,
+        state: "firing",
+        owner,
+        summary,
+      }),
+    )
+  }
 
   api.send(
     owner,
@@ -514,6 +529,16 @@ export function clearHookLatencyIncident(
   const subject = rawSubject.replaceAll(":", "/")
   const summary = `Prompt hook condition cleared: ${condition} for ${subject}`
   const content = `Prompt hook condition '${condition}' for ${subject} has recovered and is now clear.`
+  process.stdout.write(
+    formatAlertObservationLine({
+      emitter: HOOK_LATENCY_EMITTER,
+      subject,
+      condition,
+      state: "resolved",
+      owner,
+      summary,
+    }),
+  )
 
   api.send(
     owner,

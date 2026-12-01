@@ -5,6 +5,15 @@
  * @testonly none
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+
+let stdoutSpy: ReturnType<typeof vi.spyOn> | undefined
+beforeEach(() => {
+  stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+})
+afterEach(() => {
+  stdoutSpy?.mockRestore()
+  stdoutSpy = undefined
+})
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"

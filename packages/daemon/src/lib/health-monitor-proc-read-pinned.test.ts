@@ -6,7 +6,16 @@
  * @testonly none
  */
 
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+let stdoutSpy: ReturnType<typeof vi.spyOn> | undefined
+beforeEach(() => {
+  stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+})
+afterEach(() => {
+  stdoutSpy?.mockRestore()
+  stdoutSpy = undefined
+})
 import { incidentKey } from "../../../wire/src/lib/incident.ts"
 import {
   checkPinnedProcReads,

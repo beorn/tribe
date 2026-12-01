@@ -18,6 +18,7 @@ import type { PollError, PollHealth, RateLimitInfo } from "./github-plugin.ts"
 import { rateLimitInfoOf } from "./github-plugin.ts"
 import type { GitHubWatchlistCursorStore, WatchedItemCursor } from "./github-watchlist-cursor-store.ts"
 import type { TribeClientApi } from "./plugin-api.ts"
+import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
 
 export const GITHUB_WATCHLIST_INCIDENT_EMITTER = "github"
 export const GITHUB_WATCHLIST_INCIDENT_SUBJECT = "watchlist"
@@ -139,8 +140,21 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
   }
 
   function raiseIncident(summary: string, detail: string): void {
-    if (isIncidentOpen() && summary === lastIncidentSummary) return
+    const wasOpen = isIncidentOpen()
+    if (wasOpen && summary === lastIncidentSummary) return
     lastIncidentSummary = summary
+    if (!wasOpen) {
+      process.stdout.write(
+        formatAlertObservationLine({
+          emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
+          subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
+          condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
+          state: "firing",
+          owner: incidentOwner,
+          summary,
+        }),
+      )
+    }
     options.api.send(
       incidentOwner,
       detail,
@@ -166,6 +180,16 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       return
     }
     lastIncidentSummary = ""
+    process.stdout.write(
+      formatAlertObservationLine({
+        emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
+        subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
+        condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
+        state: "resolved",
+        owner: incidentOwner,
+        summary: "github watchlist polling recovered",
+      }),
+    )
     options.api.send(
       incidentOwner,
       detail,

@@ -9,7 +9,16 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+
+let stdoutSpy: ReturnType<typeof vi.spyOn> | undefined
+beforeEach(() => {
+  stdoutSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true)
+})
+afterEach(() => {
+  stdoutSpy?.mockRestore()
+  stdoutSpy = undefined
+})
 import { addGitHubWatchEntry, readGitHubWatchlist } from "tribe-wire/lib/github-watchlist"
 import { createPollHealth, type RateLimitInfo } from "./github-plugin.ts"
 import { openGitHubWatchlistCursorStore } from "./github-watchlist-cursor-store.ts"

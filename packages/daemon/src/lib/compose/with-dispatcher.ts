@@ -34,6 +34,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto"
 import { type Socket as NetSocket } from "node:net"
 import { isAbsolute } from "node:path"
 import { createLogger } from "loggily"
+import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
 import {
   ANDON_CONDITION,
   ANDON_EMITTER,
@@ -321,6 +322,16 @@ export function withDispatcher<
         if (held.sid !== sid || held.gen !== gen) return
       }
       const summary = `${client.name}: generation ${gen} holds ${client.name} alone; the duplicate-join conflict ended`
+      process.stdout.write(
+        formatAlertObservationLine({
+          emitter: incident.emitter,
+          subject: incident.subject,
+          condition: incident.condition,
+          state: "resolved",
+          owner,
+          summary,
+        }),
+      )
       sendMessage(
         daemonCtx,
         owner,
@@ -338,6 +349,18 @@ export function withDispatcher<
     function recordIdentityVerifierFault(verifier: string, cause: string): void {
       const issue = `identity verifier ${verifier} failed: ${cause}`
       if (identityVerifierFaultIssue === issue) return
+      if (identityVerifierFaultIssue === null) {
+        process.stdout.write(
+          formatAlertObservationLine({
+            emitter: IDENTITY_VERIFIER_INCIDENT.emitter,
+            subject: IDENTITY_VERIFIER_INCIDENT.subject,
+            condition: IDENTITY_VERIFIER_INCIDENT.condition,
+            state: "firing",
+            owner: "@chief",
+            summary: issue,
+          }),
+        )
+      }
       sendMessage(
         daemonCtx,
         "@chief",
@@ -358,6 +381,16 @@ export function withDispatcher<
 
     function clearIdentityVerifierFault(): void {
       if (identityVerifierFaultIssue === null) return
+      process.stdout.write(
+        formatAlertObservationLine({
+          emitter: IDENTITY_VERIFIER_INCIDENT.emitter,
+          subject: IDENTITY_VERIFIER_INCIDENT.subject,
+          condition: IDENTITY_VERIFIER_INCIDENT.condition,
+          state: "resolved",
+          owner: "@chief",
+          summary: "identity verifier repaired",
+        }),
+      )
       sendMessage(
         daemonCtx,
         "@chief",
@@ -3340,6 +3373,24 @@ export function withDispatcher<
                       `${watch ? "authenticated watch attached" : "old Ag watch absent"}`
                     : `${resolvedName}: verified generation ${verifiedGen} competes with generation ${held.gen}, ` +
                       `but exact incarnation proof is unavailable: ${proofGap}; no yield notice`
+                const duplicateIncident = { emitter: "wire", subject, condition: "conflict" } as const
+                if (
+                  stmts.selectIncidentCondition.get({
+                    $request_id: incidentKey(duplicateIncident),
+                    $recipient: t.config.duplicateIncidentOwner,
+                  }) === null
+                ) {
+                  process.stdout.write(
+                    formatAlertObservationLine({
+                      emitter: duplicateIncident.emitter,
+                      subject: duplicateIncident.subject,
+                      condition: duplicateIncident.condition,
+                      state: "firing",
+                      owner: t.config.duplicateIncidentOwner,
+                      summary,
+                    }),
+                  )
+                }
                 sendMessage(
                   daemonCtx,
                   t.config.duplicateIncidentOwner,

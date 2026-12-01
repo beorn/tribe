@@ -8,9 +8,9 @@
  */
 
 import { incidentKey, type IncidentIdentity } from "tribe-wire"
+import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
 import type { TribeContext } from "./context.ts"
 import { sendMessage } from "./messaging.ts"
-import { emitWireAlertLog } from "./structured-alert-log.ts"
 
 export const VAULT_DB_INCIDENT: IncidentIdentity = { emitter: "wire", subject: "vault-db", condition: "missing" }
 
@@ -18,17 +18,21 @@ export function pageVaultDbRefusal(
   ctx: TribeContext,
   refusal: { readonly path: string; readonly reason: string } | null,
 ): void {
+  const open = ctx.stmts.selectPendingSettlementsForRequest.all({ $request_id: incidentKey(VAULT_DB_INCIDENT) })
   if (refusal) {
-    emitWireAlertLog({
-      level: "warn",
-      name: "wire:alert",
-      msg: `vault-db refused: ${refusal.reason}`,
-      fields: {
-        signal: "vault-db-missing",
-        path: refusal.path,
-        reason: refusal.reason,
-      },
-    })
+    if (open.length === 0) {
+      process.stdout.write(
+        formatAlertObservationLine({
+          emitter: VAULT_DB_INCIDENT.emitter,
+          subject: VAULT_DB_INCIDENT.subject,
+          condition: VAULT_DB_INCIDENT.condition,
+          state: "firing",
+          owner: "@chief",
+          summary: `vault-db refused: ${refusal.reason}`,
+          extra: { path: refusal.path, reason: refusal.reason },
+        }),
+      )
+    }
     sendMessage(
       ctx,
       "@chief",
@@ -42,14 +46,17 @@ export function pageVaultDbRefusal(
     )
     return
   }
-  emitWireAlertLog({
-    level: "info",
-    name: "wire:alert",
-    msg: "vault-db present",
-    fields: { signal: "vault-db-ok" },
-  })
-  const open = ctx.stmts.selectPendingSettlementsForRequest.all({ $request_id: incidentKey(VAULT_DB_INCIDENT) })
   if (open.length === 0) return
+  process.stdout.write(
+    formatAlertObservationLine({
+      emitter: VAULT_DB_INCIDENT.emitter,
+      subject: VAULT_DB_INCIDENT.subject,
+      condition: VAULT_DB_INCIDENT.condition,
+      state: "resolved",
+      owner: "@chief",
+      summary: "vault-db present",
+    }),
+  )
   sendMessage(
     ctx,
     "@chief",
