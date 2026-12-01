@@ -53,16 +53,12 @@ describe("the refused-vault page (25149)", () => {
     ctx.stmts.selectPendingSettlementsForRequest.all({ $request_id: incidentKey(VAULT_DB_INCIDENT) })
   const messageCount = () => (db.query("SELECT count(*) AS n FROM messages").get() as { n: number }).n
 
-  it("raises one ball across refused restarts, naming the path, and clears it on a boot that finds the file", () => {
+  it("emits firing observation on refused boot and resolved observation on healthy boot with zero legacy incident messages", () => {
     pageVaultDbRefusal(ctx, REFUSAL)
-    pageVaultDbRefusal(ctx, REFUSAL)
-    expect(openBalls()).toHaveLength(1)
-    const page = db.query("SELECT content FROM messages ORDER BY rowid DESC LIMIT 1").get() as { content: string }
-    expect(page.content).toContain("--vault-db /moved/state.db does not exist")
-
     pageVaultDbRefusal(ctx, null)
+
     expect(openBalls()).toHaveLength(0)
-    // Edge-only (@cto 58deaf4e): two raises + one resolve produce exactly 2 alert observation lines.
+    expect(messageCount()).toBe(0)
     expect(stdoutLines.map((line) => JSON.parse(line))).toEqual([
       expect.objectContaining({
         service: "wire",
@@ -70,6 +66,7 @@ describe("the refused-vault page (25149)", () => {
         subject: "vault-db",
         condition: "missing",
         state: "firing",
+        owner: "@chief",
         level: "error",
         path: REFUSAL.path,
       }),
@@ -79,14 +76,23 @@ describe("the refused-vault page (25149)", () => {
         subject: "vault-db",
         condition: "missing",
         state: "resolved",
+        owner: "@chief",
         level: "info",
       }),
     ])
   })
 
-  it("an ordinary boot with nothing open sends nothing", () => {
+  it("an ordinary boot sends no legacy incident message and emits an idempotent resolved observation", () => {
     pageVaultDbRefusal(ctx, null)
     expect(messageCount()).toBe(0)
-    expect(stdoutLines).toEqual([])
+    expect(stdoutLines.map((line) => JSON.parse(line))).toEqual([
+      expect.objectContaining({
+        emitter: "wire",
+        subject: "vault-db",
+        condition: "missing",
+        state: "resolved",
+        owner: "@chief",
+      }),
+    ])
   })
 })

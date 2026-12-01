@@ -31,7 +31,7 @@ import {
 } from "tribe-wire/lib/reload-pacing"
 import { cpuPressureReading, type CpuPressureReading } from "./cpu-pressure.ts"
 import { createTimers } from "./timers.ts"
-import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
+import { createEdgeAlertEmitter, type EdgeAlertObservationEmitter } from "tribe-wire/lib/alert-observation"
 import { startSingleFlightTicker, type SingleFlightRunner, type SingleFlightStats } from "./single-flight-ticker.ts"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"
 import {
@@ -78,8 +78,9 @@ function cpuPressureClause(cpu: HealthMetrics["cpu"]): string {
   const rule =
     cpu.runnableTasks === undefined && cpu.runnableUnavailable === undefined ? "load" : "load and runnable depth"
   const pressure = cpu.cpuPressure
-  if (pressure === undefined)
+  if (pressure === undefined) {
     return ` Busy-host notice, not evidence of starvation: this rule reads ${rule} only, and no CPU pressure reading gates it yet.`
+  }
   switch (pressure.kind) {
     case "measured":
       return ` CPU pressure some avg60 ${pressure.someAvg60Percent.toFixed(2)}% from the same host:scalars fact; no pressure floor gates this page yet.`
@@ -1554,51 +1555,73 @@ export function checkBridgeLost(
   return actions
 }
 
-/** Read the tick's facts from the daemon and deliver checkBridgeLost's actions on the incident rail. */
+const bridgeLostEdgeEmitters = new WeakMap<BridgeLostMemory, EdgeAlertObservationEmitter>()
+const bridgeLostOpenAlerts = new WeakMap<BridgeLostMemory, Map<string, string>>()
+
+function bridgeLostEdgeEmitter(memory: BridgeLostMemory): EdgeAlertObservationEmitter {
+  let emitter = bridgeLostEdgeEmitters.get(memory)
+  if (emitter === undefined) {
+    emitter = createEdgeAlertEmitter((line) => {
+      process.stdout.write(line)
+    })
+    bridgeLostEdgeEmitters.set(memory, emitter)
+  }
+  return emitter
+}
+
+function bridgeLostOpenMap(memory: BridgeLostMemory): Map<string, string> {
+  let open = bridgeLostOpenAlerts.get(memory)
+  if (open === undefined) {
+    open = new Map()
+    bridgeLostOpenAlerts.set(memory, open)
+  }
+  return open
+}
+
+/** Read the tick's facts from the daemon and emit checkBridgeLost's edge observations on stdout (#31086 cutover). */
 export function runBridgeLostTick(
   api: TribeClientApi,
   arming: BridgeLostArming,
   memory: BridgeLostMemory,
   now: number,
 ): void {
-  if (!arming.armed || api.getSeatTransportFacts === undefined || api.listOpenIncidents === undefined) return
+  if (!arming.armed || api.getSeatTransportFacts === undefined) return
   const transport = api.getSeatTransportFacts()
-  const openIncidents = api.listOpenIncidents(BRIDGE_LOST_EMITTER, BRIDGE_LOST_CONDITION)
-  const openSubjects = new Set(openIncidents.map((incident) => incident.subject))
+  const openMap = bridgeLostOpenMap(memory)
+  const edgeEmitter = bridgeLostEdgeEmitter(memory)
+  const openIncidents = [...openMap.entries()].map(([subject, recipient]) => ({ subject, recipient }))
+  const missingNames = new Set(transport.missing.map((row) => row.name))
+  const defaultOwner = arming.config.owners[0] ?? "@chief"
   for (const action of checkBridgeLost({ ...transport, openIncidents }, now, memory, arming.config)) {
     log.info?.(`bridge-lost ${action.kind} -> ${action.recipient}: ${action.content}`)
     const type = `health:${BRIDGE_LOST_CONDITION}`
     if (action.kind === "broadcast" || action.incident === undefined) {
       api.broadcast(action.content, type, undefined, { delivery: "push", topic: type, summary: action.summary })
     } else {
-      const wasOpen = openSubjects.has(action.incident.subject)
-      const isEdge = action.kind === "raise" ? !wasOpen : wasOpen
-      if (isEdge) {
-        process.stdout.write(
-          formatAlertObservationLine({
-            emitter: action.incident.emitter,
-            subject: action.incident.subject,
-            condition: action.incident.condition,
-            state: action.kind === "raise" ? "firing" : "resolved",
-            owner: action.recipient,
-            summary: action.summary,
-          }),
-        )
-        if (action.kind === "raise") openSubjects.add(action.incident.subject)
-        else openSubjects.delete(action.incident.subject)
-      }
-      api.send(
-        action.recipient,
-        action.content,
-        type,
-        undefined,
-        { delivery: "push", topic: type, summary: action.summary },
-        {
-          ...action.incident,
-          active: action.kind === "raise",
-        },
-      )
+      edgeEmitter.emit({
+        emitter: action.incident.emitter,
+        subject: action.incident.subject,
+        condition: action.incident.condition,
+        state: action.kind === "raise" ? "firing" : "resolved",
+        owner: action.recipient,
+        summary: action.summary,
+      })
+      if (action.kind === "raise") openMap.set(action.incident.subject, action.recipient)
+      else openMap.delete(action.incident.subject)
     }
+  }
+  // Emit absent -> resolved once for every healthy connected/exited seat so a restarted daemon resolves any
+  // pre-restart firing bridge-lost alert; createEdgeAlertEmitter suppresses all subsequent healthy ticks.
+  for (const seat of [...transport.connected, ...transport.exited.keys()]) {
+    if (missingNames.has(seat) || openMap.has(seat)) continue
+    edgeEmitter.emit({
+      emitter: BRIDGE_LOST_EMITTER,
+      subject: seat,
+      condition: BRIDGE_LOST_CONDITION,
+      state: "resolved",
+      owner: defaultOwner,
+      summary: `${seat}: bridge healthy`,
+    })
   }
 }
 
@@ -1696,44 +1719,38 @@ export function checkPinnedProcReads(
   return actions
 }
 
-/** Deliver checkPinnedProcReads's actions on the incident rail, reading open incidents from the durable tracker. */
+const procReadPinnedEdgeEmitters = new WeakMap<Map<string, string>, EdgeAlertObservationEmitter>()
+
+function procReadPinnedEdgeEmitter(told: Map<string, string>): EdgeAlertObservationEmitter {
+  let emitter = procReadPinnedEdgeEmitters.get(told)
+  if (emitter === undefined) {
+    emitter = createEdgeAlertEmitter((line) => {
+      process.stdout.write(line)
+    })
+    procReadPinnedEdgeEmitters.set(told, emitter)
+  }
+  return emitter
+}
+
+/** Emit checkPinnedProcReads's edge observations on stdout through createEdgeAlertEmitter (#31086 cutover). */
 export function runProcReadPinnedTick(
-  api: TribeClientApi,
+  _api: TribeClientApi,
   observation: CollectedProcessObservation,
   told: Map<string, string>,
   now: number,
 ): void {
-  if (api.listOpenIncidents === undefined) return
-  const openIncidents = api.listOpenIncidents(PROC_READ_PINNED_EMITTER, PROC_READ_PINNED_CONDITION)
-  const openSubjects = new Set(openIncidents.map((incident) => incident.subject))
-  const type = `health:${PROC_READ_PINNED_CONDITION}`
+  const edgeEmitter = procReadPinnedEdgeEmitter(told)
+  const openIncidents = [...told.keys()].map((subject) => ({ subject, recipient: PROC_READ_PINNED_OWNER }))
   for (const action of checkPinnedProcReads(observation, now, openIncidents, told)) {
     log.info?.(`proc-read-pinned ${action.kind} -> ${action.recipient}: ${action.summary}`)
-    const wasOpen = openSubjects.has(action.incident.subject)
-    const isEdge = action.kind === "raise" ? !wasOpen : wasOpen
-    if (isEdge) {
-      process.stdout.write(
-        formatAlertObservationLine({
-          emitter: action.incident.emitter,
-          subject: action.incident.subject,
-          condition: action.incident.condition,
-          state: action.kind === "raise" ? "firing" : "resolved",
-          owner: action.recipient,
-          summary: action.summary,
-        }),
-      )
-      if (action.kind === "raise") openSubjects.add(action.incident.subject)
-      else openSubjects.delete(action.incident.subject)
-    }
-    api.send(
-      action.recipient,
-      action.content,
-      type,
-      undefined,
-      { delivery: "push", topic: type, summary: action.summary },
-      { ...action.incident, active: action.kind === "raise" },
-    )
-    // Recorded only once the send has landed: a send that throws is retried on the next tick, never silenced.
+    edgeEmitter.emit({
+      emitter: action.incident.emitter,
+      subject: action.incident.subject,
+      condition: action.incident.condition,
+      state: action.kind === "raise" ? "firing" : "resolved",
+      owner: action.recipient,
+      summary: action.summary,
+    })
     if (action.kind === "raise") told.set(action.incident.subject, action.summary)
     else told.delete(action.incident.subject)
   }

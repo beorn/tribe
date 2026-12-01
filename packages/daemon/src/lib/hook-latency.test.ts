@@ -165,19 +165,24 @@ describe("Prompt hook latency reader & paging (25304)", () => {
       },
     } as unknown as TribeClientApi
 
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     const result = pageHookLatency(api, stats, { owner: "@dev/11", budgetMs: 1500 })
     expect(result.paged).toBe(true)
-    expect(sent).toHaveLength(1)
-    expect(sent[0]!.recipient).toBe("@dev/11")
-    expect(sent[0]!.content).toContain("Hourly kill count: 1")
-    expect(sent[0]!.content).toContain("sess-killed-at-30s")
-    expect(sent[0]!.content).toContain("2026-09-25T12:05:00.000Z")
-    expect(sent[0]!.incident).toMatchObject({
-      emitter: HOOK_LATENCY_EMITTER,
-      subject: HOOK_LATENCY_SUBJECT,
-      condition: "hook-kill",
-      active: true,
-    })
+    expect(sent).toHaveLength(0)
+    expect(observations).toEqual([
+      expect.objectContaining({
+        emitter: HOOK_LATENCY_EMITTER,
+        subject: HOOK_LATENCY_SUBJECT,
+        condition: "hook-kill",
+        state: "firing",
+        owner: "@dev/11",
+        summary: expect.stringContaining("kill"),
+      }),
+    ])
   })
 
   test("Acceptance 3: A seeded 10 s recall stall in a fixture produces exactly one page naming the step", () => {
@@ -257,24 +262,26 @@ describe("Prompt hook latency reader & paging (25304)", () => {
       },
     } as unknown as TribeClientApi
 
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     // Execute paging
     const result = pageHookLatency(api, stats, { owner: "@dev/11", budgetMs: 1500 })
 
     expect(result.paged).toBe(true)
-    // EXACTLY ONE page produced!
-    expect(sent).toHaveLength(1)
-    expect(sent[0]!.recipient).toBe("@dev/11")
-
-    // The page explicitly names the step: "recall"!
-    const pageText = `${sent[0]!.classification?.summary} \n ${sent[0]!.content}`
-    expect(pageText).toContain("recall")
-    expect(sent[0]!.content).toContain("Slowest step: recall")
-    expect(sent[0]!.incident).toMatchObject({
-      emitter: HOOK_LATENCY_EMITTER,
-      subject: HOOK_LATENCY_SUBJECT,
-      condition: "hook-budget-exceeded",
-      active: true,
-    })
+    expect(sent).toHaveLength(0)
+    expect(observations).toEqual([
+      expect.objectContaining({
+        emitter: HOOK_LATENCY_EMITTER,
+        subject: HOOK_LATENCY_SUBJECT,
+        condition: "hook-budget-exceeded",
+        state: "firing",
+        owner: "@dev/11",
+        summary: expect.stringContaining("recall"),
+      }),
+    ])
   })
 
   test("runs within budget produce no page", () => {
@@ -403,28 +410,33 @@ describe("Prompt hook latency reader & paging (25304)", () => {
       },
     } as unknown as TribeClientApi
 
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
+
     // pageHookLatency without explicit owner/subject
     const res = pageHookLatency(api, stats)
     expect(res.paged).toBe(true)
-    expect(sent).toHaveLength(1)
-    expect(sent[0]!.recipient).toBe(DEFAULT_HOOK_LATENCY_OWNER) // "@chief"
-    expect(sent[0]!.incident).toEqual({
-      emitter: HOOK_LATENCY_EMITTER, // "prompt-hook-latency"
-      subject: HOOK_LATENCY_SUBJECT, // "recall:hook:prompt"
+    expect(sent).toHaveLength(0)
+    expect(observations[0]).toMatchObject({
+      emitter: HOOK_LATENCY_EMITTER,
+      subject: HOOK_LATENCY_SUBJECT,
       condition: "hook-kill",
-      active: true,
+      state: "firing",
+      owner: DEFAULT_HOOK_LATENCY_OWNER,
     })
 
     // clearHookLatencyIncident without explicit owner/subject
     clearHookLatencyIncident(api, "hook-kill")
-    expect(sent).toHaveLength(2)
-    expect(sent[1]!.recipient).toBe(DEFAULT_HOOK_LATENCY_OWNER) // "@chief"
-    expect(sent[1]!.type).toBe("notify")
-    expect(sent[1]!.incident).toEqual({
+    expect(sent).toHaveLength(0)
+    expect(observations[1]).toMatchObject({
       emitter: HOOK_LATENCY_EMITTER,
       subject: HOOK_LATENCY_SUBJECT,
       condition: "hook-kill",
-      active: false,
+      state: "resolved",
+      owner: DEFAULT_HOOK_LATENCY_OWNER,
     })
   })
 
@@ -565,17 +577,25 @@ describe("Prompt hook latency reader & paging (25304)", () => {
     ]
     writeFileSync(logPath, hour1Lines.join("\n") + "\n", "utf8")
 
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
+
     sampler.sample()
 
-    // Witness: Bad hour opens incident ball (active: true) on @chief
-    expect(sent).toHaveLength(1)
-    expect(sent[0]!.recipient).toBe("@chief")
-    expect(sent[0]!.incident).toEqual({
-      emitter: HOOK_LATENCY_EMITTER,
-      subject: HOOK_LATENCY_SUBJECT,
-      condition: "hook-budget-exceeded",
-      active: true,
-    })
+    // Witness: Bad hour emits firing observation for hook-budget-exceeded (plus one absent->resolved for healthy hook-kill)
+    expect(sent).toHaveLength(0)
+    expect(observations.filter((o) => o.condition === "hook-budget-exceeded")).toEqual([
+      expect.objectContaining({
+        emitter: HOOK_LATENCY_EMITTER,
+        subject: HOOK_LATENCY_SUBJECT,
+        condition: "hook-budget-exceeded",
+        state: "firing",
+        owner: "@chief",
+      }),
+    ])
     expect(sampler.activeConditions.has("hook-budget-exceeded")).toBe(true)
 
     // --- HOUR 2: GOOD HOUR (normal run, 150ms elapsed, well within 1500ms budget, 0 kills) ---
@@ -606,28 +626,30 @@ describe("Prompt hook latency reader & paging (25304)", () => {
 
     sampler.sample()
 
-    // Witness: Good hour sends clearing edge (active: false) on @chief
-    expect(sent).toHaveLength(2)
-    expect(sent[1]!.recipient).toBe("@chief")
-    expect(sent[1]!.type).toBe("notify")
-    expect(sent[1]!.incident).toEqual({
-      emitter: HOOK_LATENCY_EMITTER,
-      subject: HOOK_LATENCY_SUBJECT,
-      condition: "hook-budget-exceeded",
-      active: false,
-    })
+    // Witness: Good hour emits resolved observation for hook-budget-exceeded
+    expect(sent).toHaveLength(0)
+    expect(observations.filter((o) => o.condition === "hook-budget-exceeded").map((o) => o.state)).toEqual([
+      "firing",
+      "resolved",
+    ])
     expect(sampler.activeConditions.has("hook-budget-exceeded")).toBe(false)
 
     // --- HOUR 3: ANOTHER GOOD HOUR ---
-    // Nothing was active, so no clear and no page sent
+    // Nothing changed, so no new observations emitted
+    const countBeforeHour3 = observations.length
     sampler.sample()
-    expect(sent).toHaveLength(2)
+    expect(observations).toHaveLength(countBeforeHour3)
 
     delete process.env.INJECTION_DEBUG_LOG
   })
 
-  test("Real SQLite incident ball lifecycle (opens on bad hour, settles on good hour with incident-cleared)", async () => {
+  test("Edge-only observation lifecycle across bad -> bad -> restart -> good hours with zero SQLite incident balls", async () => {
     process.env.INJECTION_DEBUG_LOG = logPath
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     const db = openDatabase(join(tempDir, "tribe-incident.db"))
     const stmts = createStatements(db)
     const ctx = createTribeContext({
@@ -659,19 +681,6 @@ describe("Prompt hook latency reader & paging (25304)", () => {
       ) => {
         sendMessage(ctx, recipient, content, type, beadId, undefined, "direct", classification ?? {}, { incident })
       },
-      listOpenIncidents: (emitter: string, condition: string) => {
-        const rows = stmts.selectOpenIncidentsByEmitter.all({ $prefix: `${emitter}:` }) as Array<{
-          request_id: string
-          recipient: string
-        }>
-        return rows.flatMap((row) => {
-          const parts = row.request_id.split(":")
-          if (parts[0] === emitter && parts[2] === condition) {
-            return [{ subject: parts[1]!, recipient: row.recipient }]
-          }
-          return []
-        })
-      },
       claimDedup: () => true,
       broadcast: () => {},
     } as unknown as TribeClientApi
@@ -683,7 +692,7 @@ describe("Prompt hook latency reader & paging (25304)", () => {
       subject: HOOK_LATENCY_SUBJECT,
     })
 
-    // Bad hour: Seeded 10s stall
+    // Bad hour: Seeded 10s stall (two samples -> 1 firing line for hook-budget-exceeded, 0 SQLite incident balls)
     const hour1Base = Date.now() - 3000_000
     writeFileSync(
       logPath,
@@ -712,14 +721,20 @@ describe("Prompt hook latency reader & paging (25304)", () => {
     )
 
     sampler.sample()
+    sampler.sample()
+    expect(stmts.selectPendingSettlementsForRequest.all({ $request_id: expectedKey })).toHaveLength(0)
+    expect(observations.filter((o) => o.condition === "hook-budget-exceeded")).toEqual([
+      expect.objectContaining({ state: "firing", owner: "@chief" }),
+    ])
 
-    // Verify ball is open in SQLite pending_request table
-    const openBallsHour1 = stmts.selectPendingSettlementsForRequest.all({ $request_id: expectedKey }) as any[]
-    expect(openBallsHour1).toHaveLength(1)
-    expect(openBallsHour1[0]!.request_id).toBe(expectedKey)
-    expect(openBallsHour1[0]!.recipient).toBe("@chief")
-
-    // Good hour: 150ms run
+    // Restart (brand-new sampler) + Good hour: 150ms run -> emits exactly 1 resolved line for hook-budget-exceeded,
+    // then 0 on a repeat healthy sample (@cto 20262bc3).
+    const restartedSampler = createHookLatencySampler(api, {
+      pollIntervalMs: 3600_000,
+      budgetMs: 1500,
+      owner: "@chief",
+      subject: HOOK_LATENCY_SUBJECT,
+    })
     const hour2Base = Date.now() - 500_000
     writeFileSync(
       logPath,
@@ -747,23 +762,13 @@ describe("Prompt hook latency reader & paging (25304)", () => {
       "utf8",
     )
 
-    sampler.sample()
-
-    // Verify ball is CLOSED in SQLite pending_request table!
-    const openBallsHour2 = stmts.selectPendingSettlementsForRequest.all({ $request_id: expectedKey }) as any[]
-    expect(openBallsHour2).toHaveLength(0)
-
-    // Verify settled event recorded with settlement = "incident-cleared"
-    const settledEvents = db
-      .prepare("SELECT content FROM messages WHERE kind = 'event' AND type = 'event.ball.settled'")
-      .all() as Array<{ content: string }>
-    expect(settledEvents.map((r) => JSON.parse(r.content))).toEqual([
-      expect.objectContaining({
-        request_id: expectedKey,
-        recipient: "@chief",
-        settlement: "incident-cleared",
-      }),
+    restartedSampler.sample()
+    restartedSampler.sample()
+    expect(observations.filter((o) => o.condition === "hook-budget-exceeded").map((o) => o.state)).toEqual([
+      "firing",
+      "resolved",
     ])
+    expect(stmts.selectPendingSettlementsForRequest.all({ $request_id: expectedKey })).toHaveLength(0)
 
     delete process.env.INJECTION_DEBUG_LOG
     db.close()

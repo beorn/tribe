@@ -357,33 +357,117 @@ describe("createWatchlistPoller (#38449)", () => {
       },
     })
 
-    // 1. 403 rate limit raises incident
-    await poller.pollOnce()
-    const incidentKey = `${GITHUB_WATCHLIST_INCIDENT_EMITTER}:${GITHUB_WATCHLIST_INCIDENT_SUBJECT}:${GITHUB_WATCHLIST_INCIDENT_CONDITION}`
-    expect(openIncidents.has(incidentKey)).toBe(true)
-    expect(sent.at(-1)?.recipient).toBe("@chief")
-    expect(sent.at(-1)?.incident?.active).toBe(true)
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
 
-    // 2. Advance past reset pause -> recover with healthy quota -> incident clears
+    // 1. 403 rate limit emits firing observation (and sends no legacy incident)
+    await poller.pollOnce()
+    expect(openIncidents.size).toBe(0)
+    expect(sent.filter((s) => s.incident !== undefined)).toHaveLength(0)
+    expect(observations.at(-1)).toMatchObject({
+      emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
+      subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
+      condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
+      state: "firing",
+      owner: "@chief",
+    })
+
+    // 2. Advance past reset pause -> recover with healthy quota -> emits resolved observation
     nowMs += 11 * 60_000
     mode = "healthy"
     await poller.pollOnce()
-    expect(openIncidents.has(incidentKey)).toBe(false)
-    expect(sent.at(-1)?.incident?.active).toBe(false)
+    expect(observations.at(-1)).toMatchObject({
+      emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
+      subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
+      condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
+      state: "resolved",
+      owner: "@chief",
+    })
 
-    // 3. Remaining drops under 500 (420) -> raises incident BEFORE hitting 0
+    // 3. Remaining drops under 500 (420) -> emits firing observation BEFORE hitting 0
     nowMs += 60_000
     mode = "low-quota"
     await poller.pollOnce()
-    expect(openIncidents.has(incidentKey)).toBe(true)
-    expect(sent.at(-1)?.content).toContain("420/5000")
-    expect(sent.at(-1)?.incident?.active).toBe(true)
+    expect(observations.at(-1)).toMatchObject({
+      emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
+      subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
+      condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
+      state: "firing",
+      owner: "@chief",
+      summary: expect.stringContaining("420/5000"),
+    })
 
-    // 4. Quota recovers -> clears incident again
+    // 4. Quota recovers -> emits resolved observation again (4 total edges)
     nowMs += 60_000
     mode = "healthy"
     await poller.pollOnce()
-    expect(openIncidents.has(incidentKey)).toBe(false)
+    expect(observations.map((o) => o.state)).toEqual(["firing", "resolved", "firing", "resolved"])
+    expect(openIncidents.size).toBe(0)
     expect(GITHUB_WATCHLIST_OPERATOR_SEAT).toBe("@chief/chat")
+  })
+
+  test("after a daemon restart, the first healthy watchlist poll emits one resolved observation and suppresses repeats", async () => {
+    const dir = makeTempDir("tribe-watch-restart-")
+    const watchlistPath = join(dir, "github-watchlist.json")
+    addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#463", owner: "@dev/15" })
+
+    const cursorStore = openGitHubWatchlistCursorStore({ stateDir: dir })
+    const { api } = makeFakeApi()
+    let nowMs = Date.parse("2026-11-25T05:00:00Z")
+    let failing = true
+
+    const makePoller = () =>
+      createWatchlistPoller({
+        watchlistPath,
+        cursorStore,
+        api,
+        pollHealth: createPollHealth(() => nowMs),
+        now: () => nowMs,
+        fetchJson: async <T>(path: string): Promise<WatchlistFetchResult<T>> => {
+          if (failing) {
+            const err = new Error("GitHub API 403: API rate limit exceeded")
+            Object.assign(err, {
+              rateLimit: { kind: "primary", resetAtMs: nowMs + 10 * 60_000 } satisfies RateLimitInfo,
+            })
+            throw err
+          }
+          if (path.endsWith("/issues/463")) {
+            return {
+              data: {
+                number: 463,
+                title: "t",
+                state: "open",
+                html_url: "https://github.com/ahpio/ahpd/issues/463",
+                closed_at: null,
+              } as T,
+              rateLimitRemaining: 4950,
+              rateLimitTotal: 5000,
+            }
+          }
+          return { data: [] as T, rateLimitRemaining: 4950, rateLimitTotal: 5000 }
+        },
+      })
+
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
+
+    // Before restart: 403 emits firing.
+    await makePoller().pollOnce()
+    expect(observations.map((o) => o.state)).toEqual(["firing"])
+
+    // After restart: fresh poller has empty edge state, emits absent -> resolved once on recovery, then stays silent.
+    failing = false
+    nowMs += 11 * 60_000
+    const restarted = makePoller()
+    await restarted.pollOnce()
+    nowMs += 60_000
+    await restarted.pollOnce()
+    expect(observations.map((o) => o.state)).toEqual(["firing", "resolved"])
   })
 })

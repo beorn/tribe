@@ -73,9 +73,9 @@ export function createEdgeAlertEmitter(
       const key = alertObservationKey(input)
       const prior = states.get(key)
       if (prior === input.state) return null
-      states.set(key, input.state)
       const line = formatAlertObservationLine(input)
       write(line)
+      states.set(key, input.state)
       return line
     },
     seed(key, state) {

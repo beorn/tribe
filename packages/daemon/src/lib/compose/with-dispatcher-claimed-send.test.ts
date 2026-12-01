@@ -57,6 +57,7 @@ beforeEach(() => {
   }
   vi.spyOn(console, "warn").mockImplementation(capture)
   vi.spyOn(console, "error").mockImplementation(capture)
+  vi.spyOn(process.stdout, "write").mockImplementation(() => true)
 })
 afterEach(async () => {
   const unexpected = logged.filter((line) => / (WARN|ERROR) /.test(line) && !/ refused: /.test(line))

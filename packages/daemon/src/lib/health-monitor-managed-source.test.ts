@@ -163,6 +163,7 @@ describe("health monitor managed process source", () => {
     // The imported ticker boundary controls cadence; its production runner still
     // invokes the actual plugin-start callback and records completed samples.
     vi.useFakeTimers()
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true)
     vi.stubEnv("TRIBE_BRIDGE_LOST_OWNERS", "@chief,@cto")
     vi.stubEnv("TRIBE_BRIDGE_LOST_GRACE_SEC", "180")
     vi.stubEnv("HEALTH_REAPER_ENABLED", "0")

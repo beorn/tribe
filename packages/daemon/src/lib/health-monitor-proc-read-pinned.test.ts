@@ -141,24 +141,23 @@ describe("a pinned /proc read raises one incident per process incarnation (24248
     expect(procReadPinnedSubject(80, undefined)).toBe("pid-80@start-unknown")
   })
 
-  it("a raise whose send throws is sent again on the next tick, never silenced", () => {
+  it("a raise whose stdout write throws is retried on the next tick, never silenced", () => {
     let attempts = 0
-    const sent: string[] = []
-    const api = {
-      listOpenIncidents: () => [],
-      send: (_to: string, _content: string, _type: string, _bead: unknown, meta: { summary: string }) => {
-        attempts += 1
-        if (attempts === 1) throw new Error("rail refused")
-        sent.push(meta.summary)
-      },
-    } as unknown as Parameters<typeof runProcReadPinnedTick>[0]
+    const emitted: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      attempts += 1
+      if (attempts === 1) throw new Error("stdout refused")
+      emitted.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
+    const api = {} as unknown as Parameters<typeof runProcReadPinnedTick>[0]
     const told = new Map<string, string>()
     const now = sinceMs + PROC_READ_PINNED_AFTER_MS
 
-    expect(() => runProcReadPinnedTick(api, incomplete([read]), told, now)).toThrow("rail refused")
+    expect(() => runProcReadPinnedTick(api, incomplete([read]), told, now)).toThrow("stdout refused")
     runProcReadPinnedTick(api, incomplete([read]), told, now)
 
-    expect(sent).toEqual([sentLine])
+    expect(emitted).toEqual([expect.objectContaining({ state: "firing", summary: sentLine })])
     expect(told.get(subject)).toBe(sentLine)
   })
 

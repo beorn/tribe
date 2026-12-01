@@ -615,68 +615,98 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
   const openIncidents = () =>
     readOpenIncidents(stmts, GITHUB_WORKFLOW_INCIDENT_EMITTER, GITHUB_WORKFLOW_INCIDENT_CONDITION)
 
-  test("per-branch subject (<repo>/<workflow>@<branch>): main fail, repeat upsert, tag fail, reload, tag success leaves main open, main success clears main, and ordinary green sends nothing", () => {
+  const captureObservations = () => {
+    const rows: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      rows.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
+    return rows
+  }
+
+  test("per-branch subject (<repo>/<workflow>@<branch>): main fail, repeat suppressed, tag fail, tag success leaves main firing, main success resolves main, and ordinary green emits nothing", () => {
+    const observations = captureObservations()
     const { api, broadcasts } = daemonApi()
     const router = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
 
-    // 1. main fail opens github:beorn/yrd/ci@main:failing and wakes owner.
+    // 1. main fail emits firing observation for github:beorn/yrd/ci@main:failing with zero legacy balls.
     router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 752, conclusion: "failure", head_branch: "main" }))
-    const firstMainBall = ballsFor(OWNER)
-    expect(firstMainBall).toHaveLength(1)
-    expect(firstMainBall[0]?.request_id).toBe("github:beorn/yrd/ci@main:failing")
+    expect(ballsFor(OWNER)).toEqual([])
+    expect(observations).toEqual([
+      expect.objectContaining({
+        emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
+        subject: "beorn/yrd/ci@main",
+        condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
+        state: "firing",
+        owner: OWNER,
+      }),
+    ])
 
-    // 2. Repeat failure on main upserts the standing ball without waking again.
+    // 2. Repeat failure on main emits nothing (edge-only).
     router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 753, conclusion: "failure", head_branch: "main" }))
-    const secondMainBall = ballsFor(OWNER)
-    expect(secondMainBall).toHaveLength(1)
-    expect(secondMainBall[0]?.message_id).not.toBe(firstMainBall[0]?.message_id)
-    const repeatRow = db
-      .query("SELECT content, wakes_owner FROM messages WHERE id = ?")
-      .get(secondMainBall[0]?.message_id ?? "") as { content: string; wakes_owner: number }
-    expect(repeatRow.content).toContain("#753 FAILED on main")
-    expect(repeatRow.wakes_owner).toBe(0)
+    expect(observations).toHaveLength(1)
 
-    // 3. Release tag failure opens a separate incident github:beorn/yrd/ci@cli-process-v0.1.0:failing.
+    // 3. Release tag failure emits a separate firing observation for beorn/yrd/ci@cli-process-v0.1.0.
     router.handleRun(
       "beorn/yrd",
       makeRun({ name: "ci", run_number: 754, conclusion: "failure", head_branch: "cli-process-v0.1.0" }),
     )
-    expect(openIncidents()).toEqual([
-      { subject: "beorn/yrd/ci@cli-process-v0.1.0", recipient: OWNER },
-      { subject: "beorn/yrd/ci@main", recipient: OWNER },
-    ])
+    expect(observations).toHaveLength(2)
+    expect(observations[1]).toMatchObject({ subject: "beorn/yrd/ci@cli-process-v0.1.0", state: "firing", owner: OWNER })
 
-    // 4. Reload router (zero process-local state; listOpenIncidents is the only state).
-    const reloaded = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
-
-    // 5. Tag success clears ONLY the tag incident and leaves main open.
-    reloaded.handleRun(
+    // 4. Tag success resolves ONLY the tag observation.
+    router.handleRun(
       "beorn/yrd",
       makeRun({ name: "ci", run_number: 755, conclusion: "success", head_branch: "cli-process-v0.1.0" }),
     )
-    expect(openIncidents()).toEqual([{ subject: "beorn/yrd/ci@main", recipient: OWNER }])
-    expect(ballsFor(OWNER).map((b) => b.request_id)).toEqual(["github:beorn/yrd/ci@main:failing"])
+    expect(observations).toHaveLength(3)
+    expect(observations[2]).toMatchObject({
+      subject: "beorn/yrd/ci@cli-process-v0.1.0",
+      state: "resolved",
+      owner: OWNER,
+    })
 
-    // 6. An ordinary green run on a branch/tag with no open incident sends nothing.
-    const countBeforeGreen = (db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n
-    reloaded.handleRun(
+    // 5. A fresh branch/tag emits absent -> resolved once (restart-safe clear), then suppresses repeat greens.
+    router.handleRun(
       "beorn/yrd",
       makeRun({ name: "ci", run_number: 756, conclusion: "success", head_branch: "v1.2.3" }),
     )
-    const countAfterGreen = (db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n
-    expect(countAfterGreen).toBe(countBeforeGreen)
+    router.handleRun(
+      "beorn/yrd",
+      makeRun({ name: "ci", run_number: 758, conclusion: "success", head_branch: "v1.2.3" }),
+    )
+    expect(observations).toHaveLength(4)
+    expect(observations[3]).toMatchObject({ subject: "beorn/yrd/ci@v1.2.3", state: "resolved", owner: OWNER })
     expect(broadcasts).toEqual([])
 
-    // 7. main's next success clears main.
-    reloaded.handleRun(
-      "beorn/yrd",
-      makeRun({ name: "ci", run_number: 757, conclusion: "success", head_branch: "main" }),
-    )
+    // 6. main's next success resolves main.
+    router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 757, conclusion: "success", head_branch: "main" }))
+    expect(observations).toHaveLength(5)
+    expect(observations[4]).toMatchObject({ subject: "beorn/yrd/ci@main", state: "resolved", owner: OWNER })
     expect(openIncidents()).toEqual([])
     expect(ballsFor(OWNER)).toEqual([])
   })
 
+  test("after a daemon restart, the first green run emits one resolved observation and suppresses repeats", () => {
+    const observations = captureObservations()
+    const { api } = daemonApi()
+
+    // Before restart: failure fires once.
+    const before = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
+    before.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 910, conclusion: "failure", head_branch: "main" }))
+    expect(observations).toHaveLength(1)
+    expect(observations[0]).toMatchObject({ subject: "beorn/yrd/ci@main", state: "firing", owner: OWNER })
+
+    // After restart: fresh router has empty in-process edge state, emits absent -> resolved once, then stays silent.
+    const after = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
+    after.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 911, conclusion: "success", head_branch: "main" }))
+    after.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 912, conclusion: "success", head_branch: "main" }))
+    expect(observations).toHaveLength(2)
+    expect(observations[1]).toMatchObject({ subject: "beorn/yrd/ci@main", state: "resolved", owner: OWNER })
+  })
+
   test("an old run whose updated_at GitHub bumps today pages nothing; a rerun that started today still routes (33462)", () => {
+    const observations = captureObservations()
     const { api } = daemonApi()
     const router = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
     const nowMs = Date.parse("2026-11-11T09:30:00Z")
@@ -696,7 +726,7 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       nowMs,
     )
-    expect(openIncidents()).toEqual([])
+    expect(observations).toEqual([])
     expect(ballsFor(OWNER)).toEqual([])
 
     // Control: the same old run re-run today (fresh run_started_at, original created_at) is a real completion.
@@ -716,10 +746,17 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       nowMs,
     )
-    expect(openIncidents()).toEqual([{ subject: "beorn/cloudi/Deploy to Defang@main", recipient: OWNER }])
+    expect(observations).toEqual([
+      expect.objectContaining({
+        subject: "beorn/cloudi/Deploy to Defang@main",
+        state: "firing",
+        owner: OWNER,
+      }),
+    ])
   })
 
   test("a long workflow that completes now still routes: a 26 h failure opens, its later 30-day success clears (33462)", () => {
+    const observations = captureObservations()
     const { api } = daemonApi()
     const router = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
     const failedAt = Date.parse("2026-11-11T09:30:00Z")
@@ -738,7 +775,9 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       failedAt,
     )
-    expect(openIncidents()).toEqual([{ subject: "beorn/yrd/soak@main", recipient: OWNER }])
+    expect(observations).toEqual([
+      expect.objectContaining({ subject: "beorn/yrd/soak@main", state: "firing", owner: OWNER }),
+    ])
 
     // A run waiting on approvals can take up to GitHub's 35-day limit; a 30-day success still clears.
     router.handleRuns(
@@ -756,10 +795,11 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       failedAt + 10 * 60 * 1000,
     )
-    expect(openIncidents()).toEqual([])
+    expect(observations.map((o) => o.state)).toEqual(["firing", "resolved"])
   })
 
   test("the start horizon counts from the completion window: a full-limit run completing now routes, one older drops (33462)", () => {
+    const observations = captureObservations()
     const { api } = daemonApi()
     const router = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
     const nowMs = Date.parse("2026-11-11T10:00:00Z")
@@ -781,7 +821,9 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       nowMs,
     )
-    expect(openIncidents()).toEqual([{ subject: "beorn/yrd/approval-gated@main", recipient: OWNER }])
+    expect(observations).toEqual([
+      expect.objectContaining({ subject: "beorn/yrd/approval-gated@main", state: "firing", owner: OWNER }),
+    ])
 
     // One second past the window's horizon: GitHub cannot have run it that long, so a fresh updated_at is a touch.
     router.handleRuns(
@@ -799,16 +841,17 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       nowMs,
     )
-    expect(openIncidents()).toEqual([{ subject: "beorn/yrd/approval-gated@main", recipient: OWNER }])
+    expect(observations).toHaveLength(1)
   })
 
   test("rerun through the poller seam: same html_url failing on attempt 1 then passing on attempt 2 clears the incident", () => {
+    const observations = captureObservations()
     const { api } = daemonApi()
     const router = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
     const nowMs = Date.parse("2026-10-18T22:02:00Z")
     const sharedUrl = "https://github.com/beorn/terminfo.dev/actions/runs/39173749850"
 
-    // Poll 1: attempt 1 fails -> opens incident.
+    // Poll 1: attempt 1 fails -> emits firing observation.
     router.handleRuns(
       "beorn/terminfo.dev",
       [
@@ -824,8 +867,9 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       nowMs,
     )
-    expect(openIncidents()).toEqual([{ subject: "beorn/terminfo.dev/Content Validation@main", recipient: OWNER }])
-    const countAfterAttempt1 = (db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n
+    expect(observations).toEqual([
+      expect.objectContaining({ subject: "beorn/terminfo.dev/Content Validation@main", state: "firing", owner: OWNER }),
+    ])
 
     // Same attempt 1 polled again is deduped.
     router.handleRuns(
@@ -843,9 +887,9 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       nowMs,
     )
-    expect((db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n).toBe(countAfterAttempt1)
+    expect(observations).toHaveLength(1)
 
-    // Poll 2: rerun of the SAME html_url with run_attempt: 2 succeeds -> reaches router and clears incident.
+    // Poll 2: rerun of the SAME html_url with run_attempt: 2 succeeds -> emits resolved observation.
     router.handleRuns(
       "beorn/terminfo.dev",
       [
@@ -861,14 +905,15 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
       ],
       nowMs,
     )
-    expect(openIncidents()).toEqual([])
+    expect(observations.map((o) => o.state)).toEqual(["firing", "resolved"])
     expect(ballsFor(OWNER)).toEqual([])
   })
 
   // @failure A failing main CI run reached only the incident owner, so @chief learned of a red main only by asking
-  // (operator 2026-10-29 16:41, #31806). The owner keeps the one ball; each watcher gets a push copy when the incident
+  // (operator 2026-10-29 16:41, #31806). The owner keeps the observation; each watcher gets a push copy when it
   // opens and when it clears, never a ball and never a copy per repeat failure.
   test("incident watchers: @chief gets a push copy, no ball, when a main incident opens and when it clears", () => {
+    const observations = captureObservations()
     const { api } = daemonApi()
     const router = createWorkflowIncidentRouter(api, { incidentOwner: OWNER, incidentWatchers: ["@chief"] })
     const toChief = () =>
@@ -879,12 +924,15 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
 
     router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 960, conclusion: "failure", head_branch: "main" }))
     router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 961, conclusion: "failure", head_branch: "main" }))
-    expect(ballsFor(OWNER).map((b) => b.request_id)).toEqual(["github:beorn/yrd/ci@main:failing"])
+    expect(ballsFor(OWNER)).toEqual([])
     expect(ballsFor("@chief")).toEqual([])
+    expect(observations).toEqual([
+      expect.objectContaining({ subject: "beorn/yrd/ci@main", state: "firing", owner: OWNER }),
+    ])
     expect(toChief()).toEqual([{ content: expect.stringContaining("#960 FAILED on main"), delivery: "push" }])
 
     router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 962, conclusion: "success", head_branch: "main" }))
-    expect(openIncidents()).toEqual([])
+    expect(observations.map((o) => o.state)).toEqual(["firing", "resolved"])
     expect(toChief().map((m) => m.content)).toEqual([
       expect.stringContaining("#960 FAILED on main"),
       expect.stringContaining("#962 PASSED on main"),
@@ -907,31 +955,34 @@ describe("createWorkflowIncidentRouter — per-branch incident routing on main a
   })
 
   test("named failing set: failure, timed_out, and startup_failure raise; cancelled, skipped, neutral, action_required, and stale change no incident", () => {
+    const observations = captureObservations()
     const { api } = daemonApi()
     const router = createWorkflowIncidentRouter(api, { incidentOwner: OWNER })
 
-    // timed_out on main raises an incident.
+    // timed_out on main emits firing observation.
     router.handleRun(
       "beorn/yrd",
       makeRun({ name: "ci", run_number: 800, conclusion: "timed_out", head_branch: "main" }),
     )
-    expect(openIncidents()).toEqual([{ subject: "beorn/yrd/ci@main", recipient: OWNER }])
+    expect(observations).toEqual([
+      expect.objectContaining({ subject: "beorn/yrd/ci@main", state: "firing", owner: OWNER }),
+    ])
 
-    // Non-raising, non-clearing conclusions neither clear the open incident nor open a new one.
+    // Non-raising, non-clearing conclusions neither clear the open alert nor open a new one.
     for (const [idx, conclusion] of ["cancelled", "skipped", "neutral", "action_required", "stale"].entries()) {
       router.handleRun("beorn/yrd", makeRun({ name: "ci", run_number: 801 + idx, conclusion, head_branch: "main" }))
       router.handleRun("beorn/yrd", makeRun({ name: "lint", run_number: 810 + idx, conclusion, head_branch: "main" }))
     }
-    expect(openIncidents()).toEqual([{ subject: "beorn/yrd/ci@main", recipient: OWNER }])
+    expect(observations).toHaveLength(1)
 
-    // startup_failure on a release tag also raises.
+    // startup_failure on a release tag also emits firing observation.
     router.handleRun(
       "beorn/yrd",
       makeRun({ name: "release", run_number: 820, conclusion: "startup_failure", head_branch: "v1.0.0" }),
     )
-    expect(openIncidents()).toEqual([
-      { subject: "beorn/yrd/ci@main", recipient: OWNER },
-      { subject: "beorn/yrd/release@v1.0.0", recipient: OWNER },
+    expect(observations.map((o) => ({ subject: o.subject, state: o.state, owner: o.owner }))).toEqual([
+      { subject: "beorn/yrd/ci@main", state: "firing", owner: OWNER },
+      { subject: "beorn/yrd/release@v1.0.0", state: "firing", owner: OWNER },
     ])
   })
 

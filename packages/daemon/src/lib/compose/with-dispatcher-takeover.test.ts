@@ -2406,6 +2406,11 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     }
     expect((await health()).issues).not.toContainEqual(expect.stringContaining("identity verifier"))
 
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     const errors = vi.spyOn(console, "error").mockImplementation(() => {})
     harness.addPendingClient("conn-key-broken")
     const refusal = parseError(
@@ -2421,17 +2426,20 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     const degraded = await health()
     expect(degraded.issues).toContainEqual(expect.stringContaining("signing key unreadable"))
     expect(degraded.issues).toContainEqual(expect.stringContaining("/stub/identity-verifier.ts"))
-    const pages = harness.db
-      .prepare(
-        "SELECT recipient, content, type FROM messages WHERE type = 'health:identity-verifier-fault' ORDER BY ts",
-      )
-      .all() as Array<{ recipient: string; content: string; type: string }>
-    expect(pages).toHaveLength(1)
-    expect(pages[0]).toMatchObject({ recipient: "@chief", content: expect.stringContaining("signing key unreadable") })
+    expect(observations).toEqual([
+      expect.objectContaining({
+        emitter: "wire",
+        subject: "identity-verifier",
+        condition: "fault",
+        state: "firing",
+        owner: "@chief",
+        summary: expect.stringContaining("signing key unreadable"),
+      }),
+    ])
     expect(
       harness.db.prepare("SELECT count(*) AS n FROM pending_request WHERE request_kind = 'incident'").get(),
-    ).toEqual({ n: 1 })
-    expect(JSON.stringify({ refusal, degraded, pages, errors: errors.mock.calls })).not.toContain(token)
+    ).toEqual({ n: 0 })
+    expect(JSON.stringify({ refusal, degraded, observations, errors: errors.mock.calls })).not.toContain(token)
 
     // Parsing a malformed caller token does not prove the key is repaired.
     harness.addPendingClient("conn-malformed")
@@ -2460,13 +2468,96 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     expect(
       harness.db.prepare("SELECT count(*) AS n FROM pending_request WHERE request_kind = 'incident'").get(),
     ).toEqual({ n: 0 })
-    const clear = harness.db
-      .prepare(
-        "SELECT recipient, content FROM messages WHERE type = 'health:identity-verifier-fault' ORDER BY ts DESC LIMIT 1",
+    expect(observations).toHaveLength(2)
+    expect(observations[1]).toMatchObject({
+      emitter: "wire",
+      subject: "identity-verifier",
+      condition: "fault",
+      state: "resolved",
+      owner: "@chief",
+      summary: expect.stringContaining("repaired"),
+    })
+    expect(JSON.stringify(observations[1])).not.toContain(token)
+  })
+
+  it("after a daemon restart, the first verified register emits one identity-verifier resolved observation and suppresses repeats", async () => {
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {})
+    const before = createDispatcherHarness({
+      identityVerifier: {
+        path: "/stub/identity-verifier.ts",
+        suppliesGen: true,
+        verify: async () => {
+          throw new Error("signing key unreadable")
+        },
+      },
+    })
+    try {
+      before.addPendingClient("conn-before-fault")
+      parseError(
+        await before.register("conn-before-fault", {
+          name: "@dev/7",
+          pid: 4201,
+          project: "/tmp/p",
+          launchParentPid: process.pid,
+          idToken: "tok-before",
+        }),
       )
-      .get() as { recipient: string; content: string }
-    expect(clear).toMatchObject({ recipient: "@chief", content: expect.stringContaining("repaired") })
-    expect(JSON.stringify(clear)).not.toContain(token)
+    } finally {
+      before.dispose()
+    }
+    expect(observations).toHaveLength(1)
+    expect(observations[0]).toMatchObject({
+      emitter: "wire",
+      subject: "identity-verifier",
+      condition: "fault",
+      state: "firing",
+      owner: "@chief",
+    })
+
+    // Fresh daemon after restart sees healthy verification: emits absent -> resolved once, then suppresses repeats.
+    const after = createDispatcherHarness({
+      identityVerifier: {
+        path: "/stub/identity-verifier.ts",
+        suppliesGen: true,
+        verify: async () => ({ result: "verified", actor: "@dev/7", sid: "sid-dev7", gen: 1 }),
+      },
+    })
+    cleanup = after.dispose
+    after.addPendingClient("conn-after-1")
+    parseResult<RegisterResult>(
+      await after.register("conn-after-1", {
+        name: "@dev/7",
+        pid: 4202,
+        project: "/tmp/p",
+        launchParentPid: process.pid,
+        idToken: "tok-after-1",
+      }),
+    )
+    after.addPendingClient("conn-after-2")
+    parseResult<RegisterResult>(
+      await after.register("conn-after-2", {
+        name: "@dev/7",
+        pid: 4203,
+        project: "/tmp/p",
+        launchParentPid: process.pid,
+        idToken: "tok-after-2",
+        takeover: true,
+      }),
+    )
+    expect(observations).toHaveLength(2)
+    expect(observations[1]).toMatchObject({
+      emitter: "wire",
+      subject: "identity-verifier",
+      condition: "fault",
+      state: "resolved",
+      owner: "@chief",
+    })
+    errors.mockRestore()
   })
 
   /** @failure A probe that outlives the bounded wait pages @chief as a broken verifier (28927).
@@ -2609,7 +2700,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     },
   )
 
-  it("restores an open verifier incident into health after restart, then clears it on verified repair", async () => {
+  it("does not seed verifier fault state from legacy pending_request rows on fresh boot", async () => {
     const issue = "identity verifier /stub/identity-verifier.ts failed: signing key unreadable"
     const harness = createDispatcherHarness(
       {
@@ -2640,25 +2731,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
       const result = parseResult<{ content: Array<{ text: string }> }>(await harness.request("tribe.health", {}))
       return (JSON.parse(result.content[0]!.text) as { issues: string[] }).issues
     }
-    expect(await readIssues()).toContain(issue)
-    expect(
-      harness.db.prepare("SELECT count(*) AS n FROM pending_request WHERE request_kind = 'incident'").get(),
-    ).toEqual({ n: 1 })
-
-    harness.addPendingClient("conn-repaired-after-restart")
-    parseResult<RegisterResult>(
-      await harness.register("conn-repaired-after-restart", {
-        name: "@dev/7",
-        pid: 4204,
-        project: "/tmp/p",
-        launchParentPid: process.pid,
-        idToken: "verified-token",
-      }),
-    )
     expect(await readIssues()).not.toContain(issue)
-    expect(
-      harness.db.prepare("SELECT count(*) AS n FROM pending_request WHERE request_kind = 'incident'").get(),
-    ).toEqual({ n: 0 })
   })
 
   it("a syntactically readable token with an unreadable signature is served on its claimed name", async () => {
@@ -3124,6 +3197,11 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
         )
         expect(premature.message).toContain("notified generation pair")
       }
+      const observations: Array<Record<string, unknown>> = []
+      vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+        return true
+      })
       harness.addPendingClient("new-pull")
       const refusal = parseError(
         await harness.register("new-pull", {
@@ -3144,12 +3222,19 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
       expect(harness.db.prepare("SELECT identity_gen FROM sessions WHERE id = ?").get(pull.sessionId)).toEqual({
         identity_gen: 3,
       })
-      const pages = harness.db
-        .prepare("SELECT recipient, content FROM messages WHERE type = 'health:duplicate-join'")
-        .all() as Array<{ recipient: string; content: string }>
-      expect(pages).toHaveLength(1)
-      expect(pages[0]).toMatchObject({ recipient: "@chief" })
-      expect(pages[0]?.content).toContain(mode === "act" ? "yield notice armed" : "would request yield")
+      expect(observations).toEqual([
+        expect.objectContaining({
+          emitter: "wire",
+          subject: "duplicate-join-%40dev%2F7",
+          condition: "conflict",
+          state: "firing",
+          owner: "@chief",
+          summary: expect.stringContaining(mode === "act" ? "yield notice armed" : "would request yield"),
+        }),
+      ])
+      expect(
+        harness.db.prepare("SELECT count(*) AS n FROM messages WHERE type = 'health:duplicate-join'").get(),
+      ).toEqual({ n: 0 })
       expect(watchSocket.writes.filter((line) => line.includes("successor_yield"))).toHaveLength(mode === "act" ? 1 : 0)
       if (mode === "act") {
         // @failure A second verified duplicate arrives while old Ag's first
@@ -3257,17 +3342,11 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
           ),
         )
         expect(outcome.updated).toBe(true)
-        const after = harness.db
-          .prepare("SELECT recipient, content FROM messages WHERE type = 'health:duplicate-join' ORDER BY ts")
-          .all() as Array<{ recipient: string; content: string }>
-        expect(after).toHaveLength(3)
-        expect(after[2]?.content).toContain("stop expected child incarnation 401/birth-old does not match")
-        expect(after[2]?.content).toContain("generation 3 yield to 4")
+        expect(observations).toHaveLength(1)
         const holdings = harness.db
           .prepare("SELECT request_id FROM pending_request WHERE request_kind = 'incident' AND recipient = '@chief'")
           .all() as Array<{ request_id: string }>
-        expect(holdings).toHaveLength(1)
-        expect(holdings[0]?.request_id).toContain("duplicate-join-%40dev%2F7")
+        expect(holdings).toEqual([])
       }
     },
   )
@@ -3336,6 +3415,11 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
           .prepare("UPDATE sessions SET launch_parent_start_time = ? WHERE id = ?")
           .run("recycled-birth", old.sessionId)
       }
+      const observations: Array<Record<string, unknown>> = []
+      vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+        return true
+      })
       harness.addPendingClient("new-pull")
       // 29686 (@cto B1 of c81bc71d): the duplicate-join refusal records the instance the VERIFIER proved for the
       // successor (token-g4 proves sid-dev7 at gen 4), taken from the one producer rather than a literal. Dropping the
@@ -3362,11 +3446,16 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
       expect(refusal.message).toContain("no yield notice")
       expect(oldSocket.destroyedByDispatcher).toBe(false)
       expect(watchSocket.writes.filter((line) => line.includes("successor_yield"))).toEqual([])
-      const page = harness.db
-        .prepare("SELECT recipient, content FROM messages WHERE type = 'health:duplicate-join' LIMIT 1")
-        .get() as { recipient: string; content: string }
-      expect(page.recipient).toBe("@chief")
-      expect(page.content).toContain("exact incarnation proof is unavailable")
+      expect(observations).toEqual([
+        expect.objectContaining({
+          emitter: "wire",
+          subject: "duplicate-join-%40dev%2F7",
+          condition: "conflict",
+          state: "firing",
+          owner: "@chief",
+          summary: expect.stringContaining("exact incarnation proof is unavailable"),
+        }),
+      ])
     },
   )
   // @failure 34667: a refused newer generation leaves an incident nobody can act on (no pids, births, proof branch
@@ -3415,6 +3504,11 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
         takeover: true,
       })
     }
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     // The live shape (2026-11-17 @dev/hallo): the successor's Ag pid/birth is absent, so no yield notice is armed.
     const refusal = parseError(await successor("new-pull-1")) as { data?: Record<string, unknown> }
     const reason = "successor Ag PID/birth is absent, unreadable or differs from its launch parent"
@@ -3444,14 +3538,14 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
     })
     expect((refusal.data?.incumbent as { connectedForMs?: unknown }).connectedForMs).toEqual(expect.any(Number))
     parseError(await successor("new-pull-2"))
-    const pages = harness.db
-      .prepare(
-        "SELECT content, wakes_owner, incident_data FROM messages WHERE type = 'health:duplicate-join' ORDER BY rowid",
-      )
-      .all() as Array<{ content: string; wakes_owner: number; incident_data: string | null }>
-    // One page per change of state: the repeat is journaled but never wakes the owner again.
-    expect(pages.map((page) => page.wakes_owner)).toEqual([1, 0])
-    expect(JSON.parse(pages[0]?.incident_data ?? "null")).toMatchObject({
+    // Edge-only: two conflicting joins produce exactly one firing observation with both incarnations and zero legacy balls.
+    expect(observations).toHaveLength(1)
+    expect(observations[0]).toMatchObject({
+      emitter: "wire",
+      subject: "duplicate-join-%40dev%2F7",
+      condition: "conflict",
+      state: "firing",
+      owner: "@chief",
       reason,
       incumbent,
       successor: successorFacts,
@@ -3462,16 +3556,116 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
           "SELECT COUNT(*) AS n FROM pending_request WHERE request_kind = 'incident' AND recipient = '@chief' AND request_id LIKE '%duplicate-join-%'",
         )
         .get() as { n: number }
-    expect(open().n).toBe(1)
+    expect(open().n).toBe(0)
     // The incumbent leaves (a dead record finally closes, or a restart drops it); the successor's retry now holds the
-    // seat alone, so the conflict the incident names has ended and the incident clears on that edge.
+    // seat alone, so the conflict ends and emits one resolved observation.
     harness.dropClient("old-pull")
     parseResult<RegisterResult>(await successor("new-pull-3"))
     expect(open().n).toBe(0)
-    const cleared = harness.db
-      .prepare("SELECT content FROM messages WHERE type = 'health:duplicate-join' ORDER BY rowid DESC LIMIT 1")
-      .get() as { content: string }
-    expect(cleared.content).toContain("generation 4 holds @dev/7 alone")
+    expect(observations).toHaveLength(2)
+    expect(observations[1]).toMatchObject({
+      emitter: "wire",
+      subject: "duplicate-join-%40dev%2F7",
+      condition: "conflict",
+      state: "resolved",
+      owner: "@chief",
+      summary: expect.stringContaining("generation 4 holds @dev/7 alone"),
+    })
+  })
+
+  it("after a daemon restart, a sole-holder register emits one duplicate-join resolved observation and suppresses repeats", async () => {
+    const oldPid = process.ppid
+    const newPid = process.pid
+    const verifier = {
+      ...identityVerifier,
+      verify: async (token: string): Promise<IdentityVerdict> =>
+        token === "token-g4"
+          ? { result: "verified", actor: "@dev/7", sid: "sid-dev7", gen: 4, habitatRoot: "/test/habitat" }
+          : token === "token-g3"
+            ? { result: "verified", actor: "@dev/7", sid: "sid-dev7", gen: 3, habitatRoot: "/test/habitat" }
+            : identityVerifier.verify(token),
+    }
+    const observations: Array<Record<string, unknown>> = []
+    const before = createDispatcherHarness({ identityVerifier: verifier }, undefined, {
+      duplicateIncidentOwner: "@chief",
+      duplicateYieldMode: "observe",
+    })
+    try {
+      before.addPendingClient("old-pull")
+      parseResult<RegisterResult>(
+        await before.register("old-pull", {
+          name: "@dev/7",
+          pid: oldPid,
+          project: "/tmp/p",
+          launchParentPid: oldPid,
+          idToken: "token-g3",
+          delivery: "pull",
+          takeover: true,
+        }),
+      )
+      vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+        observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+        return true
+      })
+      before.addPendingClient("new-pull")
+      parseError(
+        await before.register("new-pull", {
+          name: "@dev/7",
+          pid: newPid,
+          project: "/tmp/p",
+          launchParentPid: newPid,
+          idToken: "token-g4",
+          delivery: "pull",
+          takeover: true,
+        }),
+      )
+    } finally {
+      before.dispose()
+    }
+    expect(observations.filter((o) => o.subject === "duplicate-join-%40dev%2F7")).toEqual([
+      expect.objectContaining({
+        emitter: "wire",
+        subject: "duplicate-join-%40dev%2F7",
+        condition: "conflict",
+        state: "firing",
+        owner: "@chief",
+      }),
+    ])
+
+    // Fresh daemon after restart: generation 4 holds the seat alone -> emits absent -> resolved once, then stays silent.
+    const after = createDispatcherHarness({ identityVerifier: verifier }, undefined, {
+      duplicateIncidentOwner: "@chief",
+      duplicateYieldMode: "observe",
+    })
+    cleanup = after.dispose
+    after.addPendingClient("sole-1")
+    parseResult<RegisterResult>(
+      await after.register("sole-1", {
+        name: "@dev/7",
+        pid: newPid,
+        project: "/tmp/p",
+        launchParentPid: newPid,
+        idToken: "token-g4",
+        delivery: "pull",
+        takeover: true,
+      }),
+    )
+    after.addPendingClient("sole-2")
+    parseResult<RegisterResult>(
+      await after.register("sole-2", {
+        name: "@dev/7",
+        pid: newPid,
+        project: "/tmp/p",
+        launchParentPid: newPid,
+        idToken: "token-g4",
+        delivery: "pull",
+        takeover: true,
+      }),
+    )
+    expect(observations.filter((o) => o.subject === "duplicate-join-%40dev%2F7").map((o) => o.state)).toEqual([
+      "firing",
+      "resolved",
+    ])
   })
 
   const sessionRow = (harness: ReturnType<typeof createDispatcherHarness>, sessionId: string) =>

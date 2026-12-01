@@ -18,7 +18,7 @@ import type { PollError, PollHealth, RateLimitInfo } from "./github-plugin.ts"
 import { rateLimitInfoOf } from "./github-plugin.ts"
 import type { GitHubWatchlistCursorStore, WatchedItemCursor } from "./github-watchlist-cursor-store.ts"
 import type { TribeClientApi } from "./plugin-api.ts"
-import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
+import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 
 export const GITHUB_WATCHLIST_INCIDENT_EMITTER = "github"
 export const GITHUB_WATCHLIST_INCIDENT_SUBJECT = "watchlist"
@@ -112,7 +112,9 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
   const rateLimitLowThreshold = options.rateLimitLowThreshold ?? GITHUB_RATE_LIMIT_LOW_THRESHOLD
   const incidentOwner = options.incidentOwner?.trim() || "@chief"
   let nextAllowedPollAtMs = 0
-  let lastIncidentSummary = ""
+  const watchlistEdgeAlerts = createEdgeAlertEmitter((line) => {
+    process.stdout.write(line)
+  })
 
   function sendWatchRow(entry: GitHubWatchEntry, content: string, topic: string, summary: string): number {
     let sent = 0
@@ -133,80 +135,26 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
     return sent
   }
 
-  function isIncidentOpen(): boolean {
-    return options.api
-      .listOpenIncidents(GITHUB_WATCHLIST_INCIDENT_EMITTER, GITHUB_WATCHLIST_INCIDENT_CONDITION)
-      .some((inc) => inc.subject === GITHUB_WATCHLIST_INCIDENT_SUBJECT)
+  function raiseIncident(summary: string, _detail: string): void {
+    watchlistEdgeAlerts.emit({
+      emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
+      subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
+      condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
+      state: "firing",
+      owner: incidentOwner,
+      summary,
+    })
   }
 
-  function raiseIncident(summary: string, detail: string): void {
-    const wasOpen = isIncidentOpen()
-    if (wasOpen && summary === lastIncidentSummary) return
-    lastIncidentSummary = summary
-    if (!wasOpen) {
-      process.stdout.write(
-        formatAlertObservationLine({
-          emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
-          subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
-          condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
-          state: "firing",
-          owner: incidentOwner,
-          summary,
-        }),
-      )
-    }
-    options.api.send(
-      incidentOwner,
-      detail,
-      "github:watch",
-      undefined,
-      {
-        delivery: "push",
-        topic: "github:watch:poll-failed",
-        summary,
-      },
-      {
-        emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
-        subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
-        condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
-        active: true,
-      },
-    )
-  }
-
-  function clearIncidentIfOpen(detail: string): void {
-    if (!isIncidentOpen()) {
-      lastIncidentSummary = ""
-      return
-    }
-    lastIncidentSummary = ""
-    process.stdout.write(
-      formatAlertObservationLine({
-        emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
-        subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
-        condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
-        state: "resolved",
-        owner: incidentOwner,
-        summary: "github watchlist polling recovered",
-      }),
-    )
-    options.api.send(
-      incidentOwner,
-      detail,
-      "github:watch",
-      undefined,
-      {
-        delivery: "push",
-        topic: "github:watch:recovered",
-        summary: "github watchlist polling recovered",
-      },
-      {
-        emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
-        subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
-        condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
-        active: false,
-      },
-    )
+  function clearIncidentIfOpen(_detail: string): void {
+    watchlistEdgeAlerts.emit({
+      emitter: GITHUB_WATCHLIST_INCIDENT_EMITTER,
+      subject: GITHUB_WATCHLIST_INCIDENT_SUBJECT,
+      condition: GITHUB_WATCHLIST_INCIDENT_CONDITION,
+      state: "resolved",
+      owner: incidentOwner,
+      summary: "github watchlist polling recovered",
+    })
   }
 
   return {

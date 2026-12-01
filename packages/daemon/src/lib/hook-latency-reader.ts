@@ -22,7 +22,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { createLogger } from "loggily"
 import { RECORD_PREVIOUS_SEGMENT_SUFFIX } from "tribe-injection-envelope"
 import type { TribeClientApi } from "./plugin-api.ts"
-import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
+import { formatAlertObservationLine, type EdgeAlertObservationEmitter } from "tribe-wire/lib/alert-observation"
 
 const log = createLogger("tribe:hook-latency")
 
@@ -102,8 +102,8 @@ export interface PageHookLatencyOptions {
   subject?: string
   budgetMs?: number
   condition?: HookLatencyCondition
-  /** True when this condition is already open; suppresses repeat structured log lines on per-tick upserts (@cto 58deaf4e). */
-  alreadyOpen?: boolean
+  /** Shared edge-only alert observation emitter (@cto 20262bc3); when provided, suppresses repeats and handles absent->resolved after restart. */
+  edgeEmitter?: EdgeAlertObservationEmitter
 }
 
 export interface PageHookLatencyResult {
@@ -460,7 +460,7 @@ export function formatHookLatencyPage(
  * Page the hook owner via TribeClientApi.send with incident identity.
  */
 export function pageHookLatency(
-  api: TribeClientApi,
+  _api: TribeClientApi,
   stats: HookLatencyStats,
   options?: PageHookLatencyOptions,
 ): PageHookLatencyResult {
@@ -480,47 +480,30 @@ export function pageHookLatency(
     }
   }
 
-  const { summary, content, condition } = formatHookLatencyPage(stats, options)
+  const { summary, condition } = formatHookLatencyPage(stats, options)
   const isKill = condition === "hook-kill"
-  if (!options?.alreadyOpen) {
-    process.stdout.write(
-      formatAlertObservationLine({
-        emitter: HOOK_LATENCY_EMITTER,
-        subject,
-        condition,
-        state: "firing",
-        owner,
-        summary,
-      }),
-    )
-  }
-
-  api.send(
+  const observation = {
+    emitter: HOOK_LATENCY_EMITTER,
+    subject,
+    condition,
+    state: "firing" as const,
     owner,
-    content,
-    isKill ? "alert:prompt-hook:kill" : "alert:prompt-hook:latency",
-    undefined,
-    {
-      delivery: "push",
-      topic: isKill ? "prompt-hook-latency:kill" : "prompt-hook-latency:warning",
-      summary,
-    },
-    {
-      emitter: HOOK_LATENCY_EMITTER,
-      subject,
-      condition,
-      active: true,
-    },
-  )
+    summary,
+  }
+  if (options?.edgeEmitter !== undefined) {
+    options.edgeEmitter.emit(observation)
+  } else {
+    process.stdout.write(formatAlertObservationLine(observation))
+  }
 
   return { paged: true, reason: isKill ? "kill" : "budget-exceeded" }
 }
 
 /**
- * Send incident clearing edge (active: false) when condition recovers.
+ * Emit canonical alert-observation clearing edge when condition recovers (#31086 cutover to Hab log rules).
  */
 export function clearHookLatencyIncident(
-  api: TribeClientApi,
+  _api: TribeClientApi,
   condition: HookLatencyCondition,
   options?: PageHookLatencyOptions,
 ): void {
@@ -528,33 +511,17 @@ export function clearHookLatencyIncident(
   const rawSubject = options?.subject ?? HOOK_LATENCY_SUBJECT
   const subject = rawSubject.replaceAll(":", "/")
   const summary = `Prompt hook condition cleared: ${condition} for ${subject}`
-  const content = `Prompt hook condition '${condition}' for ${subject} has recovered and is now clear.`
-  process.stdout.write(
-    formatAlertObservationLine({
-      emitter: HOOK_LATENCY_EMITTER,
-      subject,
-      condition,
-      state: "resolved",
-      owner,
-      summary,
-    }),
-  )
-
-  api.send(
+  const observation = {
+    emitter: HOOK_LATENCY_EMITTER,
+    subject,
+    condition,
+    state: "resolved" as const,
     owner,
-    content,
-    "notify",
-    undefined,
-    {
-      delivery: "push",
-      topic: "prompt-hook-latency:clear",
-      summary,
-    },
-    {
-      emitter: HOOK_LATENCY_EMITTER,
-      subject,
-      condition,
-      active: false,
-    },
-  )
+    summary,
+  }
+  if (options?.edgeEmitter !== undefined) {
+    options.edgeEmitter.emit(observation)
+  } else {
+    process.stdout.write(formatAlertObservationLine(observation))
+  }
 }

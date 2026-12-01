@@ -11,6 +11,7 @@ import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { createLogger } from "loggily"
+import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { TribeClientApi, TribePluginApi } from "./plugin-api.ts"
 import { createTimers } from "./timers.ts"
 import { startSingleFlightTicker } from "./single-flight-ticker.ts"
@@ -19,7 +20,6 @@ import {
   DEFAULT_HOOK_BUDGET_MS,
   DEFAULT_HOOK_LATENCY_OWNER,
   formatHookLatencyReport,
-  HOOK_LATENCY_EMITTER,
   HOOK_LATENCY_SUBJECT,
   type HookLatencyCondition,
   pageHookLatency,
@@ -88,14 +88,9 @@ export function createHookLatencySampler(
   const subject = options?.subject ?? HOOK_LATENCY_SUBJECT
 
   const activeConditions = new Set<HookLatencyCondition>()
-
-  function isConditionOpen(condition: HookLatencyCondition): boolean {
-    if (api.listOpenIncidents) {
-      const open = api.listOpenIncidents(HOOK_LATENCY_EMITTER, condition)
-      return open.some((i) => i.subject === subject)
-    }
-    return activeConditions.has(condition)
-  }
+  const edgeEmitter = createEdgeAlertEmitter((line) => {
+    process.stdout.write(line)
+  })
 
   function sample(): void {
     try {
@@ -146,15 +141,14 @@ export function createHookLatencySampler(
 
       const ALL_CONDITIONS: HookLatencyCondition[] = ["hook-kill", "hook-budget-exceeded"]
       for (const condition of ALL_CONDITIONS) {
-        const wasOpen = isConditionOpen(condition)
         if (currentActive.has(condition)) {
-          pageHookLatency(api, stats, { owner, subject, budgetMs, condition, alreadyOpen: wasOpen })
+          pageHookLatency(api, stats, { owner, subject, budgetMs, condition, edgeEmitter })
           activeConditions.add(condition)
         } else {
-          if (wasOpen) {
-            clearHookLatencyIncident(api, condition, { owner, subject, budgetMs })
-            activeConditions.delete(condition)
-          }
+          // Emit resolved unconditionally through createEdgeAlertEmitter so a restarted daemon clears any
+          // pre-restart firing alert once and suppresses subsequent healthy hours (@cto 20262bc3).
+          clearHookLatencyIncident(api, condition, { owner, subject, budgetMs, edgeEmitter })
+          activeConditions.delete(condition)
         }
       }
     } catch (err) {

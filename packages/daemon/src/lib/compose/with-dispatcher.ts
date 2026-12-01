@@ -34,7 +34,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto"
 import { type Socket as NetSocket } from "node:net"
 import { isAbsolute } from "node:path"
 import { createLogger } from "loggily"
-import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
+import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import {
   ANDON_CONDITION,
   ANDON_EMITTER,
@@ -295,18 +295,16 @@ export function withDispatcher<
     const suppressWindowMs = hooks.suppressWindowMs ?? (process.env.TRIBE_NO_SUPPRESS ? 0 : 10_000)
     const sessionAnnounceGate = createSessionAnnounceGate(suppressWindowMs)
     const channelJoinAnnounced = new Set<string>()
-    const priorIdentityIncident = stmts.selectIncidentCondition.get({
-      $request_id: incidentKey(IDENTITY_VERIFIER_INCIDENT),
-      $recipient: "@chief",
-    }) as { summary: string | null } | null
-    if (priorIdentityIncident !== null && !priorIdentityIncident.summary) {
-      throw new Error("open identity-verifier incident has no diagnostic summary")
-    }
-    let identityVerifierFaultIssue = priorIdentityIncident?.summary ?? null
+    const activeDuplicateJoins = new Set<string>()
+    const dispatcherEdgeAlerts = createEdgeAlertEmitter((line) => {
+      process.stdout.write(line)
+    })
+    let identityVerifierFaultIssue: string | null = null
     let tokenlessByLaunchRefusals = { count: 0, last_at: null as string | null, last_launch_id: null as string | null }
 
-    /** 34667: a duplicate-join incident names two generations competing for one seat. It ends when a verified
-     *  generation registers and every connection holding that seat is that generation; clear it on that edge. */
+    /** 34667 / #31086: a duplicate-join conflict names two generations competing for one seat. Whenever a verified
+     *  generation registers and holds the seat alone, emit resolved unconditionally through createEdgeAlertEmitter so
+     *  a fresh daemon after restart clears any pre-restart firing alert once and suppresses repeats. */
     function clearEndedDuplicateJoin(client: ClientSession, sid: string | null, gen: number | null): void {
       const owner = t.config.duplicateIncidentOwner
       if (!owner || sid === null || gen === null) return
@@ -315,93 +313,47 @@ export function withDispatcher<
         subject: `duplicate-join-${encodeURIComponent(client.name)}`,
         condition: "conflict",
       } as const
-      if (stmts.selectIncidentCondition.get({ $request_id: incidentKey(incident), $recipient: owner }) === null) return
       for (const other of clients.values()) {
         if (other.name !== client.name) continue
         const held = holderIdentity(other.ctx.sessionId)
         if (held.sid !== sid || held.gen !== gen) return
       }
+      activeDuplicateJoins.delete(incident.subject)
       const summary = `${client.name}: generation ${gen} holds ${client.name} alone; the duplicate-join conflict ended`
-      process.stdout.write(
-        formatAlertObservationLine({
-          emitter: incident.emitter,
-          subject: incident.subject,
-          condition: incident.condition,
-          state: "resolved",
-          owner,
-          summary,
-        }),
-      )
-      sendMessage(
-        daemonCtx,
+      const emitted = dispatcherEdgeAlerts.emit({
+        emitter: incident.emitter,
+        subject: incident.subject,
+        condition: incident.condition,
+        state: "resolved",
         owner,
         summary,
-        "health:duplicate-join",
-        undefined,
-        undefined,
-        "direct",
-        { delivery: "push", topic: "health:duplicate-join", summary },
-        { incident: { ...incident, active: false } },
-      )
-      log.info?.(summary)
+      })
+      if (emitted !== null) log.info?.(summary)
     }
 
     function recordIdentityVerifierFault(verifier: string, cause: string): void {
       const issue = `identity verifier ${verifier} failed: ${cause}`
       if (identityVerifierFaultIssue === issue) return
-      if (identityVerifierFaultIssue === null) {
-        process.stdout.write(
-          formatAlertObservationLine({
-            emitter: IDENTITY_VERIFIER_INCIDENT.emitter,
-            subject: IDENTITY_VERIFIER_INCIDENT.subject,
-            condition: IDENTITY_VERIFIER_INCIDENT.condition,
-            state: "firing",
-            owner: "@chief",
-            summary: issue,
-          }),
-        )
-      }
-      sendMessage(
-        daemonCtx,
-        "@chief",
-        `${issue}. Managed identity reads refuse until the verifier works again.`,
-        "health:identity-verifier-fault",
-        undefined,
-        undefined,
-        "direct",
-        {
-          delivery: "push",
-          topic: "health:identity-verifier-fault",
-          summary: issue,
-        },
-        { incident: { ...IDENTITY_VERIFIER_INCIDENT, active: true } },
-      )
+      dispatcherEdgeAlerts.emit({
+        emitter: IDENTITY_VERIFIER_INCIDENT.emitter,
+        subject: IDENTITY_VERIFIER_INCIDENT.subject,
+        condition: IDENTITY_VERIFIER_INCIDENT.condition,
+        state: "firing",
+        owner: "@chief",
+        summary: issue,
+      })
       identityVerifierFaultIssue = issue
     }
 
     function clearIdentityVerifierFault(): void {
-      if (identityVerifierFaultIssue === null) return
-      process.stdout.write(
-        formatAlertObservationLine({
-          emitter: IDENTITY_VERIFIER_INCIDENT.emitter,
-          subject: IDENTITY_VERIFIER_INCIDENT.subject,
-          condition: IDENTITY_VERIFIER_INCIDENT.condition,
-          state: "resolved",
-          owner: "@chief",
-          summary: "identity verifier repaired",
-        }),
-      )
-      sendMessage(
-        daemonCtx,
-        "@chief",
-        "identity verifier repaired; a verified token succeeded and the identity-verifier incident is cleared.",
-        "health:identity-verifier-fault",
-        undefined,
-        undefined,
-        "direct",
-        { delivery: "push", topic: "health:identity-verifier-fault", summary: "identity verifier repaired" },
-        { incident: { ...IDENTITY_VERIFIER_INCIDENT, active: false } },
-      )
+      dispatcherEdgeAlerts.emit({
+        emitter: IDENTITY_VERIFIER_INCIDENT.emitter,
+        subject: IDENTITY_VERIFIER_INCIDENT.subject,
+        condition: IDENTITY_VERIFIER_INCIDENT.condition,
+        state: "resolved",
+        owner: "@chief",
+        summary: "identity verifier repaired",
+      })
       identityVerifierFaultIssue = null
     }
 
@@ -3374,37 +3326,16 @@ export function withDispatcher<
                     : `${resolvedName}: verified generation ${verifiedGen} competes with generation ${held.gen}, ` +
                       `but exact incarnation proof is unavailable: ${proofGap}; no yield notice`
                 const duplicateIncident = { emitter: "wire", subject, condition: "conflict" } as const
-                if (
-                  stmts.selectIncidentCondition.get({
-                    $request_id: incidentKey(duplicateIncident),
-                    $recipient: t.config.duplicateIncidentOwner,
-                  }) === null
-                ) {
-                  process.stdout.write(
-                    formatAlertObservationLine({
-                      emitter: duplicateIncident.emitter,
-                      subject: duplicateIncident.subject,
-                      condition: duplicateIncident.condition,
-                      state: "firing",
-                      owner: t.config.duplicateIncidentOwner,
-                      summary,
-                    }),
-                  )
-                }
-                sendMessage(
-                  daemonCtx,
-                  t.config.duplicateIncidentOwner,
+                activeDuplicateJoins.add(subject)
+                dispatcherEdgeAlerts.emit({
+                  emitter: duplicateIncident.emitter,
+                  subject: duplicateIncident.subject,
+                  condition: duplicateIncident.condition,
+                  state: "firing",
+                  owner: t.config.duplicateIncidentOwner,
                   summary,
-                  "health:duplicate-join",
-                  undefined,
-                  undefined,
-                  "direct",
-                  { delivery: "push", topic: "health:duplicate-join", summary },
-                  {
-                    incident: { emitter: "wire", subject, condition: "conflict", active: true },
-                    incidentData: { reason: proofGap, ...incarnations },
-                  },
-                )
+                  extra: { reason: proofGap, ...incarnations },
+                })
                 log.warn?.(summary)
                 if (proofGap === null && t.config.duplicateYieldMode === "act") {
                   if (watch === undefined) {
@@ -3820,35 +3751,14 @@ export function withDispatcher<
                 "successor yield outcome does not match this watch's notified generation pair",
               )
             }
-            const incident = {
-              emitter: "wire",
-              subject: `duplicate-join-${encodeURIComponent(client.name)}`,
-              condition: "conflict",
-              active: true,
-            } as const
-            const owner = t.config.duplicateIncidentOwner
-            const open = stmts.selectIncidentCondition.get({
-              $request_id: incidentKey(incident),
-              $recipient: owner,
-            })
-            if (open === null) {
+            const duplicateSubject = `duplicate-join-${encodeURIComponent(client.name)}`
+            if (!activeDuplicateJoins.has(duplicateSubject)) {
               return makeError(id, -32003, `${client.name}: no open duplicate incident for successor yield outcome`)
             }
             const incumbent = incumbentGeneration as number
             const successor = successorGeneration as number
             const summary =
               `${client.name}: generation ${incumbent} yield to ${successor} ` + `stop ${outcome}: ${reason}`
-            sendMessage(
-              daemonCtx,
-              owner,
-              summary,
-              "health:duplicate-join",
-              undefined,
-              undefined,
-              "direct",
-              { delivery: "push", topic: "health:duplicate-join", summary },
-              { incident },
-            )
             log.warn?.(summary)
             return makeResponse(id, { updated: true })
           }

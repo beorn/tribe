@@ -116,25 +116,48 @@ describe("proc-read-pinned on the daemon's real incident rail", () => {
     )
   const openIncidents = () => readOpenIncidents(stmts, PROC_READ_PINNED_EMITTER, PROC_READ_PINNED_CONDITION)
 
-  it("a production-shaped read at the threshold opens exactly one ball, owned by @chief", () => {
+  it("a production-shaped read at the threshold emits one firing observation for @chief with zero legacy incident balls", () => {
+    const lines: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      lines.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     runProcReadPinnedTick(daemonApi(), incomplete([read]), new Map(), sinceMs + PROC_READ_PINNED_AFTER_MS)
 
-    expect(openIncidents()).toEqual([expect.objectContaining({ recipient: PROC_READ_PINNED_OWNER })])
-    expect(ballsFor(PROC_READ_PINNED_OWNER)).toHaveLength(1)
-    expect(messageCount()).toBe(1)
+    expect(openIncidents()).toEqual([])
+    expect(ballsFor(PROC_READ_PINNED_OWNER)).toEqual([])
+    expect(messageCount()).toBe(0)
+    expect(lines).toEqual([
+      expect.objectContaining({
+        emitter: PROC_READ_PINNED_EMITTER,
+        condition: PROC_READ_PINNED_CONDITION,
+        state: "firing",
+        owner: PROC_READ_PINNED_OWNER,
+      }),
+    ])
   })
 
-  it("a second tick on the same condition line sends nothing", () => {
+  it("a second tick on the same condition line emits nothing", () => {
+    const lines: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      lines.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     const api = daemonApi()
     const told = new Map<string, string>()
     runProcReadPinnedTick(api, incomplete([read]), told, sinceMs + PROC_READ_PINNED_AFTER_MS)
     runProcReadPinnedTick(api, incomplete([read]), told, sinceMs + PROC_READ_PINNED_AFTER_MS + 60_000)
 
-    expect(messageCount()).toBe(1)
-    expect(ballsFor(PROC_READ_PINNED_OWNER)).toHaveLength(1)
+    expect(messageCount()).toBe(0)
+    expect(lines).toHaveLength(1)
   })
 
-  it("a census without the read clears the ball", () => {
+  it("a census without the read emits a resolved observation and clears told", () => {
+    const lines: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      lines.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     const api = daemonApi()
     const told = new Map<string, string>()
     runProcReadPinnedTick(api, incomplete([read]), told, sinceMs + PROC_READ_PINNED_AFTER_MS)
@@ -143,5 +166,6 @@ describe("proc-read-pinned on the daemon's real incident rail", () => {
     expect(openIncidents()).toEqual([])
     expect(ballsFor(PROC_READ_PINNED_OWNER)).toEqual([])
     expect(told.size).toBe(0)
+    expect(lines.map((l) => l.state)).toEqual(["firing", "resolved"])
   })
 })

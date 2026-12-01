@@ -482,21 +482,40 @@ describe("runBridgeLostTick on the daemon's durable ball tracker", () => {
     )
   const armed = { armed: true as const, config: CONFIG }
 
-  test("a restart in the middle of an open incident, then the seat recovers: the incident clears", () => {
+  test("emits firing once on outage, suppresses repeats, and resolves across a daemon restart (fresh memory)", () => {
+    const observations: Array<Record<string, unknown>> = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      observations.push(JSON.parse(String(chunk)) as Record<string, unknown>)
+      return true
+    })
     let transport: Omit<BridgeLostFacts, "openIncidents"> = facts({
       missing: [lost("@dev/3")],
       connected: new Set(["@chief"]),
     })
     const api = daemonApi(() => transport)
+    const mem = memory([["@dev/3", T0 - CONFIG.graceMs]])
 
-    runBridgeLostTick(api, armed, memory([["@dev/3", T0 - CONFIG.graceMs]]), T0)
-    runBridgeLostTick(api, armed, memory([["@dev/3", T0 - CONFIG.graceMs]]), T0 + MIN)
-    expect(openFor("@chief")).toEqual(["tribe-health:@dev/3:bridge-lost"])
-
-    // The daemon restarts: nothing in memory. The seat's bridge came back meanwhile.
-    transport = facts({ connected: new Set(["@dev/3"]) })
-    runBridgeLostTick(api, armed, memory(), T0 + 10 * MIN)
+    runBridgeLostTick(api, armed, mem, T0)
+    runBridgeLostTick(api, armed, mem, T0 + MIN)
     expect(openFor("@chief")).toEqual([])
+    expect(observations.filter((o) => o.subject === "@dev/3")).toEqual([
+      expect.objectContaining({
+        emitter: BRIDGE_LOST_EMITTER,
+        subject: "@dev/3",
+        condition: BRIDGE_LOST_CONDITION,
+        state: "firing",
+        owner: "@chief",
+      }),
+    ])
+
+    // Restart: brand-new BridgeLostMemory (empty in-process state). @dev/3 reconnected -> emits exactly 1 resolved line,
+    // and the next healthy tick emits 0 lines (@cto 20262bc3).
+    transport = facts({ connected: new Set(["@dev/3"]) })
+    const restartedMem = memory()
+    runBridgeLostTick(api, armed, restartedMem, T0 + 10 * MIN)
+    runBridgeLostTick(api, armed, restartedMem, T0 + 11 * MIN)
+    expect(openFor("@chief")).toEqual([])
+    expect(observations.filter((o) => o.subject === "@dev/3").map((o) => o.state)).toEqual(["firing", "resolved"])
   })
 
   test("a disarmed monitor sends nothing, and another watcher's incidents are not read as bridge-lost", () => {

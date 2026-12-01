@@ -32,7 +32,7 @@ import {
 } from "./github-watchlist-poller.ts"
 import { resolveGitHubWatchlistPath, type GitHubWatchEntry } from "tribe-wire/lib/github-watchlist"
 import { createTimers } from "./timers.ts"
-import { formatAlertObservationLine } from "tribe-wire/lib/alert-observation"
+import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import { startSingleFlightTicker } from "./single-flight-ticker.ts"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"
 
@@ -845,6 +845,10 @@ export function createWorkflowIncidentRouter(
   const incidentOwner = options.incidentOwner?.trim() || undefined
   const incidentWatchers = options.incidentWatchers ?? []
   const seenWorkflowRuns = new Set<string>()
+  const workflowEdgeAlerts = createEdgeAlertEmitter((line) => {
+    process.stdout.write(line)
+  })
+  const watchersAlerted = new Set<string>()
   const tellWatchers = (content: string, topic: string, summary: string) => {
     for (const watcher of incidentWatchers) {
       api.send(watcher, content, "github:workflow", undefined, { delivery: "push", topic, summary })
@@ -865,76 +869,34 @@ export function createWorkflowIncidentRouter(
 
       if (incidentOwner !== undefined && isMainOrReleaseTag(run.head_branch)) {
         const subject = workflowIncidentSubject(repo, run.name, run.head_branch)
-        const isOpen = () =>
-          api
-            .listOpenIncidents(GITHUB_WORKFLOW_INCIDENT_EMITTER, GITHUB_WORKFLOW_INCIDENT_CONDITION)
-            .some((inc) => inc.subject === subject)
         if (isFailingWorkflowConclusion(run.conclusion)) {
           const summary = `${repo} ${run.name} failing on ${run.head_branch}`
-          const wasOpen = isOpen()
-          if (!wasOpen) {
-            process.stdout.write(
-              formatAlertObservationLine({
-                emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
-                subject,
-                condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
-                state: "firing",
-                owner: incidentOwner,
-                summary,
-              }),
-            )
+          const emitted = workflowEdgeAlerts.emit({
+            emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
+            subject,
+            condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
+            state: "firing",
+            owner: incidentOwner,
+            summary,
+          })
+          if (emitted !== null) {
+            watchersAlerted.add(subject)
             tellWatchers(content, "github:workflow:failure", summary)
           }
-          api.send(
-            incidentOwner,
-            content,
-            "github:workflow",
-            undefined,
-            {
-              delivery: "push",
-              topic: "github:workflow:failure",
-              summary,
-            },
-            {
-              emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
-              subject,
-              condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
-              active: true,
-            },
-          )
           return
         }
         if (run.conclusion === "success") {
-          if (isOpen()) {
-            const summary = `${repo} ${run.name} passed on ${run.head_branch}`
-            process.stdout.write(
-              formatAlertObservationLine({
-                emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
-                subject,
-                condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
-                state: "resolved",
-                owner: incidentOwner,
-                summary,
-              }),
-            )
+          const summary = `${repo} ${run.name} passed on ${run.head_branch}`
+          workflowEdgeAlerts.emit({
+            emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
+            subject,
+            condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
+            state: "resolved",
+            owner: incidentOwner,
+            summary,
+          })
+          if (watchersAlerted.delete(subject)) {
             tellWatchers(content, "github:workflow:success", summary)
-            api.send(
-              incidentOwner,
-              content,
-              "github:workflow",
-              undefined,
-              {
-                delivery: "push",
-                topic: "github:workflow:success",
-                summary,
-              },
-              {
-                emitter: GITHUB_WORKFLOW_INCIDENT_EMITTER,
-                subject,
-                condition: GITHUB_WORKFLOW_INCIDENT_CONDITION,
-                active: false,
-              },
-            )
           }
           return
         }

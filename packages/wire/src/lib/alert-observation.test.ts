@@ -79,4 +79,34 @@ describe("alert-observation (#31086, @cto 58deaf4e)", () => {
     expect(edge.emit({ ...base, state: "firing", summary: "lost again" })).not.toBeNull()
     expect(lines).toHaveLength(3)
   })
+
+  it("emits absent -> resolved once for restart-safe clears, suppresses repeats, and does not advance state when write throws", () => {
+    const lines: string[] = []
+    let failWrite = true
+    const edge = createEdgeAlertEmitter((line) => {
+      if (failWrite) throw new Error("stdout broken")
+      lines.push(line)
+    })
+    const base = {
+      emitter: "wire",
+      subject: "proc-80",
+      condition: "proc-read-pinned",
+      owner: "@chief",
+      env: {},
+      now: new Date("2026-12-01T12:00:00.000Z"),
+    } as const
+
+    expect(() => edge.emit({ ...base, state: "firing", summary: "pinned" })).toThrow("stdout broken")
+    failWrite = false
+    // Retry succeeds because failed write did not advance edge state.
+    expect(edge.emit({ ...base, state: "firing", summary: "pinned" })).not.toBeNull()
+    expect(lines).toHaveLength(1)
+
+    // Fresh emitter after restart: absent -> resolved emits once, second resolved is suppressed.
+    const restarted = createEdgeAlertEmitter((line) => lines.push(line))
+    expect(restarted.emit({ ...base, state: "resolved", summary: "healthy" })).not.toBeNull()
+    expect(restarted.emit({ ...base, state: "resolved", summary: "still healthy" })).toBeNull()
+    expect(lines).toHaveLength(2)
+    expect((JSON.parse(lines[1]!) as { state: string }).state).toBe("resolved")
+  })
 })
