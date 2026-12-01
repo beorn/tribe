@@ -1016,7 +1016,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   if (a.incident !== undefined || a.if_current !== undefined || a.incident_data !== undefined) {
     return jsonResult({
       error:
-        "tribe.send: incident, incident_data, and if_current have been removed (#31086); alert via Hab log rules or plain type=request",
+        "tribe.send: @gate/wire-incident-removed — incident, incident_data, and if_current were removed (#31086); alert via a Hab log rule or send a plain type=request",
     })
   }
   const sender = ctx.getName()
@@ -3154,7 +3154,8 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
   }
   if (a.emitter !== undefined) {
     return jsonResult({
-      error: "tribe.pending: --emitter has been removed (#31086); incident holdings live in Hab local alert stores",
+      error:
+        "tribe.pending: @gate/wire-incident-removed — --emitter was removed (#31086); alert via a Hab log rule or send a plain type=request (incident holdings live in Hab local alert stores)",
     })
   }
   // Ball-tracker pending-query (@km/tribe/message-ball-tracker Phase 2a):

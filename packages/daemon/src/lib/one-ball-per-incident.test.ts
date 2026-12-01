@@ -51,7 +51,9 @@ describe("Wire --incident write and emitter-read surfaces are removed (#31086)",
           opts,
         ),
       )
-      expect(String(sendIncident.error ?? "")).toContain("removed")
+      expect(String(sendIncident.error ?? "")).toContain("@gate/wire-incident-removed")
+      expect(String(sendIncident.error ?? "")).toContain("Hab log rule")
+      expect(String(sendIncident.error ?? "")).toContain("plain type=request")
 
       const sendData = parseText(
         await handleToolCall(
@@ -66,7 +68,7 @@ describe("Wire --incident write and emitter-read surfaces are removed (#31086)",
           opts,
         ),
       )
-      expect(String(sendData.error ?? "")).toContain("removed")
+      expect(String(sendData.error ?? "")).toContain("@gate/wire-incident-removed")
 
       const sendIfCurrent = parseText(
         await handleToolCall(
@@ -81,10 +83,12 @@ describe("Wire --incident write and emitter-read surfaces are removed (#31086)",
           opts,
         ),
       )
-      expect(String(sendIfCurrent.error ?? "")).toContain("removed")
+      expect(String(sendIfCurrent.error ?? "")).toContain("@gate/wire-incident-removed")
 
       const pendingEmitter = parseText(await handleToolCall(ctx, "tribe.pending", { emitter: "workmon" }, opts))
-      expect(String(pendingEmitter.error ?? "")).toContain("removed")
+      expect(String(pendingEmitter.error ?? "")).toContain("@gate/wire-incident-removed")
+      expect(String(pendingEmitter.error ?? "")).toContain("Hab log rule")
+      expect(String(pendingEmitter.error ?? "")).toContain("plain type=request")
     } finally {
       db.close()
     }
