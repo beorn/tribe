@@ -833,10 +833,10 @@ describe("19442 mailbox-cursor actionable recovery", () => {
     expect(fetched.attention?.pending_balls_summary?.newest_overdue_due_at).toBe(newDue)
   })
 
-  it("26899: eleven open requests still wake and count a withheld andon in the events window", () => {
-    const live = connectAs("sess-eleven-andon-owner", NAME)
-    const chief = connectAs("sess-eleven-andon-chief", "@chief")
-    const puller = connectAs("sess-eleven-andon-puller", "@dev/13")
+  it("eleven open requests still wake and place a new incident ahead of requests in the preview", () => {
+    const live = connectAs("sess-eleven-incident-owner", NAME)
+    const chief = connectAs("sess-eleven-incident-chief", "@chief")
+    const watcher = connectAs("sess-eleven-incident-watcher", "@dev/13")
 
     for (let i = 0; i < 11; i++) {
       const sent = parseToolJson(
@@ -858,15 +858,15 @@ describe("19442 mailbox-cursor actionable recovery", () => {
       )
     }
 
-    const andon = parseToolJson(
+    const incident = parseToolJson(
       handleToolCall(
-        puller,
+        watcher,
         "tribe.send",
         {
           to: NAME,
-          message: "fleet is stopped because the line cannot drain",
-          summary: "active: fleet-stop",
-          incident: { emitter: "andon", subject: "fleet-stop", condition: "active" },
+          message: "service health incident active",
+          summary: "active: service-health",
+          incident: { emitter: "watcher", subject: "service-health", condition: "active" },
         },
         opts,
       ),
@@ -874,8 +874,8 @@ describe("19442 mailbox-cursor actionable recovery", () => {
 
     const fetched = fetchJson(live, opts).json
     expect(fetched.attention?.pending_balls).toHaveLength(10)
-    // F22 (@cto c14bce06): incidents lead the preview, so the andon is shown first and two requests are withheld.
-    expect(fetched.attention?.pending_balls?.[0]?.request_id).toBe(andon.request_id)
+    // F22 (@cto c14bce06): incidents lead the preview, so the incident is shown first and two requests are withheld.
+    expect(fetched.attention?.pending_balls?.[0]?.request_id).toBe(incident.request_id)
     expect(fetched.attention?.pending_balls_summary).toEqual({
       total: 12,
       owed_count: 12,
@@ -888,7 +888,7 @@ describe("19442 mailbox-cursor actionable recovery", () => {
         by_kind: { request: 2, incident: 0 },
       },
     })
-    expect(fetched.events?.some((event) => event.id === andon.id)).toBe(true)
+    expect(fetched.events?.some((event) => event.id === incident.id)).toBe(true)
     expect(fetched.attention?.actionable_unread?.length).toBeGreaterThan(0)
   })
 
@@ -1009,24 +1009,6 @@ describe("19442 mailbox-cursor actionable recovery", () => {
       total: 2,
       by_kind: { request: 0, incident: 2 },
     })
-  })
-
-  it("#38770: the stop-the-line andon leads pending and fetch, ahead of older alarms and expired requests", () => {
-    const live = connectAs("sess-andon-owner", NAME)
-    const watcher = connectAs("sess-andon-watcher", "@fleet")
-    const chief = connectAs("sess-andon-chief", "@chief")
-
-    const expired = sendBall(chief, { message: "overdue", type: "request", request: "andon-expired" }, 30 * 60_000)
-    db.prepare("UPDATE pending_request SET expires_at = ? WHERE request_id = ?").run(now - 60_000, expired)
-    const oldAlarm = sendIncident(watcher, "@dev/old-alarm", 20 * 60_000)
-    const andonIncident = { emitter: "andon", subject: "fleet-stop", condition: "active" }
-    const andon = sendBall(watcher, { message: "fleet is stopped", incident: andonIncident }, 60_000)
-
-    const expected = [andon, oldAlarm, expired]
-    const pending = parseToolJson(handleToolCall(live, "tribe.pending", {}, opts)) as { pending?: AttentionBall[] }
-    expect(pending.pending?.map((ball) => ball.request_id)).toEqual(expected)
-    const fetched = fetchJson(live, opts).json
-    expect(fetched.attention?.pending_balls?.map((ball) => ball.request_id)).toEqual(expected)
   })
 
   it("keeps an incident pending-only even when its message type is actionable", () => {

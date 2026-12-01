@@ -22,7 +22,7 @@
  *     Read/inspect verbs — register via cli/read.ts (Family 1). `members` is
  *     the machine-readable row surface (JSON incl. launch_id + alive).
  *
- *   tribe-wire send | retro | alarm | alarm-status | alarm-ack
+ *   tribe-wire send | retro
  *     Send/messaging verbs — register via cli/send.ts (Family 2).
  *
  *   tribe-wire restart | stop

@@ -8,9 +8,6 @@
  * Verbs in this family:
  *   - send
  *   - join          observe/checkpoint a persistent native join
- *   - alarm <reason>
- *   - alarm-status
- *   - alarm-ack
  *   - retro
  */
 
@@ -28,18 +25,7 @@ import {
   type TribeMessageType as MessageType,
 } from "../command-descriptors.ts"
 import { resolveDbPath } from "../lib/config.ts"
-import {
-  ANDON_CONDITION,
-  ANDON_EMITTER,
-  ANDON_OWNER,
-  ANDON_SUBJECT,
-  INCIDENT_KEY_SEPARATOR,
-  incidentKey,
-  parseIncidentKey,
-  type IncidentIdentity,
-} from "../lib/incident.ts"
-
-export { ANDON_CONDITION, ANDON_EMITTER, ANDON_OWNER, ANDON_SUBJECT }
+import { INCIDENT_KEY_SEPARATOR, parseIncidentKey, type IncidentIdentity } from "../lib/incident.ts"
 import { formatMarkdown, generateRetro, parseDuration } from "../lib/retro.ts"
 import {
   readIdentityTokenFromEnvironment,
@@ -1194,99 +1180,6 @@ async function cmdJoin(
   )
 }
 
-/**
- * Andon-pull alarm — `tribe alarm <reason>` is an incident send to the owner
- * (`ANDON_OWNER`, no seat name on the CLI). The reason is the body; identity is
- * andon:fleet-stop:active so a second pull upserts one ball. Unidentified shells
- * still pull and clear: the send skips launch identity and records `--by` as
- * unverified. `alarm-ack` is the same identity with active:false and prints
- * tracker.closed. `alarm-status` is a keyed read-only of that row (`cli_alarm_get`
- * / selectIncidentCondition), never tribe.pending.
- * Layer 3 still greps alarm-status --json for `"active":true` until a live pull
- * is observed (26899); the daemon `cli_alarm_*` cases stay until that delete.
- */
-export function buildAlarmSetInput(reason: string, opts: { by?: string } = {}): SendPayloadInput {
-  const trimmed = reason.trim()
-  if (trimmed.length === 0) {
-    throw new Error("tribe.alarm: reason is required and lives in the body, never in the identity")
-  }
-  const by = opts.by?.trim()
-  return {
-    to: ANDON_OWNER,
-    message: by === undefined || by.length === 0 ? trimmed : `${trimmed}\nBy: ${by}`,
-    type: "notify",
-    summary: `${ANDON_CONDITION}: ${ANDON_SUBJECT}`,
-    incident: incidentKey({ emitter: ANDON_EMITTER, subject: ANDON_SUBJECT, condition: ANDON_CONDITION }),
-  }
-}
-
-export function buildAlarmAckInput(): SendPayloadInput {
-  return {
-    to: ANDON_OWNER,
-    message: "andon cleared",
-    type: "notify",
-    summary: `${ANDON_CONDITION} cleared: ${ANDON_SUBJECT}`,
-    incident: incidentKey({ emitter: ANDON_EMITTER, subject: ANDON_SUBJECT, condition: ANDON_CONDITION }),
-    incidentCleared: true,
-  }
-}
-
-async function cmdAlarmSet(reason: string, opts: { by?: string }): Promise<void> {
-  const by = (opts.by ?? process.env.USER ?? "anonymous").trim() || "anonymous"
-  try {
-    const input = buildAlarmSetInput(reason, { by })
-    // Unidentified shells still pull: skip launch identity. The daemon gates no
-    // send by identity (handlers.ts send path). --by is unverified body text.
-    const result = mcpJsonContent(await callDaemon("tribe.send", buildSendPayload(input))) as { error?: string }
-    if (typeof result.error === "string" && result.error.length > 0) {
-      console.error(result.error)
-      process.exit(1)
-    }
-    console.log(`ALARM SET — incident ${input.incident} on ${ANDON_OWNER}.`)
-    console.log(`  Reason: ${reason}`)
-    console.log(`  By:     ${by} (unverified)`)
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
-    process.exit(2)
-  }
-}
-
-async function cmdAlarmStatus(opts: { json?: boolean }): Promise<void> {
-  const key = incidentKey({ emitter: ANDON_EMITTER, subject: ANDON_SUBJECT, condition: ANDON_CONDITION })
-  const result = (await callDaemon("cli_alarm_get")) as
-    | { active: false }
-    | { active: true; reason: string; by: string; ts: number; age_min: number; request_id?: string }
-  if (opts.json) {
-    await writeJsonStdout(result)
-    return
-  }
-  if (!result.active) {
-    console.log("No alarm active.")
-    return
-  }
-  console.log(`ALARM ACTIVE (${result.age_min}min):`)
-  console.log(`  Reason: ${result.reason}`)
-  console.log(`  By:     ${result.by}`)
-  console.log(`  Key:    ${result.request_id ?? key}`)
-}
-
-async function cmdAlarmAck(): Promise<void> {
-  const result = mcpJsonContent(await callDaemon("tribe.send", buildSendPayload(buildAlarmAckInput()))) as {
-    error?: string
-    tracker?: { closed?: number }
-  }
-  if (typeof result.error === "string" && result.error.length > 0) {
-    console.error(result.error)
-    process.exit(1)
-  }
-  const closed = result.tracker?.closed ?? 0
-  if (closed === 0) {
-    console.log("no alarm was active")
-    return
-  }
-  console.log(`ALARM CLEARED — tracker.closed=${closed} andon incident falling edge sent.`)
-}
-
 async function cmdRetro(opts: { since?: string; format: string; db?: string }): Promise<void> {
   // Use the shared resolver so retro follows the same `--db > TRIBE_DB > XDG
   // > legacy migration` priority as the daemon. Before this fix, retro
@@ -1656,23 +1549,6 @@ export function registerSendCommands(program: Command): void {
     .action((name: string, opts: { role?: string; domain?: string[]; delivery?: string; json?: boolean }) =>
       cmdJoin(name, opts),
     )
-
-  program
-    .command("alarm <reason>")
-    .description("Andon-pull stop-the-line — incident send to the owner; 'alarm-ack' clears it")
-    .option("--by <name>", "Set the author of the alarm (default: $USER)")
-    .action((reason: string, opts: { by?: string }) => void cmdAlarmSet(reason, opts))
-
-  program
-    .command("alarm-status")
-    .description("Read the andon incident row (active reason + age, or 'no alarm active')")
-    .option("--json", "Emit machine-readable JSON (for hooks)")
-    .action((opts: { json?: boolean }) => cmdAlarmStatus(opts))
-
-  program
-    .command("alarm-ack")
-    .description("Clear the andon incident — same identity with active:false")
-    .action(() => void cmdAlarmAck())
 
   program
     .command("retro")

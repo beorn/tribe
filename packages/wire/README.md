@@ -32,7 +32,7 @@ to participate in a tribe without bundling the daemon itself.
 | Family         | Verbs                                                                        | What it does                                                                                                               |
 | -------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | read/inspect   | `status`, `sessions`, `pending`, `log`, `health`, `inbox-status`, `activity` | Query daemon state — who's connected, what's pending, what's been said, daemon health, the unified activity log            |
-| send/messaging | `send`, `retro`, `alarm`, `alarm-status`, `alarm-ack`                        | Send tribe messages (DM or broadcast), generate a retro, raise/clear the andon-pull alarm                                  |
+| send/messaging | `send`, `retro`                                                              | Send tribe messages (DM or broadcast), generate a retro                                                                    |
 | MCP adapter    | `mcp` (argv-forwarded; not Commander-parsed)                                 | Bridges Claude Code's stdio MCP wire to the tribe daemon's Unix socket — the entry point referenced by `.mcp.json` configs |
 
 ```bash

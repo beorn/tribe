@@ -6,10 +6,6 @@ import { assertSingleStatement } from "@bearly/sqlite"
 import { createLogger } from "loggily"
 import { randomUUID } from "node:crypto"
 import {
-  ANDON_CONDITION,
-  ANDON_EMITTER,
-  ANDON_OWNER,
-  ANDON_SUBJECT,
   ballFactKey,
   describeSettlementConflict,
   foldSettlementFacts,
@@ -2792,13 +2788,15 @@ function offlineOwnerCloseAllowed(
 }
 
 /** Why @chief may close this ball unanswered, or undefined when it may not. */
+const CHIEF_SUPERVISOR = "@chief"
+
 function offlineOwnerCloseFact(
   ctx: TribeContext,
   row: PendingSettlementRow,
   now: number,
   transport: OwnerTransportProjector,
 ): OfflineOwnerCloseFact | undefined {
-  if (ctx.getName() !== ANDON_OWNER) return undefined
+  if (ctx.getName() !== CHIEF_SUPERVISOR) return undefined
   // 25057: a legacy ball with no structured expiry derives the same deadline
   // the roster sweep derives (ballDeadline) instead of refusing forever.
   const deadline = ballDeadline(row)
@@ -2906,10 +2904,10 @@ function pendingCloseAuthorityRefusalResult(
   }) as { request_kind: "request" | "incident" | "solicitation" } | null
   const allowedClosers =
     kind?.request_kind === "incident"
-      ? `For this incident, its owner or ${ANDON_OWNER} may record a manual-close with ` +
+      ? `For this incident, its owner or ${CHIEF_SUPERVISOR} may record a manual-close with ` +
         `\`tribe pending --owner ${JSON.stringify(owner)} --close ${JSON.stringify(refusal.requestId)} --evidence '<attestation>'\`; ` +
         `the emitter may send its --incident-cleared edge`
-      : `Allowed closers are the owner (manual-close) or original sender (sender-withdrawn), or ${ANDON_OWNER} ` +
+      : `Allowed closers are the owner (manual-close) or original sender (sender-withdrawn), or ${CHIEF_SUPERVISOR} ` +
         `after its structured deadline with an observed offline owner (offline-owner-close)`
   const error =
     `tribe.pending: refusing --close before mutation: authenticated caller ${JSON.stringify(refusal.caller)} ` +
@@ -2967,13 +2965,13 @@ function incidentCloseRefusal(
   if (
     attemptedIds.length === 1 &&
     closeEvidence !== undefined &&
-    (ctx.getName() === owner || ctx.getName() === ANDON_OWNER)
+    (ctx.getName() === owner || ctx.getName() === CHIEF_SUPERVISOR)
   ) {
     return undefined
   }
   const manualRemedy =
     attemptedIds.length === 1
-      ? `The authenticated owner ${JSON.stringify(owner)} or ${ANDON_OWNER} may manually clear this incident with nonblank ` +
+      ? `The authenticated owner ${JSON.stringify(owner)} or ${CHIEF_SUPERVISOR} may manually clear this incident with nonblank ` +
         `--evidence: \`tribe pending --owner ${JSON.stringify(owner)} --close ${JSON.stringify(incidentId)} --evidence '<attestation>'\`. `
       : ""
   return (
@@ -3048,16 +3046,13 @@ function allPendingBallsWithContent(ctx: TribeContext, now: number): PendingBall
 }
 
 /**
- * F22 (#32907, @cto c14bce06) and #38770: the one order of owed balls, shared by `tribe pending` and the default
- * fetch's pending_balls. Class first, as /do takes them: the stop-the-line andon (the one fleet-stop incident key),
- * then other incidents (alarms, step 2), then requests, queries and assigns (step 3); then status (expired,
- * unanswered, active); then oldest first.
+ * F22 (#32907, @cto c14bce06): the one order of owed balls, shared by `tribe pending` and the default
+ * fetch's pending_balls. Class first, as /do takes them: incidents first, then requests, queries and assigns,
+ * then solicitations; then status (expired, unanswered, active); then oldest first.
  */
-const ANDON_REQUEST_ID = incidentKey({ emitter: ANDON_EMITTER, subject: ANDON_SUBJECT, condition: ANDON_CONDITION })
-
 function pendingBallClass(ball: PendingBall): number {
-  if (ball.request_kind === "incident") return ball.request_id === ANDON_REQUEST_ID ? 0 : 1
-  return ball.request_kind === "solicitation" ? 3 : 2
+  if (ball.request_kind === "incident") return 0
+  return ball.request_kind === "solicitation" ? 2 : 1
 }
 
 function sortPendingBalls<T extends PendingBall>(rows: readonly T[]): T[] {
@@ -3550,7 +3545,7 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
     // deadline custody. All ordinary and batch authority stays on its path.
     const transport = ownerTransportObservationProjector(ctx, opts, now, false)
     const authorityRefusal =
-      closeEvidence !== undefined && evidenceKind?.request_kind === "incident" && ctx.getName() === ANDON_OWNER
+      closeEvidence !== undefined && evidenceKind?.request_kind === "incident" && ctx.getName() === CHIEF_SUPERVISOR
         ? undefined
         : pendingCloseAuthorityRefusalResult(ctx, owner, [closeId], now, transport)
     if (authorityRefusal !== undefined) return authorityRefusal

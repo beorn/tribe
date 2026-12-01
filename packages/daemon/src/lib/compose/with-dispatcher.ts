@@ -35,15 +35,7 @@ import { type Socket as NetSocket } from "node:net"
 import { isAbsolute } from "node:path"
 import { createLogger } from "loggily"
 import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
-import {
-  ANDON_CONDITION,
-  ANDON_EMITTER,
-  ANDON_OWNER,
-  ANDON_SUBJECT,
-  DEFAULT_INBOX_WAIT_SESSION,
-  incidentKey,
-  resolveInboxWaitOptions,
-} from "tribe-wire"
+import { DEFAULT_INBOX_WAIT_SESSION, resolveInboxWaitOptions } from "tribe-wire"
 import {
   deriveTribePersonaLaunchIdentity,
   formatInstanceId,
@@ -2175,11 +2167,10 @@ export function withDispatcher<
 
     /**
      * #38022 (@cto 66dbe7c4 ruling a): a pre-registration `pending-<connId>` socket has no session to attribute a
-     * message to, so it keeps only the two rights the rail depends on — the andon cord, an incident to @chief
-     * (26899, a safety path), and a notify or verdict addressed to a single non-seat mailbox (#28294; the real
-     * canary sends from one socket to a mailbox another socket registered, read.ts probeDoctorRail, and
-     * `tribe send --anonymous` is a shipped CLI right). The bound is no broadcast, no seat recipient, and no
-     * ball-opening type: request/assign/response stay out of reach.
+     * message to, so it keeps only the one right the rail depends on — a notify or verdict addressed to a single
+     * non-seat mailbox (#28294; the real canary sends from one socket to a mailbox another socket registered,
+     * read.ts probeDoctorRail, and `tribe send --anonymous` is a shipped CLI right). The bound is no broadcast,
+     * no seat recipient, and no ball-opening type: request/assign/response stay out of reach.
      */
     function pendingSocketSendRefusal(args: Record<string, unknown>): string | null {
       const targets: unknown[] = Array.isArray(args.to) ? args.to : [args.to]
@@ -2188,9 +2179,7 @@ export function withDispatcher<
       }
       if (targets.includes("*")) return "broadcast"
       if (args.incident !== undefined) {
-        return targets.length === 1 && targets[0] === "@chief"
-          ? null
-          : "raising or clearing an incident anywhere but @chief"
+        return "raising or clearing an incident"
       }
       const type = typeof args.type === "string" ? args.type : "notify"
       if (targets.length !== 1) return `sending a ${type} to ${targets.length} recipients`
@@ -2220,8 +2209,7 @@ export function withDispatcher<
       if (refusal === null) return null
       const message =
         `${inner} refused: ${client.name} is an unidentified socket, and ${refusal} is not one of its rights; an ` +
-        "unidentified socket may only raise the andon cord to @chief or send a notify or verdict to a " +
-        "non-seat mailbox (#38022, @cto 66dbe7c4)"
+        "unidentified socket may only send a notify or verdict to a non-seat mailbox (#38022, @cto 66dbe7c4)"
       log.warn?.(message)
       return makeError(id, -32003, message, {
         kind: "unauthenticated",
@@ -4838,27 +4826,6 @@ export function withDispatcher<
             const publicResult: Record<string, unknown> = { ...result }
             delete publicResult.baseline_seq
             return makeResponse(id, publicResult)
-          }
-
-          /** Layer 3 — keyed read of the andon incident row. One store. */
-          case "cli_alarm_get": {
-            const key = incidentKey({ emitter: ANDON_EMITTER, subject: ANDON_SUBJECT, condition: ANDON_CONDITION })
-            const standing = stmts.selectIncidentCondition.get({
-              $request_id: key,
-              $recipient: ANDON_OWNER,
-            }) as { summary: string | null; content: string | null; sender: string; opened_at: number } | null
-            if (standing === null) {
-              return makeResponse(id, { active: false })
-            }
-            const ts = standing.opened_at
-            return makeResponse(id, {
-              active: true,
-              reason: (standing.content ?? standing.summary ?? "").trim(),
-              by: standing.sender,
-              ts,
-              age_min: Math.max(0, Math.floor((Date.now() - ts) / 60_000)),
-              request_id: key,
-            })
           }
 
           case "cli_daemon": {
