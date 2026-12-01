@@ -3752,6 +3752,8 @@ export function withDispatcher<
               )
             }
             const duplicateSubject = `duplicate-join-${encodeURIComponent(client.name)}`
+            // Admitted against in-memory activeDuplicateJoins: after a Wire restart a yield outcome for a pre-restart
+            // duplicate is refused (-32003, loud) until the duplicate is re-detected (@cto f3e97575).
             if (!activeDuplicateJoins.has(duplicateSubject)) {
               return makeError(id, -32003, `${client.name}: no open duplicate incident for successor yield outcome`)
             }
