@@ -9,7 +9,7 @@ import { Database } from "bun:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { incidentKey } from "tribe-wire"
 import { createTribeContext, type TribeContext } from "./context.ts"
 import { createStatements, openDatabase } from "./database.ts"
@@ -21,8 +21,14 @@ describe("the refused-vault page (25149)", () => {
   let dir: string
   let db: Database
   let ctx: TribeContext
+  let stdoutLines: string[]
 
   beforeEach(() => {
+    stdoutLines = []
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      stdoutLines.push(String(chunk))
+      return true
+    })
     dir = mkdtempSync(join(tmpdir(), "vault-db-page-"))
     db = openDatabase(join(dir, "tribe.db"))
     ctx = createTribeContext({
@@ -38,6 +44,7 @@ describe("the refused-vault page (25149)", () => {
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     db.close()
     rmSync(dir, { recursive: true, force: true })
   })
@@ -55,6 +62,11 @@ describe("the refused-vault page (25149)", () => {
 
     pageVaultDbRefusal(ctx, null)
     expect(openBalls()).toHaveLength(0)
+    expect(stdoutLines.map((line) => JSON.parse(line))).toEqual([
+      expect.objectContaining({ service: "wire", signal: "vault-db-missing", path: REFUSAL.path }),
+      expect.objectContaining({ service: "wire", signal: "vault-db-missing", path: REFUSAL.path }),
+      expect.objectContaining({ service: "wire", signal: "vault-db-ok" }),
+    ])
   })
 
   it("an ordinary boot with nothing open sends nothing", () => {

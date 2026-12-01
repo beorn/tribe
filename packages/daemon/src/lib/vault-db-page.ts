@@ -10,6 +10,7 @@
 import { incidentKey, type IncidentIdentity } from "tribe-wire"
 import type { TribeContext } from "./context.ts"
 import { sendMessage } from "./messaging.ts"
+import { emitWireAlertLog } from "./structured-alert-log.ts"
 
 export const VAULT_DB_INCIDENT: IncidentIdentity = { emitter: "wire", subject: "vault-db", condition: "missing" }
 
@@ -18,6 +19,16 @@ export function pageVaultDbRefusal(
   refusal: { readonly path: string; readonly reason: string } | null,
 ): void {
   if (refusal) {
+    emitWireAlertLog({
+      level: "warn",
+      name: "wire:alert",
+      msg: `vault-db refused: ${refusal.reason}`,
+      fields: {
+        signal: "vault-db-missing",
+        path: refusal.path,
+        reason: refusal.reason,
+      },
+    })
     sendMessage(
       ctx,
       "@chief",
@@ -31,6 +42,12 @@ export function pageVaultDbRefusal(
     )
     return
   }
+  emitWireAlertLog({
+    level: "info",
+    name: "wire:alert",
+    msg: "vault-db present",
+    fields: { signal: "vault-db-ok" },
+  })
   const open = ctx.stmts.selectPendingSettlementsForRequest.all({ $request_id: incidentKey(VAULT_DB_INCIDENT) })
   if (open.length === 0) return
   sendMessage(
