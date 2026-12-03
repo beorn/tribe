@@ -3371,23 +3371,25 @@ export function createStatements(db: Database) {
     `),
     ),
 
-    /** One qualifying-tail predicate with two explicit projections. Fresh
-     * waits request the cursor-aware current tail; reconnecting chunks request
-     * the durable tail so a row inserted and acknowledged between transports
-     * is still observed relative to the logical wait baseline.
+    /** One qualifying-tail predicate. Fresh waits request the cursor-aware
+     * current tail; reconnecting chunks request the durable tail so a row
+     * inserted and acknowledged between transports is still observed relative to
+     * the logical wait baseline.
      *
-     * Kept as two separate descending `LIMIT 1` index seeks (direct + broadcast
-     * attention) combined via `MAX` so SQLite never falls back to a MULTI-INDEX OR
-     * temp B-tree (pinned by `attention-scan-bounded.test.ts`). */
+     * #40468 (@cto ruling B): an untracked attention broadcast (#38796) is
+     * durable attention, never wait-qualifying. It stays in `selectAttention`;
+     * a broadcast that owns a ball for the seat qualifies through
+     * `getLatestTrackedInboxWaitMessage`. Keeping the seek direct-only is what
+     * keeps SQLite on one descending `LIMIT 1` index read
+     * (`attention-scan-bounded.test.ts`). */
     getLatestInboxWaitMessage: db.prepare(
       assertSingleStatement(`
       SELECT NULLIF(
-        MAX(
-          COALESCE((
-            SELECT m.rowid
-            FROM messages AS m
-            WHERE m.recipient = $name
-              AND m.kind = 'direct'
+        COALESCE((
+          SELECT m.rowid
+          FROM messages AS m
+          WHERE m.recipient = $name
+            AND m.kind = 'direct'
               AND m.sender != $name
               AND ${noOpenIncidentAttentionPredicateSql("m")}
               AND ${unretiredAttentionPredicateSql("m")}
@@ -3431,26 +3433,9 @@ export function createStatements(db: Database) {
                 $unacknowledged_only = 0
                 OR m.rowid > COALESCE((SELECT last_actionable_seq FROM mailbox_cursors WHERE recipient = $name), 0)
               )
-            ORDER BY m.rowid DESC
-            LIMIT 1
-          ), 0),
-          COALESCE((
-            SELECT m.rowid
-            FROM messages AS m
-            WHERE m.recipient = '*'
-              AND m.kind = 'broadcast'
-              AND m.attention_required = 1
-              AND m.sender != $name
-              AND ${noOpenIncidentAttentionPredicateSql("m")}
-              AND ${noExplicitReadPredicateSql("m", "$name")}
-              AND (
-                $unacknowledged_only = 0
-                OR m.rowid > ${broadcastAttentionCursorSql("$name")}
-              )
-            ORDER BY m.rowid DESC
-            LIMIT 1
-          ), 0)
-        ),
+          ORDER BY m.rowid DESC
+          LIMIT 1
+        ), 0),
         0
       ) AS rowid
     `),

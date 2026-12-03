@@ -1,9 +1,9 @@
 /**
  * @failure A verified persona fleet broadcast (to="*", type=notify, topic=null, delivery=push)
  *          is dropped by focus-mode push and pull filters, omitted from attention.actionable_unread,
- *          ignored by inbox-wait, or lost across a daemon restart when sessions.last_inbox_pull_seq
- *          resets — or leaks historical broadcasts to a newly joined seat, wakes on topic/service
- *          broadcasts, or echoes back to its sender.
+ *          or lost across a daemon restart when sessions.last_inbox_pull_seq resets — or leaks
+ *          historical broadcasts to a newly joined seat, ends a parked inbox-wait (#40468), wakes on
+ *          topic/service broadcasts, or echoes back to its sender.
  * @level   l2
  * @bead    #38796 (@cto 7767f5fe)
  */
@@ -223,10 +223,12 @@ describe("#38796 — verified persona fleet broadcasts reach focus and pull seat
       ),
     ).toBe(true)
 
-    // Pull seat: inbox-wait wakes immediately on the broadcast.
+    // Pull seat: #40468 (@cto ruling B) — the parked wait does NOT end on an untracked attention
+    // broadcast. It stays armed; the seat reads the row at its next drain. A fleet stop-line is a
+    // ball (request/assign with fanout=all), and that is what wakes a parked seat.
     const waitOutcome = await waitPromise
-    expect(waitOutcome.timed_out).toBe(false)
-    expect(waitOutcome.unread_count).toBeGreaterThanOrEqual(1)
+    expect(waitOutcome.status).toBe("timeout")
+    expect(waitOutcome.timed_out).toBe(true)
     expect(waitOutcome.attention.actionable_unread.map((r) => (r as { id: string }).id)).toContain(sendRes.id)
 
     // Both focus/push and normal/pull see it in attention.actionable_unread (not duplicated in events).

@@ -180,11 +180,26 @@ export function createInboxWaitManager(
     return delivered
   }
 
-  /** The newest unsettled actionable attention row past `pastSeq`, or 0 when none is. */
+  /**
+   * #40468 (@cto ruling B): a broadcast attention row (#38796) is durable attention — the seat reads it at
+   * its next drain — but it never ends a parked wait unless it owns a ball for this seat. An untracked bare
+   * notify broadcast therefore stays visible in `actionable_unread` without settling the wait; a fleet
+   * stop-line is a ball (request/assign with fanout=all), which keeps the wake. Direct attention rows are
+   * unaffected and keep 30414.
+   */
+  function wakeQualifyingAttentionRow(row: Record<string, unknown>, snapshot: InboxWaitSnapshot): boolean {
+    const to = typeof row.to === "string" ? row.to : undefined
+    if (to !== "*") return true
+    const id = typeof row.id === "string" ? row.id : undefined
+    return id !== undefined && snapshot.attention.pending_balls.some((ball) => ball.message_id === id)
+  }
+
+  /** The newest unsettled actionable attention row past `pastSeq` that may end a wait, or 0 when none is. */
   function newestAttentionSeq(snapshot: InboxWaitSnapshot, pastSeq: number): number {
     let newest = 0
     for (const row of snapshot.attention.actionable_unread) {
       if ((row as { settled?: boolean }).settled === true) continue
+      if (!wakeQualifyingAttentionRow(row, snapshot)) continue
       if (typeof row.rowid === "number" && row.rowid > pastSeq && row.rowid > newest) newest = row.rowid
     }
     return newest
@@ -335,8 +350,9 @@ export function createInboxWaitManager(
     for (const waiter of Array.from(waiters)) {
       const directForWaiter = info.kind === "direct" && waiter.session === info.recipient
       const trackedBroadcastForWaiter = info.pendingOwners?.includes(waiter.session) === true
-      const attentionBroadcastForWaiter = info.kind === "broadcast" && info.attentionRequired === true
-      if (!directForWaiter && !trackedBroadcastForWaiter && !attentionBroadcastForWaiter) continue
+      // #40468 (@cto ruling B): an untracked attention broadcast is durable attention, not a wake. It is
+      // read at the seat's next drain; only a broadcast that owns a ball for this waiter ends the wait.
+      if (!directForWaiter && !trackedBroadcastForWaiter) continue
       if (info.rowid <= waiter.baselineSeq) continue
       // SQL excludes quiet incidents even from opt-in correlated replies; match that durable qualification.
       // 29541 + 21547: under the opt-in this is the same union the SQL tail arm computes under
@@ -365,7 +381,6 @@ export function createInboxWaitManager(
       // Self-sends are excluded (same filter as getUnreadDms: sender != name).
       if (
         (info.pendingOwners?.includes(waiter.session) === true ||
-          attentionBroadcastForWaiter ||
           (ACTIONABLE_TYPES.has(info.type) && info.isIncident !== true)) &&
         info.sender !== waiter.session
       ) {

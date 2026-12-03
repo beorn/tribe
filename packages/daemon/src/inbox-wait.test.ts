@@ -330,6 +330,72 @@ describe("createInboxWaitManager", () => {
     })
   })
 
+  it("40468: an untracked attention broadcast is visible attention but never ends the wait; a broadcast ball still wakes", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tribe-inbox-wait-40468-"))
+    const db = openDatabase(join(tmpDir, "tribe.db"))
+    const stmts = createStatements(db)
+    const manager = createInboxWaitManager(
+      (session) => status(session, 0),
+      realAttentionReader(db, stmts),
+      (session, wakeOnCorrelatedReply) => realLatestInboxWaitSeq(stmts, session, wakeOnCorrelatedReply),
+      (session, wakeOnCorrelatedReply) => realLatestInboxWaitSeq(stmts, session, wakeOnCorrelatedReply, true),
+      (session, seq, wakeOnCorrelatedReply) => readInboxWaitWokenBy(stmts, session, seq, wakeOnCorrelatedReply),
+    )
+    const chief = makeContext(db, stmts, "chief", "@chief", manager.onMessageInserted)
+
+    try {
+      // #38796 shape: a persona's untopic'd notify broadcast is durable attention (attention_required=1).
+      const note = sendMessage(chief, "*", "fleet facts", "notify", undefined, undefined, "broadcast", {
+        attentionRequired: true,
+      })
+
+      // Insert-time: a wait already parked when the broadcast lands stays parked.
+      await expect(manager.wait("@dev/3", "conn-40468-insert", 25)).resolves.toMatchObject({
+        status: "timeout",
+        timed_out: true,
+      })
+
+      // It is still visible attention: the #38796 focus/new-seat contract is untouched.
+      const visible = await manager.wait("@dev/3", "conn-40468-visible", 0)
+      expect(visible.status).toBe("timeout")
+      expect(visible.attention.actionable_unread.map((row) => row.id)).toContain(note.id)
+
+      // 30414 deadline arm: a row that arrived during the window must not settle `woken` either.
+      await expect(manager.wait("@dev/3", "conn-40468-deadline", 25, { afterSeq: 0 })).resolves.toMatchObject({
+        status: "timeout",
+        timed_out: true,
+      })
+
+      // A fleet stop-line is a ball: a fanout=all request opens per-seat balls and wakes the parked seat.
+      const ballWait = manager.wait("@dev/3", "conn-40468-ball", 250)
+      const stop = sendMessage(
+        chief,
+        "*",
+        "STOP: pause landings",
+        "request",
+        undefined,
+        undefined,
+        "broadcast",
+        {},
+        { request: "req-40468-stop", fanout: "all", owners: ["@dev/3"] },
+      )
+      await expect(ballWait).resolves.toMatchObject({
+        status: "woken",
+        timed_out: false,
+        woken_by: { message_id: stop.id },
+      })
+      // The same ball also qualifies on the deadline arm, for a row that arrived during the window.
+      await expect(manager.wait("@dev/3", "conn-40468-ball-deadline", 25, { afterSeq: 0 })).resolves.toMatchObject({
+        status: "woken",
+        timed_out: false,
+        woken_by: { message_id: stop.id },
+      })
+    } finally {
+      db.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it("does not return early when a structural match is still drained by the mailbox cursor", async () => {
     vi.useFakeTimers()
     let unread = 0
