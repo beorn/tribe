@@ -62,14 +62,28 @@ export function isStopword(token: string): boolean {
 /** Whether the FTS index can support an authoritative absence claim. */
 export type IndexProvenance = "complete" | "stale" | "missing" | "unknown" | "snapshot"
 
+/**
+ * What a query's own foreground refresh covered, in the receipt's own words (@cto 2026-12-03, #37374 follow-on).
+ * `reportQueryRefresh` prints these facts to stderr; a JSON consumer must be able to read the same receipt, so a
+ * partial provider refresh or a capped pass is never mistaken for a complete one.
+ */
+export interface IndexRefreshScope {
+  indexed: number
+  notSearched: number
+  /** Present exactly when `notSearched > 0`: the pass stopped at its time cap, or another writer was active. */
+  stoppedBy?: "busy" | "cap"
+  providerPartial: { provider: "codex" | "grok"; reason: string }[]
+}
+
 /** Snapshot provenance describes the selected file, without a live freshness judgment. */
 export type IndexProvenanceDetail =
-  | IndexFreshness
+  | (IndexFreshness & { refresh?: IndexRefreshScope | null })
   | {
       provenance: "snapshot"
       path: string
       root: "index_meta.last_rebuild"
       lastRebuild: string | null
+      refresh?: IndexRefreshScope | null
     }
 
 export interface RecallOptions {

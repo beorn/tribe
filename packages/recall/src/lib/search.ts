@@ -24,6 +24,7 @@ import {
 import type { AgentRecallOptions, AgentRecallResult } from "./agent.ts"
 import type { QueryPlan } from "./plan.ts"
 import { refreshIndexBeforeRead, retrieveCandidates, searchLiveSession, resolveSearchWindow } from "../history/search"
+import { refreshScope } from "../history/query-refresh"
 import { bindVaultDb, getVaultDbPath, type VaultMatch } from "../history/vault-fts.ts"
 import type { VaultSemanticSpans } from "../history/vault-semantic.ts"
 import { findSessionFiles, extractTextContent, parseSessionPath } from "../history/indexer"
@@ -125,17 +126,19 @@ export { bindVaultDb }
 export function readIndexFreshness(options: { refresh?: boolean }): IndexProvenanceDetail {
   const snapshot = getSnapshotPath()
   if (snapshot !== null) {
-    return { provenance: "snapshot", path: snapshot, root: "index_meta.last_rebuild", lastRebuild: readLastRebuild() }
+    // `refresh: null` says this read ran no refresh, rather than leaving an older recall's silence ambiguous (@cto
+    // 2026-12-03). A query that did refresh overwrites it with the receipt's scope.
+    return { provenance: "snapshot", path: snapshot, root: "index_meta.last_rebuild", lastRebuild: readLastRebuild(), refresh: null }
   }
   if (options.refresh === false) {
     // --no-refresh: this run deliberately did not classify the index, so there is
     // no window verdict to name. provenance stays "unknown" (unchanged contract).
-    return { ...judgeIndexFreshness(null), provenance: "unknown" }
+    return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
   }
   try {
-    return judgeIndexFreshness(readLastRebuild())
+    return { ...judgeIndexFreshness(readLastRebuild()), refresh: null }
   } catch {
-    return { ...judgeIndexFreshness(null), provenance: "unknown" }
+    return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
   }
 }
 
@@ -929,11 +932,13 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
 
   // 37777: `--raw` is the read most callers use, and the bead's own repro ran through it. It answers from the same
   // index, so it takes the same foreground refresh — capped, and loud about whatever the cap left unread.
-  await refreshIndexBeforeRead({ refresh: options.refresh, projectRoot: project, session }, db)
+  const refreshReceipt = await refreshIndexBeforeRead({ refresh: options.refresh, projectRoot: project, session }, db)
   // The refresh may have brought the index up to date; the printed suffix and age line describe the index just read.
   const afterRefresh = readIndexFreshness({ refresh: options.refresh })
   provenance = afterRefresh.provenance
-  provenanceDetail = afterRefresh
+  // The same receipt whose lines stderr already shows, so a machine consumer can tell a partial refresh from a full
+  // one: `refresh: null` when this read ran none.
+  provenanceDetail = { ...afterRefresh, refresh: refreshReceipt === undefined ? null : refreshScope(refreshReceipt) }
   // A raw read that cured the index must not exit 3 for the lag it just closed (37777).
   if ((provenance === "complete" || provenance === "snapshot") && process.exitCode === 3) process.exitCode = 0
 

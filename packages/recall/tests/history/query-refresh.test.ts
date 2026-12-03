@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 
 process.env.RECALL_DB_PATH = ":memory:"
 
-const { QUERY_REFRESH_CAP_MS, refreshIndexForQuery, reportQueryRefresh } =
+const { QUERY_REFRESH_CAP_MS, refreshIndexForQuery, refreshScope, reportQueryRefresh } =
   await import("../../src/history/query-refresh.ts")
 const { initSchema } = await import("../../src/history/db.ts")
 
@@ -224,5 +224,39 @@ describe("query-time index refresh (37777)", () => {
     expect(code, childErr).toBe(0)
     expect(childErr).toContain("indexed 1 new transcripts")
     expect(stdout).toContain(TOKEN)
+  })
+})
+
+/**
+ * @cto 2026-12-03 (#37374 follow-on): the refresh facts stderr already prints must be readable in the machine result,
+ * from the same receipt. `stoppedBy` is present exactly when `notSearched > 0`.
+ */
+describe("refreshScope — the receipt in machine form", () => {
+  test("names stoppedBy exactly when notSearched > 0, and never for source-missing", () => {
+    expect(refreshScope({ indexed: 3, elapsedMs: 1, notSearched: 0, providerPartial: [] }))
+      .toEqual({ indexed: 3, notSearched: 0, providerPartial: [] })
+    expect(refreshScope({ indexed: 3, elapsedMs: 1, notSearched: 0, stoppedBy: "source-missing", providerPartial: [] }))
+      .not.toHaveProperty("stoppedBy")
+    expect(refreshScope({ indexed: 3, elapsedMs: 1, notSearched: 2, stoppedBy: "cap", providerPartial: [] }))
+      .toMatchObject({ notSearched: 2, stoppedBy: "cap" })
+    expect(refreshScope({ indexed: 3, elapsedMs: 1, notSearched: 2, stoppedBy: "busy", providerPartial: [] }))
+      .toMatchObject({ notSearched: 2, stoppedBy: "busy" })
+  })
+
+  test("carries the providers the pass could not read, and prints the same ones to stderr", () => {
+    stderrSpy.mockClear()
+    const receipt = {
+      indexed: 0,
+      elapsedMs: 1,
+      notSearched: 0,
+      providerPartial: [
+        { provider: "codex" as const, reason: "Ag reported unreadable transcript sources" },
+        { provider: "grok" as const, reason: "Ag reported unreadable transcript sources" },
+      ],
+    }
+    expect(refreshScope(receipt).providerPartial).toEqual(receipt.providerPartial)
+    reportQueryRefresh(receipt)
+    expect(stderr()).toContain("codex transcript refresh partial (Ag reported unreadable transcript sources)")
+    expect(stderr()).toContain("grok transcript refresh partial (Ag reported unreadable transcript sources)")
   })
 })

@@ -19,6 +19,7 @@ import { synthesizeResults } from "./synthesize.ts"
 import {
   refreshIndexForQuery,
   reportQueryRefresh,
+  refreshScope,
   type QueryRefreshReceipt,
   type QueryRefreshRoot,
 } from "./query-refresh.ts"
@@ -572,9 +573,17 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       const receipt = await refreshIndexBeforeRead({ refresh: options.refresh, projectRoot: projectFilter }, db)
       refreshedRoots = receipt?.roots
       // Judge the scheduled watermark while this connection is still open.
-      if (receipt?.stoppedBy === undefined && projectFilter === undefined) {
-        refreshedDetail = judgeIndexFreshness(getIndexMeta(db, "last_rebuild") ?? null)
-        provenance = refreshedDetail.provenance
+      if (receipt !== undefined) {
+        // The receipt's own scope rides wherever the verdict rides, so a JSON consumer sees exactly what stderr said
+        // (@cto 2026-12-03). A capped pass keeps the pre-read verdict — it must not claim completeness — but still
+        // names the scope that stopped it short.
+        const scope = refreshScope(receipt)
+        if (receipt.stoppedBy === undefined && projectFilter === undefined) {
+          refreshedDetail = { ...judgeIndexFreshness(getIndexMeta(db, "last_rebuild") ?? null), refresh: scope }
+          provenance = refreshedDetail.provenance
+        } else if (options.provenanceDetail !== undefined) {
+          refreshedDetail = { ...options.provenanceDetail, refresh: scope }
+        }
       }
     }
     // Search messages table with FTS5

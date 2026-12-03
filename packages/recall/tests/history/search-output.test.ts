@@ -438,6 +438,13 @@ describe("recall search output", () => {
         },
       })
       expect(result.provenanceDetail).not.toHaveProperty("windowMs")
+      // #37374 follow-on (@cto 2026-12-03): a read that refreshed names the receipt's scope, from the same object the
+      // stderr lines print; `--no-refresh` says null instead of leaving the key out.
+      expect(result.provenanceDetail.refresh).toMatchObject({
+        indexed: expect.any(Number),
+        notSearched: expect.any(Number),
+        providerPartial: expect.any(Array),
+      })
       expect(result.results.map((hit: { sourceId: string }) => hit.sourceId).sort()).toEqual([
         "sess-old",
         "sess-recent",
@@ -449,6 +456,7 @@ describe("recall search output", () => {
       const empty = await run(["absentneedle", "--json", "-i", "m", "--since", "all", "--no-refresh"])
       expect(empty.code, empty.stderr).toBe(0)
       expect(JSON.parse(empty.stdout)).toMatchObject({ provenance: "snapshot", total: 0, results: [] })
+      expect((JSON.parse(empty.stdout) as { provenanceDetail: { refresh: unknown } }).provenanceDetail.refresh).toBeNull()
 
       // Prove the live source exists and would contribute to ordinary human raw output.
       const liveHome = join(dir, "live-home")

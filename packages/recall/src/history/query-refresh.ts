@@ -12,6 +12,7 @@ import { parseThreshold, RECALL_INDEX_CADENCE } from "../lib/staleness.ts"
 import { excludedTranscriptProviders, fetchCodexCatalog, indexCodexTranscripts, resolveAgBin } from "./codex-indexer.ts"
 import { getIndexMeta } from "./db-queries.ts"
 import { acquireIndexWriter, getSnapshotPath, IndexWriterBusyError } from "./db.ts"
+import type { IndexRefreshScope } from "./recall-shared.ts"
 import { currentProjectsDir, findSessionFiles, indexSessionFile, projectPathFromRelative } from "./indexer.ts"
 import { profileRootsFromAg, claudeProjectDirs, canonicalRootPath, type ProfileRoots } from "./profile-roots.ts"
 
@@ -349,4 +350,23 @@ export function reportQueryRefresh(receipt: QueryRefreshReceipt, capMs = QUERY_R
   process.stderr.write(
     `[recall] ${receipt.notSearched} newer ${plural} NOT searched (${why}) — rerun to include them; this answer may be missing them\n`,
   )
+}
+
+/**
+ * The machine-readable form of the same receipt `reportQueryRefresh` prints (@cto 2026-12-03). Built from the one
+ * receipt object, so the `--json` answer and the stderr lines can never disagree.
+ *
+ * `stoppedBy` is present exactly when `notSearched > 0`, and only as "busy" or "cap": `source-missing` stops a pass
+ * before any candidate is counted, so it leaves nothing unsearched to name here (its stderr line already says so).
+ */
+export function refreshScope(receipt: QueryRefreshReceipt): IndexRefreshScope {
+  const stoppedBy = receipt.notSearched > 0 && (receipt.stoppedBy === "busy" || receipt.stoppedBy === "cap")
+    ? receipt.stoppedBy
+    : undefined
+  return {
+    indexed: receipt.indexed,
+    notSearched: receipt.notSearched,
+    ...(stoppedBy === undefined ? {} : { stoppedBy }),
+    providerPartial: (receipt.providerPartial ?? []).map(({ provider, reason }) => ({ provider, reason })),
+  }
 }
