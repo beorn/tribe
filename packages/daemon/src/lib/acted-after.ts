@@ -12,7 +12,7 @@
  * It is not a read receipt: a pull seat binds `$deliveredSeq = 0`, so nothing here fires for it,
  * and neither a ball-opening (directive) row nor a tracked row (`m.request` set, e.g. a verdict
  * sent with request tracking) ever matches, so an open request stays owed until settled.
- * A verdict settling this recipient’s request stays eligible for its own read or reply.
+ * A verdict or response settling this recipient’s request stays eligible for its own read or reply.
  */
 import type { Database } from "bun:sqlite"
 import { BALL_OPENING_TYPES } from "tribe-wire/lib/wake-read-directive"
@@ -44,7 +44,7 @@ export function deliveredInlineRowSql(sequence: string): string {
 export function actedSinceDeliverySql(sequence: string): string {
   return `${deliveredInlineRowSql(sequence)}
       AND m.request IS NULL
-      AND NOT (m.type = 'verdict' AND m.correlated_reply_requester IS m.recipient)
+      AND NOT (m.type IN ('verdict', 'response') AND m.correlated_reply_requester IS m.recipient)
       AND m.ts >= $sessionStartedAt
       AND m.ts < $actedAfter`
 }

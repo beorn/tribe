@@ -282,51 +282,54 @@ describe("acted-after inline rows never pin mailbox_cursors in selectUnreturnedA
     expect(after.actionable_unread).toEqual([])
   })
 
-  it("returns an unread correlated verdict after unrelated outbound activity", () => {
-    const worker = makeSeat("sess-worker", "@worker", { delivery: "push", filterMode: "focus" })
-    const reviewer = makeSeat("sess-reviewer", "@reviewer", { delivery: "push" })
-    const opts = makeOpts(["sess-worker", "sess-reviewer"])
-    const request = sendMessage(worker, "@reviewer", "review the change", "request")
-    const verdict = sendMessage(
-      reviewer,
-      "@worker",
-      "approved",
-      "verdict",
-      undefined,
-      undefined,
-      "direct",
-      {},
-      {
-        reply: request.id,
-      },
-    )
-    expect(verdict.tracker?.closed).toBe(1)
-    markDeliveredInline("@worker", verdict.rowid, verdict.ts)
-    const readCount = db.prepare("SELECT count(*) AS count FROM message_reads WHERE recipient = ? AND message_id = ?")
-    expect(readCount.get("@worker", verdict.id)).toEqual({ count: 0 })
-    const before = readAttentionProjection(worker, "@worker", verdict.ts, 0, opts).attention
-    expect(before.actionable_unread.map((row) => row.id)).toContain(verdict.id)
+  it.each(["verdict", "response"] as const)(
+    "returns an unread correlated %s after unrelated outbound activity",
+    (type) => {
+      const worker = makeSeat("sess-worker", "@worker", { delivery: "push", filterMode: "focus" })
+      const reviewer = makeSeat("sess-reviewer", "@reviewer", { delivery: "push" })
+      const opts = makeOpts(["sess-worker", "sess-reviewer"])
+      const request = sendMessage(worker, "@reviewer", "review the change", "request")
+      const settlement = sendMessage(
+        reviewer,
+        "@worker",
+        "approved",
+        type,
+        undefined,
+        undefined,
+        "direct",
+        {},
+        {
+          reply: request.id,
+        },
+      )
+      expect(settlement.tracker?.closed).toBe(1)
+      markDeliveredInline("@worker", settlement.rowid, settlement.ts)
+      const readCount = db.prepare("SELECT count(*) AS count FROM message_reads WHERE recipient = ? AND message_id = ?")
+      expect(readCount.get("@worker", settlement.id)).toEqual({ count: 0 })
+      const before = readAttentionProjection(worker, "@worker", settlement.ts, 0, opts).attention
+      expect(before.actionable_unread.map((row) => row.id)).toContain(settlement.id)
 
-    const unrelated = insertRow({
-      id: "worker-unrelated-response",
-      type: "response",
-      sender: "@worker",
-      recipient: "@other",
-      kind: "direct",
-      ts: verdict.ts + 1,
-    })
-    // The observed launch's ambient cursor was already beyond the verdict, without an exact read receipt.
-    stmts.advanceInboxCursor.run({ $id: "sess-worker", $seq: unrelated, $now: verdict.ts + 2 })
-    const fetched = parseToolResult(
-      handleToolCall(worker, TRIBE_COORD_METHODS.fetch, { limit: 10, receipt: true }, opts),
-    )
-    const attention = fetched.attention as { actionable_unread: Array<{ id: string }> }
-    const events = fetched.events as Array<{ id: string }>
-    expect([...attention.actionable_unread, ...events].map((row) => row.id)).toContain(verdict.id)
+      const unrelated = insertRow({
+        id: "worker-unrelated-response",
+        type: "response",
+        sender: "@worker",
+        recipient: "@other",
+        kind: "direct",
+        ts: settlement.ts + 1,
+      })
+      // The observed launch's ambient cursor was already beyond the settlement, without an exact read receipt.
+      stmts.advanceInboxCursor.run({ $id: "sess-worker", $seq: unrelated, $now: settlement.ts + 2 })
+      const fetched = parseToolResult(
+        handleToolCall(worker, TRIBE_COORD_METHODS.fetch, { limit: 10, receipt: true }, opts),
+      )
+      const attention = fetched.attention as { actionable_unread: Array<{ id: string }> }
+      const events = fetched.events as Array<{ id: string }>
+      expect([...attention.actionable_unread, ...events].map((row) => row.id)).toContain(settlement.id)
 
-    const next = readAttentionProjection(worker, "@worker", verdict.ts + 3, unrelated, opts).attention
-    expect(next.actionable_unread.map((row) => row.id)).not.toContain(verdict.id)
-  })
+      const next = readAttentionProjection(worker, "@worker", settlement.ts + 3, unrelated, opts).attention
+      expect(next.actionable_unread.map((row) => row.id)).not.toContain(settlement.id)
+    },
+  )
 
   it("acknowledges an untracked attention_required=1 broadcast returned in a since+advance read (tribe inbox --consume)", async () => {
     // Pull seat with an existing mailbox cursor exercises the since+advance path where
