@@ -6,7 +6,7 @@
  * provider; all connected sessions receive notifications via the tribe message bus.
  *
  * Config via env vars (same as github-channel.ts):
- *   GITHUB_TOKEN / `gh auth token`  — authentication
+ *   GITHUB_TOKEN                    — explicitly declared scoped token (never ambient `gh auth token`)
  *   GITHUB_POLL_INTERVAL            — seconds between polls (default: 30)
  *   GITHUB_EVENTS                   — comma-separated event types (default: push,workflow_run,pull_request,issues)
  *   GITHUB_WORKFLOW_NOTIFY          — "all" | "failure" | "success" (default: "failure")
@@ -42,25 +42,32 @@ const log = createLogger("tribe:github")
 // GitHub auth
 // ---------------------------------------------------------------------------
 
-export function getGitHubToken(): string | null {
-  if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN
-  try {
-    return execSync("gh auth token", { encoding: "utf-8", stdio: "pipe" }).trim()
-  } catch {
-    // silent-fallback-allow: absent gh auth token disables the optional GitHub plugin.
-    return null
-  }
+/**
+ * Actionable status shown when Wire's declared GITHUB_TOKEN is absent. Names
+ * the env var and the Wire service declaration without naming any secret value
+ * or secret scope/name (#33176).
+ */
+export const MISSING_GITHUB_TOKEN_STATUS =
+  "GITHUB_TOKEN is unset (ambient gh CLI fallback is disabled). " +
+  "Set GITHUB_TOKEN in the wire service declaration (services.yaml) using an ahpd secret reference, then restart the service."
+
+/**
+ * Return the explicitly declared GitHub token from `GITHUB_TOKEN`, or null when
+ * unset/blank. Never invokes `gh auth token` or falls back to an operator's
+ * personal `gh` CLI login (#33176).
+ */
+export function getGitHubToken(env: Readonly<Record<string, string | undefined>> = process.env): string | null {
+  const token = env.GITHUB_TOKEN?.trim()
+  return token && token.length > 0 ? token : null
 }
 
 /**
  * Human-readable label for WHERE the GitHub monitor token is sourced from, so a
- * credential-rejection warning can name the exact thing to refresh. Mirrors
- * getGitHubToken's precedence (env first, gh CLI second) but is a pure env check
- * — no subprocess — so it is safe to call on the per-failure log path. The label
- * is the config source, NOT the token value (never log the token).
+ * credential-rejection warning can name the exact thing to refresh. Pure env
+ * check — no subprocess — and never leaks the token value.
  */
-export function gitHubTokenSourceLabel(): string {
-  return process.env.GITHUB_TOKEN ? "GITHUB_TOKEN env var" : "`gh auth token` (gh CLI login)"
+export function gitHubTokenSourceLabel(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  return getGitHubToken(env) ? "GITHUB_TOKEN env var" : "GITHUB_TOKEN env var (unset)"
 }
 
 // ---------------------------------------------------------------------------
@@ -311,7 +318,7 @@ export function summarizePollErrors(
   const src = tokenSource ?? gitHubTokenSourceLabel()
   return (
     `${base} — GitHub MONITOR-RAIL credential rejected (token source: ${src}); ` +
-    `refresh with \`gh auth login\` or set GITHUB_TOKEN; git SSH + integrator UNAFFECTED`
+    `refresh GITHUB_TOKEN in the wire service declaration (services.yaml) using an ahpd secret reference, then restart the service; git SSH + integrator UNAFFECTED`
   )
 }
 
@@ -947,15 +954,22 @@ export const githubPlugin: TribePluginApi = {
   available() {
     const token = getGitHubToken()
     if (!token) {
-      log.info?.("no GitHub token available (skipped)")
+      log.warn?.(MISSING_GITHUB_TOKEN_STATUS)
       return false
     }
     return true
   },
 
+  unavailableReason() {
+    return getGitHubToken() ? undefined : MISSING_GITHUB_TOKEN_STATUS
+  },
+
   start(api: TribeClientApi) {
     const token = getGitHubToken()
-    if (!token) return
+    if (!token) {
+      log.warn?.(MISSING_GITHUB_TOKEN_STATUS)
+      return
+    }
 
     const githubHeaders = {
       Authorization: `Bearer ${token}`,

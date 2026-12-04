@@ -70,7 +70,8 @@ describe("summarizePollErrors — monitor-rail auth classification (20593)", () 
   test("a 401 emits an actionable credential-owner note naming the token source", () => {
     const out = summarizePollErrors([auth401], 4999, 5000, "GITHUB_TOKEN env var")
     expect(out).toContain("token source: GITHUB_TOKEN env var")
-    expect(out).toMatch(/refresh with/i)
+    expect(out).toMatch(/refresh GITHUB_TOKEN/i)
+    expect(out).not.toContain("gh auth login")
     expect(out).toContain("credential rejected")
   })
 
@@ -81,9 +82,9 @@ describe("summarizePollErrors — monitor-rail auth classification (20593)", () 
   })
 
   test("a non-rate-limit 403 is bucketed as auth-403 (token lacks scope) and gets the credential note", () => {
-    const out = summarizePollErrors([forbidden403], 4999, 5000, "`gh auth token` (gh CLI login)")
+    const out = summarizePollErrors([forbidden403], 4999, 5000, "GITHUB_TOKEN env var")
     expect(out).toContain("auth-403×1")
-    expect(out).toContain("token source: `gh auth token` (gh CLI login)")
+    expect(out).toContain("token source: GITHUB_TOKEN env var")
   })
 
   test("a 403 rate-limit stays classified rate-limited — NOT auth, NOT a credential problem", () => {
@@ -305,17 +306,19 @@ describe("createPollHealth — pause/backoff gate + warn dedup (2026-07-02 flood
   })
 })
 
-describe("gitHubTokenSourceLabel — names the config source, never the token (20593)", () => {
-  test("reports GITHUB_TOKEN env when set; gh CLI otherwise — and never leaks the value", () => {
+describe("gitHubTokenSourceLabel — names the config source, never the token (20593, 33176)", () => {
+  test("reports GITHUB_TOKEN env when set and unset label otherwise — never gh CLI, never leaks the value", () => {
     const saved = process.env.GITHUB_TOKEN
     try {
       process.env.GITHUB_TOKEN = "ghp_secret_should_not_appear"
       const envLabel = gitHubTokenSourceLabel()
-      expect(envLabel).toContain("GITHUB_TOKEN")
+      expect(envLabel).toBe("GITHUB_TOKEN env var")
       expect(envLabel).not.toContain("ghp_secret_should_not_appear")
 
       delete process.env.GITHUB_TOKEN
-      expect(gitHubTokenSourceLabel()).toMatch(/gh auth token|gh CLI/i)
+      const unsetLabel = gitHubTokenSourceLabel()
+      expect(unsetLabel).toBe("GITHUB_TOKEN env var (unset)")
+      expect(unsetLabel).not.toMatch(/gh auth token|gh CLI/i)
     } finally {
       if (saved === undefined) delete process.env.GITHUB_TOKEN
       else process.env.GITHUB_TOKEN = saved

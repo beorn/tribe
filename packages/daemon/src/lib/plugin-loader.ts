@@ -51,8 +51,9 @@ export function loadPlugins(plugins: TribePluginApi[], api: TribeClientApi): Loa
     try {
       const isAvailable = plugin.available()
       if (!isAvailable) {
-        active.push({ name: plugin.name, active: false })
-        log.info?.(`plugin ${plugin.name}: not available (skipped)`)
+        const reason = plugin.unavailableReason?.()
+        active.push(reason ? { name: plugin.name, active: false, reason } : { name: plugin.name, active: false })
+        log.info?.(`plugin ${plugin.name}: not available (${reason ?? "skipped"})`)
         continue
       }
       const cleanup = plugin.start(api)

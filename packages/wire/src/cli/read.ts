@@ -242,11 +242,12 @@ function fmtCwd(cwd: string | undefined, maxWidth: number = 30): string {
 // Types (subset of the daemon's reply shapes used by the read verbs)
 // ---------------------------------------------------------------------------
 
-/** Mirrors the daemon's TribePluginHandle — `error` present iff the load failed. */
+/** Mirrors the daemon's TribePluginHandle — `error` present iff the load failed; `reason` present for actionable unavailability. */
 interface PluginStatus {
   name: string
   active: boolean
   error?: string
+  reason?: string
 }
 
 interface SessionInfo {
@@ -333,12 +334,22 @@ const INBOX_WAIT_UNAVAILABLE_GRACE_MS = 2_000
  */
 function printDegradedPlugins(plugins: PluginStatus[] | undefined): void {
   const failed = (plugins ?? []).filter((plugin) => plugin.error !== undefined)
-  if (!failed.length) return
-  console.log(`\n  DEGRADED — ${failed.length} plugin${failed.length !== 1 ? "s" : ""} disabled by a load failure:`)
-  for (const plugin of failed) {
-    console.log(`    ${plugin.name}: ${plugin.error?.split("\n")[0] ?? "(no cause recorded)"}`)
+  if (failed.length) {
+    console.log(`\n  DEGRADED — ${failed.length} plugin${failed.length !== 1 ? "s" : ""} disabled by a load failure:`)
+    for (const plugin of failed) {
+      console.log(`    ${plugin.name}: ${plugin.error?.split("\n")[0] ?? "(no cause recorded)"}`)
+    }
+    console.log(`  Coordination is unaffected; these plugins' signals are NOT being observed.`)
   }
-  console.log(`  Coordination is unaffected; these plugins' signals are NOT being observed.`)
+  const unavailable = (plugins ?? []).filter(
+    (plugin) => !plugin.active && plugin.error === undefined && plugin.reason !== undefined,
+  )
+  if (unavailable.length) {
+    console.log(`\n  Inactive plugins:`)
+    for (const plugin of unavailable) {
+      console.log(`    ${plugin.name}: ${plugin.reason}`)
+    }
+  }
 }
 
 async function cmdStatus(): Promise<void> {

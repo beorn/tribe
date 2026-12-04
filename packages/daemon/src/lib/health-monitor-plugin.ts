@@ -32,6 +32,7 @@ import {
 import { cpuPressureReading, type CpuPressureReading } from "./cpu-pressure.ts"
 import { createTimers } from "./timers.ts"
 import { createEdgeAlertEmitter, type EdgeAlertObservationEmitter } from "tribe-wire/lib/alert-observation"
+import { getGitHubToken, MISSING_GITHUB_TOKEN_STATUS } from "./github-plugin.ts"
 import { startSingleFlightTicker, type SingleFlightRunner, type SingleFlightStats } from "./single-flight-ticker.ts"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"
 import {
@@ -925,7 +926,7 @@ async function checkCollectedProcessReaper(
 // GitHub API rate limit
 // ---------------------------------------------------------------------------
 
-/** Parse `gh api rate_limit` JSON output. */
+/** Parse GitHub `/rate_limit` JSON output. */
 export function parseGhRateLimit(jsonOutput: string): { remaining: number; limit: number; resetAt: number } | null {
   try {
     const data = JSON.parse(jsonOutput) as Record<string, unknown>
@@ -944,6 +945,105 @@ export function parseGhRateLimit(jsonOutput: string): { remaining: number; limit
     // silent-fallback-allow: malformed gh rate-limit JSON disables optional GitHub quota telemetry.
     return null
   }
+}
+
+export type GitHubRateLimitSample =
+  | { readonly kind: "ok"; readonly rateLimit: { remaining: number; limit: number; resetAt: number } }
+  | { readonly kind: "missing-token"; readonly status: string }
+  | { readonly kind: "error"; readonly message: string }
+
+/**
+ * Sample GitHub REST `/rate_limit` using ONLY the explicitly declared
+ * `GITHUB_TOKEN` env var — never spawning `gh` or falling back to an
+ * operator's personal `gh` CLI login (#33176).
+ */
+export async function sampleGitHubRateLimit(options?: {
+  env?: Readonly<Record<string, string | undefined>>
+  fetchFn?: typeof fetch
+  apiBaseUrl?: string
+}): Promise<GitHubRateLimitSample> {
+  const token = getGitHubToken(options?.env)
+  if (!token) {
+    return { kind: "missing-token", status: MISSING_GITHUB_TOKEN_STATUS }
+  }
+  const fetchFn = options?.fetchFn ?? fetch
+  const baseUrl = (options?.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "")
+  try {
+    const res = await fetchFn(`${baseUrl}/rate_limit`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "bearly-health-monitor/0.1.0",
+      },
+      signal: AbortSignal.timeout(10_000),
+    })
+    const body = await res.text()
+    if (!res.ok) {
+      return {
+        kind: "error",
+        message: `GitHub API /rate_limit HTTP ${res.status}: ${body.replace(/\s+/g, " ").slice(0, 120)}`,
+      }
+    }
+    const rateLimit = parseGhRateLimit(body)
+    if (!rateLimit) {
+      return { kind: "error", message: "GitHub API /rate_limit returned unparseable JSON" }
+    }
+    return { kind: "ok", rateLimit }
+  } catch (err) {
+    return {
+      kind: "error",
+      message: `GitHub API /rate_limit fetch failed: ${err instanceof Error ? err.message : String(err)}`,
+    }
+  }
+}
+
+export async function checkGitHubRateLimit(
+  alertState: Pick<AlertState, "firedAlerts">,
+  thresholds: Pick<HealthThresholds, "ghRateLimitWarning">,
+  api: Pick<TribeClientApi, "broadcast">,
+  options?: {
+    env?: Readonly<Record<string, string | undefined>>
+    fetchFn?: typeof fetch
+    apiBaseUrl?: string
+    nowMs?: number
+  },
+): Promise<GitHubRateLimitSample> {
+  const result = await sampleGitHubRateLimit(options)
+  if (result.kind === "missing-token") {
+    if (!alertState.firedAlerts.has("gh-rate-limit:missing-token")) {
+      alertState.firedAlerts.add("gh-rate-limit:missing-token")
+      const msg = `GitHub API rate limit monitor inactive: ${result.status}`
+      log.warn?.(msg)
+      api.broadcast(msg, "health:gh-rate-limit:missing-token", undefined, {
+        delivery: "pull",
+        topic: "health:gh-rate-limit:missing-token",
+      })
+    }
+    return result
+  }
+  alertState.firedAlerts.delete("gh-rate-limit:missing-token")
+  if (result.kind === "error") {
+    log.warn?.(`health:gh-rate-limit: ${result.message}`)
+    return result
+  }
+  const { rateLimit } = result
+  const usagePercent = ((rateLimit.limit - rateLimit.remaining) / rateLimit.limit) * 100
+  const remainingPercent = 100 - usagePercent
+  if (remainingPercent < thresholds.ghRateLimitWarning && !alertState.firedAlerts.has("gh-rate-limit:warning")) {
+    alertState.firedAlerts.add("gh-rate-limit:warning")
+    const nowMs = options?.nowMs ?? Date.now()
+    const resetIn = Math.max(0, Math.round((rateLimit.resetAt * 1000 - nowMs) / 60000))
+    const msg = `GitHub API rate limit warning: ${rateLimit.remaining}/${rateLimit.limit} remaining (${Math.round(remainingPercent)}%). Resets in ${resetIn}min.`
+    log.info?.(`alert: ${msg}`)
+    api.broadcast(msg, "health:gh-rate-limit:warning", undefined, {
+      delivery: "push",
+      topic: "health:gh-rate-limit:warning",
+    })
+  } else if (remainingPercent >= thresholds.ghRateLimitWarning) {
+    alertState.firedAlerts.delete("gh-rate-limit:warning")
+  }
+  return result
 }
 
 // ---------------------------------------------------------------------------
@@ -3371,32 +3471,7 @@ export const healthMonitorPlugin: TribePluginApi = {
         // --- GitHub API rate limit (every 5th sample — ~50s) ---
         ghRateSampleCount++
         if (ghRateSampleCount % 5 === 0) {
-          try {
-            const ghProc = Bun.spawn(["gh", "api", "rate_limit"], { stdout: "pipe", stderr: "ignore" })
-            const ghOutput = await new Response(ghProc.stdout).text()
-            const rateLimit = parseGhRateLimit(ghOutput)
-            if (rateLimit) {
-              const usagePercent = ((rateLimit.limit - rateLimit.remaining) / rateLimit.limit) * 100
-              const remainingPercent = 100 - usagePercent
-              if (
-                remainingPercent < thresholds.ghRateLimitWarning &&
-                !alertState.firedAlerts.has("gh-rate-limit:warning")
-              ) {
-                alertState.firedAlerts.add("gh-rate-limit:warning")
-                const resetIn = Math.max(0, Math.round((rateLimit.resetAt * 1000 - Date.now()) / 60000))
-                const msg = `GitHub API rate limit warning: ${rateLimit.remaining}/${rateLimit.limit} remaining (${Math.round(remainingPercent)}%). Resets in ${resetIn}min.`
-                log.info?.(`alert: ${msg}`)
-                api.broadcast(msg, "health:gh-rate-limit:warning", undefined, {
-                  delivery: "push",
-                  topic: "health:gh-rate-limit:warning",
-                })
-              } else if (remainingPercent >= thresholds.ghRateLimitWarning) {
-                alertState.firedAlerts.delete("gh-rate-limit:warning")
-              }
-            }
-          } catch {
-            // gh not available — skip silently
-          }
+          await checkGitHubRateLimit(alertState, thresholds, api)
         }
       } catch (err) {
         log.error?.(`sample failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -3405,7 +3480,7 @@ export const healthMonitorPlugin: TribePluginApi = {
 
     // One sample at a time. `sample()` spawns `iostat -d -c 2 -w 1` (>=2s by
     // construction), `lsof -n | wc -l`, a full `ps -axo` dump, a `hab sysmon
-    // snapshot` walk of the habitat journal and a network `gh api rate_limit`,
+    // snapshot` walk of the habitat journal and a network `/rate_limit` fetch.
     // none of them deadlined. A bare `setInterval(() => void sample(), 10s)`
     // starts another sample every tick regardless, so any run that outlasts the
     // interval leaves runs overlapping and every later tick piles another one

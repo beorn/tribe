@@ -35,6 +35,14 @@ export interface TribePluginApi {
   /** Return true if the plugin's dependencies are present. */
   available(): boolean
 
+  /**
+   * Optional actionable status explaining why `available()` returned false
+   * (e.g. a required declared env var is unset). Surfaced in `cli_status` /
+   * `tribe status` alongside `active: false` without turning an unconfigured
+   * dependency into a load crash `error`.
+   */
+  unavailableReason?(): string | undefined
+
   /** Start observing. Returns a disposer called on daemon shutdown / hot-reload. */
   start(api: TribeClientApi): (() => void) | void
 
@@ -60,6 +68,11 @@ export interface TribePluginHandle {
    * (dependency absent), which is a different, expected state.
    */
   readonly error?: string
+  /**
+   * Optional actionable reason when `active: false` and `error === undefined`
+   * (for example, a missing declared credential env var).
+   */
+  readonly reason?: string
 }
 
 /**
