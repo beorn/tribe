@@ -794,3 +794,44 @@ describe("Recall refresh completion", () => {
     expect(getIndexMeta(db, "last_rebuild")).not.toBe(prior)
   })
 })
+
+describe("scheduled incremental ingest with an exact ignore entry", () => {
+  const QUARANTINED = "5fc9e8dc-0000-4000-8000-00000000aa01"
+  const NEIGHBOR = "5fc9e8dc-0000-4000-8000-00000000aa02"
+  const SIBLING = "5fc9e8dc-0000-4000-8000-00000000aa01-mutated"
+  const record = (sessionId: string, text: string) =>
+    JSON.stringify({ sessionId, type: "user", message: { content: text }, timestamp: "2026-12-05T12:00:00.000Z" }) +
+    "\n"
+
+  test("the timer's incremental route never ingests the ignored source, and keeps neighbors plus appends", async () => {
+    vi.stubEnv("RECALL_PROFILE_ROOTS", "off")
+    vi.stubEnv("CLAUDE_DIR", root)
+    const dir = join(corpus.projects, "test-proj")
+    mkdirSync(dir, { recursive: true })
+    const quarantinedFile = join(dir, `${QUARANTINED}.jsonl`)
+    const neighborFile = join(dir, `${NEIGHBOR}.jsonl`)
+    const siblingFile = join(dir, `${SIBLING}.jsonl`)
+    writeFileSync(quarantinedFile, record(QUARANTINED, "quarantinedmarker never ingested"))
+    writeFileSync(neighborFile, record(NEIGHBOR, "neighbormarker ingested"))
+    writeFileSync(siblingFile, record(SIBLING, "siblingmarker ingested"))
+    writeFileSync(join(root, ".recall-ignore"), `${quarantinedFile}\n`)
+
+    const hits = (token: string) =>
+      (db.prepare("SELECT COUNT(*) c FROM messages_fts WHERE messages_fts MATCH ?").get(token) as { c: number }).c
+
+    await rebuildIndex(db, { incremental: true })
+    expect((db.prepare("SELECT COUNT(*) c FROM sessions WHERE id = ?").get(QUARANTINED) as { c: number }).c).toBe(0)
+    expect(hits("quarantinedmarker")).toBe(0)
+    expect((db.prepare("SELECT COUNT(*) c FROM sessions WHERE id = ?").get(NEIGHBOR) as { c: number }).c).toBe(1)
+    expect(hits("neighbormarker")).toBeGreaterThan(0)
+    expect(hits("siblingmarker")).toBeGreaterThan(0)
+    const sessionsAfterFirst = (db.prepare("SELECT COUNT(*) c FROM sessions").get() as { c: number }).c
+
+    writeFileSync(neighborFile, record(NEIGHBOR, "neighbormarker ingested") + record(NEIGHBOR, "appendedmarker"))
+    await rebuildIndex(db, { incremental: true })
+    expect(hits("appendedmarker")).toBe(1)
+    expect(hits("quarantinedmarker")).toBe(0)
+    expect((db.prepare("SELECT COUNT(*) c FROM sessions WHERE id = ?").get(QUARANTINED) as { c: number }).c).toBe(0)
+    expect((db.prepare("SELECT COUNT(*) c FROM sessions").get() as { c: number }).c).toBe(sessionsAfterFirst)
+  })
+})

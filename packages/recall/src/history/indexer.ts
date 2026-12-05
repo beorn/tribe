@@ -951,9 +951,37 @@ export function pruneOldSessions(
 }
 
 /**
+ * The messages_ad trigger issues the FTS5 `delete` command that keeps the external-content
+ * index exact when a row goes away. A schema without it (an index older than the trigger, or a
+ * hand-built fixture) would leave stale rows in messages_fts, so the targeted prune refuses
+ * before deleting anything rather than paying a whole-index rebuild to repair drift (40965).
+ */
+function assertFtsDeleteMaintenance(db: Database): void {
+  const trigger = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_ad'").get() as
+    | { sql: string | null }
+    | undefined
+  const fts = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'").get() as
+    | { sql: string | null }
+    | undefined
+  const triggerSql = trigger?.sql ?? ""
+  if (!trigger || !/messages_fts/.test(triggerSql) || !/'delete'/.test(triggerSql)) {
+    throw new Error(
+      "recall prune refused: the messages_ad trigger does not maintain messages_fts; run a full repair index before pruning",
+    )
+  }
+  if (!fts || !/USING fts5/i.test(fts.sql ?? "")) {
+    throw new Error("recall prune refused: messages_fts is not an FTS5 table")
+  }
+}
+
+/**
  * Prune sessions whose jsonl_path now matches a .recall-ignore entry.
  * Run on every rebuild (full or incremental) so quarantine takes effect
  * the first time the indexer runs after the ignore file is updated.
+ *
+ * The three deletes are one unit: messages_ad keeps messages_fts exact per row, so no rebuild is
+ * needed here, but a failure between deletes must not leave a session half-pruned. SAVEPOINT nests
+ * safely when the caller already holds a transaction (40965).
  */
 export function pruneIgnoredSessions(
   db: Database,
@@ -972,15 +1000,26 @@ export function pruneIgnoredSessions(
 
   if (ignoredIds.length === 0) return { sessions: 0, messages: 0, writes: 0 }
 
+  assertFtsDeleteMaintenance(db)
+
   const placeholders = ignoredIds.map(() => "?").join(",")
-  const messagesResult = db
-    .prepare(assertSingleStatement(`DELETE FROM messages WHERE session_id IN (${placeholders})`))
-    .run(...ignoredIds)
-  const writesResult = db
-    .prepare(assertSingleStatement(`DELETE FROM writes WHERE session_id IN (${placeholders})`))
-    .run(...ignoredIds)
-  db.prepare(assertSingleStatement(`DELETE FROM sessions WHERE id IN (${placeholders})`)).run(...ignoredIds)
-  db.prepare("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')").run()
+  let messagesResult
+  let writesResult
+  db.run("SAVEPOINT recall_prune_ignored")
+  try {
+    messagesResult = db
+      .prepare(assertSingleStatement(`DELETE FROM messages WHERE session_id IN (${placeholders})`))
+      .run(...ignoredIds)
+    writesResult = db
+      .prepare(assertSingleStatement(`DELETE FROM writes WHERE session_id IN (${placeholders})`))
+      .run(...ignoredIds)
+    db.prepare(assertSingleStatement(`DELETE FROM sessions WHERE id IN (${placeholders})`)).run(...ignoredIds)
+    db.run("RELEASE recall_prune_ignored")
+  } catch (err) {
+    db.run("ROLLBACK TO recall_prune_ignored")
+    db.run("RELEASE recall_prune_ignored")
+    throw err
+  }
 
   return {
     sessions: ignoredIds.length,
