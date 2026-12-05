@@ -84,12 +84,14 @@ program
       `  --snapshot <path>  immutable Recall index; raw indexed search only, no live sources\n` +
       `                     select before the command; cannot combine with --vault-db\n` +
       `\nExit codes:\n` +
-      `  0  clean success — the index provenance is complete; an empty result\n` +
-      `     is authoritative; snapshot success is scoped only to the selected file\n` +
+      `  0  clean success — provenance is complete or snapshot, or a partial\n` +
+      `     refresh that found hits; a complete empty result is authoritative and\n` +
+      `     snapshot success is scoped only to the selected file\n` +
       `  1  hard failure — an unexpected crash, not the degraded path below\n` +
       `  2  CLI usage error (bad flags, removed subcommand)\n` +
-      `  3  degraded — index provenance is stale, missing, or unknown, or LLM\n` +
-      `     synthesis failed. Positive hits still print; degraded empty JSON is\n` +
+      `  3  degraded — index provenance is stale, missing, or unknown, or a\n` +
+      `     partial refresh that found nothing, or LLM synthesis failed. Positive\n` +
+      `     hits from a stale index still print; degraded empty JSON is\n` +
       `     discriminated with results:null and total:null, never []/0.\n` +
       `  ${RECALL_INDEX_BUSY_EXIT}  busy — index writer lock is held by another process\n` +
       `  ${RECALL_INDEX_PRUNE_REFUSED_EXIT}  refused — an incremental share-cap prune was refused\n` +
