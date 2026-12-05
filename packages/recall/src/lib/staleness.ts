@@ -6,7 +6,7 @@
  * vitest's node runtime. search.ts re-exports these for the existing surface.
  */
 
-import type { IndexProvenance } from "../history/recall-shared.ts"
+import type { IndexProvenance, IndexRefreshScope } from "../history/recall-shared.ts"
 
 /** Parse "5m" / "30s" / "1h" / "500ms" / bare number-as-minutes → ms. */
 export function parseThreshold(s: string): number {
@@ -112,6 +112,22 @@ export function judgeIndexFreshness(lastRebuild: string | null, now: number = Da
   if (!Number.isFinite(rebuiltAt)) return { ...judged, ageMs: null, provenance: "unknown" }
   const ageMs = now - rebuiltAt
   return { ...judged, ageMs, provenance: ageMs <= windowMs ? "complete" : "stale" }
+}
+
+/**
+ * #40868: the rebuild stamp is not the whole coverage story. A query's foreground refresh receipt names the
+ * providers whose transcripts it could not read (`providerPartial`) and whether the pass stopped at its cap or
+ * behind another writer (`stoppedBy`). Either gap means the answer read fewer sources than "complete" claims, so
+ * the verdict becomes "partial" unless the index age already says worse. `null`/absent refresh (a `--no-refresh`
+ * read, or a pass this read did not run) adds no coverage claim and leaves the age verdict alone.
+ */
+export function provenanceForRefreshCoverage(
+  provenance: Exclude<IndexProvenance, "snapshot">,
+  refresh: IndexRefreshScope | null | undefined,
+): Exclude<IndexProvenance, "snapshot"> {
+  if (provenance !== "complete" || refresh == null) return provenance
+  if ((refresh.providerPartial ?? []).length === 0 && refresh.stoppedBy === undefined) return provenance
+  return "partial"
 }
 
 export type RefreshResult =

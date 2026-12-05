@@ -456,7 +456,9 @@ describe("recall search output", () => {
       const empty = await run(["absentneedle", "--json", "-i", "m", "--since", "all", "--no-refresh"])
       expect(empty.code, empty.stderr).toBe(0)
       expect(JSON.parse(empty.stdout)).toMatchObject({ provenance: "snapshot", total: 0, results: [] })
-      expect((JSON.parse(empty.stdout) as { provenanceDetail: { refresh: unknown } }).provenanceDetail.refresh).toBeNull()
+      expect(
+        (JSON.parse(empty.stdout) as { provenanceDetail: { refresh: unknown } }).provenanceDetail.refresh,
+      ).toBeNull()
 
       // Prove the live source exists and would contribute to ordinary human raw output.
       const liveHome = join(dir, "live-home")
@@ -1024,6 +1026,86 @@ describe("recall search output", () => {
       expect(payload.results).toBeNull()
     } finally {
       process.exitCode = previousExitCode
+    }
+  })
+
+  // #40868: an age-fresh index is not the whole coverage story. The query's own refresh receipt named providers it
+  // could not read, so an empty answer from it is unproven — stderr and --json must agree on that.
+  test("a refresh that names unreadable providers keeps an empty answer unproven", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "recall-partial-refresh-"))
+    try {
+      const dbPath = join(dir, "index.db")
+      const claudeDir = join(dir, "claude")
+      mkdirSync(join(claudeDir, "projects"), { recursive: true })
+      const baseEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        CLAUDE_DIR: claudeDir,
+        RECALL_DB_PATH: dbPath,
+        RECALL_PROFILE_ROOTS: "off",
+        RECALL_AGENT: "0",
+      }
+      // Create the schema without a refresh, then stamp the index fresh so the age verdict on its own is complete.
+      // (That seed read exits 3 on the empty index's missing stamp; only its schema is used.)
+      await runRecallCli(["seedneedle", "--raw", "--json", "--no-refresh"], baseEnv)
+      const db = new Database(dbPath)
+      try {
+        db.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_rebuild', ?)").run(
+          new Date().toISOString(),
+        )
+      } finally {
+        db.close()
+      }
+      // A stub ag whose catalog declares both provider scopes incomplete, the shape the live ag reported (#40868).
+      const agStub = join(dir, "ag-stub")
+      writeFileSync(
+        agStub,
+        [
+          "#!/bin/sh",
+          `printf '%s\\n' '{"kind":"schema","version":1}'`,
+          `printf '%s\\n' '{"kind":"done","providerScopes":[{"provider":"codex","status":"incomplete"},{"provider":"grok","status":"incomplete"}]}'`,
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      )
+      const env = { ...baseEnv, AG_BIN: agStub }
+
+      const json = await runRecallCli(["absentneedle", "--raw", "--json", "-i", "m"], env)
+      const payload = JSON.parse(json.stdout) as {
+        provenance: string
+        provenanceDetail: { provenance: string; refresh: { providerPartial: { provider: string }[] } | null }
+        total: number | null
+        results: unknown[] | null
+      }
+      expect(json.code, json.stderr).toBe(3)
+      expect(payload.provenance).toBe("partial")
+      expect(payload.provenanceDetail.provenance).toBe("partial")
+      expect(payload.provenanceDetail.refresh?.providerPartial.map((partial) => partial.provider).sort()).toEqual([
+        "codex",
+        "grok",
+      ])
+      expect(payload.total).toBeNull()
+      expect(payload.results).toBeNull()
+      // stderr and --json agree: the refresh lines already named the same providers.
+      expect(json.stderr).toContain("codex transcript refresh partial")
+      expect(json.stderr).toContain("grok transcript refresh partial")
+
+      const human = await runRecallCli(["absentneedle", "--raw", "-i", "m"], env)
+      expect(human.code, human.stderr).toBe(3)
+      expect(human.stdout).toMatch(/0 matches — UNPROVEN \(partial refresh: codex, grok transcripts unreadable\)/)
+
+      // The synthesized read path shares the rule: its envelope names the same partial verdict and withholds results.
+      const synthesized = await runRecallCli(["absentneedle", "--json", "-i", "m"], env)
+      expect(synthesized.code, synthesized.stderr).toBe(3)
+      const synthesizedPayload = JSON.parse(synthesized.stdout) as {
+        provenance: string
+        provenanceDetail: { provenance: string }
+        results: unknown[] | null
+      }
+      expect(synthesizedPayload.provenance).toBe("partial")
+      expect(synthesizedPayload.provenanceDetail.provenance).toBe("partial")
+      expect(synthesizedPayload.results).toBeNull()
+    } finally {
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
     }
   })
 

@@ -37,6 +37,7 @@ const {
   getStaleThresholdMs,
   judgeIndexFreshness,
   parseThreshold,
+  provenanceForRefreshCoverage,
 } = await import("../src/lib/staleness")
 const { readIndexFreshness, readIndexProvenance } = await import("../src/lib/search")
 const { reviewMemorySystem } = await import("../src/history/scanner")
@@ -201,5 +202,56 @@ describe("search and status cannot disagree about one stamp", () => {
     expect(freshness.provenance).toBe("stale")
     expect(freshness.root).toBe(INDEX_FRESHNESS_ROOT)
     expect(freshness).toMatchObject({ windowMs: 275 * 60 * 1000 })
+  })
+})
+
+/**
+ * @failure A query answered `provenance: "complete"` (and exited 0 on an empty result) while its own refresh
+ *          receipt listed Codex and Grok transcripts it could not read — a proven absence for two providers never
+ *          searched (#40868).
+ * @level l1
+ * @consumer @ag/recall/40868; raw and synthesized CLI reads that lower an age-fresh verdict by their receipt.
+ * @testonly none
+ */
+describe("a refresh coverage gap lowers an age-fresh verdict (#40868)", () => {
+  const fresh = (provenance: "complete" | "stale" = "complete"): Parameters<typeof provenanceForRefreshCoverage>[0] =>
+    provenance
+  const scope = (overrides: {
+    providerPartial?: { provider: "codex" | "grok"; reason: string }[]
+    stoppedBy?: "cap" | "busy"
+  }) => ({
+    indexed: 0,
+    notSearched: 0,
+    providerPartial: [],
+    ...overrides,
+  })
+
+  test("an age-fresh verdict with unreadable providers is partial, never complete", () => {
+    expect(
+      provenanceForRefreshCoverage(
+        fresh(),
+        scope({ providerPartial: [{ provider: "codex", reason: "Ag reported unreadable transcript sources" }] }),
+      ),
+    ).toBe("partial")
+  })
+
+  test("a pass that stopped at its cap or behind a writer is partial too", () => {
+    expect(provenanceForRefreshCoverage(fresh(), scope({ stoppedBy: "cap" }))).toBe("partial")
+    expect(provenanceForRefreshCoverage(fresh(), scope({ stoppedBy: "busy" }))).toBe("partial")
+  })
+
+  test("full coverage leaves the age verdict alone", () => {
+    expect(provenanceForRefreshCoverage(fresh(), scope({}))).toBe("complete")
+    expect(provenanceForRefreshCoverage(fresh(), null)).toBe("complete")
+    expect(provenanceForRefreshCoverage(fresh(), undefined)).toBe("complete")
+  })
+
+  test("a worse age verdict is not upgraded or renamed by the receipt", () => {
+    expect(
+      provenanceForRefreshCoverage(
+        fresh("stale"),
+        scope({ providerPartial: [{ provider: "grok", reason: "Ag reported unreadable transcript sources" }] }),
+      ),
+    ).toBe("stale")
   })
 })

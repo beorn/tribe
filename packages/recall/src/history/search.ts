@@ -23,7 +23,7 @@ import {
   type QueryRefreshReceipt,
   type QueryRefreshRoot,
 } from "./query-refresh.ts"
-import { judgeIndexFreshness } from "../lib/staleness.ts"
+import { judgeIndexFreshness, provenanceForRefreshCoverage } from "../lib/staleness.ts"
 import { loadLlm } from "../lib/llm-backend.ts"
 import {
   DEFAULT_SYNTHESIS_TIMEOUT_MS,
@@ -579,10 +579,21 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
         // names the scope that stopped it short.
         const scope = refreshScope(receipt)
         if (receipt.stoppedBy === undefined && projectFilter === undefined) {
-          refreshedDetail = { ...judgeIndexFreshness(getIndexMeta(db, "last_rebuild") ?? null), refresh: scope }
-          provenance = refreshedDetail.provenance
+          const judged = judgeIndexFreshness(getIndexMeta(db, "last_rebuild") ?? null)
+          // #40868: a pass that named unreadable providers cannot claim a complete answer, even when the index age
+          // is inside its window; the receipt's gap lowers the verdict the caller prints and exits on.
+          const lowered = provenanceForRefreshCoverage(judged.provenance, scope)
+          provenance = lowered
+          refreshedDetail = { ...judged, provenance: lowered, refresh: scope }
         } else if (options.provenanceDetail !== undefined) {
-          refreshedDetail = { ...options.provenanceDetail, refresh: scope }
+          const prior = options.provenanceDetail
+          if (prior.provenance === "snapshot") {
+            refreshedDetail = { ...prior, refresh: scope }
+          } else {
+            const lowered = provenanceForRefreshCoverage(prior.provenance, scope)
+            provenance = lowered
+            refreshedDetail = { ...prior, provenance: lowered, refresh: scope }
+          }
         }
       }
     }

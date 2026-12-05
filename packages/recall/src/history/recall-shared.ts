@@ -59,8 +59,14 @@ export function isStopword(token: string): boolean {
 // Types
 // ============================================================================
 
-/** Whether the FTS index can support an authoritative absence claim. */
-export type IndexProvenance = "complete" | "stale" | "missing" | "unknown" | "snapshot"
+/**
+ * Whether the FTS index can support an authoritative absence claim.
+ *
+ * `partial` is the age verdict lowered by a query's own refresh receipt (#40868): the index is inside its schedule
+ * window, but the pass that just read its roots named a provider whose transcripts it could not read, or stopped
+ * short of the scope it was asked to cover. The answer is useful and still not a proven absence.
+ */
+export type IndexProvenance = "complete" | "stale" | "missing" | "unknown" | "partial" | "snapshot"
 
 /**
  * What a query's own foreground refresh covered, in the receipt's own words (@cto 2026-12-03, #37374 follow-on).

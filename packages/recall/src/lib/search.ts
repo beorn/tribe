@@ -98,7 +98,7 @@ export function resolveProjectScope(project: string | undefined, _cwd = process.
 // Read-only index provenance — see @i/20-search-and-memory/23189
 // ============================================================================
 
-import { describeFreshness, describeMs, judgeIndexFreshness } from "./staleness"
+import { describeFreshness, describeMs, judgeIndexFreshness, provenanceForRefreshCoverage } from "./staleness"
 
 /** Read `last_rebuild` index meta — returns null if missing, throws on DB access errors. */
 function readLastRebuild(): string | null {
@@ -128,7 +128,13 @@ export function readIndexFreshness(options: { refresh?: boolean }): IndexProvena
   if (snapshot !== null) {
     // `refresh: null` says this read ran no refresh, rather than leaving an older recall's silence ambiguous (@cto
     // 2026-12-03). A query that did refresh overwrites it with the receipt's scope.
-    return { provenance: "snapshot", path: snapshot, root: "index_meta.last_rebuild", lastRebuild: readLastRebuild(), refresh: null }
+    return {
+      provenance: "snapshot",
+      path: snapshot,
+      root: "index_meta.last_rebuild",
+      lastRebuild: readLastRebuild(),
+      refresh: null,
+    }
   }
   if (options.refresh === false) {
     // --no-refresh: this run deliberately did not classify the index, so there is
@@ -166,6 +172,21 @@ function unprovenSuffix(provenance: IndexProvenance, freshness?: IndexProvenance
   if (provenance === "complete") return ""
   if (freshness?.provenance === "snapshot") {
     return ` — snapshot ${freshness.path} (${freshness.root}: ${freshness.lastRebuild ?? "missing"})`
+  }
+  // #40868: a refresh that named unreadable providers, or stopped short, is never a bare "partial" label — say
+  // which coverage gap the receipt reported, so the reader can tell it apart from index age.
+  if (provenance === "partial") {
+    const scope = freshness?.provenance === "partial" ? freshness.refresh : null
+    const unreadable = (scope?.providerPartial ?? []).map((partial) => partial.provider)
+    const stopped =
+      scope?.stoppedBy === "cap"
+        ? "the refresh reached its time cap"
+        : scope?.stoppedBy === "busy"
+          ? "another index writer held the index"
+          : null
+    const named = unreadable.length > 0 ? [`${unreadable.join(", ")} transcripts unreadable`] : []
+    if (stopped !== null) named.push(stopped)
+    return ` — UNPROVEN (partial refresh${named.length === 0 ? "" : `: ${named.join("; ")}`})`
   }
   // Only a stale verdict carries the window clause: "missing"/"unknown" did not
   // judge a stamp against a window, so naming one there would invent a comparison.
@@ -355,7 +376,10 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
   // 37777: recall judged the index again after its own refresh (it holds the only open connection that can), so keep
   // its verdict and drop an exit 3 the pre-read default set for a lag this answer has already closed.
   result.provenanceDetail ??= freshness
-  if ((result.provenance === "complete" || result.provenance === "snapshot") && process.exitCode === 3) {
+  // #40868: the refresh's coverage gap leaves an empty answer unproven (exit 3, the same as stale); a hit it did find
+  // is still a hit. The gap is not a lag this answer closed, so it never drops an exit 3 the pre-read verdict set.
+  if (result.provenance === "partial" && result.results.length === 0) process.exitCode = 3
+  else if ((result.provenance === "complete" || result.provenance === "snapshot") && process.exitCode === 3) {
     process.exitCode = 0
   }
   reportSearchSkips(result, json)
@@ -937,8 +961,16 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
   const afterRefresh = readIndexFreshness({ refresh: options.refresh })
   provenance = afterRefresh.provenance
   // The same receipt whose lines stderr already shows, so a machine consumer can tell a partial refresh from a full
-  // one: `refresh: null` when this read ran none.
-  provenanceDetail = { ...afterRefresh, refresh: refreshReceipt === undefined ? null : refreshScope(refreshReceipt) }
+  // one: `refresh: null` when this read ran none. #40868: an age-fresh verdict is lowered to "partial" when that
+  // receipt named providers it could not read, or stopped short — the answer never claims coverage it did not read.
+  const scope = refreshReceipt === undefined ? null : refreshScope(refreshReceipt)
+  if (afterRefresh.provenance === "snapshot") {
+    provenanceDetail = { ...afterRefresh, refresh: scope }
+  } else {
+    const lowered = provenanceForRefreshCoverage(afterRefresh.provenance, scope)
+    provenance = lowered
+    provenanceDetail = { ...afterRefresh, provenance: lowered, refresh: scope }
+  }
   // A raw read that cured the index must not exit 3 for the lag it just closed (37777).
   if ((provenance === "complete" || provenance === "snapshot") && process.exitCode === 3) process.exitCode = 0
 
@@ -1180,6 +1212,9 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
       })),
     ]
     const unprovenEmpty = provenance !== "complete" && provenance !== "snapshot" && total === 0
+    // #40868: a partial refresh cannot support an absence claim, so the empty answer is unproven (the same exit 3
+    // stale uses). A hit it did find is still a hit, so a partial answer with results stays a clean exit.
+    if (unprovenEmpty && provenance === "partial") process.exitCode = 3
     console.log(
       JSON.stringify(
         {
@@ -1224,6 +1259,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
     } else {
       console.log(`0 matches${unprovenSuffix(provenance, provenanceDetail)}${queryPart} (searched in ${duration}ms)`)
     }
+    if (provenance === "partial") process.exitCode = 3
     closeDb()
     return
   }
