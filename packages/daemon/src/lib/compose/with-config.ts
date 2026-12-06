@@ -51,6 +51,11 @@ export interface TribeConfig {
   readonly duplicateIncidentOwner?: string
   /** Observe verified successors before allowing a targeted yield notice. */
   readonly duplicateYieldMode?: "observe" | "act"
+  /**
+   * #41051 (@cto 304459f5): the habitat's own route for a sender this Wire refuses as unverified, appended word for
+   * word to the refusal, with each {to} replaced by the refused recipients. Unset, the refusal says no route is declared.
+   */
+  readonly unverifiedSendRoute?: string
   /** Idle-quit delay in seconds. -1 ("never") disables auto-quit, 0 quits immediately on idle. */
   readonly idleQuitAfterSec: number
   /** Which surface set idleQuitAfterSec — see IdleQuitSource. */
@@ -222,6 +227,10 @@ export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) =
     if (duplicateIncidentOwner !== undefined && duplicateIncidentOwner.trim().length === 0) {
       throw new Error("TRIBE_DUPLICATE_INCIDENT_OWNER names no incident owner")
     }
+    const unverifiedSendRoute = process.env.TRIBE_UNVERIFIED_SEND_ROUTE
+    if (unverifiedSendRoute !== undefined && unverifiedSendRoute.trim().length === 0) {
+      throw new Error("TRIBE_UNVERIFIED_SEND_ROUTE names no route; unset it to refuse without one")
+    }
     const duplicateYieldMode = process.env.TRIBE_DUPLICATE_YIELD_MODE ?? "observe"
     if (duplicateYieldMode !== "observe" && duplicateYieldMode !== "act") {
       throw new Error(`TRIBE_DUPLICATE_YIELD_MODE must be observe or act; got ${duplicateYieldMode}`)
@@ -236,6 +245,7 @@ export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) =
       identityVerifierPath: identityVerifierFlag(daemonArgs["identity-verifier"]),
       duplicateIncidentOwner: duplicateIncidentOwner?.trim(),
       duplicateYieldMode,
+      unverifiedSendRoute: unverifiedSendRoute?.trim(),
       idleQuitAfterSec: idleQuit.idleQuitAfterSec,
       idleQuitSource: idleQuit.idleQuitSource,
       inheritFd: daemonArgs.fd ? parseInt(String(daemonArgs.fd), 10) : null,

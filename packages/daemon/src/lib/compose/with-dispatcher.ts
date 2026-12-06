@@ -2214,9 +2214,18 @@ export function withDispatcher<
           : p
       const refusal = claimedSendRefusal(client.name, args)
       if (refusal === null) return null
+      // #41051 (@cto 304459f5): the sender relays this word for word, so it says first that nothing was delivered,
+      // then where the message can go instead, then which right was missing.
+      const named = (Array.isArray(args.to) ? args.to : [args.to]).filter(
+        (target): target is string => typeof target === "string" && target.length > 0,
+      )
+      const to = named.length === 0 ? "anyone" : named.includes("*") ? "everyone" : named.join(", ")
+      const route = t.config.unverifiedSendRoute
       const message =
-        `${inner} refused: ${client.name} is an unverified session, and ${refusal} is not one of its rights; an ` +
-        "unverified session may only answer a ball it already owns (#37676, @cto 9581cc76)"
+        `This session (${client.name}) isn't a verified Wire member, so nothing was delivered to ${to}. ` +
+        `${route === undefined ? "No other route to a seat is declared on this Wire (TRIBE_UNVERIFIED_SEND_ROUTE is unset)." : route.replaceAll("{to}", to)} ` +
+        `(${inner} refused: ${refusal} is not one of an unverified session's rights; it may only answer a ball it ` +
+        "already owns, #37676.)"
       log.warn?.(message)
       return makeError(id, -32003, message, {
         kind: "unauthenticated",

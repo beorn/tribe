@@ -63,6 +63,9 @@ export default {
       GITHUB_WORKFLOW_INCIDENT_WATCHERS: "@chief",
       TRIBE_DUPLICATE_INCIDENT_OWNER: "@chief",
       TRIBE_DUPLICATE_YIELD_MODE: "observe",
+      // #41051 (@cto 304459f5, option B): an unverified session (the operator's Mac or phone) never joins Wire; its
+      // refused send names where it can reach a seat instead, and the sender relays that word for word.
+      TRIBE_UNVERIFIED_SEND_ROUTE: "To reach {to}, write in its Hightea room or on Telegram to @chief/chat.",
       // 32959 seat rename Step A: @cpo/update -> @chief/update, @cpo/terminal -> @cpo/term. Bounce rows, never refuse:
       // both names stay live through the overlap, and a bounce fires only while the old name has no connected,
       // PID-live transport (delivery-resolution.ts resolveDelivery), so a live @cpo/update keeps its own mail.
