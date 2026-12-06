@@ -140,4 +140,98 @@ describe("tribe health names failed hosted wakes (#37430)", () => {
     expect(lines).toContain("no ledger directory at")
     expect(lines).toContain(dir)
   })
+
+  // #41281 REQ 7: a webhook wake that has failed for over two minutes names the seat, since when, and why.
+  it("names a webhook wake failing for over two minutes with its first failure time and newest cause", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-health-wake-"))
+    let state = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/hosted",
+      now: NOW - 600_000,
+    })
+    state = recordDeliveryWakeFailure(state, {
+      rowId: "row-a",
+      cause: "webhook POST 504: gateway",
+      atMs: NOW - 180_000,
+    })
+    state = recordDeliveryWakeFailure(state, {
+      rowId: "row-b",
+      cause: "webhook POST failed: ECONNREFUSED",
+      atMs: NOW - 150_000,
+    })
+    saveDeliveryLedger(join(dir, "tribe-delivery-v2-hosted.json"), state)
+    let young = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/retrying",
+      now: NOW - 600_000,
+    })
+    young = recordDeliveryWakeFailure(young, { rowId: "row-c", cause: "webhook POST 503", atMs: NOW - 30_000 })
+    saveDeliveryLedger(join(dir, "tribe-delivery-v2-retrying.json"), young)
+
+    const lines = formatDeliveryWakeHealth(emptyEnv(dir), NOW).join("\n")
+    expect(lines).toContain(
+      `@dev/hosted: webhook wake failing since ${new Date(NOW - 180_000).toISOString()}: webhook POST failed: ECONNREFUSED`,
+    )
+    // Under two minutes is a retry in progress: still counted among failed wakes, not yet "failing".
+    expect(lines).not.toContain("@dev/retrying: webhook wake failing")
+    expect(lines).toContain("@dev/retrying: 1 failed hosted wake(s)")
+  })
+
+  // #41281 (@cto 7897d42a): evicted failures are named as "+N earlier", and the outage start stays the first one.
+  it("says how many older failures the cap dropped and keeps the first failure as the outage start", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-health-wake-"))
+    let state = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/hosted",
+      now: NOW - 600_000,
+    })
+    for (let index = 0; index < 7; index += 1) {
+      state = recordDeliveryWakeFailure(state, {
+        rowId: `row-${String(index)}`,
+        cause: "webhook POST 504: gateway",
+        atMs: NOW - 300_000 + index * 10_000,
+      })
+    }
+    saveDeliveryLedger(join(dir, "tribe-delivery-v2-hosted.json"), state)
+
+    const lines = formatDeliveryWakeHealth(emptyEnv(dir), NOW).join("\n")
+    expect(lines).toContain(
+      `@dev/hosted: webhook wake failing since ${new Date(NOW - 300_000).toISOString()}: webhook POST 504: gateway (+2 earlier)`,
+    )
+    expect(lines).toContain("@dev/hosted: 5 failed hosted wake(s) (+2 earlier); newest row-6")
+  })
+
+  // @dev/13 b49431e1 mixed-transport witness: one argv failure 180 s ago, then five webhook 504s 30 s ago, cap 5.
+  // The argv row is evicted and counted, but webhook began failing 30 s ago, not 180 s ago.
+  it("never dates a webhook outage from an evicted argv failure", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-health-wake-"))
+    let state = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/mixed",
+      now: NOW - 600_000,
+    })
+    state = recordDeliveryWakeFailure(state, { rowId: "old-argv", cause: "argv error", atMs: NOW - 180_000 })
+    for (let index = 0; index < 5; index += 1) {
+      state = recordDeliveryWakeFailure(state, {
+        rowId: `new-${String(index)}`,
+        cause: "webhook POST 504",
+        atMs: NOW - 30_000,
+      })
+    }
+    saveDeliveryLedger(join(dir, "tribe-delivery-v2-mixed.json"), state)
+
+    // At the witness instant the webhook is 30 s into its outage: a retry in progress, not yet "failing".
+    const atWitness = formatDeliveryWakeHealth(emptyEnv(dir), NOW).join("\n")
+    expect(atWitness).not.toContain("webhook wake failing since")
+    expect(atWitness).toContain("@dev/mixed: 5 failed hosted wake(s) (+1 earlier)")
+    // Past two minutes of webhook outage, the line dates it from the first webhook failure, with the overall count.
+    const later = formatDeliveryWakeHealth(emptyEnv(dir), NOW + 100_000).join("\n")
+    expect(later).toContain(
+      `@dev/mixed: webhook wake failing since ${new Date(NOW - 30_000).toISOString()}: webhook POST 504 (+1 earlier)`,
+    )
+  })
 })
