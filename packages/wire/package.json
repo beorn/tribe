@@ -73,6 +73,7 @@
     "./lib/delivery-ledger": "./src/lib/delivery-ledger.ts",
     "./lib/github-watchlist": "./src/lib/github-watchlist.ts",
     "./lib/alert-observation": "./src/lib/alert-observation.ts",
+    "./lib/retry-backoff": "./src/lib/retry-backoff.ts",
     "./http": "./src/http-adapter.ts"
   },
   "publishConfig": {
@@ -244,6 +245,10 @@
         "types": "./dist/lib/alert-observation.d.mts",
         "import": "./dist/lib/alert-observation.mjs"
       },
+      "./lib/retry-backoff": {
+        "types": "./dist/lib/retry-backoff.d.mts",
+        "import": "./dist/lib/retry-backoff.mjs"
+      },
       "./http": {
         "types": "./dist/http-adapter.d.mts",
         "import": "./dist/http-adapter.mjs"
@@ -313,6 +318,7 @@
       "src/lib/delivery-report.ts",
       "src/lib/github-watchlist.ts",
       "src/lib/alert-observation.ts",
+      "src/lib/retry-backoff.ts",
       "src/http-adapter.ts"
     ],
     "format": "esm",

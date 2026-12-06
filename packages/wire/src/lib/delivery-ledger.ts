@@ -307,6 +307,19 @@ export function recordDeliveryWakeFailure(
 }
 
 /**
+ * #41281 - a webhook wake that later landed cures its failure records: drop the
+ * matching entries so `tribe health` stops naming a seat that is no longer
+ * failing. Entries the predicate does not match (an argv wake's) are kept.
+ */
+export function cureDeliveryWakeFailures(
+  state: DeliveryLedgerState,
+  cured: (failure: DeliveryWakeFailure) => boolean,
+): DeliveryLedgerState {
+  const kept = (state.wakeFailures ?? []).filter((failure) => !cured(failure))
+  return kept.length === (state.wakeFailures ?? []).length ? state : { ...state, wakeFailures: kept }
+}
+
+/**
  * #39832 - append one wake the host QUEUED behind a running turn. Same write
  * and cap as a failure, a different meaning: it will start when the turn ends.
  */

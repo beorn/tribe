@@ -140,4 +140,42 @@ describe("tribe health names failed hosted wakes (#37430)", () => {
     expect(lines).toContain("no ledger directory at")
     expect(lines).toContain(dir)
   })
+
+  // #41281 REQ 7: a webhook wake that has failed for over two minutes names the seat, since when, and why.
+  it("names a webhook wake failing for over two minutes with its first failure time and newest cause", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-health-wake-"))
+    let state = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/hosted",
+      now: NOW - 600_000,
+    })
+    state = recordDeliveryWakeFailure(state, {
+      rowId: "row-a",
+      cause: "webhook POST 504: gateway",
+      atMs: NOW - 180_000,
+    })
+    state = recordDeliveryWakeFailure(state, {
+      rowId: "row-b",
+      cause: "webhook POST failed: ECONNREFUSED",
+      atMs: NOW - 150_000,
+    })
+    saveDeliveryLedger(join(dir, "tribe-delivery-v2-hosted.json"), state)
+    let young = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/retrying",
+      now: NOW - 600_000,
+    })
+    young = recordDeliveryWakeFailure(young, { rowId: "row-c", cause: "webhook POST 503", atMs: NOW - 30_000 })
+    saveDeliveryLedger(join(dir, "tribe-delivery-v2-retrying.json"), young)
+
+    const lines = formatDeliveryWakeHealth(emptyEnv(dir), NOW).join("\n")
+    expect(lines).toContain(
+      `@dev/hosted: webhook wake failing since ${new Date(NOW - 180_000).toISOString()}: webhook POST failed: ECONNREFUSED`,
+    )
+    // Under two minutes is a retry in progress: still counted among failed wakes, not yet "failing".
+    expect(lines).not.toContain("@dev/retrying: webhook wake failing")
+    expect(lines).toContain("@dev/retrying: 1 failed hosted wake(s)")
+  })
 })

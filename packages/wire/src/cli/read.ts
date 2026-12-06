@@ -50,6 +50,7 @@ import { HAB_ID_TOKEN_ENV, readIdentityTokenFromEnvironment } from "../lib/ident
 import { HAB_SERVICE_NAME_ENV } from "../lib/hab-session-env.ts"
 import { deliveryLedgerDir } from "../lib/delivery-ledger.ts"
 import { buildFleetDeliveryReport, readDeliveryLedgers } from "../lib/delivery-report.ts"
+import { HOSTED_WEBHOOK_CAUSE_PREFIX } from "../lib/hosted-webhook-wake.ts"
 import { launchSender, registerLaunchSender } from "../service-send.ts"
 import { readLaunchInboxTargetFromEnvironment } from "../launch-seat.ts"
 
@@ -1325,6 +1326,12 @@ export async function writeHealthDocument(document: WireHealthDocument, exitCode
  * than rendered as "none failed": no kpi root at all (25231 - the failure has
  * nowhere durable to land) and no ledger directory yet, each showing its path.
  */
+/**
+ * #41281 - a webhook wake retries on a short backoff, so a failure younger than
+ * this is a retry in progress; older, it is a seat that cannot be woken.
+ */
+export const WEBHOOK_WAKE_FAILING_AFTER_MS = 2 * 60_000
+
 export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): string[] {
   const dir = deliveryLedgerDir(env)
   if (dir === null) {
@@ -1338,7 +1345,22 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
   const lines: string[] = []
   const failed: string[] = []
   const queued: string[] = []
+  const webhookFailing: string[] = []
   for (const seat of fleet.seats) {
+    // #41281 - a webhook wake failure stays in the ledger until a later POST lands and cures it, so the
+    // OLDEST one present is when this seat stopped being wakeable.
+    const webhookFailures = seat.wakeFailures.filter((failure) => failure.cause.startsWith(HOSTED_WEBHOOK_CAUSE_PREFIX))
+    const [newestWebhook] = webhookFailures
+    const oldestWebhook = webhookFailures.at(-1)
+    if (
+      newestWebhook !== undefined &&
+      oldestWebhook !== undefined &&
+      now - oldestWebhook.atMs >= WEBHOOK_WAKE_FAILING_AFTER_MS
+    ) {
+      webhookFailing.push(
+        `    ${seat.pane}: webhook wake failing since ${new Date(oldestWebhook.atMs).toISOString()}: ${newestWebhook.cause}`,
+      )
+    }
     const newest = seat.wakeFailures[0]
     if (newest !== undefined) {
       failed.push(
@@ -1356,6 +1378,9 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
     }
   }
   if (failed.length > 0) lines.push("  Failed hosted wakes (a pushed row never started a turn):", ...failed)
+  if (webhookFailing.length > 0) {
+    lines.push("  Failing webhook wakes (retrying; no POST has landed since):", ...webhookFailing)
+  }
   if (queued.length > 0) {
     lines.push("  Queued hosted wakes (held by the host until the running turn ends; not failures):", ...queued)
   }

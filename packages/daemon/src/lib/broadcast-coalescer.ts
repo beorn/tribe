@@ -19,6 +19,8 @@
  *    routing direct messages around the coalescer.
  */
 
+import { boundedRetryDelayMs } from "tribe-wire/lib/retry-backoff"
+
 export type PendingBroadcast = {
   id: string
   ts: number
@@ -89,10 +91,8 @@ export function createCoalescer(opts: {
   const failures = new Map<string, number>()
 
   function retryDelayMs(attempt: number): number {
-    // Bounded backoff: a transport that is re-attaching comes back in seconds, so the ceiling stays short and the
-    // queue never grows a long-lived timer (the 400 ms window is the floor, not a schedule).
-    const base = batchMs === 0 ? 400 : batchMs
-    return Math.min(base * 2 ** Math.min(attempt, 5), maxRetryMs)
+    // #41281 - the one bounded backoff, shared with the stdio adapter's webhook wake retry.
+    return boundedRetryDelayMs(attempt, { baseMs: batchMs, maxMs: maxRetryMs })
   }
 
   function flushOne(connId: string): void {

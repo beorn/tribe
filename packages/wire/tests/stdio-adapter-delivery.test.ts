@@ -3,7 +3,9 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { createServer, type Server, type Socket } from "node:net"
+import { createServer, type AddressInfo, type Server, type Socket } from "node:net"
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http"
+import { createHmac } from "node:crypto"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { createLineParser } from "../src/parser.ts"
 import { isRequest, makeError, makeNotification, makeResponse } from "../src/rpc.ts"
@@ -446,6 +448,45 @@ function inboxWaitCapability(
     | undefined
 }
 
+const WEBHOOK_SECRET = `whsec_${Buffer.from("adapter-test-key-41281").toString("base64")}`
+
+/** #41281 - the two webhook launch variables, with the secret written to a file of its own. */
+function webhookEnv(url: string): Record<string, string> {
+  const dir = mkdtempSync(join(tmpdir(), "tribe-webhook-secret-"))
+  writeFileSync(join(dir, "secret"), WEBHOOK_SECRET)
+  return { TRIBE_HOSTED_WEBHOOK_URL: url, TRIBE_HOSTED_WEBHOOK_SECRET_FILE: join(dir, "secret") }
+}
+
+/** #41281 - a fake ahpd webhook endpoint that verifies the Standard Webhooks signature itself. */
+async function startWebhookEndpoint(statuses: number[]): Promise<{
+  server: HttpServer
+  url: string
+  received: Array<{ id: string; body: string; contentType: string; signatureValid: boolean }>
+}> {
+  const key = Buffer.from(WEBHOOK_SECRET.slice("whsec_".length), "base64")
+  const received: Array<{ id: string; body: string; contentType: string; signatureValid: boolean }> = []
+  const server = createHttpServer((req, res) => {
+    let body = ""
+    req.on("data", (chunk) => (body += chunk))
+    req.on("end", () => {
+      const id = String(req.headers["webhook-id"])
+      const signed = `${id}.${String(req.headers["webhook-timestamp"])}.${body}`
+      const expected = `v1,${createHmac("sha256", key).update(signed).digest("base64")}`
+      received.push({
+        id,
+        body,
+        contentType: String(req.headers["content-type"]),
+        signatureValid: req.headers["webhook-signature"] === expected,
+      })
+      const status = statuses.shift() ?? 202
+      res.writeHead(status)
+      res.end(status >= 300 ? `endpoint says ${status}` : "")
+    })
+  })
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen))
+  return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/plugins/webhook/probe`, received }
+}
+
 describe("stdio adapter delivery modes", () => {
   let tmpDir: string
   let daemon: FakeDaemon | undefined
@@ -826,6 +867,126 @@ process.exit(6);\n`,
     expect(state?.wakeQueued?.[0]?.cause).toContain("WAKE_QUEUED")
     await waitForCondition(() => stderr().includes("queued behind a running turn"), "queued line on stderr")
     expect(stderr()).not.toContain(`message ${id} failed:`)
+  })
+
+  // @failure 41281: a hosted seat woken by webhook must get ONE signed POST per drain, never one per row, and the
+  // POST must carry no message body and no id - only the seat and the read directive.
+  // @level l2 @consumer real stdio adapter drain, ahpd-shaped signed webhook endpoint verifying Standard Webhooks.
+  it("41281 REQ 1-2: a drain with five qualifying rows sends exactly one signed webhook POST of {thread,text}", async () => {
+    const socketPath = join(tmpDir, "tribe.sock")
+    const endpoint = await startWebhookEndpoint([202])
+    const rows = ["1", "2", "3", "4", "5"].map((n) => ({
+      id: `${n.repeat(8)}-2222-4333-8444-555555555555`,
+      type: "request",
+      from: "@chief",
+      to: "@agent/test",
+      content: "PRIVATE_BODY_NEVER_POSTED",
+    }))
+    daemon = await spawnFakeDaemon(socketPath, { fetchAttention: { actionable_unread: rows } })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_DELIVERY_LEDGER_DIR: join(tmpDir, "kpi"),
+        ...webhookEnv(endpoint.url),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    try {
+      await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+      writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+      await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+      daemon.clients[0]?.write(makeNotification("wakeup", {}))
+      await waitForCondition(() => endpoint.received.length >= 1, "webhook POST", { timeoutMs: 10_000 })
+      // A second wakeup re-presents the same five rows: nothing new, so no second POST.
+      daemon.clients[0]?.write(makeNotification("wakeup", {}))
+      await new Promise((resolveTick) => setTimeout(resolveTick, 500))
+      expect(endpoint.received).toHaveLength(1)
+      expect(endpoint.received[0]!.body).toBe(
+        JSON.stringify({ thread: "@agent/test", text: "read your tribe inbox now" }),
+      )
+      expect(endpoint.received[0]!.contentType).toBe("application/json")
+      expect(endpoint.received[0]!.signatureValid).toBe(true)
+    } finally {
+      await new Promise<void>((resolveClose) => endpoint.server.close(() => resolveClose()))
+    }
+  })
+
+  // @failure 41281: a failed webhook wake must be recorded in the ledger `tribe health` reads and retried under the
+  // SAME webhook-id (the receiver dedupes ids), and a landed retry must cure the record.
+  // @level l2 @consumer real stdio adapter, per-pane delivery ledger, endpoint answering 503 then 202.
+  it("41281 REQ 4-6: a 503 is recorded with its cause, retried under the same webhook-id, and cured on 202", async () => {
+    const socketPath = join(tmpDir, "tribe.sock")
+    const ledgerDir = join(tmpDir, "kpi")
+    const endpoint = await startWebhookEndpoint([503, 202])
+    const id = "11111111-2222-4333-8444-555555555555"
+    daemon = await spawnFakeDaemon(socketPath, {
+      fetchAttention: { actionable_unread: [{ id, type: "query", from: "@chief", to: "@agent/test", content: "x" }] },
+    })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_DELIVERY_LEDGER_DIR: ledgerDir,
+        ...webhookEnv(endpoint.url),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    const stderr = collectStderrText(child)
+    try {
+      await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+      writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+      await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+      const ledgerPath = deliveryLedgerPath({ pane: "@agent/test", env: { TRIBE_DELIVERY_LEDGER_DIR: ledgerDir } })
+      expect(ledgerPath).not.toBeNull()
+      daemon.clients[0]?.write(makeNotification("wakeup", {}))
+      await waitForCondition(
+        () => (loadDeliveryLedger(ledgerPath!).state?.wakeFailures?.length ?? 0) > 0,
+        "webhook failure recorded in the delivery ledger",
+        { timeoutMs: 10_000 },
+      )
+      expect(loadDeliveryLedger(ledgerPath!).state?.wakeFailures?.[0]).toMatchObject({
+        rowId: id,
+        cause: "webhook POST 503: endpoint says 503",
+      })
+      await waitForCondition(() => endpoint.received.length >= 2, "webhook retry", { timeoutMs: 10_000 })
+      expect(endpoint.received[1]!.id).toBe(endpoint.received[0]!.id)
+      expect(endpoint.received.every((row) => row.signatureValid)).toBe(true)
+      await waitForCondition(
+        () => (loadDeliveryLedger(ledgerPath!).state?.wakeFailures?.length ?? 0) === 0,
+        "landed retry cures the webhook failure record",
+        { timeoutMs: 5_000 },
+      )
+      expect(stderr()).toContain("webhook POST 503")
+      expect(stderr()).not.toContain(WEBHOOK_SECRET)
+    } finally {
+      await new Promise<void>((resolveClose) => endpoint.server.close(() => resolveClose()))
+    }
+  })
+
+  // @failure 41281: half a webhook config must not start a seat that silently cannot be woken.
+  // @level l2 @consumer real stdio adapter launch with the URL and no secret file.
+  it("41281 REQ config: a webhook URL without a secret file refuses at launch, naming the variable", async () => {
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", join(tmpDir, "tribe.sock"), "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_HOSTED_WEBHOOK_URL: "http://127.0.0.1:41991/plugins/webhook/probe-step7",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    const stderr = collectStderrText(child)
+    const exit = await waitForExit(child, { timeoutMs: 10_000 })
+    expect(exit.code).not.toBe(0)
+    expect(stderr()).toContain("TRIBE_HOSTED_WEBHOOK_URL is set but TRIBE_HOSTED_WEBHOOK_SECRET_FILE is not")
   })
 
   // @failure 26564: configured push is not confirmed push; malformed register ACK must leave stdio/tools usable.
