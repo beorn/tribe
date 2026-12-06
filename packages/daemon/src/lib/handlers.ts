@@ -55,6 +55,9 @@ import {
   type SenderAuthority,
   isTerminalSessionLeftReason,
   settleExpiredSolicitations,
+  parseMessageAlarm,
+  storedMessageAlarm,
+  type MessageAlarm,
 } from "./messaging.ts"
 import { ACTIONABLE_TYPES_SET, AUTO_TRACK_TYPES_SET } from "./database.ts"
 import {
@@ -946,6 +949,13 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
       error: "tribe.send: invalid message_id - recipient lists do not support message_id",
     })
   }
+  // #41313 (@cto e4d5208c): a page's alarm identity, stored on the row and read back on the ball it opens.
+  let alarm: MessageAlarm | undefined
+  if (a.alarm !== undefined) {
+    const parsed = parseMessageAlarm(a.alarm)
+    if ("error" in parsed) return jsonResult({ error: `tribe.send: invalid alarm - ${parsed.error}` })
+    alarm = parsed
+  }
   // Ball-tracker fields (@km/tribe/message-ball-tracker Phase 2a): typed
   // non-self direct actionables auto-open a semantic ball in sendMessage.
   // `request:true` explicitly applies message-id ownership to another type;
@@ -1104,6 +1114,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
     summary,
     ...(delivery ? { delivery } : {}),
     ...(typeof messageIdArg === "string" ? { messageId: messageIdArg.trim() } : {}),
+    ...(alarm === undefined ? {} : { alarm }),
   }
   const observedAt = Date.now()
   const transport = ownerTransportObservationProjector(ctx, opts, observedAt, true)
@@ -1931,6 +1942,8 @@ type PendingBallRow = {
   request_kind: "request" | "incident" | "solicitation"
   summary: string | null
   content?: string | null
+  /** #41313: the sending page's alarm identity as stored (JSON), on the pending-with-content reads only. */
+  alarm?: string | null
 }
 
 type PendingBall = {
@@ -2004,7 +2017,8 @@ type PendingOutcomeBall = PendingBall & {
   backing: "live" | "journal"
 }
 
-type PendingBallWithContent = PendingBall & { content: string | null }
+/** #41313: `alarm` is present only on a ball whose opening message carried one. */
+type PendingBallWithContent = PendingBall & { content: string | null; alarm?: MessageAlarm }
 
 type PendingReplyFactRow = {
   sender: string
@@ -2126,7 +2140,9 @@ function ballOwed(ball: PendingBall, requestTaken: boolean): boolean {
 }
 
 function pendingBallWithContent(row: PendingBallRow, now: number): PendingBallWithContent {
-  return { ...pendingBall(row, now), content: row.content ?? null }
+  const ball = { ...pendingBall(row, now), content: row.content ?? null }
+  if (row.alarm === undefined || row.alarm === null) return ball
+  return { ...ball, alarm: storedMessageAlarm(row.alarm, row.request_id) }
 }
 
 function pendingOutcomeBall(

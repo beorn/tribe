@@ -156,7 +156,8 @@ export function openDatabase(path: string): Database {
 		is_incident INTEGER NOT NULL DEFAULT 0,
 		sender_authority TEXT,
 		incident_data TEXT,
-		incident_via TEXT
+		incident_via TEXT,
+		alarm TEXT
 	)`)
 
   db.run(`CREATE TABLE IF NOT EXISTS messages_archive (
@@ -184,7 +185,8 @@ export function openDatabase(path: string): Database {
 		is_incident INTEGER NOT NULL DEFAULT 0,
 		sender_authority TEXT,
 		incident_data TEXT,
-		incident_via TEXT
+		incident_via TEXT,
+		alarm TEXT
 	)`)
 
   // Ball-tracker: per-(request_id, recipient) row for every open request.
@@ -1833,6 +1835,22 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 51,
+    name: "message-alarm",
+    /**
+     * #41313 (@cto e4d5208c): a page's alarm identity, `{key, generation}` as JSON, so a ball whose alarm cleared before
+     * any ledger write can still be named and closed. Nullable: every other row carries NULL.
+     */
+    up(db) {
+      for (const table of ["messages", "messages_archive"]) {
+        const columns = tableColumnNames(db, table)
+        if (columns.size > 0 && !columns.has("alarm")) {
+          db.run(assertSingleStatement(`ALTER TABLE ${table} ADD COLUMN alarm TEXT`))
+        }
+      }
+    },
+  },
 ]
 
 /** The schema terminus `openDatabase` upgrades to — derived from the same
@@ -1948,6 +1966,7 @@ export const MESSAGE_ARCHIVE_COLUMNS = [
   "sender_authority",
   "incident_data",
   "incident_via",
+  "alarm",
 ].join(", ")
 
 type TakingStatusSubjectSql = {
@@ -2422,7 +2441,7 @@ export function createStatements(db: Database) {
       assertSingleStatement(`
 		INSERT OR IGNORE INTO messages (id, type, sender, recipient, kind, content, bead_id, ref, ts,
 			delivery, topic, room_id, request, reply, correlated_reply_requester, summary, session_id, sender_authority,
-			wakes_owner, is_incident, incident_data, incident_via, attention_required)
+			wakes_owner, is_incident, incident_data, incident_via, alarm, attention_required)
 		VALUES ($id, $type, $sender, $recipient, $kind, $content, $bead_id, $ref, $ts,
 			$delivery, $topic, $room_id, $request, $reply, $correlated_reply_requester, $summary, $session_id,
 			-- 25074 3d-1a: the sending session's authority at insert (sessionAuthority), NULL for a daemon-originated row.
@@ -2434,6 +2453,8 @@ export function createStatements(db: Database) {
 			$incident_data,
 			-- #38898: the actor a managed incident was granted through, NULL for a direct grant and every other row.
 			$incident_via,
+			-- #41313: a page's alarm identity as JSON, NULL on every other row.
+			$alarm,
 			CASE
 				WHEN $attention_required = 1 THEN 1
 				WHEN $kind = 'direct' AND $sender != $recipient AND $type = 'response' THEN 1
@@ -2922,6 +2943,7 @@ export function createStatements(db: Database) {
     selectPendingForRecipientWithContent: db.prepare(`
 		SELECT p.request_id, p.recipient, p.sender, p.opened_at, p.expires_at, p.message_id, p.fanout,
 			p.request_kind,
+			CASE WHEN m.id IS NOT NULL THEN m.alarm ELSE a.alarm END AS alarm,
 			COALESCE(m.summary, a.summary) AS summary,
 			COALESCE(m.content, a.content) AS content
 		FROM pending_request p
@@ -2959,6 +2981,7 @@ export function createStatements(db: Database) {
 			p.request_kind,
 			COALESCE(m.id, a.id) AS backing_message_id,
 			CASE WHEN m.id IS NOT NULL THEN m.incident_data ELSE a.incident_data END AS incident_data,
+			CASE WHEN m.id IS NOT NULL THEN m.alarm ELSE a.alarm END AS alarm,
 			COALESCE(m.summary, a.summary) AS summary,
 			COALESCE(m.content, a.content) AS content
 		FROM pending_request p
