@@ -17,9 +17,11 @@ import { createServer, type IncomingMessage, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   createHostedWebhookWake,
+  HOSTED_WEBHOOK_GATHER_MAX_MS,
+  HOSTED_WEBHOOK_GATHER_QUIET_MS,
   HOSTED_WEBHOOK_ID_WINDOW_MS,
   readHostedWebhookConfig,
   type HostedWebhookConfig,
@@ -93,6 +95,35 @@ async function waitFor(predicate: () => boolean, what: string, timeoutMs = 8_000
   }
 }
 
+/** Timers a test runs by hand: the gather window (2 s) and the retry backoff are told apart by their delay. */
+function manualTimers(): {
+  setTimer: (fn: () => void, ms: number) => unknown
+  clearTimer: (timer: unknown) => void
+  pending: () => number[]
+  run: (ms: number) => void
+} {
+  let next = 0
+  const entries = new Map<number, { fn: () => void; ms: number }>()
+  return {
+    setTimer: (fn, ms) => {
+      entries.set(++next, { fn, ms })
+      return next
+    },
+    clearTimer: (timer) => {
+      entries.delete(timer as number)
+    },
+    pending: () => [...entries.values()].map((entry) => entry.ms),
+    run: (ms) => {
+      const found = [...entries.entries()].find(([, entry]) => entry.ms === ms)
+      if (found === undefined) {
+        throw new Error(`no pending ${ms} ms timer; pending: ${[...entries.values()].map((e) => e.ms).join(",")}`)
+      }
+      entries.delete(found[0])
+      found[1].fn()
+    },
+  }
+}
+
 const servers: Server[] = []
 afterEach(async () => {
   for (const server of servers.splice(0)) await new Promise<void>((r) => server.close(() => r()))
@@ -103,13 +134,18 @@ describe("hosted webhook wake (#41281)", () => {
     const endpoint = await fakeEndpoint([202])
     servers.push(endpoint.server)
     const book = ledger()
+    const timers = manualTimers()
     const wake = createHostedWebhookWake({
       config: configFor(endpoint.url),
       thread: () => "@dev/hosted",
       recordFailure: book.record,
       cureFailures: () => {},
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
     })
     wake.wake([1, 2, 3, 4, 5].map(ROW))
+    expect(timers.pending()).toEqual([HOSTED_WEBHOOK_GATHER_QUIET_MS])
+    timers.run(HOSTED_WEBHOOK_GATHER_QUIET_MS)
     await wake.idle()
     expect(endpoint.received).toHaveLength(1)
     expect(endpoint.received[0]!.body).toBe(
@@ -140,7 +176,9 @@ describe("hosted webhook wake (#41281)", () => {
       wake.wake([ROW(1), ROW(2)])
       await waitFor(() => endpoint.received.length >= 2, "retry after failure")
       await wake.idle()
-      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(boundedRetryDelayMs(1) - 50)
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(
+        HOSTED_WEBHOOK_GATHER_QUIET_MS + boundedRetryDelayMs(1) - 50,
+      )
       expect(endpoint.received[1]!.id).toBe(endpoint.received[0]!.id)
       expect(endpoint.received.every((row) => row.signatureValid)).toBe(true)
       const failures = book.state().wakeFailures ?? []
@@ -178,30 +216,35 @@ describe("hosted webhook wake (#41281)", () => {
   it("REQ 5: a later wake carries the owed rows in its one POST instead of a second one", async () => {
     const endpoint = await fakeEndpoint([503, 202])
     servers.push(endpoint.server)
-    const timers: Array<() => void> = []
+    const timers = manualTimers()
     const wake = createHostedWebhookWake({
       config: configFor(endpoint.url),
       thread: () => "@dev/hosted",
       recordFailure: () => {},
       cureFailures: () => {},
-      setTimer: (fn) => timers.push(fn),
-      clearTimer: () => {},
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
     })
     wake.wake([ROW(1)])
+    timers.run(HOSTED_WEBHOOK_GATHER_QUIET_MS)
     await wake.idle()
     expect(wake.owed()).toEqual([ROW(1)])
+    expect(timers.pending()).toEqual([boundedRetryDelayMs(1)])
     wake.wake([ROW(2)])
+    timers.run(HOSTED_WEBHOOK_GATHER_QUIET_MS)
     await wake.idle()
     expect(endpoint.received).toHaveLength(2)
     expect(endpoint.received[1]!.id).toBe(endpoint.received[0]!.id)
     expect(wake.owed()).toEqual([])
+    // The gathered POST carried the owed row too, so its pending retry was cancelled, not left to fire again.
+    expect(timers.pending()).toEqual([])
   })
 
   it("REQ 6: a retry five minutes after the id was first sent gets a NEW id and a new failure record", async () => {
     const endpoint = await fakeEndpoint([503, 503, 503])
     servers.push(endpoint.server)
     let clock = Date.parse("2026-12-06T10:00:00.000Z")
-    const timers: Array<() => void> = []
+    const timers = manualTimers()
     const book = ledger()
     const wake = createHostedWebhookWake({
       config: configFor(endpoint.url),
@@ -209,16 +252,17 @@ describe("hosted webhook wake (#41281)", () => {
       recordFailure: book.record,
       cureFailures: () => {},
       now: () => clock,
-      setTimer: (fn) => timers.push(fn),
-      clearTimer: () => {},
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
     })
     wake.wake([ROW(4)])
+    timers.run(HOSTED_WEBHOOK_GATHER_QUIET_MS)
     await wake.idle()
     clock += HOSTED_WEBHOOK_ID_WINDOW_MS - 1
-    timers.shift()!()
+    timers.run(boundedRetryDelayMs(1))
     await wake.idle()
     clock += 1
-    timers.shift()!()
+    timers.run(boundedRetryDelayMs(2))
     await wake.idle()
     const [first, second, third] = endpoint.received
     expect(second!.id).toBe(first!.id)
@@ -228,6 +272,68 @@ describe("hosted webhook wake (#41281)", () => {
     const failures = book.state().wakeFailures ?? []
     expect(failures).toHaveLength(2)
     expect(failures.map((f) => f.atMs)).toEqual([clock, clock - HOSTED_WEBHOOK_ID_WINDOW_MS])
+  })
+
+  describe("gather window (@cto a54f8c54: 2 s quiet, capped at 5 s from the first row)", () => {
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /** A wake whose POSTs land instantly (fake fetch): each POST is logged with its fake time and the rows it carried. */
+    function gatheredWake(): {
+      wake: ReturnType<typeof createHostedWebhookWake>
+      posts: Array<{ atMs: number; rows: string[] }>
+    } {
+      const posts: Array<{ atMs: number; rows: string[] }> = []
+      let postAt = 0
+      const wake = createHostedWebhookWake({
+        config: { url: "http://127.0.0.1:9/never-dialled", key: Buffer.from("k") },
+        thread: () => "@dev/hosted",
+        recordFailure: () => {},
+        cureFailures: (rows) => posts.push({ atMs: postAt, rows: [...rows] }),
+        fetch: (async () => {
+          postAt = Date.now()
+          return new Response(null, { status: 202 })
+        }) as unknown as typeof fetch,
+      })
+      return { wake, posts }
+    }
+
+    it("REQ gather: five rows 0.7 s apart give ONE POST carrying all five, 2 s after the last", async () => {
+      vi.useFakeTimers({ now: 0 })
+      const { wake, posts } = gatheredWake()
+      for (let index = 0; index < 5; index += 1) {
+        if (index > 0) await vi.advanceTimersByTimeAsync(700)
+        wake.wake([ROW(index + 1)])
+      }
+      await vi.advanceTimersByTimeAsync(HOSTED_WEBHOOK_GATHER_QUIET_MS - 1)
+      expect(posts).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
+      expect(posts).toEqual([{ atMs: 2_800 + HOSTED_WEBHOOK_GATHER_QUIET_MS, rows: [1, 2, 3, 4, 5].map(ROW) }])
+    })
+
+    it("REQ gather: five rows 1.1 s apart (the live finding) give ONE POST carrying all five, at the 5 s cap", async () => {
+      vi.useFakeTimers({ now: 0 })
+      const { wake, posts } = gatheredWake()
+      for (let index = 0; index < 5; index += 1) {
+        if (index > 0) await vi.advanceTimersByTimeAsync(1_100)
+        wake.wake([ROW(index + 1)])
+      }
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(posts).toEqual([{ atMs: HOSTED_WEBHOOK_GATHER_MAX_MS, rows: [1, 2, 3, 4, 5].map(ROW) }])
+    })
+
+    it("REQ gather: a steady one-row-per-second stream for 12 s still POSTs at least every 5 s", async () => {
+      vi.useFakeTimers({ now: 0 })
+      const { wake, posts } = gatheredWake()
+      for (let second = 0; second < 12; second += 1) {
+        if (second > 0) await vi.advanceTimersByTimeAsync(1_000)
+        wake.wake([`${String(second).padStart(8, "a")}-2222-4333-8444-555555555555`])
+      }
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(posts.map((post) => post.atMs)).toEqual([5_000, 10_000, 13_000])
+      expect(posts.map((post) => post.rows.length)).toEqual([5, 5, 2])
+    })
   })
 
   it.each([

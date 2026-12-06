@@ -1,9 +1,11 @@
 /**
  * #41281 - a hosted seat's wake as ONE signed webhook POST per inbox drain.
  *
- * The stdio adapter's drain is serialized (drainInFlight/drainAgain); that is
- * the only coalesce. Each drain hands this module the row ids that qualify for
- * a hosted wake, and the module sends one POST carrying no body and no id:
+ * Each inbox drain hands this module the row ids that qualify for a hosted
+ * wake. Rows gather in the shared trailing-debounce window (lib/gather-window.ts,
+ * @cto a54f8c54): the POST goes 2 s after the last new row, and never more than
+ * 5 s after the first, so rows arriving a second apart share one wake. The
+ * module then sends one POST carrying no body and no id:
  * `{"thread": <seat>, "text": "read your tribe inbox now"}`, signed per
  * Standard Webhooks (webhook-id / webhook-timestamp / webhook-signature).
  *
@@ -17,6 +19,7 @@
  */
 import { createHmac, randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
+import { createGatherWindow } from "./gather-window.ts"
 import { boundedRetryDelayMs } from "./retry-backoff.ts"
 import { WAKE_READ_DIRECTIVE_PREFIX } from "./wake-read-directive.ts"
 
@@ -25,6 +28,10 @@ export const HOSTED_WEBHOOK_SECRET_FILE_ENV = "TRIBE_HOSTED_WEBHOOK_SECRET_FILE"
 export const HOSTED_WEBHOOK_TIMEOUT_MS = 10_000
 /** The receiver's dedupe window: an id older than this is a new wake to it. */
 export const HOSTED_WEBHOOK_ID_WINDOW_MS = 5 * 60_000
+/** The gather window: POST this long after the last new row (trailing debounce)... */
+export const HOSTED_WEBHOOK_GATHER_QUIET_MS = 2_000
+/** ...but never later than this after the first row of the window (max-wait). */
+export const HOSTED_WEBHOOK_GATHER_MAX_MS = 5_000
 /** Every ledger cause this module writes starts with this, so readers can tell a webhook wake from an argv one. */
 export const HOSTED_WEBHOOK_CAUSE_PREFIX = "webhook POST"
 /** Successfully woken row ids remembered so a re-presented row is never POSTed twice. */
@@ -121,6 +128,15 @@ export function createHostedWebhookWake(deps: HostedWebhookWakeDeps): HostedWebh
   let sendAgain = false
   let failures = 0
   let timer: unknown
+  // New rows gather here; a failed POST's retry uses its own backoff timer and never this window.
+  const gather = createGatherWindow({
+    quietMs: HOSTED_WEBHOOK_GATHER_QUIET_MS,
+    maxMs: HOSTED_WEBHOOK_GATHER_MAX_MS,
+    fire: () => send(),
+    now,
+    setTimer,
+    clearTimer,
+  })
 
   function rememberWoken(rowIds: readonly string[]): void {
     for (const id of rowIds) {
@@ -136,6 +152,8 @@ export function createHostedWebhookWake(deps: HostedWebhookWakeDeps): HostedWebh
       sendAgain = true
       return
     }
+    // This POST carries every owed row: an open gather window and a pending retry are both covered by it.
+    gather.cancel()
     if (timer !== undefined) {
       clearTimer(timer)
       timer = undefined
@@ -214,9 +232,9 @@ export function createHostedWebhookWake(deps: HostedWebhookWakeDeps): HostedWebh
         owed.add(id)
         added = true
       }
-      // A drain with nothing new leaves an owed wake to its retry timer; a drain with new rows sends now,
-      // carrying every owed row in its one POST.
-      if (added) send()
+      // A drain with nothing new leaves an owed wake to its retry timer; new rows (re)arm the gather
+      // window, whose one POST carries every owed row. The in-flight guard in send() still holds.
+      if (added) gather.arm()
     },
     owed: () => [...owed],
     async idle() {
