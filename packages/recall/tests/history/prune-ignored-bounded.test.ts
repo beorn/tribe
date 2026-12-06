@@ -1,4 +1,5 @@
 /** @failure A targeted recall-ignore prune must leave the FTS index exact, atomically (40965). */
+import { assertSingleStatement } from "@bearly/sqlite"
 import { Database } from "bun:sqlite"
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -39,14 +40,15 @@ function seed(sessionId: string, token: string, count: number, dir: string): str
 
 const matches = (token: string) =>
   (db.prepare("SELECT COUNT(*) c FROM messages_fts WHERE messages_fts MATCH ?").get(token) as { c: number }).c
-const rows = (table: string) => (db.prepare(`SELECT COUNT(*) c FROM ${table}`).get() as { c: number }).c
+const rows = (table: string) =>
+  (db.prepare(assertSingleStatement(`SELECT COUNT(*) c FROM ${table}`)).get() as { c: number }).c
 const ftsIntegrity = () => db.run("INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)")
 
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "recall-prune-")))
   vi.stubEnv("CLAUDE_DIR", root)
   db = new Database(":memory:")
-  for (const sql of SCHEMA) db.run(sql)
+  for (const sql of SCHEMA) db.run(assertSingleStatement(sql))
   seed(TARGET, TARGET_TOKEN, 7, root)
   seed(NEIGHBOR, NEIGHBOR_TOKEN, 3, root)
   writeFileSync(join(root, ".recall-ignore"), `${join(root, `${TARGET}.jsonl`)}\n`)
@@ -73,8 +75,10 @@ describe("pruneIgnoredSessions", () => {
   })
 
   test("a failure between the deletes rolls the whole prune back, FTS included", () => {
-    db.run(`CREATE TRIGGER refuse_sessions BEFORE DELETE ON sessions WHEN old.id = '${TARGET}'
-            BEGIN SELECT RAISE(ABORT, 'boom'); END`)
+    db.run(
+      assertSingleStatement(`CREATE TRIGGER refuse_sessions BEFORE DELETE ON sessions WHEN old.id = '${TARGET}'
+            BEGIN SELECT RAISE(ABORT, 'boom'); END`),
+    )
 
     expect(() => pruneIgnoredSessions(db)).toThrow(/boom/)
     expect(matches(TARGET_TOKEN)).toBe(7)
