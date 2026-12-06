@@ -28,6 +28,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import { HAB_SESSION_HABITAT_ROOT_ENV } from "./hab-session-env.ts"
+import { HOSTED_WEBHOOK_CAUSE_PREFIX } from "./hosted-webhook-wake.ts"
 import type { DeliveryCounters, PendingBallSummaryState } from "./replay-cap.ts"
 
 /** The per-seat report window (@cto 5738438e): four hours. */
@@ -126,6 +127,12 @@ export type DeliveryLedgerState = {
    */
   wakeFailuresDropped?: number
   wakeFailuresDroppedSinceMs?: number
+  /**
+   * #41281 (@dev/13 b49431e1) - the earliest evicted WEBHOOK failure only, so an
+   * evicted argv failure never moves the webhook outage start. Cleared once no
+   * webhook failure remains, even while argv failures do.
+   */
+  webhookWakeFailingSinceDroppedMs?: number
   /**
    * #39832 - newest-first wakes the host queued behind a running turn, kept
    * apart from failures so a busy seat is not counted as a broken one.
@@ -312,8 +319,11 @@ export function recordDeliveryWakeFailure(
   ]
   const evicted = next.slice(DELIVERY_WAKE_FAILURE_CAP)
   if (evicted.length === 0) return { ...state, wakeFailures: next }
+  const evictedWebhookMs = evicted.filter(isWebhookWakeFailure).map((entry) => entry.atMs)
+  const webhookSince = Math.min(state.webhookWakeFailingSinceDroppedMs ?? Number.POSITIVE_INFINITY, ...evictedWebhookMs)
   return {
     ...state,
+    ...(Number.isFinite(webhookSince) ? { webhookWakeFailingSinceDroppedMs: webhookSince } : {}),
     wakeFailures: next.slice(0, DELIVERY_WAKE_FAILURE_CAP),
     wakeFailuresDropped: (state.wakeFailuresDropped ?? 0) + evicted.length,
     wakeFailuresDroppedSinceMs: Math.min(
@@ -323,16 +333,29 @@ export function recordDeliveryWakeFailure(
   }
 }
 
-/** The two dropped-failure fields, present only when each is a non-negative number. */
-function droppedFields(source: { wakeFailuresDropped?: unknown; wakeFailuresDroppedSinceMs?: unknown }): {
+function isWebhookWakeFailure(failure: DeliveryWakeFailure): boolean {
+  return failure.cause.startsWith(HOSTED_WEBHOOK_CAUSE_PREFIX)
+}
+
+/** The dropped-failure fields, each present only when it is a non-negative number (a time also representable). */
+function droppedFields(source: {
+  wakeFailuresDropped?: unknown
+  wakeFailuresDroppedSinceMs?: unknown
+  webhookWakeFailingSinceDroppedMs?: unknown
+}): {
   wakeFailuresDropped?: number
   wakeFailuresDroppedSinceMs?: number
+  webhookWakeFailingSinceDroppedMs?: number
 } {
   const dropped = parseDroppedNumber(source.wakeFailuresDropped)
   const since = parseDroppedNumber(source.wakeFailuresDroppedSinceMs)
+  const webhookSince = parseDroppedNumber(source.webhookWakeFailingSinceDroppedMs)
   return {
     ...(dropped === undefined ? {} : { wakeFailuresDropped: dropped }),
     ...(since === undefined || !isRepresentableTime(since) ? {} : { wakeFailuresDroppedSinceMs: since }),
+    ...(webhookSince === undefined || !isRepresentableTime(webhookSince)
+      ? {}
+      : { webhookWakeFailingSinceDroppedMs: webhookSince }),
   }
 }
 
@@ -352,9 +375,12 @@ export function cureDeliveryWakeFailures(
 ): DeliveryLedgerState {
   const kept = (state.wakeFailures ?? []).filter((failure) => !cured(failure))
   if (kept.length === (state.wakeFailures ?? []).length) return state
-  if (kept.length > 0) return { ...state, wakeFailures: kept }
+  // No webhook failure left: the webhook outage is over, so its clock goes even while argv failures remain.
+  const { webhookWakeFailingSinceDroppedMs: _webhookSince, ...withoutWebhookClock } = state
+  const base = kept.some(isWebhookWakeFailure) ? state : withoutWebhookClock
+  if (kept.length > 0) return { ...base, wakeFailures: kept }
   // Nothing left failing: the evicted earlier records belonged to the same cured outage.
-  const { wakeFailuresDropped: _dropped, wakeFailuresDroppedSinceMs: _since, ...rest } = state
+  const { wakeFailuresDropped: _dropped, wakeFailuresDroppedSinceMs: _since, ...rest } = withoutWebhookClock
   return { ...rest, wakeFailures: kept }
 }
 
@@ -446,7 +472,13 @@ export function loadDeliveryLedger(path: string): DeliveryLedgerLoad {
         pendingBallSummary: parsePendingBallSummary(parsed.pendingBallSummary),
         costSinceMs: typeof parsed.costSinceMs === "number" ? parsed.costSinceMs : null,
         wakeFailures: parseWakeFailures((parsed as { wakeFailures?: unknown }).wakeFailures),
-        ...droppedFields(parsed as { wakeFailuresDropped?: unknown; wakeFailuresDroppedSinceMs?: unknown }),
+        ...droppedFields(
+          parsed as {
+            wakeFailuresDropped?: unknown
+            wakeFailuresDroppedSinceMs?: unknown
+            webhookWakeFailingSinceDroppedMs?: unknown
+          },
+        ),
         wakeQueued: parseWakeQueued((parsed as { wakeQueued?: unknown }).wakeQueued),
         coverage: { restarts, gap, gapReason },
       },

@@ -1353,13 +1353,13 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
     const [newestWebhook] = webhookFailures
     const oldestWebhook = webhookFailures.at(-1)
     // @cto 7897d42a - the cap evicts older records; say how many ("+N earlier"), never a silent cut. The
-    // ledger counts ALL evicted failures, argv and webhook alike, so the count and the since time below may
-    // include argv wakes: they can only move the outage start earlier, never hide one.
+    // count is ALL evicted failures, argv and webhook alike, on both lines. The outage start below is the
+    // webhook clock only (@dev/13 b49431e1): an evicted argv failure must never move when webhook began failing.
     const earlier = seat.wakeFailuresDropped > 0 ? ` (+${seat.wakeFailuresDropped} earlier)` : ""
     const failingSinceMs =
       oldestWebhook === undefined
         ? undefined
-        : Math.min(oldestWebhook.atMs, seat.wakeFailuresDroppedSinceMs ?? Number.POSITIVE_INFINITY)
+        : Math.min(oldestWebhook.atMs, seat.webhookWakeFailingSinceDroppedMs ?? Number.POSITIVE_INFINITY)
     if (
       newestWebhook !== undefined &&
       failingSinceMs !== undefined &&

@@ -706,6 +706,45 @@ describe("failed hosted wakes (#37430)", () => {
     expect(state.wakeFailures).toHaveLength(DELIVERY_WAKE_FAILURE_CAP)
     expect(state.wakeFailuresDropped).toBe(2)
     expect(state.wakeFailuresDroppedSinceMs).toBe(NOW)
+    expect(state.webhookWakeFailingSinceDroppedMs).toBe(NOW)
+  })
+
+  // @dev/13 b49431e1: an evicted ARGV failure counts in "+N earlier" but never starts the webhook clock.
+  const argvThenFiveWebhook = (): DeliveryLedgerState => {
+    let state = recordDeliveryWakeFailure(opened(), { rowId: "argv", cause: "exit 3", atMs: NOW - 180_000 })
+    for (let index = 0; index < DELIVERY_WAKE_FAILURE_CAP; index += 1) {
+      state = recordDeliveryWakeFailure(state, {
+        rowId: `hook-${String(index)}`,
+        cause: "webhook POST 504",
+        atMs: NOW - 30_000,
+      })
+    }
+    return state
+  }
+
+  it("41281: an evicted argv failure counts as dropped but leaves the webhook clock unset", () => {
+    const state = argvThenFiveWebhook()
+    expect(state.wakeFailuresDropped).toBe(1)
+    expect(state.wakeFailuresDroppedSinceMs).toBe(NOW - 180_000)
+    expect(state.webhookWakeFailingSinceDroppedMs).toBeUndefined()
+  })
+
+  it("41281: a webhook cure clears the webhook clock even while argv failures remain", () => {
+    let state = recordDeliveryWakeFailure(opened(), { rowId: "argv", cause: "exit 3", atMs: NOW })
+    for (let index = 0; index < DELIVERY_WAKE_FAILURE_CAP; index += 1) {
+      state = recordDeliveryWakeFailure(state, {
+        rowId: `hook-${String(index)}`,
+        cause: "webhook POST 504",
+        atMs: NOW + 1,
+      })
+    }
+    // Push the argv row out too, then add one argv failure back, so argv failures remain after the cure.
+    state = recordDeliveryWakeFailure(state, { rowId: "argv-2", cause: "exit 3", atMs: NOW + 2 })
+    expect(state.webhookWakeFailingSinceDroppedMs).toBe(NOW + 1)
+    const cured = cureDeliveryWakeFailures(state, (failure) => failure.cause.startsWith("webhook POST"))
+    expect(cured.wakeFailures?.map((failure) => failure.rowId)).toEqual(["argv-2"])
+    expect(cured.webhookWakeFailingSinceDroppedMs).toBeUndefined()
+    expect(cured.wakeFailuresDropped).toBe(2)
   })
 
   it("41281: a cure that empties the list resets the dropped count; a partial cure keeps it", () => {
@@ -715,6 +754,7 @@ describe("failed hosted wakes (#37430)", () => {
     expect(cured.wakeFailures).toEqual([])
     expect(cured.wakeFailuresDropped).toBeUndefined()
     expect(cured.wakeFailuresDroppedSinceMs).toBeUndefined()
+    expect(cured.webhookWakeFailingSinceDroppedMs).toBeUndefined()
   })
 
   it("41281: the dropped fields round-trip and carry across a window roll; a malformed value reads as absent", () => {
@@ -723,6 +763,7 @@ describe("failed hosted wakes (#37430)", () => {
     const loaded = loadDeliveryLedger(path).state
     expect(loaded?.wakeFailuresDropped).toBe(2)
     expect(loaded?.wakeFailuresDroppedSinceMs).toBe(NOW)
+    expect(loaded?.webhookWakeFailingSinceDroppedMs).toBe(NOW)
     const rolled = openDeliveryLedgerWindow({
       existing: loaded,
       coverage: { restarts: 0, gap: false, gapReason: "none" },
@@ -731,14 +772,21 @@ describe("failed hosted wakes (#37430)", () => {
     })
     expect(rolled.wakeFailuresDropped).toBe(2)
     expect(rolled.wakeFailuresDroppedSinceMs).toBe(NOW)
+    expect(rolled.webhookWakeFailingSinceDroppedMs).toBe(NOW)
     writeFileSync(
       path,
-      JSON.stringify({ ...sevenFailures(), wakeFailuresDropped: -1, wakeFailuresDroppedSinceMs: "x" }),
+      JSON.stringify({
+        ...sevenFailures(),
+        wakeFailuresDropped: -1,
+        wakeFailuresDroppedSinceMs: "x",
+        webhookWakeFailingSinceDroppedMs: null,
+      }),
     )
     const malformed = loadDeliveryLedger(path)
     expect(malformed.coverage.gap).toBe(false)
     expect(malformed.state?.wakeFailuresDropped).toBeUndefined()
     expect(malformed.state?.wakeFailuresDroppedSinceMs).toBeUndefined()
+    expect(malformed.state?.webhookWakeFailingSinceDroppedMs).toBeUndefined()
     rmSync(path, { force: true })
   })
 })
