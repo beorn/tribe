@@ -265,6 +265,16 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             description:
               "Broadcast/list only: owed by none until claimed (pending claim); a recipient's status + ref declines; unclaimed expiry is yours.",
           },
+          alarm: {
+            type: "object",
+            properties: {
+              key: { type: "string", minLength: 1, description: "The alarm's key." },
+              generation: { type: "integer", minimum: 1, description: "The page's generation for that alarm." },
+            },
+            required: ["key", "generation"],
+            additionalProperties: false,
+            description: "Alert pages only: the alarm this page belongs to, returned on the pending row of its ball.",
+          },
         },
         required: ["to", "message"],
       },
@@ -508,7 +518,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           pending: {
             type: "array",
             description:
-              "Open requests, or derived expired outcomes (owed view: backing live, plus journal-disclosed superseded_count). Ordinary live owner/all rows include taking_receipt_at_ms (number|null), the latest matching reciprocal status/ref timestamp; zero is valid, null is observed absence, and owed (boolean): untaken, past its deadline, or taken without an end, the same predicate as inbox-status owed_count. Includes incidents and overdue rows, independent of deadlines. Missing originals use sequence zero; health keeps its stricter original requirement. Emitter and expired/history shapes are unchanged. Each row carries the owner's transport snapshot; vocabulary: /tribe.",
+              "Open requests, or derived expired outcomes (owed view: backing live, plus journal-disclosed superseded_count). Ordinary live owner/all rows include taking_receipt_at_ms (number|null), the latest matching reciprocal status/ref timestamp; zero is valid, null is observed absence, and owed (boolean): untaken, past its deadline, or taken without an end, the same predicate as inbox-status owed_count. A ball opened by an alert page carries alarm {key, generation}. Includes incidents and overdue rows, independent of deadlines. Missing originals use sequence zero; health keeps its stricter original requirement. Emitter and expired/history shapes are unchanged. Each row carries the owner's transport snapshot; vocabulary: /tribe.",
             items: { type: "object", additionalProperties: true },
           },
           owners: {

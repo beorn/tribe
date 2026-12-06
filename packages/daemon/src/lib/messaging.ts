@@ -85,6 +85,42 @@ export type Classification = {
   summary?: string
   /** Client-generated durable identity; retries reuse the same row. */
   messageId?: string
+  /** #41313: the alarm a page belongs to, carried back on the pending read of the ball it opens. */
+  alarm?: MessageAlarm
+}
+
+/**
+ * #41313 (@cto e4d5208c): the identity of the alarm a page belongs to. Its ball id is a hash of this pair, so the
+ * pair itself rides the row: a ball whose alarm cleared before any ledger write can still be named and closed.
+ */
+export type MessageAlarm = { readonly key: string; readonly generation: number }
+
+/** The send boundary's check of `alarm`: a non-empty key and a positive integer generation, nothing else. */
+export function parseMessageAlarm(value: unknown): MessageAlarm | { readonly error: string } {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { error: "alarm must be an object {key, generation}" }
+  }
+  const extra = Object.keys(value).filter((name) => name !== "key" && name !== "generation")
+  if (extra.length > 0) return { error: `alarm carries unknown field(s): ${extra.join(", ")}` }
+  const { key, generation } = value as Record<string, unknown>
+  if (typeof key !== "string" || key.trim().length === 0) return { error: "alarm.key must be a non-empty string" }
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {
+    return { error: "alarm.generation must be a positive integer" }
+  }
+  return { key, generation }
+}
+
+/** A stored alarm column read back. Only the send boundary writes it, so a value that fails the check is corruption. */
+export function storedMessageAlarm(stored: string, requestId: string): MessageAlarm {
+  let value: unknown
+  try {
+    value = JSON.parse(stored)
+  } catch {
+    throw new Error(`pending ball ${requestId}: stored alarm is not JSON: ${stored.slice(0, 200)}`)
+  }
+  const parsed = parseMessageAlarm(value)
+  if ("error" in parsed) throw new Error(`pending ball ${requestId}: stored ${parsed.error}: ${stored.slice(0, 200)}`)
+  return parsed
 }
 
 export type SenderAttribution = {
@@ -793,6 +829,7 @@ export function sendMessage(
       $is_incident: 0,
       $incident_data: null,
       $incident_via: null,
+      $alarm: classification.alarm === undefined ? null : JSON.stringify(classification.alarm),
       $between_personas: isExplicitTribePersonaName(sender) && isExplicitTribePersonaName(recipient) ? 1 : 0,
       $sender_authority: senderAuthority,
     })
