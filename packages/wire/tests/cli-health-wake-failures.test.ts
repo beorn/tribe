@@ -178,4 +178,29 @@ describe("tribe health names failed hosted wakes (#37430)", () => {
     expect(lines).not.toContain("@dev/retrying: webhook wake failing")
     expect(lines).toContain("@dev/retrying: 1 failed hosted wake(s)")
   })
+
+  // #41281 (@cto 7897d42a): evicted failures are named as "+N earlier", and the outage start stays the first one.
+  it("says how many older failures the cap dropped and keeps the first failure as the outage start", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-health-wake-"))
+    let state = openDeliveryLedgerWindow({
+      existing: null,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/hosted",
+      now: NOW - 600_000,
+    })
+    for (let index = 0; index < 7; index += 1) {
+      state = recordDeliveryWakeFailure(state, {
+        rowId: `row-${String(index)}`,
+        cause: "webhook POST 504: gateway",
+        atMs: NOW - 300_000 + index * 10_000,
+      })
+    }
+    saveDeliveryLedger(join(dir, "tribe-delivery-v2-hosted.json"), state)
+
+    const lines = formatDeliveryWakeHealth(emptyEnv(dir), NOW).join("\n")
+    expect(lines).toContain(
+      `@dev/hosted: webhook wake failing since ${new Date(NOW - 300_000).toISOString()}: webhook POST 504: gateway (+2 earlier)`,
+    )
+    expect(lines).toContain("@dev/hosted: 5 failed hosted wake(s) (+2 earlier); newest row-6")
+  })
 })

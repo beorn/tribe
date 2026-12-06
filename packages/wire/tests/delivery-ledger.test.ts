@@ -23,6 +23,7 @@ import {
   deliveryLedgerDir,
   deliveryLedgerPaneKey,
   deliveryLedgerPath,
+  cureDeliveryWakeFailures,
   loadDeliveryLedger,
   openDeliveryLedgerWindow,
   recordDeliveryWakeFailure,
@@ -683,6 +684,61 @@ describe("failed hosted wakes (#37430)", () => {
     const loaded = loadDeliveryLedger(path)
     expect(loaded.coverage.gap).toBe(false)
     expect(loaded.state?.wakeFailures).toEqual([{ rowId: "ok", cause: "boom", atMs: NOW }])
+    rmSync(path, { force: true })
+  })
+
+  // #41281 (@cto 7897d42a): the cap may cut old records, but never silently - the count and the earliest
+  // evicted time survive so health can say "+N earlier" and keep the outage start.
+  const sevenFailures = (): DeliveryLedgerState => {
+    let state = opened()
+    for (let index = 0; index < DELIVERY_WAKE_FAILURE_CAP + 2; index += 1) {
+      state = recordDeliveryWakeFailure(state, {
+        rowId: `row-${String(index)}`,
+        cause: "webhook POST 504",
+        atMs: NOW + index,
+      })
+    }
+    return state
+  }
+
+  it("41281: seven failures under a cap of five count two dropped, since the first one", () => {
+    const state = sevenFailures()
+    expect(state.wakeFailures).toHaveLength(DELIVERY_WAKE_FAILURE_CAP)
+    expect(state.wakeFailuresDropped).toBe(2)
+    expect(state.wakeFailuresDroppedSinceMs).toBe(NOW)
+  })
+
+  it("41281: a cure that empties the list resets the dropped count; a partial cure keeps it", () => {
+    const partial = cureDeliveryWakeFailures(sevenFailures(), (failure) => failure.rowId === "row-6")
+    expect(partial.wakeFailuresDropped).toBe(2)
+    const cured = cureDeliveryWakeFailures(sevenFailures(), () => true)
+    expect(cured.wakeFailures).toEqual([])
+    expect(cured.wakeFailuresDropped).toBeUndefined()
+    expect(cured.wakeFailuresDroppedSinceMs).toBeUndefined()
+  })
+
+  it("41281: the dropped fields round-trip and carry across a window roll; a malformed value reads as absent", () => {
+    const path = tempPath()
+    saveDeliveryLedger(path, sevenFailures())
+    const loaded = loadDeliveryLedger(path).state
+    expect(loaded?.wakeFailuresDropped).toBe(2)
+    expect(loaded?.wakeFailuresDroppedSinceMs).toBe(NOW)
+    const rolled = openDeliveryLedgerWindow({
+      existing: loaded,
+      coverage: { restarts: 0, gap: false, gapReason: "none" },
+      pane: "@dev/luna6",
+      now: NOW + DELIVERY_LEDGER_WINDOW_MS + 1,
+    })
+    expect(rolled.wakeFailuresDropped).toBe(2)
+    expect(rolled.wakeFailuresDroppedSinceMs).toBe(NOW)
+    writeFileSync(
+      path,
+      JSON.stringify({ ...sevenFailures(), wakeFailuresDropped: -1, wakeFailuresDroppedSinceMs: "x" }),
+    )
+    const malformed = loadDeliveryLedger(path)
+    expect(malformed.coverage.gap).toBe(false)
+    expect(malformed.state?.wakeFailuresDropped).toBeUndefined()
+    expect(malformed.state?.wakeFailuresDroppedSinceMs).toBeUndefined()
     rmSync(path, { force: true })
   })
 })

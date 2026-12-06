@@ -87,6 +87,9 @@ export type SeatDeliveryReport = {
    * report can name WHY a pushed row never started a turn. Empty when none.
    */
   wakeFailures: DeliveryWakeFailure[]
+  /** #41281 - older failures the ledger cap evicted (0 when none), and the earliest of their times. */
+  wakeFailuresDropped: number
+  wakeFailuresDroppedSinceMs: number | null
   /**
    * #39832 - newest-first wakes the host queued behind a running turn. Not
    * failures: the host holds them and starts them when the turn ends.
@@ -208,6 +211,8 @@ export function buildSeatDeliveryReport(state: DeliveryLedgerState, now: number)
     pageEdges: null,
     cost: buildSeatCost(counters, state.costSinceMs ?? state.windowStartMs, state.updatedAtMs),
     wakeFailures: state.wakeFailures ?? [],
+    wakeFailuresDropped: state.wakeFailuresDropped ?? 0,
+    wakeFailuresDroppedSinceMs: state.wakeFailuresDroppedSinceMs ?? null,
     wakeQueued: state.wakeQueued ?? [],
   }
 }

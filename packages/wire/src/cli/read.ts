@@ -1352,19 +1352,27 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
     const webhookFailures = seat.wakeFailures.filter((failure) => failure.cause.startsWith(HOSTED_WEBHOOK_CAUSE_PREFIX))
     const [newestWebhook] = webhookFailures
     const oldestWebhook = webhookFailures.at(-1)
+    // @cto 7897d42a - the cap evicts older records; say how many ("+N earlier"), never a silent cut. The
+    // ledger counts ALL evicted failures, argv and webhook alike, so the count and the since time below may
+    // include argv wakes: they can only move the outage start earlier, never hide one.
+    const earlier = seat.wakeFailuresDropped > 0 ? ` (+${seat.wakeFailuresDropped} earlier)` : ""
+    const failingSinceMs =
+      oldestWebhook === undefined
+        ? undefined
+        : Math.min(oldestWebhook.atMs, seat.wakeFailuresDroppedSinceMs ?? Number.POSITIVE_INFINITY)
     if (
       newestWebhook !== undefined &&
-      oldestWebhook !== undefined &&
-      now - oldestWebhook.atMs >= WEBHOOK_WAKE_FAILING_AFTER_MS
+      failingSinceMs !== undefined &&
+      now - failingSinceMs >= WEBHOOK_WAKE_FAILING_AFTER_MS
     ) {
       webhookFailing.push(
-        `    ${seat.pane}: webhook wake failing since ${new Date(oldestWebhook.atMs).toISOString()}: ${newestWebhook.cause}`,
+        `    ${seat.pane}: webhook wake failing since ${new Date(failingSinceMs).toISOString()}: ${newestWebhook.cause}${earlier}`,
       )
     }
     const newest = seat.wakeFailures[0]
     if (newest !== undefined) {
       failed.push(
-        `    ${seat.pane}: ${seat.wakeFailures.length} failed hosted wake(s); newest ${newest.rowId} at ${new Date(newest.atMs).toISOString()}: ${newest.cause}`,
+        `    ${seat.pane}: ${seat.wakeFailures.length} failed hosted wake(s)${earlier}; newest ${newest.rowId} at ${new Date(newest.atMs).toISOString()}: ${newest.cause}`,
       )
     }
     const newestQueued = seat.wakeQueued[0]

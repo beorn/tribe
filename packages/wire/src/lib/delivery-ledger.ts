@@ -120,6 +120,13 @@ export type DeliveryLedgerState = {
    */
   wakeFailures?: DeliveryWakeFailure[]
   /**
+   * #41281 (@cto 7897d42a) - how many older failures the cap evicted, and the
+   * earliest of their times, so a reader says "+N earlier" and keeps the
+   * outage start truthful instead of a silent cut. Absent means none dropped.
+   */
+  wakeFailuresDropped?: number
+  wakeFailuresDroppedSinceMs?: number
+  /**
    * #39832 - newest-first wakes the host queued behind a running turn, kept
    * apart from failures so a busy seat is not counted as a broken one.
    */
@@ -303,7 +310,35 @@ export function recordDeliveryWakeFailure(
     { rowId: failure.rowId, cause: failure.cause, atMs: failure.atMs },
     ...(state.wakeFailures ?? []),
   ]
-  return { ...state, wakeFailures: next.slice(0, DELIVERY_WAKE_FAILURE_CAP) }
+  const evicted = next.slice(DELIVERY_WAKE_FAILURE_CAP)
+  if (evicted.length === 0) return { ...state, wakeFailures: next }
+  return {
+    ...state,
+    wakeFailures: next.slice(0, DELIVERY_WAKE_FAILURE_CAP),
+    wakeFailuresDropped: (state.wakeFailuresDropped ?? 0) + evicted.length,
+    wakeFailuresDroppedSinceMs: Math.min(
+      state.wakeFailuresDroppedSinceMs ?? Number.POSITIVE_INFINITY,
+      ...evicted.map((entry) => entry.atMs),
+    ),
+  }
+}
+
+/** The two dropped-failure fields, present only when each is a non-negative number. */
+function droppedFields(source: { wakeFailuresDropped?: unknown; wakeFailuresDroppedSinceMs?: unknown }): {
+  wakeFailuresDropped?: number
+  wakeFailuresDroppedSinceMs?: number
+} {
+  const dropped = parseDroppedNumber(source.wakeFailuresDropped)
+  const since = parseDroppedNumber(source.wakeFailuresDroppedSinceMs)
+  return {
+    ...(dropped === undefined ? {} : { wakeFailuresDropped: dropped }),
+    ...(since === undefined || !isRepresentableTime(since) ? {} : { wakeFailuresDroppedSinceMs: since }),
+  }
+}
+
+/** A dropped-failure count or time read leniently: anything but a non-negative number is absent. */
+function parseDroppedNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
 /**
@@ -316,7 +351,11 @@ export function cureDeliveryWakeFailures(
   cured: (failure: DeliveryWakeFailure) => boolean,
 ): DeliveryLedgerState {
   const kept = (state.wakeFailures ?? []).filter((failure) => !cured(failure))
-  return kept.length === (state.wakeFailures ?? []).length ? state : { ...state, wakeFailures: kept }
+  if (kept.length === (state.wakeFailures ?? []).length) return state
+  if (kept.length > 0) return { ...state, wakeFailures: kept }
+  // Nothing left failing: the evicted earlier records belonged to the same cured outage.
+  const { wakeFailuresDropped: _dropped, wakeFailuresDroppedSinceMs: _since, ...rest } = state
+  return { ...rest, wakeFailures: kept }
 }
 
 /**
@@ -407,6 +446,7 @@ export function loadDeliveryLedger(path: string): DeliveryLedgerLoad {
         pendingBallSummary: parsePendingBallSummary(parsed.pendingBallSummary),
         costSinceMs: typeof parsed.costSinceMs === "number" ? parsed.costSinceMs : null,
         wakeFailures: parseWakeFailures((parsed as { wakeFailures?: unknown }).wakeFailures),
+        ...droppedFields(parsed as { wakeFailuresDropped?: unknown; wakeFailuresDroppedSinceMs?: unknown }),
         wakeQueued: parseWakeQueued((parsed as { wakeQueued?: unknown }).wakeQueued),
         coverage: { restarts, gap, gapReason },
       },
@@ -489,6 +529,7 @@ export function openDeliveryLedgerWindow(input: {
       // still unread, so dropping the record at the 4h roll would hide exactly
       // the case an operator is chasing.
       wakeFailures: existing.wakeFailures ?? [],
+      ...droppedFields(existing),
       wakeQueued: existing.wakeQueued ?? [],
       costSinceMs: null,
       coverage: { restarts: 0, gap: false, gapReason: "none" },
