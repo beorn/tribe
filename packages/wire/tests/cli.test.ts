@@ -725,6 +725,152 @@ export async function verifyIdentity(token) {
       rmSync(dir, { recursive: true, force: true })
     }
   }, 45_000)
+
+  // approve-run (@cto 5823d40f): the bridge sends each card press to the approve-run SERVICE as a request, so the ball is
+  // the service's own. A service may settle a ball whose only owner is its own name; a seat's ball, or a ball it shares
+  // with a seat, stays refused by name.
+  it("a service settles a ball addressed to its own name, and only that ball", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-wire-service-reply-"))
+    const socketPath = join(dir, "tribe.sock")
+    const dbPath = join(dir, "tribe.db")
+    const verifierPath = join(dir, "verifier.ts")
+    writeFileSync(
+      verifierPath,
+      `export const IDENTITY_VERIFIER_INTERFACE = 1
+export const IDENTITY_VERIFIER_SUPPLIES_GEN = true
+export async function verifyIdentity(token) {
+  const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"))
+  return { result: "verified", actor: claims.act.sub, kind: claims.act.kind, sid: claims.sid, gen: claims.gen }
+}
+`,
+    )
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    for (const name of tribeAmbientEnvironmentNames()) delete env[name]
+    Object.assign(env, {
+      TRIBE_SOCKET: socketPath,
+      TRIBE_DB: dbPath,
+      TRIBE_NO_AUTOSTART: "1",
+      TRIBE_SUMMARIZER_MODEL: "off",
+      HAB_ID_TOKEN: launchToken("approve-run-launch", "approve-run", "service"),
+    })
+    const daemon = spawn(
+      BUN_BIN,
+      [
+        DAEMON,
+        "--socket",
+        socketPath,
+        "--db",
+        dbPath,
+        "--idle-quit-after",
+        "never",
+        "--no-lore",
+        "--identity-verifier",
+        verifierPath,
+      ],
+      { env, stdio: "pipe" },
+    )
+    const daemonExit = new Promise<void>((resolveExit) => daemon.once("close", () => resolveExit()))
+    let daemonError = ""
+    daemon.stderr!.on("data", (chunk) => {
+      daemonError += chunk.toString("utf8")
+    })
+    daemon.stdout!.resume()
+    try {
+      await waitForSocket(socketPath, 10_000).catch((error) => {
+        throw new Error(`${error instanceof Error ? error.message : String(error)}\n${daemonError}`)
+      })
+      const seats = await Promise.all(["seat-a", "seat-b"].map(() => connectToDaemon(socketPath)))
+      try {
+        for (const [index, name] of ["seat-a", "seat-b"].entries()) {
+          await seats[index]!.call("register", {
+            name,
+            idToken: launchToken(`${name}-launch`, name),
+            launchId: `${name}-launch`,
+            launchParentPid: process.pid,
+            principalClass: "agent",
+            delivery: "pull",
+          })
+        }
+        const ask = async (to: string | string[], request: string): Promise<void> => {
+          const sent = (await seats[0]!.call("tribe.send", {
+            to,
+            message: `please settle ${request}, a request long enough to carry its own ask in full`,
+            type: "request",
+            request,
+            delivery: "pull",
+            ...(Array.isArray(to) ? { fanout: "first" } : {}),
+          })) as { structuredContent?: Record<string, unknown> }
+          expect(sent.structuredContent, JSON.stringify(sent)).toMatchObject({ sent: true })
+        }
+        const reply = (request: string) =>
+          runCliAsync(
+            ["send", "seat-a", `settled ${request}`, "--type", "response", "--reply", request, "--summary", "settle"],
+            env,
+            { timeoutMs: 30_000 },
+          )
+        const db = new Database(dbPath, { readonly: true })
+        const owners = (request: string) =>
+          (
+            db
+              .query("SELECT recipient FROM pending_request WHERE request_id = ? ORDER BY recipient")
+              .all(request) as Array<{ recipient: string }>
+          ).map((row) => row.recipient)
+        try {
+          // The service's verified mailbox exists once it has sent, as approve-run's serve loop does; a pull request
+          // then opens a ball on it while it is between one-shot connections.
+          const hello = await runCliAsync(["send", "seat-a", "approve-run is up", "--summary", "up"], env, {
+            timeoutMs: 30_000,
+          })
+          expect(hello.code, hello.stderr).toBe(0)
+          await ask("approve-run", "ball-own")
+          await ask("seat-b", "ball-seat")
+          await ask(["approve-run", "seat-b"], "ball-shared")
+          await ask("approve-run", "ball-settled")
+          expect(owners("ball-own")).toEqual(["approve-run"])
+
+          // Its own ball, settled first by another path (here its requester withdraws it; @chief closes them by hand):
+          // the service's late reply is a seat's late reply — sent, closes 0, never refused.
+          const withdrawn = (await seats[0]!.call("tribe.pending", {
+            owner: "approve-run",
+            close: "ball-settled",
+          })) as {
+            structuredContent?: Record<string, unknown>
+          }
+          expect(withdrawn.structuredContent, JSON.stringify(withdrawn)).toMatchObject({ closed: 1 })
+          expect(owners("ball-settled")).toEqual([])
+          const late = await reply("ball-settled")
+          // Exit 3 is the CLI's "sent, closed 0" for any replier, seat or service, on a ball someone else settled.
+          expect(late.code, late.stderr).toBe(3)
+          expect(late.stderr).toContain("response SENT, but did not settle ball ball-settled: closed 0 rows")
+          expect(late.stderr).not.toContain("delivery refused")
+          expect(owners("ball-shared")).toEqual(["approve-run", "seat-b"])
+
+          const own = await reply("ball-own")
+          expect(own.code, own.stderr).toBe(0)
+          expect(owners("ball-own")).toEqual([])
+
+          const seat = await reply("ball-seat")
+          expect(seat.code).not.toBe(0)
+          expect(seat.stderr).toContain("a service settles only a ball addressed to its own name")
+          expect(seat.stderr).toContain("seat-b")
+          expect(owners("ball-seat")).toEqual(["seat-b"])
+
+          const shared = await reply("ball-shared")
+          expect(shared.code).not.toBe(0)
+          expect(shared.stderr).toContain("a service settles only a ball addressed to its own name")
+          expect(owners("ball-shared")).toEqual(["approve-run", "seat-b"])
+        } finally {
+          db.close()
+        }
+      } finally {
+        for (const seat of seats) seat.close()
+      }
+    } finally {
+      daemon.kill("SIGTERM")
+      await daemonExit
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 60_000)
 })
 
 /** A daemon whose bridge-lost paging is armed (25662): doctor reads it from cli_health. */

@@ -421,12 +421,8 @@ async function resolveSendCaller(reply?: string, anonymous = false): Promise<Sen
       const idToken = readIdentityTokenFromEnvironment(process.env)
       if (idToken !== null && readUnverifiedTokenClaims(idToken).kind === "service") {
         const sender = launchSender("tribe.send", process.env)
-        if (sender.kind === "service") {
-          if (reply) {
-            throw new Error("a service cannot send a tracked reply; a tracked reply must be sent by the ball's owner")
-          }
-          return sender
-        }
+        // A service's reply is the daemon's call (@cto 5823d40f): it settles only a ball whose sole owner is the service.
+        if (sender.kind === "service") return sender
       }
     }
     launchId = readLaunchIdFromToken(process.env)

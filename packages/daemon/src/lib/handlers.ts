@@ -900,6 +900,57 @@ const ANSWER_OWING_MIN_BODY = 40
 const F12_MISSING_FANOUT_ERROR =
   "tribe.send: several recipients: pass --fanout all (each owes an answer) or --fanout first (any one answer settles it)"
 
+/**
+ * @cto 5823d40f: a service never answers for a seat, but a ball addressed to the service alone is its own to settle
+ * (approve-run settles each card press the bridge sends it). Refused by name: any reply from a service on a ball whose
+ * owners are not exactly that service, open or settled, including a ball it shares with a seat. Its own ball already
+ * settled by another path is allowed and closes 0, as a seat's late reply does. Null for every non-service sender.
+ */
+function serviceReplyRefusal(ctx: TribeContext, sender: string, replyId: string): string | null {
+  const session = ctx.db
+    .prepare(assertSingleStatement("SELECT principal_class FROM sessions WHERE id = ?"))
+    .get(ctx.sessionId) as { principal_class: string | null } | null
+  if (session?.principal_class !== "service") return null
+  const owners = (
+    ctx.db
+      .prepare(
+        assertSingleStatement(`
+      SELECT DISTINCT recipient FROM pending_request
+      WHERE request_id IN (SELECT request_id FROM pending_request WHERE request_id = ? OR message_id = ?)
+      ORDER BY recipient ASC
+    `),
+      )
+      .all(replyId, replyId) as Array<{ recipient: string }>
+  ).map((row) => row.recipient)
+  if (owners.length === 1 && owners[0] === sender) return null
+  if (owners.length > 0) {
+    return (
+      `tribe.send: delivery refused - a service settles only a ball addressed to its own name; ` +
+      `${replyId} has owner ${owners.join(", ")}, not ${sender} alone`
+    )
+  }
+  // Already settled (another path closed it, e.g. @chief by hand): a late reply on the service's own ball is a seat's
+  // late reply — sent, closing 0, with the usual warning. Its owners are the recipients the request was sent to.
+  const addressed = (
+    ctx.db
+      .prepare(
+        assertSingleStatement(`
+      SELECT recipient FROM messages WHERE kind = 'direct' AND (request = ? OR id = ?)
+      UNION
+      SELECT recipient FROM messages_archive WHERE kind = 'direct' AND (request = ? OR id = ?)
+      ORDER BY recipient ASC
+    `),
+      )
+      .all(replyId, replyId, replyId, replyId) as Array<{ recipient: string }>
+  ).map((row) => row.recipient)
+  if (addressed.length === 1 && addressed[0] === sender) return null
+  const named = addressed.length === 0 ? "no known owner" : `owner ${addressed.join(", ")}`
+  return (
+    `tribe.send: delivery refused - a service settles only a ball addressed to its own name; ` +
+    `${replyId} is settled and had ${named}, not ${sender} alone`
+  )
+}
+
 function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResult {
   // The tribe-wire daemon is role-agnostic (F12 of
   // @km/tribe/15496-coordination-drift): every message type is delivered to
@@ -1030,6 +1081,10 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
     })
   }
   const sender = ctx.getName()
+  if (replyId !== null) {
+    const refusal = serviceReplyRefusal(ctx, sender, replyId)
+    if (refusal !== null) return jsonResult({ error: refusal })
+  }
   // #34150: write-path expiry conversion for unclaimed solicitations.
   settleExpiredSolicitations(ctx, Date.now())
   // An authenticated broadcast uses the same owner snapshot and transaction as explicit tracking.
