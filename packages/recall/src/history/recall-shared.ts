@@ -30,7 +30,11 @@ export function log(msg: string): void {
 export const ONE_HOUR_MS = 60 * 60 * 1000
 export const ONE_DAY_MS = 24 * ONE_HOUR_MS
 export const THIRTY_DAYS_MS = 30 * ONE_DAY_MS
-export const DEFAULT_SYNTHESIS_TIMEOUT_MS = 20_000
+/**
+ * Total synthesis deadline. Raised from 20 000 (#41466, @chief 2026-12-07): the 28fff83e recall was measured at
+ * 22 042 ms for a 9-result synthesis on 2026-12-06, so a call that succeeds deterministically failed at 20 s.
+ */
+export const DEFAULT_SYNTHESIS_TIMEOUT_MS = 40_000
 /**
  * One planner attempt's deadline: deepseek-chat's measured p95, rounded up (@ag/llm/29473: 20 calls on the first 10
  * recall-eval corpus queries, 2026-10-15, host load 11-18: p50 8.5 s, p95 13.5 s, max 13.8 s). The planner stops at

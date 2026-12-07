@@ -1521,7 +1521,8 @@ describe("recall search output", () => {
     mockAgent.result = async (query, options) => zeroAgentResult(query, options) as never
 
     await cmdSearch("defaultbudget", { agent: true, project: "*", refresh: false })
-    expect(mockAgent.options).toMatchObject({ timeout: 20_000, allowMetered: undefined })
+    // 22 042 ms measured on the 28fff83e query (#41466), so 20 s cut a synthesis that does succeed.
+    expect(mockAgent.options).toMatchObject({ timeout: 40_000, allowMetered: undefined })
 
     for (const allowMetered of [true, false]) {
       await cmdSearch("explicitbudget", { agent: true, project: "*", refresh: false, timeout: "45000", allowMetered })
