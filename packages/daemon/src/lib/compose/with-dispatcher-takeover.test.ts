@@ -4027,23 +4027,27 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
     expect(harness.db.prepare("SELECT name FROM sessions WHERE name LIKE ?").all("codex%")).toEqual([])
   })
 
-  // @cto check on #41597: two joins present the bare launcher default "codex"; the second, even with takeover:true,
-  // must refuse as name taken and the first keeps its row. A launcher default is not a persona that may take over
-  // a live holder (before this head, bare codex was numbered, so it never reached the explicit-persona path).
-  it("refuses takeover by a bare launcher default, and the live holder keeps its row", async () => {
+  // @cto ruling 2cc9671d on #41597: a bare flavor name is a launcher default, not a seat. Both joins refuse as
+  // identity-name-missing (even with takeover:true), write no row, and the takeover path is never reached.
+  it("refuses a bare launcher default at join, with no row, and refuses takeover too", async () => {
     const harness = createDispatcherHarness({ identityVerifier })
     cleanup = harness.dispose
     harness.addPendingClient("conn-codex-bare-1")
-    const first = parseResult<RegisterResult>(
+    const firstRefusal = parseError(
       await harness.register("conn-codex-bare-1", {
         name: "codex",
         pid: 6101,
         project: "/tmp/p-bare",
       }),
     )
-    expect(first.name).toBe("codex")
+    expect(firstRefusal.data).toMatchObject({
+      kind: "identity-name-missing",
+      presented: "codex",
+      cwd: "/tmp/p-bare",
+      pid: 6101,
+    })
     harness.addPendingClient("conn-codex-bare-2")
-    const refusal = parseError(
+    const secondRefusal = parseError(
       await harness.register("conn-codex-bare-2", {
         name: "codex",
         pid: 6202,
@@ -4051,10 +4055,9 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
         takeover: true,
       }),
     )
-    expect(refusal.message).toContain("already taken")
-    expect(harness.db.prepare("SELECT name, pid FROM sessions WHERE name = ?").all("codex")).toEqual([
-      { name: "codex", pid: 6101 },
-    ])
+    expect(secondRefusal.data).toMatchObject({ kind: "identity-name-missing", presented: "codex" })
+    expect(harness.db.prepare("SELECT name FROM sessions WHERE pid IN (6101, 6202)").all()).toEqual([])
+    expect(harness.db.prepare("SELECT name FROM sessions WHERE name = ?").all("codex")).toEqual([])
   })
 
   // @failure A later pull bootstrap demotes push, or a push adapter fans in without updating delivery.

@@ -285,10 +285,11 @@ export type ResolveName =
 export function resolveName(ctx: ResolveNameContext): ResolveName {
   const { p, claudeSessionName, takenNames } = ctx
 
-  // 1. p.name set: a fabricated launcher default is refused; everything else is the caller own choice.
+  // 1. p.name set: a launcher default (fabricated shape or bare flavor) is refused; everything else is the
+  //    caller own choice.
   if (p.name) {
     const candidate = String(p.name)
-    if (detectFabricatedFlavorName(candidate) !== null) return { kind: "name-missing", presented: candidate }
+    if (isLauncherDefaultName(candidate)) return { kind: "name-missing", presented: candidate }
     return { kind: "name", name: candidate }
   }
 

@@ -32,8 +32,9 @@ describe("resolveName", () => {
     expect(resolve({ name: "claude-1-2" }, null)).toEqual({ kind: "name-missing", presented: "claude-1-2" })
   })
 
-  it("passes a bare flavor name through as the caller own choice", () => {
-    expect(resolve({ name: "codex" }, null)).toEqual({ kind: "name", name: "codex" })
+  it("refuses a bare flavor name too: it is a launcher default, not a seat (#41597 ruling)", () => {
+    expect(resolve({ name: "codex" }, null)).toEqual({ kind: "name-missing", presented: "codex" })
+    expect(resolve({ name: "claude" }, null)).toEqual({ kind: "name-missing", presented: "claude" })
     expect(resolve({ name: "codex1" }, null)).toEqual({ kind: "name", name: "codex1" })
   })
 
