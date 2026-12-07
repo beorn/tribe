@@ -1,0 +1,67 @@
+/**
+ * @failure the doc reconciliation after each project's doc walk reads every doc row of every project, so one
+ *   recall-index run with 340 project roots spends ~68 s per root and never finishes its 1800 s budget (#37374)
+ * @level l2
+ * @consumer recall-index hab service (tools/hh-cli/recall-index.sh), nightly-sop recall-eval (#41770)
+ * @testonly none
+ *
+ * Measured on the live store (2026-12-07): content holds 610,369 doc rows across 627 project roots, and
+ * `SELECT source_id FROM content WHERE content_type = 'doc' AND project_path = ?` seeks idx_content_type alone,
+ * then reads each doc row's table page to test project_path. Existing project-docs tests pass on that plan; none
+ * reads it under the live statistics, whose sqlite_stat1 rates content_type as 1001 rows a key.
+ */
+import { Database } from "bun:sqlite"
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { safeRemoveSync } from "removely"
+import { afterEach, describe, expect, test, vi } from "vitest"
+import { initSchema } from "../../src/history/db-schema.ts"
+import { indexProjectSources } from "../../src/history/indexer.ts"
+
+const roots: string[] = []
+afterEach(() => {
+  for (const root of roots.splice(0)) safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
+})
+
+/** The live store's content statistics (2026-12-07): the planner's view of the table the slow runs read. */
+function installLiveStatistics(db: Database): void {
+  db.exec("ANALYZE")
+  db.exec("DELETE FROM sqlite_stat1")
+  const row = db.prepare("INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES ('content', ?, ?)")
+  row.run("idx_content_type_source", "253789 1001 1")
+  row.run("idx_content_timestamp", "253789 3")
+  row.run("idx_content_project", "253789 2001")
+  row.run("idx_content_source", "253789 1")
+  row.run("idx_content_type", "253789 1001")
+  db.exec("ANALYZE sqlite_schema")
+}
+
+/** The plan of the real reconciliation statement, captured from a real project-source index of one project. */
+function reconcilePlan(db: Database, project: string): string {
+  const query = vi.spyOn(db, "query")
+  indexProjectSources(db, project)
+  const sql = query.mock.calls
+    .map(([text]) => String(text))
+    .find((text) => text.includes("content_type = 'doc'") && text.includes("project_path"))
+  query.mockRestore()
+  if (sql === undefined) throw new Error("indexProjectSources ran no doc reconciliation query")
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("x") as { detail: string }[]
+  return plan.map((step) => step.detail).join(" | ")
+}
+
+describe("doc reconciliation reads only its own project's doc rows (#37374)", () => {
+  test("under the live statistics, the reconciliation seeks content_type and project_path in one covering index", () => {
+    const project = mkdtempSync(join(realpathSync(tmpdir()), "recall-doc-reconcile-"))
+    roots.push(project)
+    mkdirSync(join(project, "docs"), { recursive: true })
+    writeFileSync(join(project, "docs", "a.md"), "# A\n\nreconcile me\n")
+
+    const db = new Database(":memory:")
+    initSchema(db)
+    installLiveStatistics(db)
+
+    expect(reconcilePlan(db, project)).toMatch(/USING COVERING INDEX \S+ \(content_type=\? AND project_path=\?\)/)
+    db.close()
+  })
+})
