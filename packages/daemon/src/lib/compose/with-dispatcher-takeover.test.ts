@@ -3955,6 +3955,48 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
     })
   })
 
+  // #41595: an ahpd restart started each codex seat once without its identity env. Its adapter sent the codex default
+  // name with no token and no launch identity, but the same weak identity token (cwd + role) as the seat; the daemon
+  // adopted the seat's verified row by that token, renamed it codex6 and restated it claimed, so the seat's MCP send was
+  // refused and its relaunch got a fresh row (journal 3160591 → 3160712, member b5f4c963).
+  it("a bare tokenless join whose weak identity token matches a verified seat is refused, and the seat's row stays", async () => {
+    const harness = createDispatcherHarness({ identityVerifier })
+    cleanup = harness.dispose
+    harness.addPendingClient("conn-seat")
+    const holder = parseResult<RegisterResult>(
+      await harness.register("conn-seat", {
+        name: "@dev/7",
+        pid: 5401,
+        project: "/tmp/p",
+        identityToken: "weak-cwd-role",
+        launchParentPid: process.pid,
+        idToken: "token-g3",
+      }),
+    )
+    harness.dropClient("conn-seat")
+    harness.addPendingClient("conn-codex-default")
+    const refusal = parseError(
+      await harness.register("conn-codex-default", {
+        name: "codex-5402-5403",
+        pid: 5403,
+        project: "/tmp/p",
+        identityToken: "weak-cwd-role",
+      }),
+    )
+    expect(refusal.data).toMatchObject({ kind: "identity-token-missing", seat: "@dev/7" })
+    expect(refusal.message).toContain("@dev/7")
+    expect(refusal.message).toContain("HAB_ID_TOKEN")
+    expect(harness.db.prepare("SELECT name FROM sessions WHERE id = ?").get(holder.sessionId)).toEqual({
+      name: "@dev/7",
+    })
+    expect(sessionRow(harness, holder.sessionId)).toMatchObject({
+      launch_id: "sid-dev7@3",
+      identity_sid: "sid-dev7",
+      identity_gen: 3,
+      verified_id_token: fixtureToken("token-g3"),
+    })
+  })
+
   // @failure A later pull bootstrap demotes push, or a push adapter fans in without updating delivery.
   // @level l2
   // @consumer Fresh managed Claude launches with both bootstrap and adapter (26564).

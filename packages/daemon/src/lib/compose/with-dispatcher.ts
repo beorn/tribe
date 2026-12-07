@@ -2977,6 +2977,29 @@ export function withDispatcher<
             let adopted: PriorSession | null = launchIdentity
               ? (pidCwdAdopted ?? launchAdopted)
               : (pidCwdAdopted ?? adoptIdentity(db, identityToken, isActive))
+            // #41595: a bare join's weak identity token (cwd + role) proves no lineage, so it never takes a verified seat's
+            // row. Adopting it renamed the seat to a flavor name and restated it claimed: the seat's sends were refused and
+            // its own relaunch got a fresh row. The join is refused by name, and the seat's row is left as it was.
+            if (
+              adopted !== null &&
+              adopted.id !== pidCwdAdopted?.id &&
+              launchIdentity === null &&
+              verifiedSid === null &&
+              holderIdentity(adopted.id).authority === "verified"
+            ) {
+              const message =
+                `register refused: this join from ${clientCwd || "(no cwd)"} carries no ${HAB_ID_TOKEN_ENV} and no launch ` +
+                `identity, but its cwd and role match verified seat ${adopted.name}, whose row is kept; launch it through hab ` +
+                "so the seat's token reaches this process, or join from another directory"
+              log.warn?.(message)
+              broadcast.log(`tribe:dispatcher: ${message}`, "health:identity-token-missing")
+              return refuseRegister(
+                id,
+                typeof p.name === "string" ? p.name : "(no name)",
+                { message, data: { kind: "identity-token-missing", reason: "missing", seat: adopted.name } },
+                { launch_id: null, pid: clientPid },
+              )
+            }
 
             const project = String(p.project ?? process.cwd())
             const projectName = String(p.projectName ?? project.split("/").pop() ?? "unknown")
