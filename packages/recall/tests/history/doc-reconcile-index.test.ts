@@ -83,4 +83,24 @@ describe("doc reconciliation reads only its own project's doc rows (#37374)", ()
     expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(10)
     db.close()
   })
+
+  // #41851: an old store with no content table yet (the witness fixtures' shape) must not be stamped v10 without the
+  // index: on an existing store the migrations run before SCHEMA, so a v10 that skips the missing table leaves SCHEMA
+  // to create content afterwards with no idx_content_type_project, and no later open ever builds it.
+  test("a store migrated before it has a content table still ends at v10 with the index", () => {
+    const db = new Database(":memory:")
+    initSchema(db)
+    db.exec("DROP TABLE content_fts")
+    db.exec("DROP TABLE content")
+    db.exec("PRAGMA user_version = 9")
+    const has = (type: string, name: string) =>
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get(type, name) !== null
+    expect(has("table", "content")).toBe(false)
+
+    initSchema(db, { allowMigration: true })
+    expect(has("table", "content")).toBe(true)
+    expect(has("index", "idx_content_type_project")).toBe(true)
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(10)
+    db.close()
+  })
 })
