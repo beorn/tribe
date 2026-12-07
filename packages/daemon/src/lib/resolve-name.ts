@@ -1,33 +1,21 @@
 /**
- * resolve-name — session name resolution for `tribe.join` / `register`.
+ * resolve-name: session name resolution for tribe.join / register.
  *
- * Resolves the friendly session name to display in tribe.members from the
- * registration params. Two-layer logic:
+ * Resolves the friendly session name to display in tribe.members from the registration params:
  *
- *   1. **Explicit-name passthrough** — user-chosen names (`TRIBE_NAME=foo`,
- *      `@agent/3`, `chief`, anything that doesn't match a flavor-default
- *      pattern) are returned verbatim. The user opted in; honour it.
+ *   1. **Fabricated launcher default -> refuse** (#41597, @cto ruling). A name of the shape
+ *      <flavor>-<ppid>-<pid> (the codex ~/.codex/config.toml PPID-PID fallback) is what a launcher writes when
+ *      it has no seat name. Numbering it codex1, codex2, ... invented a plausible member that hid every
+ *      upstream ordering bug; the register path refuses it by name and lists the launch id, cwd and pid.
  *
- *   2. **Flavor auto-numbering** — when the supplied name is a known flavor
- *      default (e.g. `codex-12345-67890` from `~/.codex/config.toml`'s
- *      `${PPID:-0}-$$` fallback, or absent entirely for claude-code), strip
- *      to the flavor (`codex`, `claude`, `kimi`, `gemini`, `pi`) and assign
- *      the lowest free integer for that flavor across currently-connected
- *      sessions. First codex spawn → `codex1`, second → `codex2`.
+ *   2. **Explicit-name passthrough**: every other supplied name (@agent/3, chief, codex, TRIBE_NAME=foo) is the
+ *      caller own choice and is returned verbatim.
  *
- * **Why** — `codex-56775-56857` is unique but useless: chief looking at
- * `tribe.members` can't tell what agent is running or whether it's the first
- * or seventeenth spawn. `codex1` / `codex2` is both unique within the daemon
- * AND immediately readable. See `@km/bearly/tribe-default-session-names`.
- *
- * **Reserved patterns that bypass auto-numbering**:
- *   - `@agent/<N>` — slot identity (worker hat)
- *   - `chief` — explicit chief role
- *   - User-set `TRIBE_NAME=anything-not-matching-a-flavor-default` — wins
+ *   3. **claude-code display name** from the harness, then the unknown-<rand> placeholder for a join with no
+ *      name at all (it renames itself from inside via tribe.rename / tribe.join).
  *
  * **Not in scope**:
- *   - Renaming live sessions retroactively (today's join = today's number).
- *   - Persistent identity across daemon restarts (cold daemon = fresh 1).
+ *   - Renaming live sessions retroactively.
  */
 
 import type { TribeRole } from "tribe-wire/lib/config"
@@ -35,13 +23,9 @@ import type { TribeRole } from "tribe-wire/lib/config"
 export type PriorSession = { id: string; name: string; role: string }
 
 // ---------------------------------------------------------------------------
-// Flavor detection — these patterns appear in MCP-client config fallbacks
-// (`~/.codex/config.toml`, etc.) and represent "the user didn't pick a name,
-// the launcher fabricated one for uniqueness." We strip them back to the
-// flavor and number freshly.
-//
-// The shape we recognize: `<flavor>-<digits>-<digits>` (codex's PPID-PID
-// shell-substitution form) and bare `<flavor>` (claude-code's null default).
+// Flavor detection: the fabricated shape a launcher writes when the user did
+// not pick a name: `<flavor>-<digits>-<digits>` (codex's PPID-PID
+// shell-substitution form). It is refused, never numbered (#41597).
 // Anything else — including `codex-bjorn` or `codex-feature-x` — is treated
 // as user-chosen and passes through verbatim.
 // ---------------------------------------------------------------------------
@@ -259,16 +243,14 @@ export function adoptByPidCwd(
 // `resolveName` below) — they can still supply the role and session id.
 //
 // The "currently-taken names" set is passed in by the caller (read from the
-// live clients map). This is intentional: only count *connected* sessions,
-// not historical DB rows. A codex that disconnects frees up `codex1` for the
-// next spawn — matches user expectation ("how many codex agents are online
-// right now?").
+// live clients map) so the unknown-<rand> placeholder never collides with a
+// name another connected session already holds.
 // ---------------------------------------------------------------------------
 
 export interface ResolveNameContext {
   p: Record<string, unknown>
   claudeSessionName: string | null
-  /** Names currently held by connected clients. Used for flavor-number assignment. */
+  /** Names currently held by connected clients; the unknown-<rand> placeholder avoids them. */
   takenNames: ReadonlySet<string>
 }
 
