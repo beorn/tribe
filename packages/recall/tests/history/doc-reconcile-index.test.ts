@@ -10,6 +10,7 @@
  * then reads each doc row's table page to test project_path. Existing project-docs tests pass on that plan; none
  * reads it under the live statistics, whose sqlite_stat1 rates content_type as 1001 rows a key.
  */
+import { assertSingleStatement } from "@bearly/sqlite"
 import { Database } from "bun:sqlite"
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -46,7 +47,7 @@ function reconcilePlan(db: Database, project: string): string {
     .find((text) => text.includes("content_type = 'doc'") && text.includes("project_path"))
   query.mockRestore()
   if (sql === undefined) throw new Error("indexProjectSources ran no doc reconciliation query")
-  const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all("x") as { detail: string }[]
+  const plan = db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all("x") as { detail: string }[]
   return plan.map((step) => step.detail).join(" | ")
 }
 
@@ -62,6 +63,24 @@ describe("doc reconciliation reads only its own project's doc rows (#37374)", ()
     installLiveStatistics(db)
 
     expect(reconcilePlan(db, project)).toMatch(/USING COVERING INDEX \S+ \(content_type=\? AND project_path=\?\)/)
+    db.close()
+  })
+
+  test("an existing store gains the index only through a migrate: a reader is refused by name, never made to build it", () => {
+    const db = new Database(":memory:")
+    initSchema(db)
+    db.exec("DROP INDEX idx_content_type_project")
+    db.exec("PRAGMA user_version = 9")
+    const hasIndex = () =>
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_content_type_project'").get() !==
+      null
+
+    expect(() => initSchema(db)).toThrow("Run 'recall index --migrate' to migrate the database.")
+    expect(hasIndex()).toBe(false)
+
+    initSchema(db, { allowMigration: true })
+    expect(hasIndex()).toBe(true)
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(10)
     db.close()
   })
 })

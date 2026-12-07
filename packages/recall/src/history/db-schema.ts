@@ -204,10 +204,6 @@ END;`,
   `
 -- Unique index for upsert support on content table
 CREATE UNIQUE INDEX IF NOT EXISTS idx_content_type_source ON content(content_type, source_id);`,
-  // One project's rows of one type, read without touching the table (#37374): the doc reconciliation after each
-  // project's doc walk otherwise reads every doc row of every project (610k rows, ~68 s a root on the live store).
-  // Additive, like the vault tables below: no user_version bump, so no reader is refused before a migrate.
-  `CREATE INDEX IF NOT EXISTS idx_content_type_project ON content(content_type, project_path, source_id);`,
   `-- Update trigger for content FTS (needed for upsert)
 CREATE TRIGGER IF NOT EXISTS content_au AFTER UPDATE ON content BEGIN
   INSERT INTO content_fts(content_fts, rowid, title, content)
@@ -654,6 +650,19 @@ export const MIGRATION_STEPS: MigrationStep[] = [
             AND duplicate_of IS NULL
             AND id <> ${uuidWinnerSql("messages.uuid")}`),
       )
+    },
+  },
+  {
+    // One project's rows of one type, read from the index alone (#37374): the doc reconciliation after each project's
+    // doc walk otherwise reads every doc row of every project (610k rows, ~68 s a root on the live store, 340 roots a
+    // run). Versioned, never in SCHEMA, as v7. A store with no content table yet is skipped, as v2 skips a table it
+    // lacks: every real store past v2 has one (v2 indexes it), and a fresh store runs SCHEMA before this step.
+    version: 10,
+    name: "content-type-project-covering-index",
+    up: (db: Database) => {
+      const content = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'content'").get()
+      if (content === null) return
+      db.exec("CREATE INDEX IF NOT EXISTS idx_content_type_project ON content(content_type, project_path, source_id)")
     },
   },
 ]
