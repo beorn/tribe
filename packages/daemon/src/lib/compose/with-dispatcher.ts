@@ -100,6 +100,7 @@ import {
 import {
   adoptByPidCwd,
   adoptIdentity,
+  isLauncherDefaultName,
   isTombstonedSessionName,
   resolveName,
   type PriorSession,
@@ -3513,7 +3514,11 @@ export function withDispatcher<
             // squatter dies cleanly. Non-takeover registrations keep fail-loud
             // semantics via deduplicateName. Guarded on an explicit requested name
             // so auto-named sessions can never steal.
-            if (p.takeover === true && typeof p.name === "string") {
+            if (
+              p.takeover === true &&
+              typeof p.name === "string" &&
+              !isLauncherDefaultName(p.name)
+            ) {
               // TRIBE_TAKEOVER is inherited by every MCP adapter in one
               // provider launch. Treat it as a launch-scoped, durable
               // capability: the first registration consumes it, including a

@@ -266,6 +266,18 @@ export interface ResolveNameContext {
  * Hats (`@agent/N`) are claimed via the bead lease system; the /claim and
  * /up skills sync the tribe session name to the hat at claim time.
  */
+/**
+ * True when a name is a launcher default rather than a seat name: the fabricated
+ * <flavor>-<ppid>-<pid> shape, or a bare flavor (claude-code presents "claude" when it has no name).
+ * Such a name may join as itself, but it must never be treated as an explicit persona that can take over a
+ * live holder (#41597, @cto check: two bare codex joins, the second must refuse as name taken).
+ */
+export function isLauncherDefaultName(name: string | null | undefined): boolean {
+  if (!name) return false
+  if (detectFabricatedFlavorName(name) !== null) return true
+  return (KNOWN_FLAVORS as readonly string[]).includes(name.toLowerCase())
+}
+
 export type ResolveName =
   | { readonly kind: "name"; readonly name: string }
   | { readonly kind: "name-missing"; readonly presented: string }

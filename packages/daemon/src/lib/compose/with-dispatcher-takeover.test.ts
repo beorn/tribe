@@ -4027,6 +4027,36 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
     expect(harness.db.prepare("SELECT name FROM sessions WHERE name LIKE ?").all("codex%")).toEqual([])
   })
 
+  // @cto check on #41597: two joins present the bare launcher default "codex"; the second, even with takeover:true,
+  // must refuse as name taken and the first keeps its row. A launcher default is not a persona that may take over
+  // a live holder (before this head, bare codex was numbered, so it never reached the explicit-persona path).
+  it("refuses takeover by a bare launcher default, and the live holder keeps its row", async () => {
+    const harness = createDispatcherHarness({ identityVerifier })
+    cleanup = harness.dispose
+    harness.addPendingClient("conn-codex-bare-1")
+    const first = parseResult<RegisterResult>(
+      await harness.register("conn-codex-bare-1", {
+        name: "codex",
+        pid: 6101,
+        project: "/tmp/p-bare",
+      }),
+    )
+    expect(first.name).toBe("codex")
+    harness.addPendingClient("conn-codex-bare-2")
+    const refusal = parseError(
+      await harness.register("conn-codex-bare-2", {
+        name: "codex",
+        pid: 6202,
+        project: "/tmp/p-bare",
+        takeover: true,
+      }),
+    )
+    expect(refusal.message).toContain("already taken")
+    expect(harness.db.prepare("SELECT name, pid FROM sessions WHERE name = ?").all("codex")).toEqual([
+      { name: "codex", pid: 6101 },
+    ])
+  })
+
   // @failure A later pull bootstrap demotes push, or a push adapter fans in without updating delivery.
   // @level l2
   // @consumer Fresh managed Claude launches with both bootstrap and adapter (26564).
