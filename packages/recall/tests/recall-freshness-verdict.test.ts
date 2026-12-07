@@ -22,6 +22,7 @@
  */
 import { readFileSync } from "node:fs"
 import { afterEach, beforeEach, describe, expect, test } from "vitest"
+import type { IndexProvenanceDetail } from "../src/history/recall-shared"
 
 process.env.RECALL_DB_PATH = ":memory:"
 
@@ -39,7 +40,7 @@ const {
   parseThreshold,
   provenanceForRefreshCoverage,
 } = await import("../src/lib/staleness")
-const { readIndexFreshness, readIndexProvenance } = await import("../src/lib/search")
+const { readIndexFreshness, readIndexProvenance, unprovenSuffix } = await import("../src/lib/search")
 const { reviewMemorySystem } = await import("../src/history/scanner")
 
 const originalThreshold = process.env.RECALL_STALE_THRESHOLD
@@ -253,5 +254,37 @@ describe("a refresh coverage gap lowers an age-fresh verdict (#40868)", () => {
         scope({ providerPartial: [{ provider: "grok", reason: "Ag reported unreadable transcript sources" }] }),
       ),
     ).toBe("stale")
+  })
+})
+
+/**
+ * @failure The UNPROVEN suffix stamped every provider gap "transcripts unreadable", so a pass that
+ *          merely hit its 10 s indexing cap told the reader Codex transcripts were unreadable (#41466).
+ * @level l1
+ * @consumer raw recall reads that print the suffix beside an empty or partial answer.
+ * @testonly none
+ */
+describe("a partial refresh names each provider's own reason (#41466)", () => {
+  test("a capped provider is never blanket-labelled unreadable", () => {
+    const detail: IndexProvenanceDetail = {
+      provenance: "partial",
+      root: INDEX_FRESHNESS_ROOT,
+      lastRebuild: null,
+      ageMs: null,
+      windowMs: 0,
+      windowSource: "test",
+      refresh: {
+        indexed: 0,
+        notSearched: 3,
+        providerPartial: [
+          { provider: "grok", reason: "Ag reported unreadable transcript sources" },
+          { provider: "codex", reason: "the refresh reached its 10s cap" },
+        ],
+      },
+    }
+
+    expect(unprovenSuffix("partial", detail)).toBe(
+      " — UNPROVEN (partial refresh: Ag reported unreadable transcript sources (grok); the refresh reached its 10s cap (codex))",
+    )
   })
 })
