@@ -3997,6 +3997,36 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
     })
   })
 
+  // #41597 (@cto ruling: refuse at the source): a join that presents the launcher fabricated default
+  // (codex-<ppid>-<pid>) has no seat identity. The daemon used to number it codexN, which is what made an ahpd
+  // restart look like a healthy member; it must refuse by name, carrying launch id, cwd and pid, and write no row.
+  it("refuses a nameless durable-launch join that presents the codex default, and registers no row", async () => {
+    const harness = createDispatcherHarness({ identityVerifier })
+    cleanup = harness.dispose
+    harness.addPendingClient("conn-codex-default-nameless")
+    const refusal = parseError(
+      await harness.register("conn-codex-default-nameless", {
+        name: "codex-5402-5403",
+        pid: 5403,
+        project: "/tmp/p-nameless",
+        launchId: "sid-dev7@4",
+        launchParentPid: process.pid,
+      }),
+    )
+    expect(refusal.data).toMatchObject({
+      kind: "identity-name-missing",
+      presented: "codex-5402-5403",
+      launch_id: "sid-dev7@4",
+      cwd: "/tmp/p-nameless",
+      pid: 5403,
+    })
+    expect(refusal.message).toContain("codex-5402-5403")
+    expect(refusal.message).toContain("sid-dev7@4")
+    expect(refusal.message).toContain("/tmp/p-nameless")
+    expect(harness.db.prepare("SELECT name FROM sessions WHERE pid = ?").all(5403)).toEqual([])
+    expect(harness.db.prepare("SELECT name FROM sessions WHERE name LIKE ?").all("codex%")).toEqual([])
+  })
+
   // @failure A later pull bootstrap demotes push, or a push adapter fans in without updating delivery.
   // @level l2
   // @consumer Fresh managed Claude launches with both bootstrap and adapter (26564).

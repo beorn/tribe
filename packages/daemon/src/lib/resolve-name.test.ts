@@ -9,33 +9,42 @@
  */
 import { describe, expect, it } from "vitest"
 
-import { isUnidentifiedSessionName, resolveName } from "./resolve-name.ts"
+import { type ResolveName, isUnidentifiedSessionName, resolveName } from "./resolve-name.ts"
 
 const none = new Set<string>()
 
-function resolve(p: Record<string, unknown>, claudeSessionName: string | null, taken = none): string {
+function resolve(p: Record<string, unknown>, claudeSessionName: string | null, taken = none): ResolveName {
   return resolveName({ p, claudeSessionName, takenNames: taken })
 }
 
 describe("resolveName", () => {
   it("returns an explicit name verbatim, including a hat-shaped one", () => {
-    expect(resolve({ name: "@dev/7" }, null)).toBe("@dev/7")
-    expect(resolve({ name: "chief" }, null)).toBe("chief")
-    expect(resolve({ name: "codex-bjorn" }, null)).toBe("codex-bjorn")
+    expect(resolve({ name: "@dev/7" }, null)).toEqual({ kind: "name", name: "@dev/7" })
+    expect(resolve({ name: "chief" }, null)).toEqual({ kind: "name", name: "chief" })
+    expect(resolve({ name: "codex-bjorn" }, null)).toEqual({ kind: "name", name: "codex-bjorn" })
   })
 
-  it("auto-numbers a flavor default to the lowest free slot among connected names", () => {
-    expect(resolve({ name: "codex-12345-67890" }, null)).toBe("codex1")
-    expect(resolve({ name: "codex-12345-67890" }, null, new Set(["codex1"]))).toBe("codex2")
-    expect(resolve({ name: "codex" }, null, new Set(["codex1", "codex2"]))).toBe("codex3")
+  it("refuses a fabricated flavor default instead of numbering it (#41597)", () => {
+    expect(resolve({ name: "codex-12345-67890" }, null)).toEqual({
+      kind: "name-missing",
+      presented: "codex-12345-67890",
+    })
+    expect(resolve({ name: "claude-1-2" }, null)).toEqual({ kind: "name-missing", presented: "claude-1-2" })
+  })
+
+  it("passes a bare flavor name through as the caller own choice", () => {
+    expect(resolve({ name: "codex" }, null)).toEqual({ kind: "name", name: "codex" })
+    expect(resolve({ name: "codex1" }, null)).toEqual({ kind: "name", name: "codex1" })
   })
 
   it("takes claudeSessionName when p.name is absent", () => {
-    expect(resolve({}, "@agent/79")).toBe("@agent/79")
+    expect(resolve({}, "@agent/79")).toEqual({ kind: "name", name: "@agent/79" })
   })
 
   it("falls back to a non-hat-shaped unknown-<rand> placeholder, never agent<N>", () => {
-    const name = resolve({}, null)
+    const choice = resolve({}, null)
+    expect(choice.kind).toBe("name")
+    const name = choice.kind === "name" ? choice.name : ""
     expect(isUnidentifiedSessionName(name)).toBe(true)
     expect(name).toMatch(/^unknown-[a-z0-9]{5}$/u)
   })

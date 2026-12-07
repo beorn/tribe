@@ -3019,11 +3019,35 @@ export function withDispatcher<
             // identityToken still stands — only the strictly-stable (pid,
             // cwd) form gets to override the name).
             const pForResolve = pidCwdAdopted ? { ...p, name: pidCwdAdopted.name } : p
-            let resolvedName = resolveName({
+            const nameChoice = resolveName({
               p: pForResolve,
               claudeSessionName,
               takenNames,
             })
+            // #41597 (@cto ruling (b) at its source): a join that presents the launcher fabricated default
+            // name (<flavor>-<ppid>-<pid>) has no seat identity. Naming it codexN hid an upstream ordering bug
+            // behind a plausible member; refuse it by name, carrying the launch id, cwd and pid so the cause
+            // is fixable from the refusal alone.
+            if (nameChoice.kind === "name-missing") {
+              const launchId = launchIdentity?.id ?? null
+              const message =
+                "register refused: this join presents the fabricated default name " + JSON.stringify(nameChoice.presented) +
+                " instead of a seat name, so it would register an unnamed member; launch it through hab so TRIBE_NAME " +
+                "reaches this process (launch " + (launchId ?? "(none)") + ", cwd " + (clientCwd || "(no cwd)") +
+                ", pid " + String(clientPid) + ")"
+              log.warn?.(message)
+              broadcast.log("tribe:dispatcher: " + message, "health:identity-name-missing")
+              return refuseRegister(
+                id,
+                nameChoice.presented,
+                {
+                  message,
+                  data: { kind: "identity-name-missing", presented: nameChoice.presented, launch_id: launchId, cwd: clientCwd, pid: clientPid },
+                },
+                { launch_id: launchId, pid: clientPid },
+              )
+            }
+            let resolvedName = nameChoice.name
             // 21454 — re-apply a persisted runtime rename. tribe.rename /
             // explicit tribe.join wrote the session's chosen name through to
             // `launch_renames` keyed by launch identity; the adapter's register

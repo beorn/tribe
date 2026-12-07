@@ -50,56 +50,18 @@ const KNOWN_FLAVORS = ["codex", "claude", "kimi", "gemini", "pi", "agent"] as co
 export type Flavor = (typeof KNOWN_FLAVORS)[number]
 
 /**
- * If `name` matches a flavor-default pattern, return the flavor. Otherwise
- * return null (caller treats the name as explicit and passes through).
- *
- * Recognized patterns (case-insensitive):
- *   - `codex-<digits>-<digits>` → "codex" (PPID-PID fallback)
- *   - `gemini-<digits>-<digits>` → "gemini"
- *   - `kimi-<digits>-<digits>` → "kimi"
- *   - `pi-<digits>-<digits>` → "pi"
- *   - `claude-<digits>-<digits>` → "claude"
- *   - bare `codex` / `claude` / `kimi` / `gemini` / `pi` (no number suffix)
- *
- * NOT recognized (return null, pass through):
- *   - `codex1`, `claude2` — already auto-numbered
- *   - `codex-bjorn`, `claude-review` — user-suffixed
- *   - `@agent/3` — slot
- *   - `chief` — role
- *   - `foo`, `km`, anything else — explicit
+ * The fabricated shape a launcher writes when it has no seat name: <flavor>-<ppid>-<pid> (see the codex
+ * ~/.codex/config.toml PPID-PID fallback). A join that presents this shape has no seat identity; naming it
+ * <flavor><N> is a silent fallback that hides every upstream ordering bug behind a plausible-looking member
+ * (#41597: @cto ruled the nameless join must refuse by name instead).
  */
-export function detectFlavorDefault(name: string | null | undefined): Flavor | null {
+export function detectFabricatedFlavorName(name: string | null | undefined): Flavor | null {
   if (!name) return null
   const lower = name.toLowerCase()
   for (const flavor of KNOWN_FLAVORS) {
-    // PPID-PID shell-substitution fallback: `<flavor>-<digits>-<digits>`
-    if (new RegExp(`^${flavor}-\\d+-\\d+$`).test(lower)) return flavor
-    // Bare flavor (rare, but covers `TRIBE_NAME=codex` etc.)
-    if (lower === flavor) return flavor
+    if (new RegExp("^" + flavor + "-[0-9]+-[0-9]+$").test(lower)) return flavor
   }
   return null
-}
-
-/**
- * Lowest free positive integer for `flavor` given the set of currently-taken
- * names. Scans `<flavor>1`, `<flavor>2`, ... until it finds an unused slot.
- * Bounded by `taken.size + 1` (worst case: every existing name is a flavor
- * collision, we pick the next one).
- */
-export function nextFlavorNumber(flavor: Flavor, taken: ReadonlySet<string>): number {
-  for (let n = 1; n <= taken.size + 1; n++) {
-    if (!taken.has(`${flavor}${n}`)) return n
-  }
-  // Unreachable: the loop's upper bound guarantees a free slot.
-  return taken.size + 1
-}
-
-/**
- * Build the auto-numbered name for a flavor default, given currently-taken
- * names. Returns `<flavor><N>` (e.g. `codex1`, `claude3`).
- */
-export function assignFlavorName(flavor: Flavor, taken: ReadonlySet<string>): string {
-  return `${flavor}${nextFlavorNumber(flavor, taken)}`
 }
 
 /** Length of the random suffix on an `unknown-<rand>` placeholder. */
@@ -322,25 +284,23 @@ export interface ResolveNameContext {
  * Hats (`@agent/N`) are claimed via the bead lease system; the /claim and
  * /up skills sync the tribe session name to the hat at claim time.
  */
-export function resolveName(ctx: ResolveNameContext): string {
+export type ResolveName =
+  | { readonly kind: "name"; readonly name: string }
+  | { readonly kind: "name-missing"; readonly presented: string }
+
+export function resolveName(ctx: ResolveNameContext): ResolveName {
   const { p, claudeSessionName, takenNames } = ctx
 
-  // 1. p.name set — split into flavor-default (auto-number) vs explicit (verbatim)
+  // 1. p.name set: a fabricated launcher default is refused; everything else is the caller own choice.
   if (p.name) {
     const candidate = String(p.name)
-    const flavor = detectFlavorDefault(candidate)
-    if (flavor) return assignFlavorName(flavor, takenNames)
-    return candidate
+    if (detectFabricatedFlavorName(candidate) !== null) return { kind: "name-missing", presented: candidate }
+    return { kind: "name", name: candidate }
   }
 
-  // 2. claudeSessionName — claude-code-supplied display name from the harness.
-  if (claudeSessionName) return claudeSessionName
+  // 2. claudeSessionName: claude-code-supplied display name from the harness.
+  if (claudeSessionName) return { kind: "name", name: claudeSessionName }
 
-  // 3. Default: `unknown-<rand>` placeholder. The session joined with no
-  //    resolved hat (`@agent/N`), no `@chief`, and no explicit name — it is
-  //    *unidentified*. A digit-counter name (`agent2`) reads like the real
-  //    `@agent/2` hat, so the placeholder is deliberately non-hat-shaped.
-  //    Sessions rename to a meaningful name from inside via tribe.rename or
-  //    tribe.join (or the /up skill, which renames to the claimed hat).
-  return assignUnknownName(takenNames)
+  // 3. Default unknown-<rand> placeholder: the session joined unidentified and renames itself from inside.
+  return { kind: "name", name: assignUnknownName(takenNames) }
 }
