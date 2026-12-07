@@ -168,7 +168,7 @@ function printIndexAge(provenance: IndexProvenance, freshness?: IndexProvenanceD
   if (line !== null) console.log(line)
 }
 
-function unprovenSuffix(provenance: IndexProvenance, freshness?: IndexProvenanceDetail): string {
+export function unprovenSuffix(provenance: IndexProvenance, freshness?: IndexProvenanceDetail): string {
   if (provenance === "complete") return ""
   if (freshness?.provenance === "snapshot") {
     return ` — snapshot ${freshness.path} (${freshness.root}: ${freshness.lastRebuild ?? "missing"})`
@@ -177,14 +177,21 @@ function unprovenSuffix(provenance: IndexProvenance, freshness?: IndexProvenance
   // which coverage gap the receipt reported, so the reader can tell it apart from index age.
   if (provenance === "partial") {
     const scope = freshness?.provenance === "partial" ? freshness.refresh : null
-    const unreadable = (scope?.providerPartial ?? []).map((partial) => partial.provider)
+    // #41466: name each provider's own reason. A pass that hit its indexing cap is not an unreadable
+    // transcript, and stamping both "unreadable" told the reader something the receipt never said.
+    const byReason = new Map<string, string[]>()
+    for (const partial of scope?.providerPartial ?? []) {
+      const providers = byReason.get(partial.reason) ?? []
+      providers.push(partial.provider)
+      byReason.set(partial.reason, providers)
+    }
+    const named = Array.from(byReason, ([reason, providers]) => `${reason} (${providers.join(", ")})`)
     const stopped =
       scope?.stoppedBy === "cap"
         ? "the refresh reached its time cap"
         : scope?.stoppedBy === "busy"
           ? "another index writer held the index"
           : null
-    const named = unreadable.length > 0 ? [`${unreadable.join(", ")} transcripts unreadable`] : []
     if (stopped !== null) named.push(stopped)
     return ` — UNPROVEN (partial refresh${named.length === 0 ? "" : `: ${named.join("; ")}`})`
   }

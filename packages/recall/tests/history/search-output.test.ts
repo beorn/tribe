@@ -1091,7 +1091,11 @@ describe("recall search output", () => {
 
       const human = await runRecallCli(["absentneedle", "--raw", "-i", "m"], env)
       expect(human.code, human.stderr).toBe(3)
-      expect(human.stdout).toMatch(/0 matches — UNPROVEN \(partial refresh: codex, grok transcripts unreadable\)/)
+      // #41466: both providers were declared incomplete by the catalog; the suffix names the receipt's reason,
+      // never a blanket "unreadable".
+      expect(human.stdout).toMatch(
+        /0 matches — UNPROVEN \(partial refresh: Ag reported unreadable transcript sources \(codex, grok\)\)/,
+      )
 
       // The synthesized read path shares the rule: its envelope names the same partial verdict and withholds results.
       const synthesized = await runRecallCli(["absentneedle", "--json", "-i", "m"], env)
