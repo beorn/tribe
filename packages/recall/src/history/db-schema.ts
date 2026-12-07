@@ -204,6 +204,10 @@ END;`,
   `
 -- Unique index for upsert support on content table
 CREATE UNIQUE INDEX IF NOT EXISTS idx_content_type_source ON content(content_type, source_id);`,
+  // One project's rows of one type, read without touching the table (#37374): the doc reconciliation after each
+  // project's doc walk otherwise reads every doc row of every project (610k rows, ~68 s a root on the live store).
+  // Additive, like the vault tables below: no user_version bump, so no reader is refused before a migrate.
+  `CREATE INDEX IF NOT EXISTS idx_content_type_project ON content(content_type, project_path, source_id);`,
   `-- Update trigger for content FTS (needed for upsert)
 CREATE TRIGGER IF NOT EXISTS content_au AFTER UPDATE ON content BEGIN
   INSERT INTO content_fts(content_fts, rowid, title, content)
