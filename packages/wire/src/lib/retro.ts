@@ -393,31 +393,29 @@ function deriveBallAnalysis(db: RetroDatabase, messages: Message[], windowStart:
   const reviewCorpus = [...records.values()]
     .filter((record): record is BallRecord & { opener: Message } => record.opener !== null)
     .sort((left, right) => left.openedAt - right.openedAt)
-    .map(
-      (record): BallReviewEntry => ({
-        request_id: record.requestId,
-        owner: record.owner,
-        request: {
-          id: record.opener.id,
-          sender: record.opener.sender,
-          content: record.opener.content,
-          summary: record.opener.summary,
-          ts: record.opener.ts,
-        },
-        reply:
-          record.reply === null
-            ? null
-            : {
-                id: record.reply.id,
-                sender: record.reply.sender,
-                content: record.reply.content,
-                summary: record.reply.summary,
-                ts: record.reply.ts,
-              },
-        ending: record.ending,
-        default_acceptance: null,
-      }),
-    )
+    .map((record): BallReviewEntry => ({
+      request_id: record.requestId,
+      owner: record.owner,
+      request: {
+        id: record.opener.id,
+        sender: record.opener.sender,
+        content: record.opener.content,
+        summary: record.opener.summary,
+        ts: record.opener.ts,
+      },
+      reply:
+        record.reply === null
+          ? null
+          : {
+              id: record.reply.id,
+              sender: record.reply.sender,
+              content: record.reply.content,
+              summary: record.reply.summary,
+              ts: record.reply.ts,
+            },
+      ending: record.ending,
+      default_acceptance: null,
+    }))
   return { records: [...records.values()], metricsByOwner, reviewCorpus, settlementConflicts }
 }
 

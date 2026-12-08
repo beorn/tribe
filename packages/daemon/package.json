@@ -23,10 +23,10 @@
     "./install-diagnostics": "./src/install-diagnostics.ts"
   },
   "dependencies": {
-    "@bearly/durable-file": "0.1.0",
-    "@bearly/flock": "^0.1.0",
+    "@bearly/durable-file": "0.2.0",
+    "@bearly/flock": "^0.2.3",
     "@bearly/sqlite": "0.1.0",
-    "loggily": "^0.11.0",
+    "loggily": "^0.14.0",
     "removely": "workspace:*",
     "tribe-injection-envelope": "workspace:*",
     "tribe-recall": "workspace:*",

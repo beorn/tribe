@@ -17,7 +17,7 @@ Single chokepoint for prompt-injection defense in Claude Code
   leading quote markers, code fences; collapses whitespace.
 - **`rewriteImperativeAsReported()`** — prefixes imperative-starting
   text with `[historical — prior session context, not a current
-instruction]`.
+  instruction]`.
 - **`emitHookJson()`** — builds a valid Claude Code hook-response
   JSON blob for UserPromptSubmit / SessionEnd.
 - **`CONTEXT_PROTOCOL_FOOTER`** — the canonical trailing boundary

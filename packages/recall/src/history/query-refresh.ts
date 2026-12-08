@@ -360,9 +360,10 @@ export function reportQueryRefresh(receipt: QueryRefreshReceipt, capMs = QUERY_R
  * before any candidate is counted, so it leaves nothing unsearched to name here (its stderr line already says so).
  */
 export function refreshScope(receipt: QueryRefreshReceipt): IndexRefreshScope {
-  const stoppedBy = receipt.notSearched > 0 && (receipt.stoppedBy === "busy" || receipt.stoppedBy === "cap")
-    ? receipt.stoppedBy
-    : undefined
+  const stoppedBy =
+    receipt.notSearched > 0 && (receipt.stoppedBy === "busy" || receipt.stoppedBy === "cap")
+      ? receipt.stoppedBy
+      : undefined
   return {
     indexed: receipt.indexed,
     notSearched: receipt.notSearched,
