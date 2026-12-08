@@ -72,12 +72,13 @@ afterEach(async () => {
 
 type RpcError = { code: number; message: string; data?: Record<string, unknown> }
 
-function harness() {
-  const tempDir = mkdtempSync(join(realpathSync(tmpdir()), "tribe-claimed-send-"))
+/** `dir` reopens an earlier daemon's database, as a daemon restart does; the LAST harness on it removes it. */
+function harness(options: Readonly<{ dir?: string; keepDir?: boolean }> = {}) {
+  const tempDir = options.dir ?? mkdtempSync(join(realpathSync(tmpdir()), "tribe-claimed-send-"))
   const scope = createScope("dispatcher-claimed-send-test")
   const db = openDatabase(join(tempDir, "tribe.sqlite"))
   const stmts = createStatements(db)
-  scope.defer(() => safeRemoveSync(tempDir, { within: realpathSync(tmpdir()) }))
+  if (options.keepDir !== true) scope.defer(() => safeRemoveSync(tempDir, { within: realpathSync(tmpdir()) }))
   scope.defer(() => db.close())
   const daemonCtx = createTribeContext({
     db,
@@ -138,7 +139,8 @@ function harness() {
     },
   }
   const daemon = withDispatcher({ suppressWindowMs: Number.MAX_SAFE_INTEGER, identityVerifier: verifier })(shape)
-  cleanup = () => scope[Symbol.asyncDispose]()
+  const dispose = () => scope[Symbol.asyncDispose]()
+  cleanup = dispose
 
   let seq = 0
   const call = async (connId: string, method: string, params: Record<string, unknown> = {}) =>
@@ -209,7 +211,7 @@ function harness() {
     (db.prepare("SELECT COUNT(*) AS n FROM pending_request WHERE recipient = ?").get(recipient) as { n: number }).n
   const ballOpen = (requestId: string) =>
     db.prepare("SELECT 1 AS hit FROM pending_request WHERE request_id = ?").get(requestId) !== null
-  return { connect, call, tool, register, messages, openBall, ballsOn, ballOpen, clients }
+  return { connect, call, tool, register, messages, openBall, ballsOn, ballOpen, clients, db, dir: tempDir, dispose }
 }
 
 describe("a claimed session's send rights (#37676)", () => {
@@ -301,5 +303,33 @@ describe("a claimed session's send rights (#37676)", () => {
     const asked = await h.tool(connId, "tribe.send", { to: "@chief", type: "request", message: "do a thing" })
     expect(asked.error).toBeUndefined()
     expect(h.messages().n).toBeGreaterThan(baseline)
+  })
+
+  // #41595 row 2: codex seats' MCP joins registered as codexN, restated claimed, so their MCP sends were refused. A
+  // codex seat's MCP adapter re-sends the same register (name, idToken, launch parent) on every reconnect, so after a
+  // daemon restart over the same database the seat must come back as ITS verified row, and its sends be accepted as it.
+  it("a codex seat's MCP join after a daemon re-registration keeps its verified seat, and its send is accepted", async () => {
+    const before = harness({ keepDir: true })
+    const first = await before.register(before.connect(), VERIFIED, verifiedToken)
+    expect(first.error).toBeUndefined()
+    const sessionId = (first.result as { sessionId: string }).sessionId
+    await before.dispose()
+    cleanup = null
+    const after = harness({ dir: before.dir })
+    const connId = after.connect()
+    const again = await after.register(connId, VERIFIED, verifiedToken)
+    expect(again.error).toBeUndefined()
+    expect(again.result).toMatchObject({ sessionId, name: VERIFIED })
+    expect(after.db.prepare("SELECT name, identity_sid FROM sessions WHERE id = ?").get(sessionId)).toEqual({
+      name: VERIFIED,
+      identity_sid: "claimed-test-sid",
+    })
+    expect(after.db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE name LIKE 'codex%'").get()).toEqual({ n: 0 })
+    const asked = await after.tool(connId, "tribe.send", { to: "*", type: "notify", message: "after restart" })
+    expect(asked.error).toBeUndefined()
+    expect(asked.body?.sent).toBeTruthy()
+    expect(
+      after.db.prepare("SELECT sender, sender_authority FROM messages WHERE content = 'after restart'").get(),
+    ).toEqual({ sender: VERIFIED, sender_authority: "verified" })
   })
 })
