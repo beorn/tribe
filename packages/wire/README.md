@@ -109,10 +109,12 @@ Hosts can contribute read-only facts through the existing CLI entry:
 import { main } from "tribe-wire/cli"
 
 const code = await main(process.argv, {
-  doctorSections: async () => [{
-    name: "my-host",
-    checks: { config: { severity: "WARNING", diagnosis: "optional config is absent" } },
-  }],
+  doctorSections: async () => [
+    {
+      name: "my-host",
+      checks: { config: { severity: "WARNING", diagnosis: "optional config is absent" } },
+    },
+  ],
 })
 process.exitCode = code
 ```
@@ -128,14 +130,14 @@ section; a host does not need its own doctor parser or formatter.
 Outside tribe's own packages, import the narrowest subpath. The root barrel
 selects the full 44-file runtime graph. Each name has one subpath:
 
-| Need | Import | Runtime closure |
-| --- | --- | ---: |
-| Launch identity and environment projection | `tribe-wire/launch-environment` | 1 |
-| Connect to the daemon, reconnect, socket paths, launch registration, JSON-RPC framing | `tribe-wire/client` | 16 |
-| Trust tiers for senders and topics | `tribe-wire/trust` | 1 |
-| Shared protocol records, constants, incident keys, and pure MCP result parsing | `tribe-wire/records` | 10 |
-| Send as the current launch's identity, with daemon outcome handling | `tribe-wire/service-send` | 18 |
-| Read the daemon's ambient environment names for a fixture | `tribe-wire/lib/daemon-environment` | 6 |
+| Need                                                                                  | Import                              | Runtime closure |
+| ------------------------------------------------------------------------------------- | ----------------------------------- | --------------: |
+| Launch identity and environment projection                                            | `tribe-wire/launch-environment`     |               1 |
+| Connect to the daemon, reconnect, socket paths, launch registration, JSON-RPC framing | `tribe-wire/client`                 |              16 |
+| Trust tiers for senders and topics                                                    | `tribe-wire/trust`                  |               1 |
+| Shared protocol records, constants, incident keys, and pure MCP result parsing        | `tribe-wire/records`                |              10 |
+| Send as the current launch's identity, with daemon outcome handling                   | `tribe-wire/service-send`           |              18 |
+| Read the daemon's ambient environment names for a fixture                             | `tribe-wire/lib/daemon-environment` |               6 |
 
 `service-send` alone reaches `src/service-send.ts`, `src/launch-seat.ts`, and
 `src/cli/mcp-json-content.ts`; `client` reaches none of those three. Keep this
@@ -197,17 +199,18 @@ refusal that records why it stopped without retrying) to
 `tribe-adapter-exits.jsonl` in the launch's state directory,
 `AG_HOST_SESSION_STATE_DIR`. `members --all` names that file as
 `adapter_exit_record` on the seat's row, connected or not. A cold-start give-up
+
 - the daemon published no landing root within the supervisor's startup window -
-records the same row with a null pid, code and signal, so it is never only a
-line in the host's own MCP log; its `reason` carries the refusal and, because
-the row is what the reader of a dark seat actually sees, the host-neutral
-remedy. It is also the row that explains a cursor seat that has gone dark:
-after a daemon restart a claude or codex seat re-registers its transport on its
-own, a cursor seat does not, so its endpoint stays disconnected until the seat
-is relaunched - the recovery measured on that seat, where a pane-level MCP
-toggle did not work (`hh-hab up <seat> --relaunch`). A line that cannot be
-written, including for a launch with no state directory, is reported on the
-supervisor's own stderr.
+  records the same row with a null pid, code and signal, so it is never only a
+  line in the host's own MCP log; its `reason` carries the refusal and, because
+  the row is what the reader of a dark seat actually sees, the host-neutral
+  remedy. It is also the row that explains a cursor seat that has gone dark:
+  after a daemon restart a claude or codex seat re-registers its transport on its
+  own, a cursor seat does not, so its endpoint stays disconnected until the seat
+  is relaunched - the recovery measured on that seat, where a pane-level MCP
+  toggle did not work (`hh-hab up <seat> --relaunch`). A line that cannot be
+  written, including for a launch with no state directory, is reported on the
+  supervisor's own stderr.
 
 Each emitted row also carries `instance_id`: the canonical `session@generation`
 from the same launch identity token, read through the existing file-first token

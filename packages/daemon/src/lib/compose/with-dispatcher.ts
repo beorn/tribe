@@ -3031,10 +3031,16 @@ export function withDispatcher<
             if (nameChoice.kind === "name-missing") {
               const launchId = launchIdentity?.id ?? null
               const message =
-                "register refused: this join presents the fabricated default name " + JSON.stringify(nameChoice.presented) +
+                "register refused: this join presents the fabricated default name " +
+                JSON.stringify(nameChoice.presented) +
                 " instead of a seat name, so it would register an unnamed member; launch it through hab so TRIBE_NAME " +
-                "reaches this process (launch " + (launchId ?? "(none)") + ", cwd " + (clientCwd || "(no cwd)") +
-                ", pid " + String(clientPid) + ")"
+                "reaches this process (launch " +
+                (launchId ?? "(none)") +
+                ", cwd " +
+                (clientCwd || "(no cwd)") +
+                ", pid " +
+                String(clientPid) +
+                ")"
               log.warn?.(message)
               broadcast.log("tribe:dispatcher: " + message, "health:identity-name-missing")
               return refuseRegister(
@@ -3042,7 +3048,13 @@ export function withDispatcher<
                 nameChoice.presented,
                 {
                   message,
-                  data: { kind: "identity-name-missing", presented: nameChoice.presented, launch_id: launchId, cwd: clientCwd, pid: clientPid },
+                  data: {
+                    kind: "identity-name-missing",
+                    presented: nameChoice.presented,
+                    launch_id: launchId,
+                    cwd: clientCwd,
+                    pid: clientPid,
+                  },
                 },
                 { launch_id: launchId, pid: clientPid },
               )

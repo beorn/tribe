@@ -301,7 +301,7 @@ Wire-protocol bumped v2 → v3.
 - **`tribe.dismiss({message_id, reason?})`** — audit-trail acknowledgement
   without replying. Used as classifier-training signal.
 - **Channel envelope** now carries `responseExpected: "yes" | "optional" |
-"no"` and `plugin_kind` on every push notification.
+  "no"` and `plugin_kind` on every push notification.
 
 ### Changed — delivery routing
 
@@ -971,7 +971,7 @@ idle auto-quit, any quiet window killed it until a human manually ran
   intervention.
 - `spawnTribeDaemonDetached()` — symmetric spawner to
   `spawnDaemonDetached`. Accepts the same options; logs `[tribe] spawned
-tribe daemon (pid=N)` so the log stream distinguishes the two daemons.
+  tribe daemon (pid=N)` so the log stream distinguishes the two daemons.
 
 Existing `ensureDaemonIfConfigured()` signature is unchanged —
 `lore/server.ts` still uses it lore-only. All existing tests pass

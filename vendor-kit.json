@@ -1,9 +1,5 @@
 {
-  "modules": [
-    "release",
-    "verify",
-    "source-siblings"
-  ],
+  "modules": ["release", "verify", "source-siblings"],
   "vars": {
     "testCommand": "bun run test",
     "bunVersion": "1.4.2"

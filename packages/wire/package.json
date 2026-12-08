@@ -271,20 +271,25 @@
     "prepack": "bun run build"
   },
   "dependencies": {
-    "@bearly/durable-file": "0.1.0",
-    "@bearly/flock": "^0.1.0",
+    "@bearly/durable-file": "0.2.0",
+    "@bearly/flock": "^0.2.3",
     "@bearly/pacing": "^0.2.0 || ^0.3.0",
-    "@modelcontextprotocol/sdk": "1.32.1",
-    "@silvery/commander": "^0.24.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@silvery/commander": "^0.30.0",
     "loggily": "^0.11.0 || ^0.14.0"
   },
   "devDependencies": {
     "removely": "0.4.0",
-    "tsdown": "0.23.7",
+    "tsdown": "0.23.8",
     "typescript": "6.0.3"
   },
   "tsdown": {
     "clean": true,
+    "deps": {
+      "alwaysBundle": [
+        "removely"
+      ]
+    },
     "dts": true,
     "entry": [
       "src/index.ts",
@@ -333,12 +338,7 @@
       "src/lib/gather-window.ts",
       "src/http-adapter.ts"
     ],
-    "format": "esm",
-    "deps": {
-      "alwaysBundle": [
-        "removely"
-      ]
-    }
+    "format": "esm"
   },
   "engines": {
     "bun": ">=1.4.0"

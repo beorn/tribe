@@ -129,7 +129,7 @@
   reconnecting state for 60 seconds while the daemon answers a fresh RPC asks
   its stable wrapper to reload current disk code.
 - **Bounded stale-transport repair.** `tribe repair
---reap-stale-transports` and the matching MCP mode remove only disconnected
+  --reap-stale-transports` and the matching MCP mode remove only disconnected
   connection-scoped registrations after reconnect grace, with structured
   examined/reaped reason counts. Automatic cleanup uses the same classifier.
 
@@ -226,7 +226,7 @@
 
 - **`src/cli.ts` top-level `await` needed an explicit `export {}` marker** to make
   TypeScript treat the file as a module. Cleared the `TS1375: 'await' expressions
-are only allowed at the top level of a file when that file is a module` red.
+  are only allowed at the top level of a file when that file is a module` red.
 - **`tests/cli.test.ts` updated for Commander dispatcher semantics** — earlier
   assertions were written for Phase A.MVP's hand-rolled help/usage surface; round 1
   swapped the dispatcher to `@silvery/commander`. Test now strips ANSI before
@@ -255,7 +255,7 @@ are only allowed at the top level of a file when that file is a module` red.
   on every install, producing a mode-only diff that dirtied the bearly
   submodule in km's working tree. Affects all installs against the 0.4.0
   tag. Workaround for anyone pinning 0.4.0: `chmod +x
-node_modules/tribe-wire/dist/cli.mjs` post-install. Upgrade
+  node_modules/tribe-wire/dist/cli.mjs` post-install. Upgrade
   to 0.4.1 to fix.
 
 ### Added
