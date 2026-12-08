@@ -354,11 +354,7 @@ describe("neutral health process source", () => {
           ? `${JSON.stringify(availablePayload)}\n${JSON.stringify(scalars)}\n`
           : `${JSON.stringify(argv.includes("scalars") ? scalarPayload : availablePayload)}\n`,
       }))
-      const source = createHealthProcessSource({
-        env: { HAB_SERVICE_NAME: "wire", HAB_SESSION_DIR: "/hab/tribe" },
-        runCommand,
-        processCensusSkippedFor: null,
-      })
+      const source = createHealthProcessSource({ env: { HAB_SERVICE_NAME: "wire", HAB_SESSION_DIR: "/hab/tribe" }, runCommand })
       if (source.kind !== "managed") throw new Error("expected managed source")
       await expect(source.readBoth(), `exit ${exitCode}`).resolves.toEqual([pinned, scalars])
       expect(runCommand.mock.calls.map(([argv]) => argv)).toEqual([
@@ -367,44 +363,14 @@ describe("neutral health process source", () => {
     }
   })
 
-  it("while the process census is skipped, readBoth runs only the scalar census and names the skip (#41986, 41994)", async () => {
-    // The live census answered process-attribution-unavailable on every call at ~1.7 CPU-s; the skip must not hide
-    // that the process reading is missing, and must not spend the process census.
-    const runCommand = vi.fn(async (_argv: readonly string[]) => ({
-      exitCode: 0,
-      stderr: "",
-      stdout: `${JSON.stringify(scalarPayload)}\n`,
-    }))
-    const source = createHealthProcessSource({
-      env: { HAB_SERVICE_NAME: "wire", HAB_SESSION_DIR: "/hab/tribe" },
-      runCommand,
-      processCensusSkippedFor: "@hab/41986-host-overload-spawners-and/41994-sysmon-process-census-blind",
-    })
-    if (source.kind !== "managed") throw new Error("expected managed source")
-    const [processes, scalars] = await source.readBoth()
-    expect(processes).toMatchObject({
-      kind: "unavailable",
-      reason: "source-census-skipped",
-      diagnostic: { detail: expect.stringContaining("41994-sysmon-process-census-blind") },
-    })
-    expect(scalars).toEqual(scalarPayload)
-    expect(runCommand.mock.calls.map(([argv]) => argv)).toEqual([
-      ["hab", "sysmon", "snapshot", "--state-root", "/hab", "--kind", "scalars", "--max-age-ms", "90000", "--json"],
-    ])
-  })
-
   it("readBoth fails both rows closed, by name, when the run fails or prints the wrong shape (#41986)", async () => {
     for (const [result, reason] of [
-      [
-        { exitCode: 2, stderr: "hab sysmon snapshot: --kind requires processes or scalars", stdout: "" },
-        "source-command-failed",
-      ],
+      [{ exitCode: 2, stderr: "hab sysmon snapshot: --kind requires processes or scalars", stdout: "" }, "source-command-failed"],
       [{ exitCode: 0, stderr: "", stdout: `${JSON.stringify(availablePayload)}\n` }, "source-protocol-invalid"],
     ] as const) {
       const source = createHealthProcessSource({
         env: { HAB_SERVICE_NAME: "wire", HAB_SESSION_DIR: "/hab/tribe" },
         runCommand: async () => result,
-        processCensusSkippedFor: null,
       })
       if (source.kind !== "managed") throw new Error("expected managed source")
       const [processes, scalars] = await source.readBoth()
