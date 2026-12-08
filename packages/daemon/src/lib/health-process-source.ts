@@ -89,6 +89,15 @@ const HABD_SESSION_NAME = "habmod"
  * how often we *attempt*; the circuit below stops re-attempting after failure.
  */
 export const SYSMON_COMMAND_TIMEOUT_MS = 2_500
+
+/**
+ * #41986 (@chief d8fa53c7): the process census answers process-attribution-unavailable on every call on the live host
+ * (@hab/41986-host-overload-spawners-and/41994-sysmon-process-census-blind) and still costs ~1.7 CPU-s each time.
+ * While this names that issue, readBoth() runs only the scalar census and reports the process reading as
+ * unavailable, reason "source-census-skipped", naming the issue, so the blindness stays visible. Set it to null
+ * when 41994 is cured.
+ */
+export const PROCESS_CENSUS_SKIPPED_FOR: string | null = "@hab/41986-host-overload-spawners-and/41994-sysmon-process-census-blind"
 /**
  * The most any one snapshot may take, at any load. The single-flight health ticker never overlaps samples, so a
  * slow one skips ticks (counted) and cannot pile up; past this cap a snapshot is a pathological walk, not load.
@@ -345,6 +354,8 @@ export type HealthProcessSource =
 
 export interface HealthProcessSourceOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
+  /** Tests only: overrides PROCESS_CENSUS_SKIPPED_FOR (null runs the census). */
+  readonly processCensusSkippedFor?: string | null
   readonly maxAgeMs?: number
   /** Injected clock for circuit-breaker tests. */
   readonly now?: () => number
@@ -806,6 +817,8 @@ function managedProcessSource(
     else log.warn?.("health process source: the hab it spawns per call", line)
   }
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS
+  const processCensusSkippedFor =
+    options.processCensusSkippedFor === undefined ? PROCESS_CENSUS_SKIPPED_FOR : options.processCensusSkippedFor
   const now = options.now ?? Date.now
   // The load hab last reported: a poll's snapshots take their ceiling from the scalars the previous poll read. The
   // first successful scalar seeds the scale; until it lands (a cold start in a spike) the base holds, and if the circuit
@@ -934,7 +947,7 @@ function managedProcessSource(
     return `exit=${result.exitCode}${result.stderr.trim() === "" ? "" : ` stderr=${result.stderr.trim()}`}`
   }
 
-  return {
+  const source: Extract<HealthProcessSource, { kind: "managed" }> = {
     kind: "managed",
     async read() {
       const missingCli = missingInjectedHabCli(habCli)
@@ -947,7 +960,11 @@ function managedProcessSource(
       const observation = line === undefined ? undefined : processFromLine(line, result.exitCode === 0)
       if (observation !== undefined) return observation
       if (result.exitCode !== 0) return unavailable(stateRoot, "source-command-failed", commandFailedDetail(result))
-      return unavailable(stateRoot, "source-protocol-invalid", "command did not emit one valid process-observation/1 row")
+      return unavailable(
+        stateRoot,
+        "source-protocol-invalid",
+        "command did not emit one valid process-observation/1 row",
+      )
     },
     async readScalars() {
       const missingCli = missingInjectedHabCli(habCli)
@@ -973,6 +990,17 @@ function managedProcessSource(
     // #41986: the monitor needs both every tick, and two snapshots were two hab starts (~0.8 CPU-s of startup each,
     // 12 a minute). `--kind both` prints the process row, then the scalar row, from one start.
     async readBoth() {
+      if (processCensusSkippedFor !== null) {
+        const scalars = await source.readScalars()
+        return [
+          unavailable(
+            stateRoot,
+            "source-census-skipped",
+            `process census skipped until ${processCensusSkippedFor} is cured: it answered process-attribution-unavailable on every call while costing ~1.7 CPU-s`,
+          ),
+          scalars,
+        ] as const
+      }
       const missingCli = missingInjectedHabCli(habCli)
       if (missingCli !== undefined) {
         return [
@@ -1005,6 +1033,7 @@ function managedProcessSource(
       ] as const
     },
   }
+  return source
 }
 
 function runHealthProcessCommand(
