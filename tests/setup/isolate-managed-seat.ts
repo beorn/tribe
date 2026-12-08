@@ -15,14 +15,24 @@
  * plugin spawned from process.env would write its exits into the seat's real record and
  * register that path as its own.
  *
+ * Its launch identity, HAB_ID_TOKEN and HAB_ID_TOKEN_FILE. A test client or adapter that
+ * registers from process.env presents the seat's token, and the daemon refuses any other name
+ * it claims ("this transport claims @codi/hermes, but its identity token names @dev/fixer").
+ * Measured 2026-12-08 on tribe 9a5d2547 from a seat shell: cli-send, plugin-daemon-restart,
+ * http-adapter and stdio-adapter-service failed 40 rows, and passed whole with the seat's env
+ * removed; CI, which has no seat env, was green.
+ *
  * Setup files run before any test module loads, so every spawned child inherits the
- * removal. A test that needs a roster or a launch state directory passes one explicitly.
+ * removal. A test that needs a roster, a launch state directory or an identity token passes
+ * one explicitly.
  */
 for (const key of [
   "TRIBE_EXPECTED_MEMBERS",
   "TRIBE_EXPECTED_MEMBERS_FILE",
   "HAB_SESSION_HABITAT_ROOT",
   "AG_HOST_SESSION_STATE_DIR",
+  "HAB_ID_TOKEN",
+  "HAB_ID_TOKEN_FILE",
 ]) {
   delete process.env[key]
 }
