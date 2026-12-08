@@ -58,6 +58,11 @@ interface Io {
   readonly write: (line: string) => void
   readonly log: (line: string) => void
   readonly now?: () => Date
+  /**
+   * The host went away while degraded (stdin ended or failed; a host killed outright closes the pipe too). The
+   * supervisor stops waiting for a root: before #42077 the handshake budget ended it, and nothing else will now.
+   */
+  readonly onHostGone?: (why: string) => void
 }
 
 export function startDegradedServer(
@@ -157,7 +162,20 @@ export function startDegradedServer(
     }
   }
 
+  let gone = false
+  const hostGone = (why: string): void => {
+    if (gone || handedOver !== null) return
+    gone = true
+    io.log(`tribe plugin supervisor: degraded: ${why} before any landing root was published; stopping`)
+    io.onHostGone?.(why)
+  }
+  const onEnd = (): void => hostGone("the host closed stdin")
+  const onError = (error: unknown): void =>
+    hostGone(`the host's stdin failed (${error instanceof Error ? error.message : String(error)})`)
+
   io.input.on("data", onData)
+  io.input.on("end", onEnd)
+  io.input.on("error", onError)
   io.input.resume()
   io.log(`tribe plugin supervisor: degraded: answering the host itself; ${degradedToolError(state, startedAt)}`)
 
@@ -168,6 +186,8 @@ export function startDegradedServer(
     handover() {
       if (handedOver !== null) return handedOver
       io.input.off("data", onData)
+      io.input.off("end", onEnd)
+      io.input.off("error", onError)
       io.input.pause()
       handedOver = { remainder: pending, hostInitialize, servedCatalogDigest }
       return handedOver

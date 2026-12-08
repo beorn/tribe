@@ -274,6 +274,11 @@ async function superviseAdapter(): Promise<void> {
           input: process.stdin,
           write: (line) => process.stdout.write(line),
           log: (line) => process.stderr.write(`${line}\n`),
+          // The host left before any root appeared: end the wait, as the handshake budget used to (@dev/12 d08b23ba).
+          onHostGone: () => {
+            stopping = true
+            claimWatch?.stop()
+          },
         },
       )
       continue

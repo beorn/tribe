@@ -264,6 +264,23 @@ describe("a cold start with no landing root answers the host itself, then hands 
     await vi.waitFor(() => expect(host.child.exitCode).toBe(0), { timeout: 8_000 })
   }, 20_000)
 
+  it("a host that leaves while degraded ends the supervisor: exit 0, never a spawn (@dev/12 d08b23ba)", async () => {
+    const host = startHost()
+    host.send({ id: 1, method: "initialize", params: INITIALIZE_PARAMS })
+    await host.reply(1)
+    let stderr = ""
+    host.child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8")
+    })
+    host.child.stdin?.end()
+    await vi.waitFor(() => expect(host.child.exitCode).toBe(0), { timeout: 5_000 })
+    expect(stderr).toContain("the host closed stdin before any landing root was published; stopping")
+    // A root published after the host left reaches no one: nothing is spawned for a session that is gone.
+    publishedRoot = landing
+    await new Promise((done) => setTimeout(done, 1_000))
+    expect(stubRecords()).toEqual([])
+  }, 20_000)
+
   it("a push host gets the degraded banner after initialized, naming why; the seat stays unjoined", async () => {
     const host = startHost({ TRIBE_DELIVERY: "push" })
     host.send({ id: 1, method: "initialize", params: INITIALIZE_PARAMS })
