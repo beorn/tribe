@@ -131,7 +131,12 @@ describe("#42344 a reply that settles a ball must be addressed to the ball's req
   it("refuses the specimen: a reply to 'dev/4' (sigil dropped) settles nothing and stores nothing", () => {
     const requestId = assign()
     const reply = parseToolJson(
-      handleToolCall(dev2, "tribe.send", { to: "dev/4", message: "TAKING", type: "response", reply: requestId }, allLive()),
+      handleToolCall(
+        dev2,
+        "tribe.send",
+        { to: "dev/4", message: "TAKING", type: "response", reply: requestId },
+        allLive(),
+      ),
     )
     expect(String(reply.error)).toContain(`settles ${requestId} from @dev/4`)
     expect(String(reply.error)).toContain("address it to @dev/4")
@@ -143,7 +148,12 @@ describe("#42344 a reply that settles a ball must be addressed to the ball's req
   it("refuses a live wrong seat: a verdict to @dev/14 on @dev/4's ball stays open", () => {
     const requestId = assign()
     const reply = parseToolJson(
-      handleToolCall(dev2, "tribe.send", { to: "@dev/14", message: "PASS", type: "verdict", reply: requestId }, allLive()),
+      handleToolCall(
+        dev2,
+        "tribe.send",
+        { to: "@dev/14", message: "PASS", type: "verdict", reply: requestId },
+        allLive(),
+      ),
     )
     expect(String(reply.error)).toContain("address it to @dev/4")
     expect(owed(dev2, "@dev/2")).toHaveLength(1)
@@ -167,11 +177,21 @@ describe("#42344 a reply that settles a ball must be addressed to the ball's req
   it("applies the same rule to one owner of a fanout ball", () => {
     const requestId = assign(["@dev/2", "@dev/14"], "all")
     const wrong = parseToolJson(
-      handleToolCall(dev2, "tribe.send", { to: "dev/4", message: "TAKING", type: "response", reply: requestId }, allLive()),
+      handleToolCall(
+        dev2,
+        "tribe.send",
+        { to: "dev/4", message: "TAKING", type: "response", reply: requestId },
+        allLive(),
+      ),
     )
     expect(String(wrong.error)).toContain("address it to @dev/4")
     const right = parseToolJson(
-      handleToolCall(dev2, "tribe.send", { to: "@dev/4", message: "TAKING", type: "response", reply: requestId }, allLive()),
+      handleToolCall(
+        dev2,
+        "tribe.send",
+        { to: "@dev/4", message: "TAKING", type: "response", reply: requestId },
+        allLive(),
+      ),
     )
     expect(right.tracker).toMatchObject({ closed: 1 })
   })
