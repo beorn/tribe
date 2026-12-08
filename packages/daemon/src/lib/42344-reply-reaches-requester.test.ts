@@ -140,6 +140,7 @@ describe("#42344 a reply that settles a ball must be addressed to the ball's req
     )
     expect(String(reply.error)).toContain(`settles ${requestId} from @dev/4`)
     expect(String(reply.error)).toContain("address it to @dev/4")
+    expect(String(reply.error)).toContain("dev/4 is not a known seat")
     expect(reply.tracker).toBeUndefined()
     expect(owed(dev2, "@dev/2")).toHaveLength(1)
     expect(rowsTo("dev/4")).toBe(0)

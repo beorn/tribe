@@ -981,7 +981,7 @@ function misaddressedReplyRefusal(
     .filter((name) => !held.has(name))
     .map((name) => {
       const nearest = nearestLiveName(name, held)
-      return `${name} was never a seat${nearest === undefined ? "" : ` (nearest: ${nearest})`}`
+      return `${name} is not a known seat${nearest === undefined ? "" : ` (nearest: ${nearest})`}`
     })
   return (
     `tribe.send: delivery refused - this reply settles ${open.request_id} from ${open.sender}; ` +
