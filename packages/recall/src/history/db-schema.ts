@@ -68,6 +68,19 @@ const MESSAGES_AU_BODY = `AFTER UPDATE OF content, tool_name, file_paths ON mess
   VALUES (new.id, new.content, new.tool_name, new.file_paths);
 END;`
 
+/** The unified content table, one statement shared by SCHEMA and migration v10 (#41851). */
+const CONTENT_TABLE = `
+-- Unified content table for searching everything
+CREATE TABLE IF NOT EXISTS content (
+  id INTEGER PRIMARY KEY,
+  content_type TEXT NOT NULL,  -- project knowledge type
+  source_id TEXT NOT NULL,     -- source identifier within that type
+  project_path TEXT,
+  title TEXT,
+  content TEXT NOT NULL,
+  timestamp INTEGER NOT NULL
+);`
+
 export const SCHEMA: readonly string[] = [
   `
 -- Original writes table (backwards compatible)
@@ -165,17 +178,7 @@ CREATE TABLE IF NOT EXISTS index_meta (
   key TEXT PRIMARY KEY,
   value TEXT
 );`,
-  `
--- Unified content table for searching everything
-CREATE TABLE IF NOT EXISTS content (
-  id INTEGER PRIMARY KEY,
-  content_type TEXT NOT NULL,  -- project knowledge type
-  source_id TEXT NOT NULL,     -- source identifier within that type
-  project_path TEXT,
-  title TEXT,
-  content TEXT NOT NULL,
-  timestamp INTEGER NOT NULL
-);`,
+  CONTENT_TABLE,
   `
 CREATE INDEX IF NOT EXISTS idx_content_type ON content(content_type);`,
   `CREATE INDEX IF NOT EXISTS idx_content_source ON content(source_id);`,
@@ -655,13 +658,14 @@ export const MIGRATION_STEPS: MigrationStep[] = [
   {
     // One project's rows of one type, read from the index alone (#37374): the doc reconciliation after each project's
     // doc walk otherwise reads every doc row of every project (610k rows, ~68 s a root on the live store, 340 roots a
-    // run). Versioned, never in SCHEMA, as v7. A store with no content table yet is skipped, as v2 skips a table it
-    // lacks: every real store past v2 has one (v2 indexes it), and a fresh store runs SCHEMA before this step.
+    // run). Versioned, never in SCHEMA, as v7. On an existing store the migrations run before SCHEMA, so a store with
+    // no content table yet gets it here, from SCHEMA's own statement, then the index: skipping it would stamp v10 and
+    // leave SCHEMA to create the table with no index, never built by a later open (#41851). The table is empty then,
+    // so the index costs nothing; SCHEMA adds its other indexes, FTS table and triggers after this step.
     version: 10,
     name: "content-type-project-covering-index",
     up: (db: Database) => {
-      const content = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'content'").get()
-      if (content === null) return
+      db.exec(assertSingleStatement(CONTENT_TABLE))
       db.exec("CREATE INDEX IF NOT EXISTS idx_content_type_project ON content(content_type, project_path, source_id)")
     },
   },
