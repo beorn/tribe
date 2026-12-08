@@ -947,7 +947,11 @@ function managedProcessSource(
       const observation = line === undefined ? undefined : processFromLine(line, result.exitCode === 0)
       if (observation !== undefined) return observation
       if (result.exitCode !== 0) return unavailable(stateRoot, "source-command-failed", commandFailedDetail(result))
-      return unavailable(stateRoot, "source-protocol-invalid", "command did not emit one valid process-observation/1 row")
+      return unavailable(
+        stateRoot,
+        "source-protocol-invalid",
+        "command did not emit one valid process-observation/1 row",
+      )
     },
     async readScalars() {
       const missingCli = missingInjectedHabCli(habCli)
