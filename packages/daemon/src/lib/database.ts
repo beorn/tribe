@@ -3163,13 +3163,17 @@ export function createStatements(db: Database) {
      *  live-cursor floor, and not evidence for an open ball. Both its question
      *  body and TAKING receipt remain durable until settlement, so a ball
      *  neither outlives its question nor silently becomes actionable again.
-     *  Oldest-first, LIMIT-bounded. */
+     *  Oldest-first, LIMIT-bounded.
+     *  42308: oldest-first BY ts, so the walk is the idx_messages_archive_ts range (ts < $cutoff) and stops at its end.
+     *  Ordered by seq it walked idx_messages_archive_seq testing ts on every table row, so whenever fewer rows were
+     *  eligible than $limit (the 90-day backlog drained: 9569 rows, then 25) it read every archived row to the end
+     *  of the index: 2.36M rows, about 1.6 GB and 26 s on the daemon's thread (2026-12-08 07:48 PST stall). */
     selectArchiveDeleteBatch: db.prepare(
       assertSingleStatement(`
 		SELECT a.id, a.seq
 		FROM messages_archive a
 		WHERE ${archiveDeleteEligiblePredicateSql("a")}
-		ORDER BY a.seq ASC
+		ORDER BY a.ts ASC, a.seq ASC
 		LIMIT $limit
 	`),
     ),
@@ -3179,13 +3183,13 @@ export function createStatements(db: Database) {
      *  export file is a durable copy of exactly the bytes the delete is about
      *  to remove. A cited tribe id whose row is deleted without this copy
      *  becomes dangling evidence, so the two statements share one predicate
-     *  and can never disagree. Oldest-first, LIMIT-bounded. */
+     *  and can never disagree. Oldest-first (by ts, as selectArchiveDeleteBatch, #42308), LIMIT-bounded. */
     selectArchiveRowsForExport: db.prepare(
       assertSingleStatement(`
 		SELECT a.seq, ${MESSAGE_ARCHIVE_COLUMNS_ALIASED}, a.archived_at
 		FROM messages_archive a
 		WHERE ${archiveDeleteEligiblePredicateSql("a")}
-		ORDER BY a.seq ASC
+		ORDER BY a.ts ASC, a.seq ASC
 		LIMIT $limit
 	`),
     ),

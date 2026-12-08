@@ -95,7 +95,9 @@
  *     that is a policy/tuning question, not a correctness one.
  *
  * Bounded work per tick: every phase is a SELECT candidates (indexed,
- * ORDER BY seq/rowid ASC, LIMIT batchSize) followed by a targeted
+ * oldest-first BY ts over the ts index, LIMIT batchSize; #42308: ordered by
+ * seq/rowid with a ts filter, a batch with fewer eligible rows than its LIMIT
+ * read the whole table) followed by a targeted
  * DELETE/INSERT ... WHERE id IN (...) over exactly those ids, wrapped in one
  * transaction — never a full-table scan or an unbounded DML statement. A
  * backlog larger than one batch simply takes more ticks to drain; see

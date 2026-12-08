@@ -19,6 +19,7 @@ import { join } from "node:path"
 import { gunzipSync, gzipSync } from "node:zlib"
 import { connect } from "node:net"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { assertSingleStatement } from "@bearly/sqlite"
 import { createScope } from "tribe-wire"
 
 import { createTribeContext } from "./context.ts"
@@ -370,6 +371,43 @@ describe("journal retention sweep", () => {
   // the sweep or one more seven-day batch run.
   // @level l2
   // @consumer The daemon's real socket/runtime lifecycle and journal history.
+  // 42308 (2026-12-08 07:48 PST, the Tribe daemon stalled 20-30 s reading ~1.5 GB): the archive-delete candidates
+  // were ordered by seq, so the read walked idx_messages_archive_seq testing ts on every table row and, whenever fewer
+  // rows were eligible than the LIMIT, went to the end of the index: every archived row. Ordered by ts, the read is the
+  // idx_messages_archive_ts range below the cutoff and nothing past it.
+  it("42308: the archive-delete candidates are read over the ts index, oldest first, never walking the newer rows", () => {
+    const { db, stmts } = setup()
+    const now = Date.now()
+    const cutoff = now - 90 * DAY
+    // The old rows' seqs interleave newer ones, as an archive-move backlog leaves them; most rows are recent.
+    insertArchived(db, { id: "old-b", seq: 50, ts: cutoff - 2 * DAY })
+    insertArchived(db, { id: "old-a", seq: 900, ts: cutoff - 3 * DAY })
+    insertArchived(db, { id: "old-c", seq: 10, ts: cutoff - 1 * DAY })
+    for (let seq = 100; seq < 400; seq += 1) insertArchived(db, { id: `new-${String(seq)}`, seq, ts: now - DAY })
+    const params = { $cutoff: cutoff, $cursor_floor: Number.MAX_SAFE_INTEGER, $limit: 500 }
+    for (const statement of [stmts.selectArchiveRowsForExport, stmts.selectArchiveDeleteBatch]) {
+      const plan = (
+        db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${statement.toString()}`)).all(params as never) as Array<{
+          parent: number
+          detail: string
+        }>
+      )
+        .filter((row) => row.parent === 0)
+        .map((row) => row.detail)
+      expect(plan[0], "the outer read is the ts range below the cutoff").toBe(
+        "SEARCH a USING INDEX idx_messages_archive_ts (ts<?)",
+      )
+      expect(plan.join("\n")).not.toMatch(/idx_messages_archive_seq|SCAN a\b/)
+      const ids = (statement.all(params as never) as Array<{ id: string }>).map((row) => row.id)
+      expect(ids, "fewer eligible than the limit: exactly the old rows, oldest first").toEqual([
+        "old-a",
+        "old-b",
+        "old-c",
+      ])
+    }
+    db.close()
+  })
+
   it("33937: the sweep waits for a yield and a mid-drain tick is skipped", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] })
     const prevArchiveWindow = process.env.TRIBE_RETENTION_ARCHIVE_WINDOW_MS
