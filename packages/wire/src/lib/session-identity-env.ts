@@ -16,6 +16,10 @@ export const TRIBE_PLUGIN_PROVIDER_PARENT_PID_ENV = "TRIBE_PLUGIN_PROVIDER_PAREN
 export const TRIBE_PLUGIN_REEXEC_EXIT_CODE_ENV = "TRIBE_PLUGIN_REEXEC_EXIT_CODE"
 export const TRIBE_PLUGIN_PERSONA_REFUSAL_EXIT_CODE_ENV = "TRIBE_PLUGIN_PERSONA_REFUSAL_EXIT_CODE"
 export const TRIBE_PLUGIN_RESUME_JOINED_ENV = "TRIBE_PLUGIN_RESUME_JOINED"
+/** #42077: the supervisor answered the host while degraded; this is the digest of the tool catalog it served. */
+export const TRIBE_PLUGIN_HANDOVER_CATALOG_ENV = "TRIBE_PLUGIN_HANDOVER_CATALOG"
+/** #42077: the host's own initialize params (JSON), which the degraded supervisor answered and kept for the adapter. */
+export const TRIBE_PLUGIN_HOST_INITIALIZE_ENV = "TRIBE_PLUGIN_HOST_INITIALIZE"
 export const TRIBE_PROVIDER_ENV = "TRIBE_PROVIDER"
 export const TRIBE_ROLE_ENV = "TRIBE_ROLE"
 export const TRIBE_SESSION_NAME_ENV = "TRIBE_SESSION_NAME"

@@ -9,18 +9,19 @@
 // capability variants live in one helper so channel/host-stream/pull wording can
 // differ without reintroducing role-level drift.
 //
-// This is a grep-guard: it reads the adapter SOURCE as text and never imports the
-// module (the adapter constructs an MCP Server + registers daemon handlers at load
-// time, so importing it has side effects we don't want in a unit test).
+// This is a grep-guard over lib/mcp-surface.ts, the one home of the initialize
+// instructions since #42077 (the adapter and the degraded plugin supervisor both
+// serve them), plus a check of the projected text for every role variant.
 // @source-grep the turn-start-instruction contract — every role's turn-start
 // inbox guidance routes through one shared `turnStartInboxCheck` constant capped
-// at 10 events — is read from `stdio-adapter.ts` text.
+// at 10 events — is read from `lib/mcp-surface.ts` text.
 import { readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
+import { tribeLaunchDelivery, tribeMcpInstructions } from "../src/lib/mcp-surface.ts"
 
-const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "../src/stdio-adapter.ts")
+const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "../src/lib/mcp-surface.ts")
 const src = readFileSync(SRC, "utf8")
 
 describe("turn-start inbox instruction (km 19442 context-flood guard)", () => {
@@ -32,7 +33,18 @@ describe("turn-start inbox instruction (km 19442 context-flood guard)", () => {
   })
 
   it("shares that one block across all three role variants (chief/member/pull)", () => {
-    expect((src.match(/\$\{turnStartInboxCheck\}/g) ?? []).length).toBe(3)
+    // Chief and member share the channel template; pull has its own: two interpolations, three variants.
+    expect((src.match(/\$\{turnStartInboxCheck\}/g) ?? []).length).toBe(2)
+    const variants = [
+      { delivery: "push", role: "chief" },
+      { delivery: "push", role: undefined },
+      { delivery: "pull", role: undefined },
+    ] as const
+    for (const variant of variants) {
+      const text = tribeMcpInstructions(tribeLaunchDelivery({ TRIBE_DELIVERY: variant.delivery }), variant.role)
+      expect((text.match(/Turn-start inbox check:/g) ?? []).length, `${variant.delivery} ${variant.role}`).toBe(1)
+      expect(text).toContain("tribe.fetch({ limit: 10 })")
+    }
   })
 
   it("makes the attention projection the shared turn-start view", () => {
@@ -81,7 +93,7 @@ describe("turn-start inbox instruction (km 19442 context-flood guard)", () => {
       expect(src, marker).not.toContain(marker)
     }
     expect((src.match(/const messagingInstruction\b/g) ?? []).length).toBe(1)
-    expect((src.match(/\$\{messagingInstruction\}/g) ?? []).length).toBe(3)
+    expect((src.match(/\$\{messagingInstruction\}/g) ?? []).length).toBe(2)
     expect(src).toContain("notify and status carry no instruction")
   })
 
@@ -89,9 +101,9 @@ describe("turn-start inbox instruction (km 19442 context-flood guard)", () => {
     expect(src).toContain("TRIBE_PULL_TRANSPORT")
     // Both the delivery and turn-start wording come from the capability the
     // session has at initialize: pull until tribe.join for an unjoined push session.
-    expect(src).toContain("const initialDeliveryCapability = currentDeliveryCapability()")
-    expect(src).toContain("deliveryCapabilityInstruction(initialDeliveryCapability)")
-    expect(src).toContain("const turnStartInboxCheck = turnStartInboxCheckForDelivery(initialDeliveryCapability)")
+    expect(src).toContain("const capability = launch.unjoined")
+    expect(src).toContain("deliveryCapabilityInstruction(capability)")
+    expect(src).toContain("const turnStartInboxCheck = turnStartInboxCheckForDelivery(capability)")
     expect(src).not.toContain("native Codex should use CLI")
     expect(src).not.toContain("Silver UI/Silvercode")
   })

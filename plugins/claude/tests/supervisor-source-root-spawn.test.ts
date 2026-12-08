@@ -13,7 +13,7 @@
  * @testonly none
  */
 import { spawn, type ChildProcess } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type Server } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -155,26 +155,16 @@ describe("the supervisor spawns the adapter from the daemon's landing root", () 
     expect(supervisor.exitCode).toBeNull()
   }, 20_000)
 
-  it("a cold-start give-up leaves one durable exit row naming the reason (28920)", async () => {
-    // The terminal give-up used to leave only a stderr line in the host's own capture,
-    // which nobody reads for a seat that goes dark. It is the same terminal event as
-    // every other adapter exit, so it must leave the same durable row.
+  it("a cold-start give-up is no longer terminal: no exit and no exit row (#42077 supersedes 28920)", async () => {
+    // 28920 made the terminal give-up leave a durable exit row, because a seat that went dark had no record. #42077
+    // removes the darkness instead: the supervisor answers the host itself and keeps waiting for the root
+    // (supervisor-degraded-handover.test.ts), so nothing exits and there is no exit to record.
     const exitsPath = join(dir, "tribe-adapter-exits.jsonl")
     await startFakeDaemon({ sessions: [] })
     const supervisor = startSupervisor({ [PLUGIN_CODE_ROOT_WINDOW_ENV]: "300" })
-    await vi.waitFor(() => expect(supervisor.exitCode).toBe(2), { timeout: 8_000 })
+    await new Promise((done) => setTimeout(done, 2_000))
+    expect(supervisor.exitCode).toBeNull()
     expect(spawnRecord()).toBeNull()
-    const rows: unknown[] = readFileSync(exitsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-    expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({ instance_id: null, adapter_pid: null, code: null, signal: null, decision: "stop" })
-    expect((rows[0] as { reason?: unknown }).reason).toContain("no code root within 300 ms of the cold start")
-    // @cto 857b0478 (28920 step 3, reading B): the row is what the reader of a dark seat actually sees, so the
-    // remedy rides the reason, host-neutral - no host is named in code.
-    expect((rows[0] as { reason?: unknown }).reason).toContain(
-      "a host that does not respawn this child leaves the seat dark; relaunch the seat",
-    )
+    expect(existsSync(exitsPath)).toBe(false)
   }, 20_000)
 })

@@ -43,7 +43,20 @@ import {
   type SupervisorClaimWatch,
 } from "./supervisor-claim.ts"
 import { readParentPid } from "tribe-wire/lib/process-parent"
-import { TRIBE_NAME_ENV, TRIBE_PLUGIN_ADAPTER_CHILD_ENV } from "tribe-wire/lib/session-identity-env"
+import {
+  TRIBE_NAME_ENV,
+  TRIBE_PLUGIN_ADAPTER_CHILD_ENV,
+  TRIBE_PLUGIN_HANDOVER_CATALOG_ENV,
+  TRIBE_PLUGIN_HOST_INITIALIZE_ENV,
+} from "tribe-wire/lib/session-identity-env"
+import { tribeLaunchDelivery } from "tribe-wire/lib/mcp-surface"
+import {
+  startDegradedServer,
+  startStdinProxy,
+  type DegradedServer,
+  type DegradedState,
+  type StdinProxy,
+} from "./supervisor-degraded.ts"
 
 const PLUGIN_CHILD = TRIBE_PLUGIN_ADAPTER_CHILD_ENV
 const REEXEC_EXIT_CODE = PLUGIN_REEXEC_EXIT_CODE
@@ -117,6 +130,7 @@ type AdapterCodeRoot =
 async function resolveAdapterCodeRoot(
   isFirstSpawn: () => boolean,
   isStopping: () => boolean,
+  onTry: (state: DegradedState) => void = () => {},
 ): Promise<AdapterCodeRoot> {
   const windowMs = codeRootWaitWindowMs(process.env, (line) => process.stderr.write(`${line}\n`))
   const waitStartedAt = Date.now()
@@ -139,7 +153,8 @@ async function resolveAdapterCodeRoot(
       `tribe plugin supervisor: no landing root to spawn the adapter from (${failure}); attempt ${attempt + 1}` +
         (decision.giveUp ? `; ${decision.reason}\n` : `, retrying in ${decision.retryDelayMs} ms\n`),
     )
-    if (decision.giveUp) return { kind: "unpublished", reason: decision.reason }
+    if (decision.giveUp) return { kind: "unpublished", reason: `${failure}; ${decision.reason}` }
+    onTry({ cause: failure, attempt: attempt + 1, nextInMs: decision.retryDelayMs })
     await waitForRetry(decision.retryDelayMs)
     attempt += 1
   }
@@ -173,6 +188,9 @@ async function superviseAdapter(): Promise<void> {
   // with it and announces only when the acknowledged mode differs.
   let announcedDelivery: string | undefined
   let claimWatch: SupervisorClaimWatch | null = null
+  // #42077: set once a cold start answered the host itself; the stdin proxy exists once a landing adapter took over.
+  let degraded: DegradedServer | null = null
+  let stdinProxy: StdinProxy | null = null
   const exitRecord = resolveAdapterExitRecord(process.env)
   // 29567: a provider run inside this seat inherits the seat's launch declaration. Its supervisor must neither claim
   // the seat's slot nor connect as the seat, so it records its own row in the seat's exit record and exits.
@@ -232,33 +250,33 @@ async function superviseAdapter(): Promise<void> {
   while (!stopping) {
     const startedAt = Date.now()
     const resolution = await resolveAdapterCodeRoot(
-      () => firstSpawn,
+      // Once degraded, the cold start is over: the wait never gives up again (respawn policy).
+      () => firstSpawn && degraded === null,
       () => stopping,
+      (state) => degraded?.note(state),
     )
     if (resolution.kind === "unpublished") {
-      // NO SILENT ERRORS (28920): this give-up is terminal for the host's MCP endpoint. After a daemon restart a
-      // claude or codex seat re-registers its transport on its own; a cursor seat does not, and its endpoint stays
-      // disconnected until the seat is relaunched, so `hh-hab up <seat> --relaunch` is the recovery and a wait is
-      // not. It is therefore recorded as the same durable exit row every other terminal exit leaves, and the ROW
-      // carries the remedy, host-neutrally - "a host that does not respawn this child leaves the seat dark; relaunch
-      // the seat" - because the row is what the reader of a dark seat actually sees (@cto 857b0478). No host is
-      // named there: one supervisor serves claude, codex and cursor alike. Until now the only trace was this stderr
-      // line in the host's own capture, which nobody reads for a seat that has gone dark.
-      recordAdapterExit(exitRecord, {
-        adapterPid: undefined,
-        code: null,
-        signal: null,
-        decision: "stop",
-        reason:
-          `refused to start the adapter without a daemon-published landing root; ${resolution.reason}; ` +
-          "a host that does not respawn this child leaves the seat dark; relaunch the seat",
-      })
-      process.stderr.write(
-        "tribe plugin supervisor: refused to start the adapter without a daemon-published landing root; " +
-          "the host session needs a running tribe daemon (exit 2)\n",
+      // #42077 (@cto 2933146c, 1074102d): the cold start's handshake budget is spent and the daemon has published no
+      // landing root. Giving up here used to be terminal: no claude-acp or codex host respawns an MCP server, so
+      // the seat stayed without Tribe for the life of its host process (2026-12-08: eight hosted seats). The
+      // supervisor now answers the host itself from the adapter's own surface (data, never adapter code: 27531)
+      // and keeps waiting for the root with the respawn backoff, forever; the handover below starts the landing
+      // adapter when it appears. No exit row: nothing exited, and the seat is visibly not joined meanwhile.
+      const launch = tribeLaunchDelivery(
+        buildPluginAdapterEnvironment(process.env, providerParent.pid, undefined, exitRecord.path, announcedDelivery),
       )
-      process.exitCode = 2
-      return
+      const role = parseTribeArgs().role
+      degraded = startDegradedServer(
+        launch,
+        typeof role === "string" ? role : undefined,
+        { cause: resolution.reason, attempt: 0, nextInMs: 0 },
+        {
+          input: process.stdin,
+          write: (line) => process.stdout.write(line),
+          log: (line) => process.stderr.write(`${line}\n`),
+        },
+      )
+      continue
     }
     // A stop handler may have run while that reply was in flight, and neither the wait nor this path used to look
     // (28380): a child born now would outlive the host that just went away, and the forwarded signal has no active
@@ -271,24 +289,58 @@ async function superviseAdapter(): Promise<void> {
     }
     const codeRoot = resolution.root
     const canResumeJoined = resumeJoined && resumeName !== undefined
-    const stdio: Array<"inherit" | "ignore" | "ipc" | number> = ["inherit", "inherit", "inherit", "ipc"]
+    // #42077 handover: the first spawn after a degraded start takes the session over as a respawn. The host's
+    // stdin has been read by the supervisor, so from here on it reaches every adapter through a pipe the supervisor
+    // feeds: first the bytes read but not yet parsed, then everything after (@cto 1074102d condition 2).
+    let handoverEnv: Record<string, string> = {}
+    if (degraded !== null && stdinProxy === null) {
+      const handover = degraded.handover()
+      stdinProxy = startStdinProxy(process.stdin, handover.remainder)
+      handoverEnv = {
+        [TRIBE_PLUGIN_HANDOVER_CATALOG_ENV]: handover.servedCatalogDigest ?? "",
+        [TRIBE_PLUGIN_HOST_INITIALIZE_ENV]: JSON.stringify(handover.hostInitialize),
+      }
+    }
+    const stdio: Array<"inherit" | "pipe" | "ignore" | "ipc" | number> = [
+      stdinProxy === null ? "inherit" : "pipe",
+      "inherit",
+      "inherit",
+      "ipc",
+    ]
     active = spawn(process.execPath, [adapterEntryForRoot(codeRoot), ...process.argv.slice(2)], {
       stdio,
-      env: buildPluginAdapterEnvironment(
-        process.env,
-        providerParent.pid,
-        canResumeJoined && resumeName !== undefined ? { name: resumeName } : undefined,
-        exitRecord.path,
-        announcedDelivery,
-      ),
+      env: {
+        ...buildPluginAdapterEnvironment(
+          process.env,
+          providerParent.pid,
+          canResumeJoined && resumeName !== undefined ? { name: resumeName } : undefined,
+          exitRecord.path,
+          announcedDelivery,
+        ),
+        ...handoverEnv,
+      },
     })
+    if (stdinProxy !== null && active.stdin !== null) stdinProxy.attach(active.stdin)
+    const handedOver = Object.keys(handoverEnv).length > 0
+    if (handedOver) {
+      process.stderr.write(
+        `tribe plugin supervisor: degraded session handed to the landing adapter (pid ${active.pid ?? "unknown"}, root ${codeRoot})\n`,
+      )
+    }
     firstSpawn = false
+    let registrationLogged = !handedOver
     active.on("message", (message) => {
       const identity = supervisedIdentity(message)
       if (identity !== undefined) {
         resumeName = identity.name
         reportedJoined = identity.joined
         if (identity.announcedDelivery !== undefined) announcedDelivery = identity.announcedDelivery
+        if (!registrationLogged) {
+          registrationLogged = true
+          process.stderr.write(
+            `tribe plugin supervisor: the landing adapter registered as ${identity.name} after the degraded start; tribe is connected\n`,
+          )
+        }
       }
     })
     const adapterPid = active.pid

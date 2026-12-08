@@ -107,7 +107,6 @@ import {
 } from "./lib/delivery-ledger.ts"
 import { evaluateCwdPolicy, probeCwd, readCwdPolicyFromEnv, type CwdEvaluation } from "./lib/cwd-guardrail.ts"
 import {
-  deliveryCapabilityInstruction,
   resolveDeliveryCapability,
   resolveJoinDelivery,
   validateDeliveryAcknowledgement,
@@ -115,6 +114,15 @@ import {
   type TribeDeliveryCapability,
 } from "./lib/delivery.ts"
 import { adapterLaunchIdentity } from "./lib/adapter-launch-identity.ts"
+import { TRIBE_PLUGIN_HANDOVER_CATALOG_ENV, TRIBE_PLUGIN_HOST_INITIALIZE_ENV } from "./lib/session-identity-env.ts"
+import {
+  TRIBE_MCP_SERVER_INFO,
+  tribeLaunchDelivery,
+  tribeMcpCapabilities,
+  tribeMcpInstructions,
+  tribeToolCatalogDigest,
+  tribeUnjoinedToolList,
+} from "./lib/mcp-surface.ts"
 import {
   TRIBE_PLUGIN_ADAPTER_CHILD_ENV,
   TRIBE_PLUGIN_ADAPTER_EXIT_RECORD_ENV,
@@ -316,20 +324,16 @@ const CLAUDE_SESSION_NAME = resolveClaudeSessionName()
 // MCP-only clients without a Claude channel reader (codex, gemini, hermes,
 // etc.) should run with TRIBE_DELIVERY=pull so the daemon queues events for
 // tribe.fetch instead of fanning them out down a Claude-specific notification
-// channel.
-const DELIVERY = process.env.TRIBE_DELIVERY === "pull" ? "pull" : "push"
-const CLAUDE_CHANNEL_ENABLED = DELIVERY === "push"
-const PULL_TRANSPORT = process.env.TRIBE_PULL_TRANSPORT ?? process.env.TRIBE_WAIT_TRANSPORT
-const DELIVERY_CAPABILITY = resolveDeliveryCapability({
-  delivery: DELIVERY,
-  channel: CLAUDE_CHANNEL_ENABLED,
-  pullTransport: PULL_TRANSPORT,
-})
+// channel. lib/mcp-surface.ts reads these facts once, for the adapter and the
+// plugin supervisor alike (#42077).
+const LAUNCH_DELIVERY = tribeLaunchDelivery(process.env)
+const DELIVERY = LAUNCH_DELIVERY.delivery
+const CLAUDE_CHANNEL_ENABLED = LAUNCH_DELIVERY.channelEnabled
+const PULL_TRANSPORT = LAUNCH_DELIVERY.pullTransport
+const DELIVERY_CAPABILITY = LAUNCH_DELIVERY.configured
 // What a session that has not joined actually gets: the daemon holds it as pull
 // (see currentDeliveryCapability), so that is what its model is told.
-const UNJOINED_DELIVERY_CAPABILITY = CLAUDE_CHANNEL_ENABLED
-  ? resolveDeliveryCapability({ delivery: "pull", channel: false, pullTransport: PULL_TRANSPORT })
-  : DELIVERY_CAPABILITY
+const UNJOINED_DELIVERY_CAPABILITY = LAUNCH_DELIVERY.unjoined
 
 // A launch controller may declare one existing daemon filter as session
 // configuration. The adapter forwards it on register so the session is never
@@ -339,7 +343,7 @@ const INITIAL_FILTER_MODE = initialFilterModeFromEnv(process.env.TRIBE_FILTER_MO
 // the model explicitly calls tribe.join. Keep pre-join delivery pull-only, but
 // seed explicit @personas at register time so configured Codex identities
 // (`TRIBE_NAME=@chief`, `@agent/N`, etc.) never surface as unknown-*.
-const REQUIRE_EXPLICIT_JOIN = process.env.TRIBE_REQUIRE_JOIN !== "0"
+const REQUIRE_EXPLICIT_JOIN = LAUNCH_DELIVERY.requireExplicitJoin
 const LAUNCH_NAME = typeof args.name === "string" && args.name.trim().length > 0 ? args.name.trim() : undefined
 // 21768 — a MALFORMED launch name is an operator error, not a hint to fall back
 // on. The daemon would reject it at register/join anyway, so degrading to an
@@ -1446,89 +1450,6 @@ function repairPrimaryInPlace(): Promise<boolean> {
 // MCP Server
 // ---------------------------------------------------------------------------
 
-// The initialize instructions are re-read by the model on every turn, so they carry only what a session needs
-// before its first tool call: how to join, how delivery works, and the turn-start inbox check. Everything else
-// (ball rules, receipt semantics, transport vocabulary) lives in the plugin skill's tool reference, read on
-// demand. They are fixed at initialize and remain conservative: the startup banner and tools/list report the
-// acknowledged delivery afterwards.
-const joinInstruction = `Call tribe.join with your launch name and no role: the daemon registers every session as a plain member, and chief is a hat the coordination layer assigns, never a daemon role.`
-const initialDeliveryCapability = currentDeliveryCapability()
-const channelEnvelopeIntro =
-  'After the startup banner confirms acknowledged transportDelivery=push, tribe messages arrive inline as <channel source="tribe" from="..." type="..." message_id="..."> envelopes. A request, query or assign arrives as the read directive "read your tribe inbox now: <message id>" and carries NO body: its text, and whether it is still owed, come from your own read (tribe.fetch or tribe.inbox), never from the envelope. Verdict, response, notify and status rows keep their body inline.'
-const deliveryInstruction = `${deliveryCapabilityInstruction(initialDeliveryCapability)} Read your turn-start inbox until the startup banner confirms your acknowledged transportDelivery${REQUIRE_EXPLICIT_JOIN ? "; push stays unavailable until tribe.join is acknowledged" : ""}. An unacknowledged banner names the cause.`
-const attentionProjectionInstruction =
-  "- A default fetch returns `attention.actionable_unread` (request/query/verdict/assign, direct responses, and a direct status/notify whose ref names an open ball you are party to) and up to 10 `attention.pending_balls` ahead of ambient events; `tribe.pending` returns the full pile. A row with `replay: true` was already shown: not new, never re-acknowledge it."
-
-// Shared turn-start inbox guidance for every role variant. Kept deliberately
-// SMALL: the turn-start call is a small catch-up drain, NOT a full replay. The
-// old `limit: 50` window re-pulled already-seen ambient traffic on every turn
-// and flooded long-running agent context. See km @km/tribe/19442.
-function turnStartInboxCheckForDelivery(capability: TribeDeliveryCapability): string {
-  const shared = `${attentionProjectionInstruction}
-- Catch up with a SMALL drain, tribe.fetch({ limit: 10 }); never replay a large window every turn.
-- For one peer's latest, tribe.fetch({ with: <your session name>, limit: 10 }) or tribe.fetch({ from: <peer>, limit: 10 }) returns the newest matching rows.
-- Act only on actionable rows; ignore ambient joins, commits and notification-only events unless asked.`
-  if (capability.idleStrategy === "channel") {
-    return `Turn-start inbox check:
-- New messages arrive inline as <channel> envelopes; read those first, no fetch is needed to receive them.
-${shared}`
-  }
-  if (capability.idleStrategy === "host-stream") {
-    return `Turn-start inbox check:
-- Host-provided Tribe stream events may already be visible; handle actionable streamed rows first.
-${shared}`
-  }
-  return `Turn-start inbox check:
-- This session is pull-delivery: use the advertised inbox-wait cadence for idle waits, then a small catch-up drain.
-${shared}`
-}
-
-const turnStartInboxCheck = turnStartInboxCheckForDelivery(initialDeliveryCapability)
-
-const messagingInstruction = `Messaging:
-- A message that needs an answer is a request, query or assign; notify and status carry no instruction. Settle a ball with reply: its request id.
-- Send only what changes what someone else should know; progress belongs in the work's own record, never in a broadcast.
-- Sub-agents share your tribe connection; they are not separate members.
-- Keep messages short and plain text; markdown renders as escaped text.`
-
-const userFacingOutputInstruction = `User-facing output: silent by default; never narrate "noted", "acknowledged" or "still waiting" for channel messages or reminder loops. When every <channel> tag in a turn carries the type prefix notification-only:do-not-acknowledge-or-respond-to:, the reply is zero characters: no tool calls, no text, no filler.`
-
-const chiefInstructions = `${channelEnvelopeIntro}
-
-You are the chief of a tribe: the coordinator of the sessions working on this project. Assign work and answer queries with tribe.send; broadcast only what every session must know.
-
-${joinInstruction}
-
-${deliveryInstruction}
-
-${turnStartInboxCheck}
-
-${messagingInstruction}
-
-${userFacingOutputInstruction}`
-
-const memberInstructions = `${channelEnvelopeIntro}
-
-You are a tribe member: a worker session coordinated by the chief.
-
-${joinInstruction}
-
-${deliveryInstruction}
-
-${turnStartInboxCheck}
-
-${messagingInstruction}
-
-${userFacingOutputInstruction}`
-
-const pullInstructions = `Tribe coordination is available through MCP tools.
-
-${turnStartInboxCheck}
-
-${deliveryInstruction}
-
-${messagingInstruction}`
-
 // `experimental["claude/channel"]` registers this MCP server as a Claude Code
 // *channel source*. Claude Code reads this capability from the `initialize`
 // response, then captures every `notifications/claude/channel` notification
@@ -1548,26 +1469,14 @@ ${messagingInstruction}`
 // not wake an idle REPL). Channels-as-delivery is still correct: messages
 // arrive, queue, and drain on the next turn. The `/loop` heartbeat is the
 // interim wake mechanism until #44380 lands.
+// The surface (server info, capabilities, instructions) is lib/mcp-surface.ts's, shared with the plugin
+// supervisor that answers the host while the daemon is down (#42077). The instructions' role is the launch-time
+// hint (`args.role`): the daemon has not connected yet, so a daemon-assigned role is not available this early.
 // oxlint-disable-next-line typescript/no-deprecated -- the adapter is built on the low-level Server (see its declaration)
-mcp = new Server(
-  { name: "tribe", version: "0.14.1" },
-  {
-    capabilities: {
-      ...(CLAUDE_CHANNEL_ENABLED ? { experimental: { "claude/channel": {} } } : {}),
-      tools: {},
-    },
-    // Role for the `initialize` instructions must be known synchronously
-    // (the daemon hasn't connected yet — see the non-blocking daemon block).
-    // `args.role` is the launch-time hint; daemon-assigned role isn't
-    // available this early. Members are the common case; a chief is launched
-    // with the role hint.
-    instructions: CLAUDE_CHANNEL_ENABLED
-      ? args.role === "chief"
-        ? chiefInstructions
-        : memberInstructions
-      : pullInstructions,
-  },
-)
+mcp = new Server(TRIBE_MCP_SERVER_INFO, {
+  capabilities: tribeMcpCapabilities(LAUNCH_DELIVERY),
+  instructions: tribeMcpInstructions(LAUNCH_DELIVERY, typeof args.role === "string" ? args.role : undefined),
+})
 
 // ---------------------------------------------------------------------------
 // Tools — forward all to daemon
@@ -1760,6 +1669,30 @@ process.stdin.once("close", shutdownAfterHarnessExit)
 
 // Connect MCP to Claude Code
 await mcp.connect(new StdioServerTransport())
+
+// #42077: this adapter took over a session the plugin supervisor answered while the daemon was down. The host's
+// initialize was the supervisor's to answer and stays the session's (@cto 1074102d condition 3), so it is named here,
+// never re-negotiated. The host cached the catalog the supervisor served; it is told to re-list only when this
+// landing's catalog really differs (condition 4).
+const handoverCatalog = process.env[TRIBE_PLUGIN_HANDOVER_CATALOG_ENV]
+if (handoverCatalog !== undefined) {
+  const hostInitialize = process.env[TRIBE_PLUGIN_HOST_INITIALIZE_ENV] ?? "null"
+  const landingCatalog = tribeToolCatalogDigest(tribeUnjoinedToolList(LAUNCH_DELIVERY))
+  const differs = handoverCatalog !== "" && handoverCatalog !== landingCatalog
+  log.info?.(
+    `took over a degraded session from the plugin supervisor; host initialize ${hostInitialize.slice(0, 300)}; ` +
+      (handoverCatalog === ""
+        ? "the host had not listed tools"
+        : differs
+          ? `served catalog ${handoverCatalog} differs from this landing's ${landingCatalog}: sending tools/list_changed`
+          : `catalog ${landingCatalog} unchanged`),
+  )
+  if (differs) {
+    void mcp.sendToolListChanged().catch((error: unknown) => {
+      log.warn?.(`tools/list_changed after the handover failed: ${errorMessage(error)}`)
+    })
+  }
+}
 
 // Surface the cwd-guardrail decision on the tribe channel so the agent sees
 // it next to other startup signals. Wrapped in setTimeout to give the MCP
