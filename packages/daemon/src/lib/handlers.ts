@@ -951,6 +951,46 @@ function serviceReplyRefusal(ctx: TribeContext, sender: string, replyId: string)
   )
 }
 
+/**
+ * #42344 (@cto 5a105f90): a reply that settles a ball must reach the one who asked. A response or verdict whose `reply`
+ * names an open ball of the sender's, but whose `to` leaves out that ball's requester, is refused before it is stored or
+ * settles anything; the ball stays open. Specimen: @dev/2 answered @dev/4's assign with to "dev/4" (sigil dropped), and
+ * the ball closed while the row sat under a name nobody reads. A live wrong seat ("@dev/14") is refused the same way.
+ * A reply with no open ball (late, or never tracked) settles nothing and is left as before; a broadcast reaches everyone.
+ */
+function misaddressedReplyRefusal(
+  ctx: TribeContext,
+  sender: string,
+  replyId: string,
+  recipients: string | string[],
+): string | null {
+  if (recipients === "*") return null
+  const open = ctx.stmts.selectPendingForReplyRecipient.get({ $reply_id: replyId, $recipient: sender }) as {
+    request_id: string
+    sender: string
+  } | null
+  if (open === null) return null
+  const to = Array.isArray(recipients) ? recipients : [recipients]
+  if (to.includes(open.sender)) return null
+  const held = new Set(
+    (ctx.db.prepare(assertSingleStatement("SELECT DISTINCT name FROM sessions")).all() as Array<{ name: string }>).map(
+      (row) => row.name,
+    ),
+  )
+  const hints = to
+    .filter((name) => !held.has(name))
+    .map((name) => {
+      const nearest = nearestLiveName(name, held)
+      return `${name} was never a seat${nearest === undefined ? "" : ` (nearest: ${nearest})`}`
+    })
+  return (
+    `tribe.send: delivery refused - this reply settles ${open.request_id} from ${open.sender}; ` +
+    `address it to ${open.sender} (to was ${to.join(", ")})` +
+    (hints.length === 0 ? "" : `; ${hints.join("; ")}`) +
+    "; nothing was stored and the ball stays open"
+  )
+}
+
 function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResult {
   // The tribe-wire daemon is role-agnostic (F12 of
   // @km/tribe/15496-coordination-drift): every message type is delivered to
@@ -1083,6 +1123,10 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   const sender = ctx.getName()
   if (replyId !== null) {
     const refusal = serviceReplyRefusal(ctx, sender, replyId)
+    if (refusal !== null) return jsonResult({ error: refusal })
+  }
+  if (replyId !== null && (msgType === "response" || msgType === "verdict")) {
+    const refusal = misaddressedReplyRefusal(ctx, sender, replyId, recipients)
     if (refusal !== null) return jsonResult({ error: refusal })
   }
   // #34150: write-path expiry conversion for unclaimed solicitations.
