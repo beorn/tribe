@@ -3002,7 +3002,7 @@ export async function collectFullMetrics(
   // that never asks becomes the daemon that says why it cannot ask.
   const [processObservation, scalarObservation] =
     processSource.kind === "managed"
-      ? await Promise.all([processSource.read(), processSource.readScalars()])
+      ? await processSource.readBoth()
       : processSource.kind === "misconfigured"
         ? ([
             { kind: "standalone-os" },

@@ -333,6 +333,52 @@ describe("neutral health process source", () => {
     )
   })
 
+  it("readBoth takes both observations from ONE census start, equal to the two single reads (#41986)", async () => {
+    // The health monitor read both kinds every 10 s as two hab starts (~0.8 CPU-s of startup each, 12 a minute
+    // measured 2026-12-07). One `--kind both` run must give the same two observations.
+    const unavailableScalars = {
+      detail: "no scalar row",
+      kind: "unavailable",
+      reason: "scalar-fact-unavailable",
+      schema: "host-scalar-observation/1",
+    }
+    const pinned = { ...availablePayload, diagnostic: { ...availablePayload.diagnostic, location: "/hab" } }
+    for (const [exitCode, scalars] of [
+      [0, scalarPayload],
+      [1, unavailableScalars],
+    ] as const) {
+      const runCommand = vi.fn(async (argv: readonly string[]) => ({
+        exitCode: argv.includes("both") ? exitCode : 0,
+        stderr: "",
+        stdout: argv.includes("both")
+          ? `${JSON.stringify(availablePayload)}\n${JSON.stringify(scalars)}\n`
+          : `${JSON.stringify(argv.includes("scalars") ? scalarPayload : availablePayload)}\n`,
+      }))
+      const source = createHealthProcessSource({ env: { HAB_SERVICE_NAME: "wire", HAB_SESSION_DIR: "/hab/tribe" }, runCommand })
+      if (source.kind !== "managed") throw new Error("expected managed source")
+      await expect(source.readBoth(), `exit ${exitCode}`).resolves.toEqual([pinned, scalars])
+      expect(runCommand.mock.calls.map(([argv]) => argv)).toEqual([
+        ["hab", "sysmon", "snapshot", "--state-root", "/hab", "--kind", "both", "--max-age-ms", "90000", "--json"],
+      ])
+    }
+  })
+
+  it("readBoth fails both rows closed, by name, when the run fails or prints the wrong shape (#41986)", async () => {
+    for (const [result, reason] of [
+      [{ exitCode: 2, stderr: "hab sysmon snapshot: --kind requires processes or scalars", stdout: "" }, "source-command-failed"],
+      [{ exitCode: 0, stderr: "", stdout: `${JSON.stringify(availablePayload)}\n` }, "source-protocol-invalid"],
+    ] as const) {
+      const source = createHealthProcessSource({
+        env: { HAB_SERVICE_NAME: "wire", HAB_SESSION_DIR: "/hab/tribe" },
+        runCommand: async () => result,
+      })
+      if (source.kind !== "managed") throw new Error("expected managed source")
+      const [processes, scalars] = await source.readBoth()
+      expect(processes).toMatchObject({ kind: "unavailable", reason, schema: "process-observation/1" })
+      expect(scalars).toMatchObject({ kind: "unavailable", reason, schema: "host-scalar-observation/1" })
+    }
+  })
+
   it("fails closed on command failure and names query, location, and excluded fallback", async () => {
     const source = createHealthProcessSource({
       env: { HAB_SERVICE_NAME: "wire", HAB_SESSION_DIR: "/hab/tribe" },

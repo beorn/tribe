@@ -99,7 +99,9 @@ function managed(
   value: CanonicalProcessObservation,
   scalars: CanonicalHostScalarObservation = scalarObservation(),
 ): HealthProcessSource {
-  return { kind: "managed", read: vi.fn(async () => value), readScalars: vi.fn(async () => scalars) }
+  const read = vi.fn(async () => value)
+  const readScalars = vi.fn(async () => scalars)
+  return { kind: "managed", read, readScalars, readBoth: async () => [await read(), await readScalars()] as const }
 }
 
 function scalarObservation(): Extract<CanonicalHostScalarObservation, { kind: "available" }> {

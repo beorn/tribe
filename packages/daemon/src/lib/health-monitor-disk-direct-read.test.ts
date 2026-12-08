@@ -86,6 +86,7 @@ function blindSource(): HealthProcessSource {
     kind: "managed",
     read: async () => noProcesses(),
     readScalars: async () => scalars,
+    readBoth: async () => [noProcesses(), scalars] as const,
   }
 }
 
@@ -215,6 +216,7 @@ describe("the direct read wired into collection", () => {
       kind: "managed",
       read: async () => noProcesses(),
       readScalars: async () => scalars,
+      readBoth: async () => [noProcesses(), scalars] as const,
     }
 
     const { metrics } = await collectFullMetrics(source, { readDiskCapacity: reader })

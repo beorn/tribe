@@ -339,6 +339,8 @@ export type HealthProcessSource =
       readonly kind: "managed"
       readonly read: () => Promise<CanonicalProcessObservation>
       readonly readScalars: () => Promise<CanonicalHostScalarObservation>
+      /** Both observations from one census run (`--kind both`): what the health monitor reads each tick (#41986). */
+      readonly readBoth: () => Promise<readonly [CanonicalProcessObservation, CanonicalHostScalarObservation]>
     }
 
 export interface HealthProcessSourceOptions {
@@ -881,104 +883,126 @@ function managedProcessSource(
     }
   }
 
+  const missingCliDetail = (missingCli: string): string =>
+    `HAB_CLI_BIN names ${missingCli}, which does not exist; the promoted landing's hab was expected there, and no PATH fallback was taken (28657)`
+
+  // One census line to its observation, or undefined when the line is no valid row for this run's exit status.
+  // availableOk says whether that status allows an available row: exit 0 for one kind; exit 0 or 1 for --kind both,
+  // whose 1 only means one of the two rows is unavailable, and each row says which (#41986).
+  function processFromLine(line: string, availableOk: boolean): CanonicalProcessObservation | undefined {
+    let parsed: CanonicalProcessObservation | undefined
+    try {
+      parsed = parseObservation(JSON.parse(line))
+    } catch {
+      // silent-fallback-allow: parse failure falls through to typed unavailable
+      return undefined
+    }
+    if (parsed === undefined || !(availableOk || parsed.kind === "unavailable")) return undefined
+    // diagnostic.location is the --state-root the census used (stateRoot), not the controller session dir. The
+    // formatter reprints it as the manual command (@i/1-instruments/24962). hab sysmon ECHOES the RESOLVED journal dir
+    // (<stateRoot>/habmod) as its own location, so a census that ran fine against <stateRoot> came back claiming the
+    // wrong root and the reprint was unrunnable (one `habmod` too deep) — pin the location to the root WE invoked, the
+    // only one the reprint can run (@i/4-supervision/28186).
+    // The pin must not LAUNDER a location it did not expect: hab resolves `--state-root X` at X/<session>, so those
+    // two are the only honest echoes. Anything else names some OTHER root, and overwriting it with ours would turn a
+    // wrong-root observation into a plausible one (@cto on 28186).
+    const echoed = parsed.diagnostic.location
+    if (echoed !== stateRoot && echoed !== join(stateRoot, HABD_SESSION_NAME)) {
+      return unavailable(
+        stateRoot,
+        "source-protocol-invalid",
+        `census reported location ${echoed}, neither ${stateRoot} nor ${join(stateRoot, HABD_SESSION_NAME)}`,
+      )
+    }
+    return { ...parsed, diagnostic: { ...parsed.diagnostic, location: stateRoot } }
+  }
+
+  function scalarFromLine(line: string, availableOk: boolean): CanonicalHostScalarObservation | undefined {
+    let parsed: CanonicalHostScalarObservation | undefined
+    try {
+      parsed = parseScalarObservation(JSON.parse(line))
+    } catch {
+      // silent-fallback-allow: parse failure falls through to typed unavailable
+      return undefined
+    }
+    if (parsed === undefined || !(availableOk || parsed.kind === "unavailable")) return undefined
+    noteLoad(parsed)
+    return parsed
+  }
+
+  function commandFailedDetail(result: BoundedProcessCommandResult): string {
+    return `exit=${result.exitCode}${result.stderr.trim() === "" ? "" : ` stderr=${result.stderr.trim()}`}`
+  }
+
   return {
     kind: "managed",
     async read() {
       const missingCli = missingInjectedHabCli(habCli)
-      if (missingCli !== undefined) {
-        return unavailable(
-          stateRoot,
-          "source-cli-missing",
-          `HAB_CLI_BIN names ${missingCli}, which does not exist; the promoted landing's hab was expected there, and no PATH fallback was taken (28657)`,
-        )
-      }
-      const argv = sysmonArgv([])
-      const invoked = await invoke(argv)
-      // diagnostic.location is the --state-root the census used (stateRoot),
-      // not the controller session dir. The formatter reprints it as the
-      // manual command (@i/1-instruments/24962). hab sysmon ECHOES the RESOLVED
-      // journal dir (<stateRoot>/habmod) as its own location, so a census that
-      // ran fine against <stateRoot> came back claiming the wrong root and the
-      // reprint was unrunnable (one `habmod` too deep) — pin the location to
-      // the root WE invoked, the only one the reprint can run (@i/4-supervision/28186).
+      if (missingCli !== undefined) return unavailable(stateRoot, "source-cli-missing", missingCliDetail(missingCli))
+      const invoked = await invoke(sysmonArgv([]))
       if (!invoked.ok) return unavailable(stateRoot, invoked.reason, invoked.detail)
       const result = invoked.result
       const lines = result.stdout.trim().split("\n").filter(Boolean)
-      if (lines.length === 1) {
-        try {
-          const line = lines[0]
-          if (line === undefined) return unavailable(stateRoot, "source-protocol-invalid")
-          const parsed = parseObservation(JSON.parse(line))
-          if (parsed !== undefined && (result.exitCode === 0 || parsed.kind === "unavailable")) {
-            // The pin below must not LAUNDER a location it did not expect: hab resolves `--state-root X` at
-            // X/<session>, so those two are the only honest echoes. Anything else names some OTHER root, and
-            // overwriting it with ours would turn a wrong-root observation into a plausible one (@cto on 28186).
-            const echoed = parsed.diagnostic.location
-            if (echoed !== stateRoot && echoed !== join(stateRoot, HABD_SESSION_NAME)) {
-              return unavailable(
-                stateRoot,
-                "source-protocol-invalid",
-                `census reported location ${echoed}, neither ${stateRoot} nor ${join(stateRoot, HABD_SESSION_NAME)}`,
-              )
-            }
-            return { ...parsed, diagnostic: { ...parsed.diagnostic, location: stateRoot } }
-          }
-        } catch {
-          // silent-fallback-allow: parse failure falls through to typed unavailable
-        }
-      }
-      if (result.exitCode !== 0) {
-        return unavailable(
-          stateRoot,
-          "source-command-failed",
-          `exit=${result.exitCode}${result.stderr.trim() === "" ? "" : ` stderr=${result.stderr.trim()}`}`,
-        )
-      }
-      return unavailable(
-        stateRoot,
-        "source-protocol-invalid",
-        "command did not emit one valid process-observation/1 row",
-      )
+      const line = lines.length === 1 ? lines[0] : undefined
+      const observation = line === undefined ? undefined : processFromLine(line, result.exitCode === 0)
+      if (observation !== undefined) return observation
+      if (result.exitCode !== 0) return unavailable(stateRoot, "source-command-failed", commandFailedDetail(result))
+      return unavailable(stateRoot, "source-protocol-invalid", "command did not emit one valid process-observation/1 row")
     },
     async readScalars() {
       const missingCli = missingInjectedHabCli(habCli)
       if (missingCli !== undefined) {
-        return scalarUnavailable(
-          controllerSessionDir,
-          "source-cli-missing",
-          `HAB_CLI_BIN names ${missingCli}, which does not exist; the promoted landing's hab was expected there, and no PATH fallback was taken (28657)`,
-        )
+        return scalarUnavailable(controllerSessionDir, "source-cli-missing", missingCliDetail(missingCli))
       }
-      const argv = sysmonArgv(["--kind", "scalars"])
-      const invoked = await invoke(argv)
+      const invoked = await invoke(sysmonArgv(["--kind", "scalars"]))
       if (!invoked.ok) return scalarUnavailable(controllerSessionDir, invoked.reason, invoked.detail)
       const result = invoked.result
       const lines = result.stdout.trim().split("\n").filter(Boolean)
-      if (lines.length === 1) {
-        try {
-          const line = lines[0]
-          if (line === undefined) return scalarUnavailable(controllerSessionDir, "source-protocol-invalid")
-          const parsed = parseScalarObservation(JSON.parse(line))
-          if (parsed !== undefined && (result.exitCode === 0 || parsed.kind === "unavailable")) {
-            noteLoad(parsed)
-            return parsed
-          }
-        } catch {
-          // silent-fallback-allow: parse failure falls through to typed unavailable
-        }
-      }
+      const line = lines.length === 1 ? lines[0] : undefined
+      const observation = line === undefined ? undefined : scalarFromLine(line, result.exitCode === 0)
+      if (observation !== undefined) return observation
       if (result.exitCode !== 0) {
-        return scalarUnavailable(
-          controllerSessionDir,
-          "source-command-failed",
-          `exit=${result.exitCode}${result.stderr.trim() === "" ? "" : ` stderr=${result.stderr.trim()}`}`,
-        )
+        return scalarUnavailable(controllerSessionDir, "source-command-failed", commandFailedDetail(result))
       }
       return scalarUnavailable(
         controllerSessionDir,
         "source-protocol-invalid",
         "command did not emit one valid host-scalar-observation/1 row",
       )
+    },
+    // #41986: the monitor needs both every tick, and two snapshots were two hab starts (~0.8 CPU-s of startup each,
+    // 12 a minute). `--kind both` prints the process row, then the scalar row, from one start.
+    async readBoth() {
+      const missingCli = missingInjectedHabCli(habCli)
+      if (missingCli !== undefined) {
+        return [
+          unavailable(stateRoot, "source-cli-missing", missingCliDetail(missingCli)),
+          scalarUnavailable(controllerSessionDir, "source-cli-missing", missingCliDetail(missingCli)),
+        ] as const
+      }
+      const invoked = await invoke(sysmonArgv(["--kind", "both"]))
+      if (!invoked.ok) {
+        return [
+          unavailable(stateRoot, invoked.reason, invoked.detail),
+          scalarUnavailable(controllerSessionDir, invoked.reason, invoked.detail),
+        ] as const
+      }
+      const result = invoked.result
+      const lines = result.stdout.trim().split("\n").filter(Boolean)
+      const statusAllowsAvailable = result.exitCode === 0 || result.exitCode === 1
+      const [processLine, scalarLine] = lines.length === 2 ? lines : []
+      const processes = processLine === undefined ? undefined : processFromLine(processLine, statusAllowsAvailable)
+      const scalars = scalarLine === undefined ? undefined : scalarFromLine(scalarLine, statusAllowsAvailable)
+      const failed = (row: string, at: number): { reason: string; detail: string } =>
+        statusAllowsAvailable
+          ? { reason: "source-protocol-invalid", detail: `command did not emit a valid ${row} row as line ${at} of 2` }
+          : { reason: "source-command-failed", detail: commandFailedDetail(result) }
+      const processFailure = failed("process-observation/1", 1)
+      const scalarFailure = failed("host-scalar-observation/1", 2)
+      return [
+        processes ?? unavailable(stateRoot, processFailure.reason, processFailure.detail),
+        scalars ?? scalarUnavailable(controllerSessionDir, scalarFailure.reason, scalarFailure.detail),
+      ] as const
     },
   }
 }
