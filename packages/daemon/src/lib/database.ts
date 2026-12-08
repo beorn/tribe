@@ -2404,6 +2404,8 @@ export function createStatements(db: Database) {
     // can reconnect before its launch-bearing child after daemon restart; the
     // adopted durable member must retain the provenance that child promoted.
     // Explicit non-null values still replace the prior identity.
+    // #42503: the same launch reconnecting (a daemon restart, not a seat restart) keeps its started_at, which bounds
+    // the acted-since-delivery retirement and the coordination watch tracking window. Right-hand columns read the old row.
     upsertSession: db.prepare(`
 		INSERT INTO sessions (id, name, role, domains, pid, cwd, project_id, claude_session_id, claude_session_name, identity_token, mailbox_authority_hash, launch_id, launch_parent_pid, launch_parent_start_time, started_at, updated_at, delivery, account, provider)
 		VALUES ($id, $name, $role, $domains, $pid, $cwd, $project_id, $claude_session_id, $claude_session_name, $identity_token, $mailbox_authority_hash, $launch_id, $launch_parent_pid, $launch_parent_start_time, $now, $now, COALESCE($delivery, 'push'), $account, $provider)
@@ -2417,7 +2419,11 @@ export function createStatements(db: Database) {
 			launch_parent_pid = COALESCE($launch_parent_pid, launch_parent_pid),
 			-- The start time belongs to the pid it was read for: a new pid brings its own, even none.
 			launch_parent_start_time = CASE WHEN $launch_parent_pid IS NULL THEN launch_parent_start_time ELSE $launch_parent_start_time END,
-			started_at = $now, updated_at = $now,
+			started_at = CASE
+				WHEN $launch_id IS NOT NULL AND $launch_parent_pid IS NOT NULL
+					AND launch_id IS $launch_id AND launch_parent_pid IS $launch_parent_pid
+				THEN started_at ELSE $now END,
+			updated_at = $now,
 			delivery = COALESCE($delivery, delivery, 'push'),
 			account = COALESCE($account, account),
 			provider = COALESCE($provider, provider)
