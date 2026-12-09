@@ -23,7 +23,14 @@ type Refusal = {
   /** Register attempts refused for this name since it last succeeded (#39476): one is a one-off, several in seconds
    *  is a transport replaying, and the page has to be able to say which. */
   readonly attempts: number
+  /** When this run of refusals began: the first refusal since the name last registered (#42100). */
+  readonly since: number
+  /** When a repeating refusal of this name was last logged, if ever: see {@link RegistrationRefusals.sayDue}. */
+  readonly saidAt: number | undefined
 }
+
+/** #42100 (@cto 18d07792): how often a refusal its claimant keeps retrying is logged again while it lasts. */
+export const DUPLICATE_STILL_SAID_EVERY_MS = 10 * 60_000
 
 export type RegistrationRefusals = {
   note(
@@ -32,8 +39,14 @@ export type RegistrationRefusals = {
     identity: { readonly pid: number; readonly launchId: string | null },
     detail?: { readonly rule?: string; readonly reason?: string },
   ): void
-  /** A successful register under `name` clears that member's own refusal; another habitat's expires by TTL only. */
-  registered(name: string): void
+  /** A successful register under `name` clears that member's own refusal and returns it; another habitat's expires by
+   *  TTL only. */
+  registered(name: string): Readonly<{ kind: string; attempts: number; since: number }> | undefined
+  /** This name's current run of refusals, if one is open: how many, and since when (#42100). */
+  episode(name: string): Readonly<{ attempts: number; since: number }> | undefined
+  /** Whether a refusal of `name` that keeps repeating is due a log line now: its first, then one every `everyMs`
+   *  (#42100). A true answer marks it said. Call before {@link note} so the first refusal of a run reads as due. */
+  sayDue(name: string, now: number, everyMs: number): boolean
   unresolved(
     now: number,
     live: ReadonlyArray<{ readonly name: string; readonly pid: number; readonly launchId: string | null }>,
@@ -56,10 +69,26 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
         launchId: identity.launchId,
         foreignReason: foreign ? (detail?.reason ?? "no reason given") : null,
         attempts: (previous?.attempts ?? 0) + 1,
+        since: previous?.since ?? Date.now(),
+        // A run's first refusal is always said (sayDue answers true with no run open), so it starts marked said.
+        saidAt: previous === undefined ? Date.now() : previous.saidAt,
       })
     },
     registered(name) {
+      const cleared = refusals.get(name)
       refusals.delete(name)
+      return cleared === undefined ? undefined : { kind: cleared.kind, attempts: cleared.attempts, since: cleared.since }
+    },
+    episode(name) {
+      const open = refusals.get(name)
+      return open === undefined ? undefined : { attempts: open.attempts, since: open.since }
+    },
+    sayDue(name, now, everyMs) {
+      const open = refusals.get(name)
+      if (open === undefined) return true
+      if (open.saidAt !== undefined && now - open.saidAt < everyMs) return false
+      refusals.set(name, { ...open, saidAt: now })
+      return true
     },
     /**
      * Refusals still unresolved because the REFUSED transport never got in. A live holder under the same name is

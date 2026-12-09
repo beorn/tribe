@@ -876,6 +876,62 @@ function isDeliberateDaemonRefusal(error: unknown): boolean {
 }
 
 /**
+ * #42100 (@cto 18d07792): the one deliberate refusal a retry CAN change. The daemon refuses a register whose
+ * generation a live instance already holds under another launch parent (`identity-generation-duplicate`); that
+ * clears the moment the holder leaves, so it is a handoff its claimant waits out, not a verdict. Its sibling
+ * `identity-generation-stale` (a successor holds a newer generation) is final and stays a deliberate refusal.
+ */
+export function isHandoffRefusal(error: unknown): boolean {
+  if (!isDeliberateDaemonRefusal(error)) return false
+  const data = (error as { data?: unknown }).data
+  if (data === null || typeof data !== "object") return false
+  const { kind, reason } = data as { kind?: unknown; reason?: unknown }
+  return kind === "foreign-identity-transport" && reason === "identity-generation-duplicate"
+}
+
+/** The backoff ceiling for any other registration retry. */
+const REGISTRATION_RETRY_CAP_MS = 10_000
+/** #42100: a handoff usually clears in seconds, so its retries start as quick as any other; a holder that stays may
+ *  stay for hours, so they then grow to this ceiling instead of asking every 10 s for good. */
+export const HANDOFF_RETRY_CAP_MS = 60_000
+/** #42100: how often a handoff refusal that keeps repeating is logged again while it lasts. */
+const HANDOFF_STILL_SAID_EVERY_MS = 10 * 60_000
+
+/** The delay before retry `attempt` (1-based) after `lastError`: doubling from 500 ms to the cap that error earns. */
+function registrationRetryDelayMs(attempt: number, lastError: unknown): number {
+  const cap = isHandoffRefusal(lastError) ? HANDOFF_RETRY_CAP_MS : REGISTRATION_RETRY_CAP_MS
+  return Math.min(500 * 2 ** Math.min(attempt - 1, 16), cap)
+}
+
+/**
+ * #42100: says a run of handoff refusals once when it starts, again every {@link HANDOFF_STILL_SAID_EVERY_MS} while it
+ * lasts, and once when it clears, never once per retry. Each line names the holder, from the refusal's own text.
+ */
+function createHandoffLog(now: () => number = Date.now) {
+  let run: { since: number; refusals: number; saidAt: number } | undefined
+  return {
+    refused(error: unknown): void {
+      const text = error instanceof Error ? error.message : String(error)
+      const at = now()
+      if (run === undefined) {
+        run = { since: at, refusals: 1, saidAt: at }
+        log.warn?.(`${text}; retrying until that holder leaves (up to every ${HANDOFF_RETRY_CAP_MS / 1000} s)`)
+        return
+      }
+      run.refusals += 1
+      if (at - run.saidAt < HANDOFF_STILL_SAID_EVERY_MS) return
+      run.saidAt = at
+      log.warn?.(`${text}; still refused after ${run.refusals} attempts over ${Math.round((at - run.since) / 60_000)} min`)
+    },
+    cleared(): void {
+      if (run === undefined) return
+      log.info?.(`registered after ${run.refusals} refusals as a live duplicate over ${Math.round((now() - run.since) / 1000)} s`)
+      run = undefined
+    },
+  }
+}
+
+/**
  * Create a client that auto-reconnects on disconnect.
  * Wraps connectOrStart + register/subscribe in a single reusable pattern.
  *
@@ -911,6 +967,7 @@ export async function createReconnectingClient(opts: ReconnectingClientOpts): Pr
   const readOperatorCapability = createOperatorCapabilityReader()
   let closed = false
   let registering: DaemonClient | undefined
+  const handoff = createHandoffLog()
 
   async function connectAndRegister(): Promise<DaemonClient> {
     const candidate = await connectOrStartWithCapability(socketPath, startOpts, readOperatorCapability)
@@ -924,10 +981,13 @@ export async function createReconnectingClient(opts: ReconnectingClientOpts): Pr
       if (onConnect) await onConnect(candidate)
     } catch (error) {
       candidate.close()
-      throw isDeliberateDaemonRefusal(error) ? error : new RegistrationError(error)
+      // #42100: a handoff refusal is retried like a lost registration race, every other deliberate refusal is final.
+      if (isHandoffRefusal(error)) handoff.refused(error)
+      throw isDeliberateDaemonRefusal(error) && !isHandoffRefusal(error) ? error : new RegistrationError(error)
     } finally {
       if (registering === candidate) registering = undefined
     }
+    handoff.cleared()
     return candidate
   }
 
@@ -965,7 +1025,7 @@ export async function createReconnectingClient(opts: ReconnectingClientOpts): Pr
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       // Attempt 0 never delays — the overwhelmingly common case (connects
       // on the first try) must not pay an artificial startup tax.
-      if (attempt > 0) await timers.delay(Math.min(500 * 2 ** (attempt - 1), 10_000))
+      if (attempt > 0) await timers.delay(registrationRetryDelayMs(attempt, lastError))
       try {
         return await connectAndRegister()
       } catch (error) {
@@ -1012,7 +1072,7 @@ export async function createReconnectingClient(opts: ReconnectingClientOpts): Pr
         let lastError: unknown = new Error("Reconnect exhausted without an attempt")
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           if (closed) return
-          const ms = Math.min(500 * 2 ** attempt, 10_000)
+          const ms = registrationRetryDelayMs(attempt + 1, lastError)
           try {
             await timers.delay(ms)
           } catch {

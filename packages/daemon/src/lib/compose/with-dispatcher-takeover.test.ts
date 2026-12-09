@@ -5760,3 +5760,76 @@ function createFakeServer(): Server {
   }
   return server as unknown as Server
 }
+
+/**
+ * #42100 (@cto 18d07792): a second instance of one verified generation, under another launch parent, is refused while
+ * the holder lives and registers once it leaves. Its client retries the refusal until then, so the daemon says it once
+ * per run (then every 10 min), never once per retry, and names the holder's pid and launch parent so the second
+ * process can be found.
+ */
+describe("a live duplicate of one generation (#42100)", () => {
+  it("is refused naming the holder, said once for a run of retries, and registers once the holder leaves", async () => {
+    // The holder is a stand-in that exits (12-08 09:08Z): a process that has already exited, so once its transport is
+    // gone the daemon has no live launch to hold the name for.
+    const holderPid = spawnSync("true").pid
+    expect(holderPid).toBeGreaterThan(0)
+    const claimantPid = process.pid
+    const verifier = {
+      path: "/stub/identity-verifier.ts",
+      suppliesGen: true,
+      verify: async (token: string): Promise<IdentityVerdict> => {
+        if (token !== "token-g3") throw new Error(`stub has no verdict for ${token}`)
+        return { result: "verified", actor: "@dev/7", sid: "sid-dev7", gen: 3, habitatRoot: "/test/habitat" }
+      },
+    }
+    const harness = createDispatcherHarness({ identityVerifier: verifier })
+    cleanup = harness.dispose
+    const join = (connId: string, pid: number) => {
+      harness.addPendingClient(connId)
+      return harness.register(connId, {
+        name: "@dev/7",
+        pid,
+        project: "/tmp/p",
+        launchParentPid: pid,
+        idToken: "token-g3",
+        delivery: "pull",
+        takeover: true,
+      })
+    }
+    parseResult<RegisterResult>(await join("holder", holderPid))
+
+    const warnings: string[] = []
+    const infos: string[] = []
+    const previousLevel = getLogLevel()
+    const quiet = [vi.spyOn(console, "warn").mockImplementation(() => {}), vi.spyOn(console, "info").mockImplementation(() => {})]
+    setLogLevel("info")
+    const unsubscribe = addWriter((_formatted, level, _namespace, event) => {
+      if (!("message" in event)) return
+      if (level === "warn") warnings.push(String(event.message))
+      if (level === "info") infos.push(String(event.message))
+    })
+    try {
+      for (const attempt of [1, 2, 3]) {
+        const refusal = parseError(await join(`claimant-${attempt}`, claimantPid)) as { message: string; data?: Record<string, unknown> }
+        expect(refusal.data).toMatchObject({
+          kind: "foreign-identity-transport",
+          reason: "identity-generation-duplicate",
+          holder: { name: "@dev/7", gen: 3, pid: holderPid, launchParentPid: holderPid },
+        })
+        expect(refusal.message).toContain(`(pid ${holderPid}, launch parent ${holderPid})`)
+        // The client closes a refused candidate before it retries (client.ts connectAndRegister).
+        harness.dropClient(`claimant-${attempt}`)
+      }
+      expect(warnings.filter((line) => line.includes("is already held by a live instance"))).toHaveLength(1)
+
+      harness.dropClient("holder")
+      const joined = parseResult<RegisterResult>(await join("claimant-4", claimantPid))
+      expect(joined.name).toBe("@dev/7")
+      expect(infos.filter((line) => line.includes("@dev/7: registered after 3 refused attempts (foreign-identity-transport)"))).toHaveLength(1)
+    } finally {
+      unsubscribe()
+      setLogLevel(previousLevel)
+      for (const spy of quiet) spy.mockRestore()
+    }
+  })
+})

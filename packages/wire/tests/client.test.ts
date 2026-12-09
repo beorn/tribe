@@ -1782,3 +1782,93 @@ process.exitCode = await (await import(${JSON.stringify(new URL(`file://${daemon
     }
   }, 40_000)
 })
+
+/**
+ * #42100 (@cto GO 18d07792): a register refused because a live holder already holds this generation under another
+ * launch parent (`identity-generation-duplicate`) clears when that holder leaves. On 12-08 09:08Z an adapter so refused
+ * stayed alive and unregistered until a hab down/up, because the initial connect treated every numeric refusal as
+ * permanent. A stale generation (`identity-generation-stale`) is permanent: a successor already holds a newer one.
+ */
+describe("a register refused as a live duplicate of this generation (#42100)", () => {
+  let tmpDir: string
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "tribe-dup-"))
+  })
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  const refusal = (reason: string) => ({
+    kind: "foreign-identity-transport",
+    reason,
+    transport: { name: "@dev/11", gen: 89 },
+    holder: { name: "@dev/11", gen: 89 },
+  })
+
+  /** A daemon that refuses `register` with `reason` while `holderPresent()` says so, then accepts it. */
+  async function daemonRefusingWhile(sock: string, reason: string, holderPresent: () => boolean) {
+    let registers = 0
+    const server = createServer((socket) => {
+      const parse = createLineParser((msg) => {
+        if (!isRequest(msg)) return
+        if (msg.method === "register") {
+          registers += 1
+          socket.write(
+            holderPresent()
+              ? makeError(msg.id, -32003, "register refused: @dev/11 generation 89 is already held by a live instance (pid 972150) under another launch parent", refusal(reason))
+              : makeResponse(msg.id, { ok: true }),
+          )
+          return
+        }
+        socket.write(makeResponse(msg.id, { echoed: msg.params }))
+      })
+      socket.on("data", parse)
+      socket.on("error", () => {})
+    })
+    await new Promise<void>((resolve) => server.listen(sock, resolve))
+    return { server, registers: () => registers }
+  }
+
+  it("registers without a restart once the holder leaves", async () => {
+    const sock = join(tmpDir, "duplicate.sock")
+    let holderPresent = true
+    const daemon = await daemonRefusingWhile(sock, "identity-generation-duplicate", () => holderPresent)
+    try {
+      const connecting = createReconnectingClient({
+        socketPath: sock,
+        noSpawn: true,
+        maxAttempts: Number.POSITIVE_INFINITY,
+        async onConnect(c) {
+          await c.call("register", {})
+        },
+      })
+      await vi.waitFor(() => expect(daemon.registers()).toBeGreaterThanOrEqual(2), { timeout: 5_000 })
+      holderPresent = false
+      const client = await connecting
+      expect(await client.call("echo", { hi: true })).toEqual({ echoed: { hi: true } })
+      client.close()
+    } finally {
+      await new Promise<void>((resolve) => daemon.server.close(() => resolve()))
+    }
+  }, 15_000)
+
+  it("keeps a stale generation's refusal terminal: one register, then the refusal", async () => {
+    const sock = join(tmpDir, "stale.sock")
+    const daemon = await daemonRefusingWhile(sock, "identity-generation-stale", () => true)
+    try {
+      await expect(
+        createReconnectingClient({
+          socketPath: sock,
+          noSpawn: true,
+          maxAttempts: Number.POSITIVE_INFINITY,
+          async onConnect(c) {
+            await c.call("register", {})
+          },
+        }),
+      ).rejects.toMatchObject({ code: -32003 })
+      expect(daemon.registers()).toBe(1)
+    } finally {
+      await new Promise<void>((resolve) => daemon.server.close(() => resolve()))
+    }
+  })
+})

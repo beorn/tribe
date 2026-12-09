@@ -125,7 +125,7 @@ import {
   type LoadedIdentityVerifier,
   type SessionAuthority,
 } from "../identity-verifier.ts"
-import { createRegistrationRefusals } from "../registration-refusals.ts"
+import { createRegistrationRefusals, DUPLICATE_STILL_SAID_EVERY_MS } from "../registration-refusals.ts"
 
 const log = createLogger("tribe:dispatcher")
 // Known non-journal operations only: new routes stay visible until classified.
@@ -3434,12 +3434,23 @@ export function withDispatcher<
                 verifiedGen <= held.gen
               ) {
                 const stale = verifiedGen < held.gen
+                const holderParent = holder.launchParentPid === null ? "no launch parent" : `launch parent ${holder.launchParentPid}`
                 const message = stale
                   ? `register refused: ${resolvedName} generation ${verifiedGen} is older than the live ` +
                     `holder's generation ${held.gen} (pid ${holder.pid}); a stale instance never displaces its successor`
                   : `register refused: ${resolvedName} generation ${verifiedGen} is already held by a live instance ` +
-                    `(pid ${holder.pid}) under another launch parent`
-                log.warn?.(message)
+                    `(pid ${holder.pid}, ${holderParent}) under another launch parent`
+                // #42100 (@cto 18d07792): a duplicate clears when its holder leaves, and its claimant retries until
+                // then, so it is said at the episode's first refusal and every DUPLICATE_STILL_SAID_EVERY_MS after,
+                // never once per retry. A stale generation is terminal: its claimant does not retry, so it is said each time.
+                const episode = stale ? undefined : registrationRefusals.episode(resolvedName)
+                if (stale || registrationRefusals.sayDue(resolvedName, Date.now(), DUPLICATE_STILL_SAID_EVERY_MS)) {
+                  log.warn?.(
+                    episode === undefined
+                      ? message
+                      : `${message}; still refused after ${episode.attempts + 1} attempts over ${Math.round((Date.now() - episode.since) / 60_000)} min`,
+                  )
+                }
                 return refuseRegister(
                   id,
                   resolvedName,
@@ -3449,7 +3460,7 @@ export function withDispatcher<
                       kind: "foreign-identity-transport",
                       reason: stale ? "identity-generation-stale" : "identity-generation-duplicate",
                       transport: { name: resolvedName, gen: verifiedGen },
-                      holder: { name: holder.name, gen: held.gen },
+                      holder: { name: holder.name, gen: held.gen, pid: holder.pid, launchParentPid: holder.launchParentPid },
                     },
                   },
                   // 29686 (@cto B1 of c81bc71d): the one producer, never `launchIdentity.id`. This arm is reachable
@@ -3520,16 +3531,19 @@ export function withDispatcher<
               // no-contention registration. Otherwise a fresh adapter from a
               // displaced launch can replay the env bit and steal the persona
               // back from its deliberate successor (21049).
-              const takeoverAuthorized = !launchIdentity || claimLaunchTakeover(resolvedName, launchIdentity, connId)
               const holders = Array.from(clients.values()).filter(
                 (client) => client.id !== connId && client.name === resolvedName,
               )
               const holder = holders[0]
+              // #42100 (@cto 18d07792): the precedence fence runs BEFORE the launch's takeover is spent. A claimant it
+              // refuses took nothing, so its capability stays unspent; spending it first made every retry of a live
+              // duplicate a "takeover replay" name conflict, and the duplicate never cleared once its holder left.
+              for (const displaced of holders) {
+                const refusal = precedenceRefusal(displaced)
+                if (refusal !== null) return refusal
+              }
+              const takeoverAuthorized = !launchIdentity || claimLaunchTakeover(resolvedName, launchIdentity, connId)
               if (holder && takeoverAuthorized) {
-                for (const displaced of holders) {
-                  const refusal = precedenceRefusal(displaced)
-                  if (refusal !== null) return refusal
-                }
                 const oldPids = [...new Set(holders.map((client) => client.pid))]
                 log.warn?.(
                   `takeover: superseding live holder of "${resolvedName}" (old pid ${holder.pid}, old pids ${oldPids.join(",")}, old session ${holder.ctx.sessionId}, new pid ${clientPid})`,
@@ -3705,7 +3719,10 @@ export function withDispatcher<
               .prepare("SELECT key, value FROM coordination WHERE project_id = ?")
               .all(projectId) as Array<{ key: string; value: string | null }>
 
-            registrationRefusals.registered(name)
+            const cleared = registrationRefusals.registered(name)
+            if (cleared !== undefined && cleared.attempts > 1) {
+              log.info?.(`${name}: registered after ${cleared.attempts} refused attempts (${cleared.kind}) over ${Math.round((Date.now() - cleared.since) / 1000)} s`)
+            }
             return makeResponse(id, {
               sessionId: clientCtx.sessionId,
               // 25074 3c-2b (@cto b58e4715): the launch identity this register was keyed under (null for a legacy
