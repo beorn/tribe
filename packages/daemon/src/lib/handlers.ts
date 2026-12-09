@@ -958,6 +958,24 @@ function serviceReplyRefusal(ctx: TribeContext, sender: string, replyId: string)
  * the ball closed while the row sat under a name nobody reads. A live wrong seat ("@dev/14") is refused the same way.
  * A reply with no open ball (late, or never tracked) settles nothing and is left as before; a broadcast reaches everyone.
  */
+/**
+ * #42344 (@cto 268dbd77): the name a ball's requester reads now. pending_request.sender is the name the request was
+ * sent under, and a rename (tribe.rename, tryInitialRename) renames the session row in place without touching it, so
+ * the request's own message row names the one source: its session, whose name is the requester's current one. A
+ * session a takeover tombstoned is history, and a request with no session row (archived, ended) keeps the stored name.
+ */
+function requesterCurrentName(ctx: TribeContext, messageId: string, storedSender: string): string {
+  const row = ctx.db
+    .prepare(
+      assertSingleStatement(
+        "SELECT s.name AS name FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = ?",
+      ),
+    )
+    .get(messageId) as { name: string } | null
+  if (row === null || isTakeoverTombstoneName(row.name)) return storedSender
+  return row.name
+}
+
 function misaddressedReplyRefusal(
   ctx: TribeContext,
   sender: string,
@@ -968,10 +986,12 @@ function misaddressedReplyRefusal(
   const open = ctx.stmts.selectPendingForReplyRecipient.get({ $reply_id: replyId, $recipient: sender }) as {
     request_id: string
     sender: string
+    message_id: string
   } | null
   if (open === null) return null
+  const requester = requesterCurrentName(ctx, open.message_id, open.sender)
   const to = Array.isArray(recipients) ? recipients : [recipients]
-  if (to.includes(open.sender)) return null
+  if (to.includes(requester)) return null
   const held = new Set(
     (ctx.db.prepare(assertSingleStatement("SELECT DISTINCT name FROM sessions")).all() as Array<{ name: string }>).map(
       (row) => row.name,
@@ -984,8 +1004,8 @@ function misaddressedReplyRefusal(
       return `${name} is not a known seat${nearest === undefined ? "" : ` (nearest: ${nearest})`}`
     })
   return (
-    `tribe.send: delivery refused - this reply settles ${open.request_id} from ${open.sender}; ` +
-    `address it to ${open.sender} (to was ${to.join(", ")})` +
+    `tribe.send: delivery refused - this reply settles ${open.request_id} from ${requester}; ` +
+    `address it to ${requester} (to was ${to.join(", ")})` +
     (hints.length === 0 ? "" : `; ${hints.join("; ")}`) +
     "; nothing was stored and the ball stays open"
   )
