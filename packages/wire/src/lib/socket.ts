@@ -120,7 +120,7 @@ export function protocolVersionMismatchMessage(
 // Re-exports from the surrounding tribe-client package
 // ---------------------------------------------------------------------------
 
-export { connectExisting, connectToDaemon, isSocketAlive, waitForSocketAlive } from "../client.ts"
+export { connectExisting, connectToDaemon, isHandoffRefusal, isSocketAlive, waitForSocketAlive } from "../client.ts"
 export { createLineParser } from "../parser.ts"
 export {
   isNotification,

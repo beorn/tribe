@@ -29,6 +29,7 @@ import {
   resolveSocketPath,
   connectToDaemon,
   createReconnectingClient,
+  isHandoffRefusal,
   isSupportedProtocolVersion,
   negotiateProtocolVersion,
   protocolVersionAdvertisement,
@@ -939,6 +940,8 @@ let unretryableRegisterRefusal: string | null = null
 const UNRETRYABLE_REGISTER_REFUSAL_KINDS: readonly string[] = [...FOREIGN_REFUSAL_KINDS, "identity-contradicted"]
 
 function isUnretryableRegisterRefusal(err: unknown): boolean {
+  // #42100 (@cto 18d07792): a live duplicate of this generation clears when its holder leaves; the client retries it.
+  if (isHandoffRefusal(err)) return false
   const data = (err as { data?: unknown } | null)?.data
   // 25074 3b — a token the daemon's verifier contradicts, or one naming another actor, is refused the same way:
   // retrying cannot change what the token proves. A verifier fault is not here; it may clear, so it retries.
@@ -1244,6 +1247,10 @@ function startDaemonConnection(): Promise<DaemonClient> {
           managedRegistrationConflicts += 1
           setRequiredMcpTransportHealth("closed", errorMessage(err))
         }
+        // #42100 (@cto 18d07792): while a live holder keeps this generation the seat is not dark by its own fault and
+        // not closed for good: health says who holds it (the refusal names the holder's pid and launch parent), so a
+        // pane sweep or hab ps finds the second process, and the client retries until that holder leaves.
+        if (isHandoffRefusal(err)) setRequiredMcpTransportHealth("advertised", errorMessage(err))
         if (isUnretryableRegisterRefusal(err)) {
           unretryableRegisterRefusal = errorMessage(err)
           log.warn?.(unretryableRegisterRefusal)
