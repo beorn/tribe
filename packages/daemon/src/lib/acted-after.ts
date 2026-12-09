@@ -155,7 +155,10 @@ export function readActedAfterBind(db: Database, session: string): ActedAfterBin
 /** A turn-end receipt, stamped with the daemon's clock (the same clock `last_delivered_at` uses). */
 export type TurnEndReceipt = { session: string; launchId: string; launchParentPid: number; receivedAt: number }
 
-const turnEndStatements = new WeakMap<Database, { upsert: ReturnType<Database["prepare"]>; advance: ReturnType<Database["prepare"]> }>()
+const turnEndStatements = new WeakMap<
+  Database,
+  { upsert: ReturnType<Database["prepare"]>; advance: ReturnType<Database["prepare"]> }
+>()
 
 /**
  * #38555 slice 2 keeps the launch's newest turn end; #42902 (@cto 3ee51b01) also moves `acted_through_seq` up to the

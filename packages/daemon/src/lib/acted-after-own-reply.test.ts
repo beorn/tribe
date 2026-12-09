@@ -93,11 +93,20 @@ describe("an own reply handed inline is retired by a turn boundary after its del
 
   /** The dispatcher's cli_turn_end_receipt_by_launch_v1 write, at the daemon time `at`. */
   function turnEnded(at: number): void {
-    recordTurnEndReceipt(db, { session: "@worker", launchId: LAUNCH.id, launchParentPid: LAUNCH.parentPid, receivedAt: at })
+    recordTurnEndReceipt(db, {
+      session: "@worker",
+      launchId: LAUNCH.id,
+      launchParentPid: LAUNCH.parentPid,
+      receivedAt: at,
+    })
   }
 
   const actedThrough = () =>
-    (db.prepare("SELECT acted_through_seq AS seq FROM sessions WHERE id = ?").get("sess-worker") as { seq: number | null }).seq
+    (
+      db.prepare("SELECT acted_through_seq AS seq FROM sessions WHERE id = ?").get("sess-worker") as {
+        seq: number | null
+      }
+    ).seq
 
   const unread = (worker: TribeContext) => readAttentionProjection(worker, "@worker").unreadRows.map((row) => row.id)
 

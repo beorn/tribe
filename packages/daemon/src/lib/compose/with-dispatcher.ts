@@ -3447,7 +3447,8 @@ export function withDispatcher<
                 verifiedGen <= held.gen
               ) {
                 const stale = verifiedGen < held.gen
-                const holderParent = holder.launchParentPid === null ? "no launch parent" : `launch parent ${holder.launchParentPid}`
+                const holderParent =
+                  holder.launchParentPid === null ? "no launch parent" : `launch parent ${holder.launchParentPid}`
                 const message = stale
                   ? `register refused: ${resolvedName} generation ${verifiedGen} is older than the live ` +
                     `holder's generation ${held.gen} (pid ${holder.pid}); a stale instance never displaces its successor`
@@ -3473,7 +3474,12 @@ export function withDispatcher<
                       kind: "foreign-identity-transport",
                       reason: stale ? "identity-generation-stale" : "identity-generation-duplicate",
                       transport: { name: resolvedName, gen: verifiedGen },
-                      holder: { name: holder.name, gen: held.gen, pid: holder.pid, launchParentPid: holder.launchParentPid },
+                      holder: {
+                        name: holder.name,
+                        gen: held.gen,
+                        pid: holder.pid,
+                        launchParentPid: holder.launchParentPid,
+                      },
                     },
                   },
                   // 29686 (@cto B1 of c81bc71d): the one producer, never `launchIdentity.id`. This arm is reachable
@@ -3734,7 +3740,9 @@ export function withDispatcher<
 
             const cleared = registrationRefusals.registered(name)
             if (cleared !== undefined && cleared.attempts > 1) {
-              log.info?.(`${name}: registered after ${cleared.attempts} refused attempts (${cleared.kind}) over ${Math.round((Date.now() - cleared.since) / 1000)} s`)
+              log.info?.(
+                `${name}: registered after ${cleared.attempts} refused attempts (${cleared.kind}) over ${Math.round((Date.now() - cleared.since) / 1000)} s`,
+              )
             }
             return makeResponse(id, {
               sessionId: clientCtx.sessionId,
