@@ -439,10 +439,13 @@ function combineActionableLag(messagesHalf: ActionableLagHalf, archiveHalf: Acti
  * `$deliveredSeq = 0`, which makes `deliveredInlineRowSql` false for every row, so
  * the reading is the whole attention set with no row held back.
  */
+/** No acted-after facts: the receipt path's binding, under which nothing is retired as acted. */
+const NO_ACTED_AFTER = { actedAfter: 0, sessionStartedAt: 0, turnAfter: 0, deliveredAt: 0 } as const
+
 function inlineGraceBindParams(
   session: string,
   grace?: { now: number; delivery: string; lastDeliveredSeq: number },
-  acted: Pick<ActedAfterFacts, "actedAfter" | "sessionStartedAt"> = { actedAfter: 0, sessionStartedAt: 0 },
+  acted: Pick<ActedAfterFacts, "actedAfter" | "sessionStartedAt" | "turnAfter" | "deliveredAt"> = NO_ACTED_AFTER,
 ): {
   $session: string
   $deliveredSeq: number
@@ -450,6 +453,8 @@ function inlineGraceBindParams(
   $graceCutoff: number
   $actedAfter: number
   $sessionStartedAt: number
+  $turnAfter: number
+  $deliveredAt: number
 } {
   return {
     $session: session,
@@ -460,6 +465,8 @@ function inlineGraceBindParams(
     $graceCutoff: grace === undefined ? 0 : grace.now - INLINE_DELIVERY_LAG_GRACE_MS,
     $actedAfter: acted.actedAfter,
     $sessionStartedAt: acted.sessionStartedAt,
+    $turnAfter: acted.turnAfter,
+    $deliveredAt: acted.deliveredAt,
   }
 }
 
@@ -467,7 +474,7 @@ function readActionableLag(
   db: Database,
   session: string,
   grace?: { now: number; delivery: string; lastDeliveredSeq: number },
-  acted: Pick<ActedAfterFacts, "actedAfter" | "sessionStartedAt"> = { actedAfter: 0, sessionStartedAt: 0 },
+  acted: Pick<ActedAfterFacts, "actedAfter" | "sessionStartedAt" | "turnAfter" | "deliveredAt"> = NO_ACTED_AFTER,
 ): ActionableLagReading {
   let queries = preparedActionableLagQueries.get(db)
   if (queries === undefined) {
@@ -779,7 +786,7 @@ function inboxLagProjection(
   excluded: NonNullable<HealthCadenceProjection["inbox_lag_excluded"]>
 } {
   const cursorQuery = db.prepare(`
-    SELECT last_inbox_pull_seq, started_at, delivery, last_delivered_seq, principal_class,
+    SELECT last_inbox_pull_seq, started_at, delivery, last_delivered_seq, last_delivered_at, principal_class,
            launch_id, launch_parent_pid
     FROM sessions
     WHERE name = $session

@@ -1851,6 +1851,21 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 52,
+    name: "session-last-delivered-at",
+    /**
+     * #42902 (@cto 6f4b2451, 1b1cefda): when the daemon last wrote a row to this seat's live transport, on its own
+     * clock. `last_delivered_ts` is the newest delivered row's SEND time, so it cannot say whether a turn boundary
+     * came after the write. Nullable: a session not delivered to since the column existed has no delivery time.
+     */
+    up(db) {
+      const columns = tableColumnNames(db, "sessions")
+      if (columns.size > 0 && !columns.has("last_delivered_at")) {
+        db.run(assertSingleStatement("ALTER TABLE sessions ADD COLUMN last_delivered_at INTEGER"))
+      }
+    },
+  },
 ]
 
 /** The schema terminus `openDatabase` upgrades to — derived from the same
@@ -3635,7 +3650,7 @@ export function createStatements(db: Database) {
     ),
 
     updateLastDelivered: db.prepare(
-      "UPDATE sessions SET last_delivered_ts = $ts, last_delivered_seq = $seq, updated_at = $ts WHERE id = $id",
+      "UPDATE sessions SET last_delivered_ts = $ts, last_delivered_seq = $seq, last_delivered_at = $at, updated_at = $ts WHERE id = $id",
     ),
 
     getLastDelivered: db.prepare("SELECT last_delivered_ts, last_delivered_seq FROM sessions WHERE id = $id"),
@@ -3652,11 +3667,14 @@ export function createStatements(db: Database) {
       ) AS seq
     `),
 
+    // #42902: a reset moves the delivered seq without writing to the socket, so it clears the delivery time: an own
+    // reply below the new seq waits for a real delivery before a turn boundary can retire it.
     resetSessionDeliveryOffsets: db.prepare(`
       UPDATE sessions
       SET
         last_delivered_ts = $ts,
         last_delivered_seq = $seq,
+        last_delivered_at = NULL,
         last_inbox_pull_seq = $seq,
         updated_at = $ts
       WHERE id = $id

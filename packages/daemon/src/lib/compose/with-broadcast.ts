@@ -206,7 +206,8 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
 
     function persistDeliveredCursor(sessionId: string, ts: number, seq: number): void {
       try {
-        stmts.updateLastDelivered.run({ $id: sessionId, $ts: ts, $seq: seq })
+        // #42902: `$at` is the write itself, on the daemon's clock; `$ts` stays the row's send time.
+        stmts.updateLastDelivered.run({ $id: sessionId, $ts: ts, $seq: seq, $at: Date.now() })
       } catch {
         /* best effort — session row may not exist yet (daemon-self, watch-*) */
       }
