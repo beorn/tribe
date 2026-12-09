@@ -1866,6 +1866,21 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 53,
+    name: "session-acted-through-seq",
+    /**
+     * #42902 (@cto 3ee51b01): the highest delivered seq a turn end is known to have come after. Set at the turn-end
+     * receipt and never lowered, so a later delivery cannot make an own reply the seat already acted on unread again.
+     * Nullable: NULL means no turn end has retired anything yet.
+     */
+    up(db) {
+      const columns = tableColumnNames(db, "sessions")
+      if (columns.size > 0 && !columns.has("acted_through_seq")) {
+        db.run(assertSingleStatement("ALTER TABLE sessions ADD COLUMN acted_through_seq INTEGER"))
+      }
+    },
+  },
 ]
 
 /** The schema terminus `openDatabase` upgrades to — derived from the same
@@ -3322,15 +3337,6 @@ export function createStatements(db: Database) {
         AND launch_parent_pid = $launch_parent_pid
       ORDER BY receipt_seq DESC
       LIMIT 1
-    `),
-    // #38555 slice 2: keep the launch's newest turn end. The session column follows a runtime rename; received_at
-    // never moves backwards, so a delayed writer cannot un-retire a row.
-    upsertTurnEndReceipt: db.prepare(`
-      INSERT INTO turn_end_receipts (session, launch_id, launch_parent_pid, received_at)
-      VALUES ($session, $launch_id, $launch_parent_pid, $received_at)
-      ON CONFLICT (launch_id, launch_parent_pid) DO UPDATE SET
-        session = excluded.session,
-        received_at = MAX(turn_end_receipts.received_at, excluded.received_at)
     `),
     // #38555 slice 3 (@cto 8c2f07eb): per-(recipient, message_id) read mark from a receipt-bearing id-fetch.
     upsertMessageRead: db.prepare(`

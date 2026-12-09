@@ -13,9 +13,9 @@
  * and neither a ball-opening (directive) row nor a tracked row (`m.request` set, e.g. a verdict
  * sent with request tracking) ever matches, so an open request stays owed until settled.
  * A verdict or response settling this recipient’s request stays eligible for its own read or reply: an unrelated send
- * never retires it (320c7e3d). #42902 (@cto 6f4b2451, 1b1cefda): a turn boundary does, once it came after the daemon's
- * last write to the seat's transport (`sessions.last_delivered_at`, the daemon's clock, as the turn receipts are), so
- * the envelope was in the model's context. A seat with no delivery time retires none of them.
+ * never retires it (320c7e3d). #42902 (@cto 6f4b2451, 3ee51b01): a turn end does, for every row the daemon had written
+ * to the seat's transport before it. `recordTurnEndReceipt` stores that point as `sessions.acted_through_seq` and
+ * never lowers it, so a later delivery cannot make a retired reply unread again. A seat with none retires none.
  */
 import type { Database } from "bun:sqlite"
 import { BALL_OPENING_TYPES } from "tribe-wire/lib/wake-read-directive"
@@ -51,7 +51,7 @@ export function actedSinceDeliverySql(sequence: string): string {
       AND m.ts >= $sessionStartedAt
       AND (
         (NOT (${ownReply}) AND m.ts < $actedAfter)
-        OR ((${ownReply}) AND $deliveredAt > 0 AND $turnAfter > $deliveredAt)
+        OR ((${ownReply}) AND m.${sequence} <= $actedThroughSeq)
       )`
 }
 
@@ -60,10 +60,8 @@ export type ActedAfterFacts = {
   actedAfter: number
   /** When the seat's current session registered; 0 = unknown, so no row is pre-session. */
   sessionStartedAt: number
-  /** #42902: the latest turn-start or turn-end receipt alone (a send excluded); 0 = none observed. */
-  turnAfter: number
-  /** #42902: the daemon's last write to the seat's transport, on its clock; 0 = none recorded. */
-  deliveredAt: number
+  /** #42902: the highest delivered seq a turn end came after (sessions.acted_through_seq); 0 = none. */
+  actedThroughSeq: number
   /** The seat's newest non-event send alone (the health page reports it); null = none. */
   lastNonEventSendAt: number | null
 }
@@ -73,8 +71,8 @@ export type ActedAfterSession = {
   readonly started_at: number | null
   readonly delivery: string | null
   readonly last_delivered_seq: number | null
-  /** #42902: absent on a cursor read that did not select it, which counts as no delivery time. */
-  readonly last_delivered_at?: number | null
+  /** #42902: absent on a cursor read that did not select it, which counts as nothing acted through. */
+  readonly acted_through_seq?: number | null
   readonly launch_id: string | null
   readonly launch_parent_pid: number | null
 }
@@ -84,8 +82,7 @@ export type ActedAfterBind = {
   $deliveredSeq: number
   $actedAfter: number
   $sessionStartedAt: number
-  $turnAfter: number
-  $deliveredAt: number
+  $actedThroughSeq: number
 }
 
 type Statements = {
@@ -101,7 +98,7 @@ function prepared(db: Database): Statements {
   if (found === undefined) {
     found = {
       session: db.prepare(`
-        SELECT started_at, delivery, last_delivered_seq, last_delivered_at, launch_id, launch_parent_pid
+        SELECT started_at, delivery, last_delivered_seq, acted_through_seq, launch_id, launch_parent_pid
         FROM sessions WHERE name = $session ORDER BY updated_at DESC LIMIT 1
       `),
       lastNonEventSend: db.prepare(`
@@ -135,12 +132,10 @@ export function readActedAfterFacts(db: Database, session: string, row?: ActedAf
       : null
   const lastTurnStart = launch === null ? null : (stmts.lastTurnStart.get(launch) as { ts: number | null } | null)
   const lastTurnEnd = launch === null ? null : (stmts.lastTurnEnd.get(launch) as { ts: number } | null)
-  const turnAfter = Math.max(lastTurnStart?.ts ?? 0, lastTurnEnd?.ts ?? 0)
   return {
-    actedAfter: Math.max(lastNonEventSend?.ts ?? 0, turnAfter),
+    actedAfter: Math.max(lastNonEventSend?.ts ?? 0, lastTurnStart?.ts ?? 0, lastTurnEnd?.ts ?? 0),
     sessionStartedAt: cursor?.started_at ?? 0,
-    turnAfter,
-    deliveredAt: cursor?.last_delivered_at ?? 0,
+    actedThroughSeq: cursor?.acted_through_seq ?? 0,
     lastNonEventSendAt: lastNonEventSend?.ts ?? null,
   }
 }
@@ -153,7 +148,48 @@ export function readActedAfterBind(db: Database, session: string): ActedAfterBin
     $deliveredSeq: row?.delivery === "push" ? (row.last_delivered_seq ?? 0) : 0,
     $actedAfter: facts.actedAfter,
     $sessionStartedAt: facts.sessionStartedAt,
-    $turnAfter: facts.turnAfter,
-    $deliveredAt: facts.deliveredAt,
+    $actedThroughSeq: facts.actedThroughSeq,
   }
+}
+
+/** A turn-end receipt, stamped with the daemon's clock (the same clock `last_delivered_at` uses). */
+export type TurnEndReceipt = { session: string; launchId: string; launchParentPid: number; receivedAt: number }
+
+const turnEndStatements = new WeakMap<Database, { upsert: ReturnType<Database["prepare"]>; advance: ReturnType<Database["prepare"]> }>()
+
+/**
+ * #38555 slice 2 keeps the launch's newest turn end; #42902 (@cto 3ee51b01) also moves `acted_through_seq` up to the
+ * delivered seq, when the last socket write came strictly before this receipt. A write in the same instant or later may
+ * have missed the turn, so it keeps the old value and waits for the next turn end. MAX keeps the column from ever
+ * going down, so a late or out-of-order receipt cannot un-retire a row.
+ */
+export function recordTurnEndReceipt(db: Database, receipt: TurnEndReceipt): void {
+  let stmts = turnEndStatements.get(db)
+  if (stmts === undefined) {
+    stmts = {
+      upsert: db.prepare(`
+        INSERT INTO turn_end_receipts (session, launch_id, launch_parent_pid, received_at)
+        VALUES ($session, $launchId, $launchParentPid, $receivedAt)
+        ON CONFLICT (launch_id, launch_parent_pid) DO UPDATE SET
+          session = excluded.session,
+          received_at = MAX(turn_end_receipts.received_at, excluded.received_at)
+      `),
+      advance: db.prepare(`
+        UPDATE sessions SET acted_through_seq = MAX(COALESCE(acted_through_seq, 0), last_delivered_seq)
+        WHERE name = $session AND launch_id = $launchId AND launch_parent_pid = $launchParentPid
+          AND last_delivered_seq IS NOT NULL AND last_delivered_at IS NOT NULL AND last_delivered_at < $receivedAt
+      `),
+    }
+    turnEndStatements.set(db, stmts)
+  }
+  const bind = {
+    $session: receipt.session,
+    $launchId: receipt.launchId,
+    $launchParentPid: receipt.launchParentPid,
+    $receivedAt: receipt.receivedAt,
+  }
+  db.transaction(() => {
+    stmts.upsert.run(bind)
+    stmts.advance.run(bind)
+  })()
 }

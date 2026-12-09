@@ -110,6 +110,7 @@ import type { WithBroadcast } from "./with-broadcast.ts"
 import type { WithClientRegistry, ClientSession } from "./with-client-registry.ts"
 import type { WithConfig } from "./with-config.ts"
 import type { WithDaemonContext } from "./with-daemon-context.ts"
+import { recordTurnEndReceipt } from "../acted-after.ts"
 import type { WithDatabase } from "./with-database.ts"
 import type { WithRecall } from "./with-recall.ts"
 import type { WithSocketServer } from "./with-socket-server.ts"
@@ -3875,11 +3876,11 @@ export function withDispatcher<
               return makeError(id, -32003, "Turn-end receipt launch authority is incomplete")
             }
             const receivedAt = Date.now()
-            stmts.upsertTurnEndReceipt.run({
-              $session: target.sessionName,
-              $launch_id: target.launchId,
-              $launch_parent_pid: target.launchParentPid,
-              $received_at: receivedAt,
+            recordTurnEndReceipt(db, {
+              session: target.sessionName,
+              launchId: target.launchId,
+              launchParentPid: target.launchParentPid,
+              receivedAt,
             })
             return makeResponse(id, {
               recorded: true,
