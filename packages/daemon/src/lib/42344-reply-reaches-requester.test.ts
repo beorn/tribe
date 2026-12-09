@@ -211,4 +211,36 @@ describe("#42344 a reply that settles a ball must be addressed to the ball's req
     expect(reply.tracker).toMatchObject({ closed: 1 })
     expect(rowsTo("@dev/4")).toBeGreaterThan(0)
   })
+
+  // @cto 268dbd77: pending_request.sender keeps the name the request was sent under, and a rename never updates it.
+  it("follows a requester that renamed: the new name settles, the old name is refused naming the new one", () => {
+    const requestId = assign()
+    const renamed = parseToolJson(handleToolCall(dev4, "tribe.rename", { new_name: "@dev/40" }, allLive()))
+    expect(renamed.error).toBeUndefined()
+
+    const old = parseToolJson(
+      handleToolCall(
+        dev2,
+        "tribe.send",
+        { to: "@dev/4", message: "TAKING", type: "response", reply: requestId },
+        allLive(),
+      ),
+    )
+    expect(String(old.error)).toContain(`settles ${requestId} from @dev/40`)
+    expect(String(old.error)).toContain("address it to @dev/40")
+    expect(owed(dev2, "@dev/2")).toHaveLength(1)
+    expect(rowsTo("@dev/4")).toBe(0)
+
+    const reply = parseToolJson(
+      handleToolCall(
+        dev2,
+        "tribe.send",
+        { to: "@dev/40", message: "TAKING", type: "response", reply: requestId },
+        allLive(),
+      ),
+    )
+    expect(reply.error).toBeUndefined()
+    expect(reply.tracker).toMatchObject({ closed: 1 })
+    expect(rowsTo("@dev/40")).toBeGreaterThan(0)
+  })
 })
