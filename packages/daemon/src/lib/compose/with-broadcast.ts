@@ -106,8 +106,11 @@ export function shouldDeliver(
     //     stay quiet (#29535).
     //
     // Focus mode suppresses push wakeups for ambient rows while keeping direct
-    // rows fetchable on the recipient's next inbox drain (database.ts:3074-3081,
-    // pinned at delivery-policy-parity.test.ts:158).
+    // rows fetchable on the recipient's next inbox drain (database.ts getInboxRows).
+    //
+    // #42663: the inbox-lag alarms count a direct row as waking through
+    // `directPushWakePredicateSql` (database.ts), this rule's SQL twin; change
+    // both or 42663-one-wake-rule.test.ts fails.
     return (
       ACTIONABLE_TYPES_SET.has(info.type) ||
       info.settlesOwnRequest ||

@@ -3,11 +3,10 @@ import type { Database } from "bun:sqlite"
 import {
   ATTENTION_PREDICATE_SQL,
   NON_EVENT_KINDS_SQL,
+  directPushWakePredicateSql,
   noOpenIncidentAttentionPredicateSql,
-  refBoundOpenRequestPredicateSql,
   unretiredAttentionPredicateSql,
   unsettledAttentionPredicateSql,
-  wakePredicateSql,
 } from "./database.ts"
 import { TRIBE_SLA_ROLE_ENV } from "tribe-wire/lib/session-identity-env"
 import {
@@ -156,7 +155,7 @@ export type HealthCadenceProjection = ProjectionStamp & {
       actionable_held_rows: number
       /** Which case put each counted row in `actionable_rows` — never-delivered, directive-unread, or delivered-inline-unfetched. */
       actionable_causes: Array<{ cause: ActionableLagCause; rows: number; oldest_age_ms: number }>
-      /** Actionable rows that wake the owner or refer to one of the owner's open request balls. */
+      /** Actionable rows push would wake the owner for under its filter mode (#42663: the one wake rule). */
       waking_rows: number
       waking_oldest_age_ms: number
       /** When this connected seat began being observable for read silence. */
@@ -264,8 +263,8 @@ function combineJournalCount(messagesHalf: LagRow, archiveHalf: LagRow): LagRow 
 }
 
 /**
- * Both readings share the same underlying attention rows. The waking reading also checks
- * the wake type and whether the row belongs to an open request ball.
+ * Both readings share the same underlying attention rows. The waking reading also asks
+ * whether push would wake the seat for the row under its filter mode (#42663).
  */
 function attentionWhereSql(table: "messages" | "messages_archive", extraPredicate: string): string {
   const sequence = table === "messages" ? "rowid" : "seq"
@@ -825,11 +824,13 @@ function inboxLagProjection(
       AND ${lagPredicate}
   `),
   )
-  // The acted exclusion is per physical table (rowid vs seq), so each half
+  // #42663: waking is the push wake rule for the seat's own filter mode, read from the same session row the cursor
+  // comes from. Counting a row push cannot wake the seat for (a focus seat's ref-bound status, #29535) paged @chief
+  // about work that could never wake it. The acted exclusion is per physical table (rowid vs seq), so each half
   // states it for its own sequence space.
-  const openRequestRef = refBoundOpenRequestPredicateSql("m.ref", "$session", "either")
+  const seatFilterMode = "(SELECT filter_mode FROM sessions WHERE name = $session ORDER BY updated_at DESC LIMIT 1)"
   const wakingFor = (sequence: string) =>
-    `\n      AND (${wakePredicateSql("m")} OR (${openRequestRef}))\n      AND NOT (${actedSinceDeliverySql(sequence)})`
+    `\n      AND ${directPushWakePredicateSql("m", "$session", seatFilterMode)}\n      AND NOT (${actedSinceDeliverySql(sequence)})`
   const wakingLagQueryMessages = db.prepare(
     assertSingleStatement(attentionLagSql("messages", wakingFor("rowid"), { excludeInlineGrace: true })),
   )

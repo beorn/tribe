@@ -1933,6 +1933,26 @@ export function wakePredicateSql(alias: string): string {
   return `${alias}.type IN (${ACTIONABLE_TYPES_SQL})`
 }
 
+/**
+ * #42663 — the push wake rule for a DIRECT row, in SQL: true iff `shouldDeliver` (compose/with-broadcast.ts) pushes
+ * this row's wakeup to `sessionExpr` under its stored `filterModeExpr`. Built from the same constants that function
+ * reads (ACTIONABLE_TYPES, and SETTLES_REQUEST_TYPES via `settlesRequestOpenedBy`); a change to either side fails
+ * 42663-one-wake-rule.test.ts, which drives both over every row class and mode.
+ *
+ * Focus wakes for an actionable type or a reply settling a request this seat opened, never for a ref-bound
+ * status/notify (#29535). Normal and ambient wake for every direct row (normal's mute covers broadcasts only); no
+ * session row means normal, as `if (!filter) return true` does. Incidents never push.
+ *
+ * The inbox-lag alarms (`waking_rows`) read this, so a seat is never paged about a row push could not wake it for.
+ */
+export function directPushWakePredicateSql(alias: string, sessionExpr: string, filterModeExpr: string): string {
+  return `(${alias}.is_incident = 0 AND (
+        COALESCE(NULLIF(${filterModeExpr}, ''), 'normal') != 'focus'
+        OR ${alias}.type IN (${ACTIONABLE_TYPES_SQL})
+        OR (${alias}.type IN (${SETTLES_REQUEST_TYPES.map((t) => `'${t}'`).join(", ")}) AND ${alias}.correlated_reply_requester = ${sessionExpr})
+      ))`
+}
+
 /** Incident observations are emitter-owned state, never recipient-actionable work.
  * Identity survives subsequent observations and clear; the public send surface
  * permits an incident to carry any message type. */
