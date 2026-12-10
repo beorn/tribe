@@ -348,6 +348,10 @@ export function openDatabase(path: string): Database {
 
   // Create indexes if they don't exist
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_recipient_ts ON messages(recipient, ts)")
+  // #43449: a fetch reads `rowid > $since AND recipient IN ($name, '*')`. On (recipient, ts) the rowid cursor sits
+  // behind ts and cannot bound the walk, so every fetch read the seat's whole mailbox plus every broadcast (about
+  // 10 MB on the live db). On (recipient) the implicit trailing rowid lets the cursor bound it.
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_recipient_seq ON messages(recipient)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_type_ts ON messages(type, ts)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_kind_ts ON messages(kind, ts)")
@@ -391,6 +395,9 @@ export function openDatabase(path: string): Database {
     db.run("CREATE INDEX IF NOT EXISTS idx_messages_archive_archived_at ON messages_archive(archived_at)")
   }
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON messages(sender, ts DESC)")
+  // #43449: send admission's recent-senders directory (RECENT_SENDERS_SQL) reads this index INDEXED BY, as a
+  // covering range over the 4-hour window. Without it the UNION walked all of idx_messages_sender_ts on every send.
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_ts_sender ON messages(ts, sender)")
   // `messages` has idx_messages_recipient_kind, but the archive had no
   // recipient-led index, so the per-session inbox-lag "oldest actionable"
   // probe walked the archive from the session's cursor — a full 872k-row scan
@@ -1936,6 +1943,16 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 56,
+    name: "send-directory-and-inbox-cursor-indexes",
+    /** #43449: each send read about 18 MB and each fetch about 10 MB on the live db; these two indexes bound both. */
+    up(db) {
+      if (tableColumnNames(db, "messages").size === 0) return
+      db.run("CREATE INDEX IF NOT EXISTS idx_messages_ts_sender ON messages(ts, sender)")
+      db.run("CREATE INDEX IF NOT EXISTS idx_messages_recipient_seq ON messages(recipient)")
+    },
+  },
 ]
 
 /** The schema terminus `openDatabase` upgrades to — derived from the same
@@ -1981,6 +1998,15 @@ export const CORRELATED_REPLY_TYPES_SQL = CORRELATED_REPLY_TYPES.map((type) => `
  * these terms so the planner can use the index; a test pins that both probes SEARCH and never SCAN.
  */
 export const ANSWER_REF_READ_WHERE_SQL = "kind = 'direct' AND type IN ('status', 'response') AND ref IS NOT NULL"
+
+/**
+ * #43449: send admission's recent-senders directory (handlers.ts): every name that sent within $since. The live half
+ * reads idx_messages_ts_sender INDEXED BY, as a covering range over the window. Left to the planner, the UNION walked
+ * all of idx_messages_sender_ts (692k rows, about 18 MB) on every send to get senders in merge order, though the
+ * 4-hour window holds about 28k rows. INDEXED BY also fails loudly if the index ever disappears (#29521's pattern).
+ */
+export const RECENT_SENDERS_SQL =
+  "SELECT DISTINCT sender AS name FROM messages INDEXED BY idx_messages_ts_sender WHERE ts >= $since UNION SELECT sender AS name FROM messages_archive WHERE ts >= $since"
 
 export const ATTENTION_PREDICATE_SQL = `(type IN (${ACTIONABLE_TYPES_SQL}) OR attention_required = 1)`
 

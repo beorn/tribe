@@ -59,7 +59,7 @@ import {
   storedMessageAlarm,
   type MessageAlarm,
 } from "./messaging.ts"
-import { ACTIONABLE_TYPES_SET, AUTO_TRACK_TYPES_SET } from "./database.ts"
+import { ACTIONABLE_TYPES_SET, AUTO_TRACK_TYPES_SET, RECENT_SENDERS_SQL } from "./database.ts"
 import {
   activeLaunchIds,
   classifyTransportRow,
@@ -508,13 +508,7 @@ function ownerTransportObservationProjector<IncludeRecipientDirectory extends bo
   if (mailboxRecipientNames !== undefined) {
     const recentSince = observedAt - DEFAULT_MAX_SILENCE_SEC * 1_000
     const recentActivity = ctx.db
-      .prepare(
-        `
-        SELECT sender AS name FROM messages WHERE ts >= $since
-        UNION
-        SELECT sender AS name FROM messages_archive WHERE ts >= $since
-      `,
-      )
+      .prepare(assertSingleStatement(RECENT_SENDERS_SQL))
       .all({ $since: recentSince }) as Array<{ name: string }>
     for (const row of recentActivity) mailboxRecipientNames.add(row.name)
   }
