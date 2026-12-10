@@ -2039,6 +2039,19 @@ function takingStatusMatchSql(receipt: string, subject: TakingStatusSubjectSql, 
 }
 
 /**
+ * #43321 (@cto ca910efd): the owner's own in-flight answer naming the request by ref, a status (a TAKING receipt) or
+ * a response (progress), reads that request. Only the read: a response by ref never counts as taking the ball.
+ */
+function refAnswerMatchSql(receipt: string, subject: TakingStatusSubjectSql, ref: string): string {
+  return `${receipt}.kind = 'direct'
+      AND ${receipt}.type IN ('status', 'response')
+      AND ${receipt}.sender = ${subject.owner}
+      AND ${receipt}.recipient = ${subject.requester}
+      AND ${receipt}.ref IS NOT NULL
+      AND ${receipt}.ref = ${ref}`
+}
+
+/**
  * Selective reply/taking retirement over the existing durable message
  * correlation. A taking status retires attention but never the open ball;
  * only a structured reply settles that tracker row.
@@ -2107,7 +2120,7 @@ export function unretiredAttentionPredicateSql(
   const noTakingStatusRefIn = (table: string, sequence: string, as: string, ref: string) => `NOT EXISTS (
     SELECT 1
     FROM ${table} AS ${as}
-    WHERE ${takingStatusMatchSql(
+    WHERE ${refAnswerMatchSql(
       as,
       {
         owner: `${row}recipient`,
@@ -2148,7 +2161,15 @@ export function unretiredAttentionPredicateSql(
     AND ${noExplicitRead}`
 }
 
-function untakenPendingBallPredicateSql(alias: string, originalSequence: string): string {
+/**
+ * `match` decides what counts: a TAKING status for owed accounting (the default), or #43321's wider own answer by
+ * ref (status or response) for attention, which only reads the request and never takes its ball.
+ */
+function untakenPendingBallPredicateSql(
+  alias: string,
+  originalSequence: string,
+  match: typeof takingStatusMatchSql = takingStatusMatchSql,
+): string {
   const subject = {
     owner: `${alias}.recipient`,
     requester: `${alias}.sender`,
@@ -2156,7 +2177,7 @@ function untakenPendingBallPredicateSql(alias: string, originalSequence: string)
   const noTakingStatusRefIn = (table: string, receipt: string, sequence: string, ref: string) => `NOT EXISTS (
     SELECT 1
     FROM ${table} AS ${receipt}
-    WHERE ${takingStatusMatchSql(receipt, subject, ref)}
+    WHERE ${match(receipt, subject, ref)}
       AND ${receipt}.${sequence} > ${originalSequence}
   )`
   const noTakingStatusIn = (table: string, sequence: string, suffix: string) =>
@@ -2201,7 +2222,7 @@ function trackedAttentionPredicateSql(ownerParameter = "$name"): string {
   return `p.recipient = ${ownerParameter}
     AND p.request_kind != 'incident'
     AND COALESCE(m.kind, a.kind) IN (${NON_EVENT_KINDS_SQL})
-    AND ${untakenPendingBallPredicateSql("p", TRACKED_ATTENTION_SEQUENCE_SQL)}
+    AND ${untakenPendingBallPredicateSql("p", TRACKED_ATTENTION_SEQUENCE_SQL, refAnswerMatchSql)}
     AND ${trackedResponseCursorGateSql(ownerParameter)}`
 }
 
