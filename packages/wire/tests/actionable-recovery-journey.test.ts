@@ -2930,4 +2930,52 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
 
     pullClient.close()
   }, 60_000)
+
+  // #43642: senders of one service queue on a host lock for its name (service-send.ts). Against the real daemon's name
+  // rule, eight at once all deliver and none is refused. Not the red row: a fast test daemon frees each name within the
+  // client's retries; production clashed when a slow daemon (cli_health 2.6 s at 07:28:53 PST) stretched the holder's
+  // time past them. service-send.test.ts's held-name row is the red one.
+  it("many senders of one service at once all deliver, and the daemon refuses none of them (#43642)", async () => {
+    const socketPath = join(tmpDir, "service-overlap.sock")
+    const dbPath = join(tmpDir, "service-overlap.db")
+    daemonProc = spawnDaemon(socketPath, dbPath, { identityVerifier: launchVerifier() })
+    await waitForDaemonSocket(daemonProc, socketPath)
+    const recipient = await connectToDaemon(socketPath)
+    try {
+      await recipient.call("register", {
+        name: "@dev/hallo",
+        idToken: launchToken("overlap-recipient", "@dev/hallo"),
+        launchId: "overlap-recipient",
+        launchParentPid: process.pid,
+        role: "member",
+        domains: ["test"],
+        project: tmpDir,
+        projectName: "test",
+        protocolVersion: TRIBE_PROTOCOL_VERSION,
+        pid: process.pid,
+        delivery: "pull",
+      })
+      const env = { HAB_ID_TOKEN: launchToken("yrd-hightea:overlap", "yrd-hightea", "service") }
+      const outcomes = await Promise.all(
+        Array.from({ length: 8 }, (_, index) =>
+          tribeDaemonCalls(`overlap-${String(index)}`, { socketPath, deadlineMs: 15_000, env }).sendAs({
+            to: "@dev/hallo",
+            message: `overlap ${String(index)}`,
+            type: "notify",
+          }),
+        ),
+      )
+      expect(outcomes.map((outcome) => outcome.kind), JSON.stringify(outcomes)).toEqual(Array(8).fill("ok"))
+      const db = openDatabase(dbPath)
+      try {
+        const rows = db.prepare("SELECT content FROM messages WHERE content LIKE 'overlap %'").all() as { content: string }[]
+        expect(rows.map((row) => row.content).sort()).toEqual(Array.from({ length: 8 }, (_, index) => `overlap ${String(index)}`))
+      } finally {
+        db.close()
+      }
+      expect(readFileSync(join(tmpDir, "daemon.log"), "utf8")).not.toMatch(/NameConflict on register: "yrd-hightea"/)
+    } finally {
+      recipient.close()
+    }
+  }, 60_000)
 })
