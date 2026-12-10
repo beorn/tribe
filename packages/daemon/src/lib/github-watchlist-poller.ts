@@ -1,11 +1,11 @@
 /**
  * GitHub watchlist poller for Tribe's existing GitHub plugin (#38449, @cto 99ecd337).
  *
- * Polls watched issues/PRs (and merges watched repos into the repo event set) using
- * ETag / If-Modified-Since caching, honours X-Poll-Interval, enforces 14-day closed/merged
- * expiry, routes each new comment/review/state-change/merge to the owning seat (plus
- * `@chief/chat` when `operatorFollows`), and raises a loud incident through `pollHealth`
- * on poll failures, 403/429 rate limits, or remaining quota under 500.
+ * Polls watched issues/PRs using ETag / If-Modified-Since caching, honours X-Poll-Interval,
+ * enforces 14-day closed/merged expiry, routes each new comment/review/state-change/merge to
+ * the owning seat (plus `@chief/chat` when `operatorFollows`), and raises a loud incident
+ * on poll failures, 403/429 rate limits, remaining quota under a tenth of the limit, or a
+ * repo-wide entry that nothing polls since #43637.
  */
 import {
   GITHUB_WATCHLIST_EXPIRY_MS,
@@ -24,7 +24,8 @@ export const GITHUB_WATCHLIST_INCIDENT_EMITTER = "github"
 export const GITHUB_WATCHLIST_INCIDENT_SUBJECT = "watchlist"
 export const GITHUB_WATCHLIST_INCIDENT_CONDITION = "poll-failed"
 export const GITHUB_WATCHLIST_OPERATOR_SEAT = "@chief/chat"
-export const GITHUB_RATE_LIMIT_LOW_THRESHOLD = 500
+/** Raise when under this share of the observed limit (60 anonymous calls an hour: under 6). */
+export const GITHUB_RATE_LIMIT_LOW_FRACTION = 0.1
 
 export interface GitHubIssuePayload {
   readonly number: number
@@ -72,7 +73,6 @@ export interface WatchlistPollerOptions {
   readonly incidentOwner?: string
   readonly now?: () => number
   readonly expiryMs?: number
-  readonly rateLimitLowThreshold?: number
   readonly log?: {
     info?(msg: string): void
     warn?(msg: string): void
@@ -88,7 +88,6 @@ export interface WatchlistPoller {
     readonly expiredTargets: readonly string[]
     readonly errors: readonly PollError[]
   }>
-  readWatchedRepoEntries(): readonly GitHubWatchEntry[]
 }
 
 function firstLine(value: string | null | undefined): string {
@@ -107,7 +106,6 @@ function maxId(items: readonly { readonly id: number }[]): number {
 export function createWatchlistPoller(options: WatchlistPollerOptions): WatchlistPoller {
   const now = options.now ?? Date.now
   const expiryMs = options.expiryMs ?? GITHUB_WATCHLIST_EXPIRY_MS
-  const rateLimitLowThreshold = options.rateLimitLowThreshold ?? GITHUB_RATE_LIMIT_LOW_THRESHOLD
   const incidentOwner = options.incidentOwner?.trim() || "@chief"
   let nextAllowedPollAtMs = 0
   const watchlistEdgeAlerts = createEdgeAlertEmitter((line) => {
@@ -156,11 +154,6 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
   }
 
   return {
-    readWatchedRepoEntries(): readonly GitHubWatchEntry[] {
-      const state = readGitHubWatchlist(options.watchlistPath)
-      return state.entries.filter((entry) => entry.kind === "repo")
-    },
-
     async pollOnce() {
       const nowMs = now()
       if (nowMs < nextAllowedPollAtMs) {
@@ -191,8 +184,23 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
         }
       }
 
+      // Repo-wide watching read the events feed, removed in #43637: such an entry would be silently dead.
+      const repoEntries = entries.filter((entry) => entry.kind === "repo")
+      const unpolledLine =
+        repoEntries.length === 0
+          ? null
+          : `github watchlist: ${repoEntries.map((entry) => entry.target).join(", ")} watched repo-wide, which nothing ` +
+            `polls since #43637; remove with tribe watch remove <repo> and watch its issues or PRs instead`
+      if (unpolledLine !== null) {
+        options.log?.warn?.(unpolledLine)
+        raiseIncident(`github watchlist has ${repoEntries.length} repo-wide entries nothing polls`, unpolledLine)
+      }
+
       const items = entries.filter((entry) => entry.kind === "item" && entry.number !== undefined)
       if (items.length === 0) {
+        if (unpolledLine !== null) {
+          return { skipped: false, polledItems: 0, notificationsSent: 0, expiredTargets: [], errors: [] }
+        }
         clearIncidentIfOpen("github watchlist: no watched items; clearing prior poll-failed incident")
         return { skipped: false, polledItems: 0, notificationsSent: 0, expiredTargets: [], errors: [] }
       }
@@ -403,8 +411,11 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       if (report.warn) options.log?.warn?.(report.warn)
       if (report.info) options.log?.info?.(report.info)
 
-      const lowQuota = minRemaining !== undefined && minRemaining < rateLimitLowThreshold
-      if (report.warn !== null) {
+      const lowThreshold = Math.ceil((observedTotal ?? 60) * GITHUB_RATE_LIMIT_LOW_FRACTION)
+      const lowQuota = minRemaining !== undefined && minRemaining < lowThreshold
+      if (unpolledLine !== null) {
+        // Raised above (one incident per edge); never cleared while such an entry remains.
+      } else if (report.warn !== null) {
         const summary = rateLimit
           ? `github watchlist ${rateLimit.kind} rate limit hit`
           : `github watchlist poll failed (${errors.length}/${items.length})`
@@ -412,7 +423,7 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       } else if (lowQuota) {
         const totalLabel = observedTotal !== undefined ? `/${observedTotal}` : ""
         const warnLine =
-          `github watchlist: X-RateLimit-Remaining low (${minRemaining}${totalLabel}, threshold ${rateLimitLowThreshold}) — ` +
+          `github watchlist: X-RateLimit-Remaining low (${minRemaining}${totalLabel}, threshold ${lowThreshold}) — ` +
           `raising incident before hitting 0`
         options.log?.warn?.(warnLine)
         raiseIncident(`github rate limit low (${minRemaining}${totalLabel} remaining)`, warnLine)

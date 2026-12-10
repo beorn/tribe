@@ -11,7 +11,6 @@
  *   HEALTH_PROC_WARNING   — bun/node process count for warning (default: 50)
  *   HEALTH_DISK_WARNING   — disk usage % for warning (default: 85)
  *   HEALTH_DISK_CRITICAL   — disk usage % for critical (default: 95)
- *   HEALTH_GH_RATELIMIT_WARNING — GitHub API remaining % for warning (default: 20)
  *   HEALTH_FD_WARNING      — fd usage % for warning (default: 70)
  *   HEALTH_REAPER_ENABLED     — enable process reaper (default: "1")
  *   HEALTH_REAPER_CPU_THRESHOLD — CPU % threshold for suspect (default: 80). Must read as a finite number above 0:
@@ -32,7 +31,6 @@ import {
 import { cpuPressureReading, type CpuPressureReading } from "./cpu-pressure.ts"
 import { createTimers } from "./timers.ts"
 import { createEdgeAlertEmitter, type EdgeAlertObservationEmitter } from "tribe-wire/lib/alert-observation"
-import { getGitHubToken, MISSING_GITHUB_TOKEN_STATUS } from "./github-plugin.ts"
 import { startSingleFlightTicker, type SingleFlightRunner, type SingleFlightStats } from "./single-flight-ticker.ts"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"
 import {
@@ -180,7 +178,6 @@ export interface HealthAlert {
     | "git-lock"
     | "disk"
     | "fd-count"
-    | "gh-rate-limit"
     | "reaper"
     | "thresholds"
     | "chief-absent"
@@ -231,7 +228,6 @@ export interface HealthThresholds {
   diskCriticalPercent: number
   fdWarningPercent: number
   /** Alert when GitHub API remaining % drops below this (default: 20) */
-  ghRateLimitWarning: number
   /** How many consecutive samples above threshold before alerting */
   sustainedSamples: number
   /**
@@ -391,7 +387,6 @@ export function defaultThresholds(pollIntervalSec: number = DEFAULT_HEALTH_POLL_
   const diskWarningPercent = read("HEALTH_DISK_WARNING", "85", "percent", useDefault)
   const diskCriticalPercent = read("HEALTH_DISK_CRITICAL", "95", "percent", useDefault)
   const fdWarningPercent = read("HEALTH_FD_WARNING", "70", "percent", useDefault)
-  const ghRateLimitWarning = read("HEALTH_GH_RATELIMIT_WARNING", "20", "percent", useDefault)
   // The reaper kills processes, so ANY refused reaper parameter turns it OFF rather than run it on a default nobody chose.
   const reaperAgeMinutes = read("HEALTH_REAPER_AGE_MINUTES", "30", "integer", reaperOff())
   const reaperGraceSamples = read("HEALTH_REAPER_GRACE_SAMPLES", "6", "integer", reaperOff())
@@ -410,7 +405,6 @@ export function defaultThresholds(pollIntervalSec: number = DEFAULT_HEALTH_POLL_
     diskWarningPercent,
     diskCriticalPercent,
     fdWarningPercent,
-    ghRateLimitWarning,
     // At 10s interval, 3 samples = 30s sustained
     sustainedSamples: 3,
     // 30382: 180 s of observation time, 50 s of it qualifying — the replayed candidate, deliberately not an env knob.
@@ -920,130 +914,6 @@ async function checkCollectedProcessReaper(
     return
   }
   checkCanonicalReaper(observation, thresholds, state.canonicalReaper, api, sessions)
-}
-
-// ---------------------------------------------------------------------------
-// GitHub API rate limit
-// ---------------------------------------------------------------------------
-
-/** Parse GitHub `/rate_limit` JSON output. */
-export function parseGhRateLimit(jsonOutput: string): { remaining: number; limit: number; resetAt: number } | null {
-  try {
-    const data = JSON.parse(jsonOutput) as Record<string, unknown>
-    const resources = data?.resources as Record<string, unknown> | undefined
-    const core = resources?.core as Record<string, unknown> | undefined
-    if (
-      core &&
-      typeof core.remaining === "number" &&
-      typeof core.limit === "number" &&
-      typeof core.reset === "number"
-    ) {
-      return { remaining: core.remaining, limit: core.limit, resetAt: core.reset }
-    }
-    return null
-  } catch {
-    // silent-fallback-allow: malformed gh rate-limit JSON disables optional GitHub quota telemetry.
-    return null
-  }
-}
-
-export type GitHubRateLimitSample =
-  | { readonly kind: "ok"; readonly rateLimit: { remaining: number; limit: number; resetAt: number } }
-  | { readonly kind: "missing-token"; readonly status: string }
-  | { readonly kind: "error"; readonly message: string }
-
-/**
- * Sample GitHub REST `/rate_limit` using ONLY the explicitly declared
- * `GITHUB_TOKEN` env var — never spawning `gh` or falling back to an
- * operator's personal `gh` CLI login (#33176).
- */
-export async function sampleGitHubRateLimit(options?: {
-  env?: Readonly<Record<string, string | undefined>>
-  fetchFn?: typeof fetch
-  apiBaseUrl?: string
-}): Promise<GitHubRateLimitSample> {
-  const token = getGitHubToken(options?.env)
-  if (!token) {
-    return { kind: "missing-token", status: MISSING_GITHUB_TOKEN_STATUS }
-  }
-  const fetchFn = options?.fetchFn ?? fetch
-  const baseUrl = (options?.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "")
-  try {
-    const res = await fetchFn(`${baseUrl}/rate_limit`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "bearly-health-monitor/0.1.0",
-      },
-      signal: AbortSignal.timeout(10_000),
-    })
-    const body = await res.text()
-    if (!res.ok) {
-      return {
-        kind: "error",
-        message: `GitHub API /rate_limit HTTP ${res.status}: ${body.replace(/\s+/g, " ").slice(0, 120)}`,
-      }
-    }
-    const rateLimit = parseGhRateLimit(body)
-    if (!rateLimit) {
-      return { kind: "error", message: "GitHub API /rate_limit returned unparseable JSON" }
-    }
-    return { kind: "ok", rateLimit }
-  } catch (err) {
-    return {
-      kind: "error",
-      message: `GitHub API /rate_limit fetch failed: ${err instanceof Error ? err.message : String(err)}`,
-    }
-  }
-}
-
-export async function checkGitHubRateLimit(
-  alertState: Pick<AlertState, "firedAlerts">,
-  thresholds: Pick<HealthThresholds, "ghRateLimitWarning">,
-  api: Pick<TribeClientApi, "broadcast">,
-  options?: {
-    env?: Readonly<Record<string, string | undefined>>
-    fetchFn?: typeof fetch
-    apiBaseUrl?: string
-    nowMs?: number
-  },
-): Promise<GitHubRateLimitSample> {
-  const result = await sampleGitHubRateLimit(options)
-  if (result.kind === "missing-token") {
-    if (!alertState.firedAlerts.has("gh-rate-limit:missing-token")) {
-      alertState.firedAlerts.add("gh-rate-limit:missing-token")
-      const msg = `GitHub API rate limit monitor inactive: ${result.status}`
-      log.warn?.(msg)
-      api.broadcast(msg, "health:gh-rate-limit:missing-token", undefined, {
-        delivery: "pull",
-        topic: "health:gh-rate-limit:missing-token",
-      })
-    }
-    return result
-  }
-  alertState.firedAlerts.delete("gh-rate-limit:missing-token")
-  if (result.kind === "error") {
-    log.warn?.(`health:gh-rate-limit: ${result.message}`)
-    return result
-  }
-  const { rateLimit } = result
-  const usagePercent = ((rateLimit.limit - rateLimit.remaining) / rateLimit.limit) * 100
-  const remainingPercent = 100 - usagePercent
-  if (remainingPercent < thresholds.ghRateLimitWarning && !alertState.firedAlerts.has("gh-rate-limit:warning")) {
-    alertState.firedAlerts.add("gh-rate-limit:warning")
-    const nowMs = options?.nowMs ?? Date.now()
-    const resetIn = Math.max(0, Math.round((rateLimit.resetAt * 1000 - nowMs) / 60000))
-    const msg = `GitHub API rate limit warning: ${rateLimit.remaining}/${rateLimit.limit} remaining (${Math.round(remainingPercent)}%). Resets in ${resetIn}min.`
-    log.info?.(`alert: ${msg}`)
-    api.broadcast(msg, "health:gh-rate-limit:warning", undefined, {
-      delivery: "push",
-      topic: "health:gh-rate-limit:warning",
-    })
-  } else if (remainingPercent >= thresholds.ghRateLimitWarning) {
-    alertState.firedAlerts.delete("gh-rate-limit:warning")
-  }
-  return result
 }
 
 // ---------------------------------------------------------------------------
@@ -3289,7 +3159,6 @@ export const healthMonitorPlugin: TribePluginApi = {
     const ac = new AbortController()
     const timers = createTimers(ac.signal)
 
-    let ghRateSampleCount = 0
     let chiefPresenceSampleCount = 0
     const bridgeLostMemory = createBridgeLostMemory()
     const procReadPinnedTold = new Map<string, string>()
@@ -3468,11 +3337,6 @@ export const healthMonitorPlugin: TribePluginApi = {
           alertState.gitLockDetected = false
         }
 
-        // --- GitHub API rate limit (every 5th sample — ~50s) ---
-        ghRateSampleCount++
-        if (ghRateSampleCount % 5 === 0) {
-          await checkGitHubRateLimit(alertState, thresholds, api)
-        }
       } catch (err) {
         log.error?.(`sample failed: ${err instanceof Error ? err.message : String(err)}`)
       }

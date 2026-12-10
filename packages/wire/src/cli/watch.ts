@@ -1,7 +1,7 @@
 /**
  * Watchlist CLI verbs for the canonical `tribe-wire` CLI.
  *
- * Manages GitHub repos and issues/PRs watched by Tribe's existing GitHub poller:
+ * Manages the GitHub issues/PRs watched by Tribe's GitHub watchlist poller (repo-wide watching was removed in #43637):
  *   - `tribe watch add <target> [--owner <seat>] [--operator] [--json]`
  *   - `tribe watch list [--json]`
  *   - `tribe watch remove <target> [--json]`
@@ -20,12 +20,12 @@ import { writeJsonStdout } from "./json-output.ts"
 export { resolveDefaultWatchOwner }
 
 export function registerWatchCommands(program: Command): void {
-  const watch = program.command("watch").description("Manage GitHub repos and issues/PRs monitored by Tribe")
+  const watch = program.command("watch").description("Manage GitHub issues/PRs monitored by Tribe")
 
   watch
     .command("add")
-    .description("Add or update a GitHub repo, issue, or PR on the watchlist")
-    .argument("<target>", "GitHub URL or shorthand (owner/repo, owner/repo#123, or https://github.com/...)")
+    .description("Add or update a GitHub issue or PR on the watchlist")
+    .argument("<target>", "GitHub issue or PR URL or shorthand (owner/repo#123 or https://github.com/...)")
     .option("--owner <seat>", "Owning seat that receives activity notifications (defaults to current seat)")
     .option("--operator", "Also notify @chief/chat when the operator follows this target", false)
     .option("--json", "Emit machine-readable JSON", false)

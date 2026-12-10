@@ -3,7 +3,7 @@
  *
  * Shared between `tribe watch` (CLI) and `tribe-daemon`'s GitHub poller so both
  * validate the exact same URL/shorthand grammar, enforce the 100-item cap, and
- * serialize writes through one flock + atomic rename beside `github-cursor.json`.
+ * serialize writes through one flock + atomic rename.
  */
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import { acquireFlockBlocking } from "@bearly/flock"
@@ -329,6 +329,12 @@ export function addGitHubWatchEntry(
   options: { readonly maxItems?: number } = {},
 ): AddGitHubWatchResult {
   const parsed = parseGitHubWatchTarget(input.target)
+  if (parsed.kind === "repo") {
+    throw new Error(
+      `Cannot watch ${parsed.canonical} repo-wide: that read the GitHub events feed, removed in #43637. ` +
+        `Watch an issue or PR instead: tribe watch add ${parsed.canonical}#<number>.`,
+    )
+  }
   const owner = input.owner.trim()
   if (owner.length === 0) {
     throw new Error(`Cannot watch ${parsed.canonical}: owner seat is empty. Pass --owner <seat>.`)

@@ -1,0 +1,167 @@
+/**
+ * @failure Wire's GitHub plugin went dark on Dec 4 (#43637): with no token it only
+ *   logged a warning on every check, and the upstream watchlist, whose workflow
+ *   doc promises seats that replies reach them, stopped polling without paging
+ *   anyone. Reads are now anonymous, so the failures left are a refused read, a
+ *   low anonymous budget (60 calls an hour, where the old fixed 500 threshold
+ *   would fire on every poll) and a repo-wide entry nothing polls. Each must page
+ *   @chief once, on the edge, through the `github`/`watchlist`/`poll-failed` incident.
+ * @level l1 — injected fetch, clock and temp files; the incident line is read off stdout.
+ * @consumer githubPlugin's watchlist ticker; addGitHubWatchEntry (`tribe watch add`).
+ * @testonly none
+ */
+
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { addGitHubWatchEntry } from "tribe-wire/lib/github-watchlist"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { createPollHealth } from "./github-plugin.ts"
+import { openGitHubWatchlistCursorStore } from "./github-watchlist-cursor-store.ts"
+import { createWatchlistPoller, type WatchlistFetchResult } from "./github-watchlist-poller.ts"
+
+const T0 = Date.parse("2026-12-10T16:00:00Z")
+let dir = ""
+let incidentLines: Array<{ condition: string; state: string; owner?: string; summary?: string }> = []
+let writeSpy: { mockRestore(): void } | undefined
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "tribe-watchlist-"))
+  incidentLines = []
+  const write = process.stdout.write.bind(process.stdout)
+  writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: string | Uint8Array) => {
+    const text = typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk)
+    if (text.includes('"name":"alert:github"')) {
+      incidentLines.push(JSON.parse(text) as (typeof incidentLines)[number])
+      return true
+    }
+    return write(chunk)
+  }) as typeof process.stdout.write)
+})
+
+afterEach(() => {
+  writeSpy?.mockRestore()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+type Answer = { status: number; data?: unknown; remaining?: number }
+
+function makePoller(answer: (path: string) => Answer, clock: { now: number }) {
+  const watchlistPath = join(dir, "github-watchlist.json")
+  const sent: Array<{ to: string; content: string }> = []
+  const poller = createWatchlistPoller({
+    watchlistPath,
+    cursorStore: openGitHubWatchlistCursorStore({ stateDir: dir }),
+    api: { send: (to, content) => void sent.push({ to, content }) },
+    pollHealth: createPollHealth(() => clock.now),
+    now: () => clock.now,
+    fetchJson: async <T,>(path: string): Promise<WatchlistFetchResult<T>> => {
+      const res = answer(path)
+      if (res.status !== 200) throw new Error(`GitHub API ${res.status}: {"message":"Not Found"}`)
+      return { data: res.data as T, rateLimitRemaining: res.remaining ?? 50, rateLimitTotal: 60 }
+    },
+    incidentOwner: "@chief",
+  })
+  return { poller, watchlistPath, sent }
+}
+
+const openIssue = (path: string): Answer =>
+  path.endsWith("/comments?per_page=100")
+    ? { status: 200, data: [] }
+    : { status: 200, data: { number: 287, title: "t", state: "open", html_url: "u", closed_at: null } }
+
+describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
+  it("raises poll-failed once when an anonymous read is refused, and clears once when it recovers", async () => {
+    const clock = { now: T0 }
+    let refused = true
+    const { poller, watchlistPath } = makePoller((path) => (refused ? { status: 404 } : openIssue(path)), clock)
+    addGitHubWatchEntry(watchlistPath, { target: "ahpio/private#287", owner: "@dev/15", operatorFollows: false })
+
+    await poller.pollOnce()
+    clock.now += 3 * 60_000 // past the 2-minute outage backoff
+    await poller.pollOnce()
+    expect(incidentLines.map((line) => `${line.condition}:${line.state}:${line.owner}`)).toEqual([
+      "poll-failed:firing:@chief",
+    ])
+
+    refused = false
+    clock.now += 6 * 60_000
+    await poller.pollOnce()
+    expect(incidentLines.map((line) => `${line.condition}:${line.state}`)).toEqual([
+      "poll-failed:firing",
+      "poll-failed:resolved",
+    ])
+  })
+
+  it("raises on a low anonymous budget (5 of 60) but not on a normal one (40 of 60)", async () => {
+    const clock = { now: T0 }
+    let remaining = 40
+    const { poller, watchlistPath } = makePoller((path) => ({ ...openIssue(path), remaining }), clock)
+    addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#287", owner: "@chief/chat", operatorFollows: false })
+
+    await poller.pollOnce()
+    expect(incidentLines.filter((line) => line.state === "firing")).toEqual([])
+
+    remaining = 5
+    clock.now += 60_000
+    await poller.pollOnce()
+    const firing = incidentLines.filter((line) => line.state === "firing")
+    expect(firing.map((line) => `${line.condition}:${line.owner}:${line.summary}`)).toEqual([
+      "poll-failed:@chief:github rate limit low (5/60 remaining)",
+    ])
+  })
+
+  it("raises for a repo-wide entry nothing polls, and keeps it raised while the entry stays", async () => {
+    const clock = { now: T0 }
+    const { poller, watchlistPath } = makePoller(openIssue, clock)
+    writeFileSync(
+      watchlistPath,
+      JSON.stringify({
+        entries: [
+          { kind: "repo", target: "ahpio/ahpd", owner: "@dev/15", operatorFollows: false, addedAt: "2026-12-01T00:00:00Z" },
+          { kind: "item", target: "ahpio/ahpd#287", owner: "@dev/15", operatorFollows: false, addedAt: "2026-12-01T00:00:00Z" },
+        ],
+      }),
+    )
+
+    await poller.pollOnce()
+    clock.now += 60_000
+    await poller.pollOnce()
+    expect(incidentLines.map((line) => `${line.condition}:${line.state}`)).toEqual(["poll-failed:firing"])
+    expect(incidentLines[0]?.summary).toBe("github watchlist has 1 repo-wide entries nothing polls")
+  })
+
+  it("routes a new comment on a watched item to its owner", async () => {
+    const clock = { now: T0 }
+    let comments: unknown[] = []
+    const { poller, watchlistPath, sent } = makePoller(
+      (path) => (path.endsWith("/comments?per_page=100") ? { status: 200, data: comments } : openIssue(path)),
+      clock,
+    )
+    addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#287", owner: "@chief/chat", operatorFollows: false })
+
+    await poller.pollOnce() // seeds the cursor
+    comments = [{ id: 9, body: "fixed upstream", html_url: "https://github.com/ahpio/ahpd/issues/287#c9", user: { login: "m" } }]
+    clock.now += 60_000
+    await poller.pollOnce()
+    expect(sent).toEqual([
+      {
+        to: "@chief/chat",
+        content: "[watch] ahpio/ahpd#287 comment by m: fixed upstream https://github.com/ahpio/ahpd/issues/287#c9",
+      },
+    ])
+  })
+
+  it("refuses a repo-wide watch by name", () => {
+    expect(() =>
+      addGitHubWatchEntry(join(dir, "github-watchlist.json"), {
+        target: "ahpio/ahpd",
+        owner: "@dev/15",
+        operatorFollows: false,
+      }),
+    ).toThrow(
+      "Cannot watch ahpio/ahpd repo-wide: that read the GitHub events feed, removed in #43637. " +
+        "Watch an issue or PR instead: tribe watch add ahpio/ahpd#<number>.",
+    )
+  })
+})

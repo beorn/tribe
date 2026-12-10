@@ -58,9 +58,6 @@ export default {
     // daemon's own `TRIBE_ACTIVITY_LOG=<path>|off` override is a test/dev escape and is not reflected here.
     log: "$HOME/.local/share/tribe/activity-*.jsonl",
     env: {
-      GITHUB_WORKFLOW_INCIDENT_OWNER: "@dev/fixer",
-      // #31806 (operator 2026-10-29): a red main also reaches @chief, as a push copy; @dev/fixer keeps the one ball
-      GITHUB_WORKFLOW_INCIDENT_WATCHERS: "@chief",
       TRIBE_DUPLICATE_INCIDENT_OWNER: "@chief",
       TRIBE_DUPLICATE_YIELD_MODE: "observe",
       // #41051 (@cto 304459f5, option B): an unverified session (the operator's Mac or phone) never joins Wire; its
