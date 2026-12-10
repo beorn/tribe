@@ -2563,8 +2563,9 @@ describe("dispatcher durable log projection", () => {
     cleanup = harness.dispose
     const sent = (
       [
-        ["github:push", "pushed main", "github:push"],
+        // #43637 removed github:push, the other demoted daemon type; session is the one left.
         ["session", "session started", "daemon:session"],
+        ["session", "session ended", "daemon:session"],
       ] as const
     ).map(([type, content, topic]) => ({
       type,
