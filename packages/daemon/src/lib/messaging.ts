@@ -1140,6 +1140,8 @@ export type SessionLeftReason =
   | "replaced-by-displacement"
   | "replaced-by-successor-generation"
   | "replaced-parent-gone"
+  /** #43260: the holder's own launch had said leave("harness-exited"), so its row yields though its process lives. */
+  | "replaced-launch-over"
   | "reaped-parent-gone"
 
 /**

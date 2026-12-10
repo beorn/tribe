@@ -204,7 +204,9 @@ describe("the one sender registers as what its launch's token names (25074 3d-1c
       env: { HAB_ID_TOKEN: launchToken("component-ci-reader:launch", "component-ci-reader", "service") },
     }).sendAs({ to: "@chief", message: "m" })
     expect(outcome.kind).toBe("ok")
-    expect(calls.map((call) => call.method)).toEqual(["register", "register", "tribe.members", "tribe.send"])
+    // #43260: a one-shot service ends its launch, so the next sender on the same token takes the name at once.
+    expect(calls.map((call) => call.method)).toEqual(["register", "register", "tribe.members", "tribe.send", "leave"])
+    expect(calls.at(-1)?.params).toEqual({ reason: "harness-exited" })
   })
 
   // One row per producer (@cto 6fd50bd0): the register name is the launch's own, the token's actor, never the
@@ -243,6 +245,7 @@ describe("the one sender registers as what its launch's token names (25074 3d-1c
     }).sendAs({ to: "@chief", message: "m" })
 
     expect(outcome, JSON.stringify(outcome)).toMatchObject({ kind: "ok" })
+    // #43260: a seat sender joined the seat's live launch; it never sends leave, which would end that launch.
     expect(calls.map((call) => call.method)).toEqual(["cli_inbox_status_by_launch_v1", "register", "tribe.send"])
     expect(calls[0]?.params).toEqual({ launch_id: SEAT_SID, id_token: token, persona: SEAT })
     expect(calls[1]?.params).toMatchObject({
@@ -286,7 +289,7 @@ describe("the one sender registers as what its launch's token names (25074 3d-1c
     }).closeAs("@chief", "controller-down:hab:unit:habd")
 
     expect(closed.kind).toBe("ok")
-    expect(calls.map((call) => call.method)).toEqual(["register", "tribe.members", "tribe.pending"])
+    expect(calls.map((call) => call.method)).toEqual(["register", "tribe.members", "tribe.pending", "leave"])
     expect(calls[0]?.params).toMatchObject({ name: "controller-down-alarm", idToken: token })
     expect(calls[2]?.params).toEqual({ owner: "@chief", close: "controller-down:hab:unit:habd" })
 

@@ -68,7 +68,17 @@ export function tribeDaemonCalls(
       { ...socket, deadlineMs, callTimeoutMs: deadlineMs, reading: method },
       async (client) => {
         await registerLaunchSender(client, sender, { producer, socketPath: socket.socketPath })
-        return client.call(method, params)
+        try {
+          return await client.call(method, params)
+        } finally {
+          // #43260: the call is done either way; a refused leave costs the next sender a grace window, not this call.
+          await releaseLaunchSender(client, sender).catch((error: unknown) => {
+            console.error(
+              `${producer}: WARNING the daemon refused this sender's leave, so the next send on this token may meet its ` +
+                `row: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          })
+        }
       },
     )
     if (outcome.kind !== "ok") return outcome
@@ -121,6 +131,17 @@ export function launchSender(producer: string, env: Readonly<NodeJS.ProcessEnv>)
   return claims.kind === "service"
     ? { kind: "service", name: claims.actor, idToken }
     : { kind: "seat", name: claims.actor, launchId: claims.sid, idToken }
+}
+
+/**
+ * #43260: end a one-shot SERVICE sender's launch before its connection closes: leave("harness-exited") tells the daemon
+ * this launch is over, so the next sender on the same token (Yrd's drain runs one per row) takes the name at once,
+ * instead of meeting this row while this process is still exiting. A seat sender joined a live seat's launch and must
+ * never end it, so a seat is left alone. Throws when the daemon refuses the leave.
+ */
+export async function releaseLaunchSender(client: DaemonClient, sender: LaunchSender): Promise<void> {
+  if (sender.kind !== "service") return
+  await client.call("leave", { reason: "harness-exited" })
 }
 
 /**

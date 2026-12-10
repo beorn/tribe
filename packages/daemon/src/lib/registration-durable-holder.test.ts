@@ -11,10 +11,11 @@ import { spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { createTribeContext, type TribeContext } from "./context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
+import { logSessionLeft } from "./messaging.ts"
 import { DurableLaunchHolderError, registerSession } from "./session.ts"
 import { readProcessStartTime } from "./session-transport-state.ts"
 
@@ -162,5 +163,52 @@ describe("registration and a durable-launch holder (24604 a)", () => {
       /is alive \(compared by pid only: the row predates start times, so a reused pid also reads alive\)/u,
     )
     expect(rowOf("run")).toEqual({ id: "run", name: NAME })
+  })
+
+  // #43260: Yrd's notify drain runs one sender per row, each registering the yrd service with its OWN pid as launch
+  // parent. The next sender met the previous one's row while that process was still exiting, and was refused
+  // (03:22:44Z, 2026-12-10). A launch that said leave("harness-exited") declared itself over: its row yields.
+  function leftAs(ctx: TribeContext, launchId: string, reason: "harness-exited" | "transport-closed"): void {
+    logSessionLeft(ctx, {
+      memberId: ctx.sessionId,
+      name: NAME,
+      role: "member",
+      domains: ["service"],
+      launchId,
+      launchParentPid: process.pid,
+      reason,
+    })
+  }
+
+  it("a holder whose launch left as harness-exited yields the name, though its process is still alive", () => {
+    const first = register("first", "token-sid::yrd", process.pid)
+    leftAs(first, "token-sid::yrd", "harness-exited")
+    register("second", "token-sid-2::yrd", process.pid)
+    expect(rowOf("first")).toBeNull()
+    expect(rowOf("second")).toEqual({ id: "second", name: NAME })
+    expect(departures()).toEqual([
+      expect.objectContaining({ ref: "first", reason: "harness-exited" }),
+      expect.objectContaining({ ref: "first", reason: "replaced-launch-over" }),
+    ])
+  })
+
+  it("a holder that only lost its transport keeps the name while its parent lives", () => {
+    const first = register("first", "token-sid::yrd", process.pid)
+    leftAs(first, "token-sid::yrd", "transport-closed")
+    expect(() => register("second", "token-sid-2::yrd", process.pid)).toThrow(DurableLaunchHolderError)
+    expect(rowOf("first")).toEqual({ id: "first", name: NAME })
+  })
+
+  it("a harness-exited leave from before the holder registered again does not count", () => {
+    const first = register("first", "token-sid::yrd", process.pid)
+    leftAs(first, "token-sid::yrd", "harness-exited")
+    // The same launch comes back on the same member row, later: its old leave no longer describes it.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 1000 })
+    try {
+      register("first", "token-sid::yrd", process.pid)
+      expect(() => register("second", "token-sid-2::yrd", process.pid)).toThrow(DurableLaunchHolderError)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

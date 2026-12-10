@@ -16,7 +16,14 @@ import {
 } from "./session-transport-state.ts"
 
 const log = createLogger("tribe:session")
-import { sendMessage, logEvent, logSessionLeft, settlePendingRows, type PendingSettlementRow } from "./messaging.ts"
+import {
+  isTerminalSessionLeftReason,
+  logEvent,
+  logSessionLeft,
+  sendMessage,
+  settlePendingRows,
+  type PendingSettlementRow,
+} from "./messaging.ts"
 import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_LIVE_WINDOW_MS,
@@ -536,6 +543,7 @@ export function isPidAlive(pid: number): boolean {
 // ---------------------------------------------------------------------------
 
 type HolderRow = {
+  updated_at: number
   identity_sid: string | null
   identity_gen: number | null
   id: string
@@ -546,6 +554,23 @@ type HolderRow = {
   launch_id: string | null
   launch_parent_pid: number | null
   launch_parent_start_time: string | null
+}
+
+/**
+ * #43260: whether member `id`'s newest `session.left` fact is a terminal reason (harness-exited) written at or after
+ * `sinceMs`, the row's last registration. An older leave describes an earlier connection of the same row, not this one.
+ */
+function holderLeftAsOver(db: Database, id: string, sinceMs: number): boolean {
+  const row = db
+    .query(
+      assertSingleStatement(
+        `SELECT content FROM messages WHERE kind = 'event' AND type = 'event.session.left' AND ref = ? AND ts >= ?
+         ORDER BY ts DESC, rowid DESC LIMIT 1`,
+      ),
+    )
+    .get(id, sinceMs) as { content: string } | null
+  if (row === null) return false
+  return isTerminalSessionLeftReason((JSON.parse(row.content) as { reason?: unknown }).reason)
 }
 
 function launchParentStartTimeOf(pid: number | null | undefined): string | null {
@@ -612,7 +637,7 @@ export function registerSession(
   const holder = ctx.db
     .prepare(
       `SELECT id, pid, name, role, domains, launch_id, launch_parent_pid, launch_parent_start_time,
-         identity_sid, identity_gen
+         identity_sid, identity_gen, updated_at
        FROM sessions WHERE name = $name AND id != $id`,
     )
     .get({ $name: desiredName, $id: ctx.sessionId }) as HolderRow | null
@@ -647,7 +672,12 @@ export function registerSession(
         verifiedIdentity.gen > holder.identity_gen
           ? { holder: holder.identity_gen, successor: verifiedIdentity.gen }
           : null
-      if (durable !== null && !sameLaunch && !displaced && successor === null) {
+      // #43260: a launch that said leave("harness-exited") after its row last registered has declared itself over
+      // (isTerminalSessionLeftReason), so its row yields even while its process is still exiting. Yrd's notify drain
+      // runs one service sender per row, each with its own pid as launch parent: without this, the next sender met
+      // the previous one's row and was refused name-conflict.
+      const launchOver = durable !== null && holderLeftAsOver(ctx.db, holder.id, holder.updated_at)
+      if (durable !== null && !sameLaunch && !displaced && successor === null && !launchOver) {
         const parent = judgeLaunchParent(durable.parentPid, holder.launch_parent_start_time)
         if (parent.alive) {
           throw new DurableLaunchHolderError(
@@ -675,7 +705,9 @@ export function registerSession(
               ? "replaced-by-displacement"
               : successor !== null
                 ? "replaced-by-successor-generation"
-                : "replaced-parent-gone",
+                : launchOver
+                  ? "replaced-launch-over"
+                  : "replaced-parent-gone",
           ...(successor === null ? {} : { generation: successor }),
         })
         log.info?.(
