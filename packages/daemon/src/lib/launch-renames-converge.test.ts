@@ -71,6 +71,17 @@ describe("launch_renames converge (#43635)", () => {
     expect(db.prepare("SELECT id, name FROM sessions ORDER BY id").all()).toEqual(before)
   })
 
+  it("drops an empty table silently: a fresh store folding nothing has nothing to report", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-converge-"))
+    dirs.push(dir)
+    const db = openDatabase(join(dir, "tribe.db"))
+    db.run(`CREATE TABLE launch_renames (
+    launch_id TEXT NOT NULL, launch_parent_pid INTEGER NOT NULL, name TEXT NOT NULL, renamed_at INTEGER NOT NULL,
+    PRIMARY KEY (launch_id, launch_parent_pid))`)
+    expect(convergeLaunchRenames(db)).toEqual([])
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'launch_renames'").get()).toBeNull()
+  })
+
   it("leaves a freshly migrated database with no launch_renames table", () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-converge-"))
     dirs.push(dir)

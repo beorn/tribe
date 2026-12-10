@@ -1988,7 +1988,9 @@ export function convergeLaunchRenames(db: Database): string[] {
     lines.push(`launch_renames converge: ${tuple} session ${row.id} "${row.name}" -> saved "${rename.name}"`)
   }
   db.run("DROP TABLE launch_renames")
-  lines.push(`launch_renames converge: folded ${saved.length} saved renames and dropped the table`)
+  // @cto 42d1b1cc (#43676): a fresh store creates the table empty (migration 21), so folding nothing has
+  // nothing to say; only a non-empty fold reports its count. Row-level lines above are unaffected.
+  if (saved.length > 0) lines.push(`launch_renames converge: folded ${saved.length} saved renames and dropped the table`)
   return lines
 }
 
