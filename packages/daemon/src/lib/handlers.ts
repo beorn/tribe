@@ -153,8 +153,8 @@ export type TribeCoordMethod = (typeof TRIBE_COORD_METHODS)[keyof typeof TRIBE_C
  * Bead: `@km/code/15654` (Part 1).
  */
 export const TRIBE_JOIN_PRIMER =
-  "Tribe notification semantics: messages from `from: daemon` (github:push, " +
-  'session events, health) and untracked broadcasts (`to: "*"`) are AMBIENT ' +
+  "Tribe notification semantics: messages from `from: daemon` (session " +
+  'events, health) and untracked broadcasts (`to: "*"`) are AMBIENT ' +
   "awareness only — surface in `tribe.fetch` reads but DO NOT act on them. Direct " +
   "`type: assign`/`query`/`request` messages are actionable, wake `inbox.wait`, " +
   "and automatically open a semantic response ball. Direct `type: verdict` is " +

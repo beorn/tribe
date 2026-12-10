@@ -175,15 +175,14 @@ describe("tribe.send attribution and delivery", () => {
     expect(row.sender).toBe("@agent/8")
   })
 
-  it("demotes only daemon session and GitHub push broadcasts while retaining their journal facts", () => {
+  it("demotes only daemon session broadcasts while retaining their journal facts", () => {
     const inserted: MessageInsertedInfo[] = []
     const daemon = makeContext(db, stmts, "daemon", "sess-daemon", "daemon", (info) => inserted.push(info))
     const peer = makeContext(db, stmts, "@dev/8", "sess-dev-8", "member", (info) => inserted.push(info))
     const cases = [
-      [daemon, "*", "github pushed", "github:push", "github:push", "broadcast", "event"],
       [daemon, "*", "member joined", "session", "daemon:session", "broadcast", "event"],
       [daemon, "@ci", "private session detail", "session", "daemon:session", "direct", "direct"],
-      [peer, "*", "peer GitHub push", "github:push", "github:push", "broadcast", "broadcast"],
+      [peer, "*", "peer session note", "session", "daemon:session", "broadcast", "broadcast"],
       [
         daemon,
         "*",
@@ -220,20 +219,18 @@ describe("tribe.send attribution and delivery", () => {
       $filter_until: null,
       $now: Date.now(),
     }) as Array<{ id: string }>
-    expect(inbox.map(({ id }) => id)).toEqual([sent[2]?.id, sent[3]?.id, sent[4]?.id])
+    expect(inbox.map(({ id }) => id)).toEqual([sent[1]?.id, sent[2]?.id, sent[3]?.id])
   })
 
-  // @failure @i/21-wire/28200-tribe-mcp-send-accepts-any-message-type-and-opens-no-ball — the real github:push producer's row reaches a member's ambient window, opens an actionable, or credits a delivery cursor.
+  // @failure @i/21-wire/28200-tribe-mcp-send-accepts-any-message-type-and-opens-no-ball — the daemon's session producer row reaches a member's ambient window, opens an actionable, or credits a delivery cursor.
   // @level unit
-  // @consumer Tribe daemon message producers (github-plugin / with-runtime broadcast)
-  it("carries a daemon github:push broadcast as a journal-only event the ambient window never returns (the 28200 producer seam)", () => {
-    // 28200: a member's tribe.send of `github:push` is now refused, so the
-    // producer path the daemon ACTUALLY uses is asserted here. github-plugin
-    // calls api.broadcast(content, `github:${type}`, undefined,
-    // { delivery: "pull", topic: `github:${type}` }) (github-plugin.ts:836), and
-    // with-runtime's broadcast() forwards to sendMessage(daemonCtx, "*", …,
-    // "broadcast", …) (with-runtime.ts:114). messaging.ts:556 then demotes a
-    // daemon-sender `*` broadcast of github:push/session to kind='event'.
+  // @consumer Tribe daemon message producers (with-runtime broadcast)
+  it("carries a daemon session broadcast as a journal-only event the ambient window never returns (the 28200 producer seam)", () => {
+    // 28200: a member's tribe.send of a daemon type is refused, so the producer
+    // path the daemon ACTUALLY uses is asserted here: with-runtime's broadcast()
+    // forwards to sendMessage(daemonCtx, "*", …, "broadcast", …), and messaging.ts
+    // demotes a daemon-sender `*` broadcast of type session to kind='event'.
+    // (github:push was the other demoted type until #43637 removed its producer.)
     //
     // Journal-only means excluded from delivery AND from fetch. with-broadcast.ts:237
     // (`if (info.kind === "event") return`) never fans the row out — the paired
@@ -252,14 +249,14 @@ describe("tribe.send attribution and delivery", () => {
     const observer = makeContext(db, stmts, "@obs", "sess-obs", "member")
     registerSession(observer, "/repo", undefined, null, process.pid, "push", "/repo")
 
-    const produced = sendMessage(daemon, "*", "beorn/ag pushed", "github:push", undefined, undefined, "broadcast", {
+    const produced = sendMessage(daemon, "*", "@dev/8 joined", "session", undefined, undefined, "broadcast", {
       delivery: "pull",
-      topic: "github:push",
+      topic: "daemon:session",
     })
 
     const row = db.prepare("SELECT type, kind, topic, delivery FROM messages WHERE id = ?").get(produced.id)
-    expect(row).toEqual({ type: "github:push", kind: "event", topic: "github:push", delivery: "pull" })
-    expect(inserted[0]).toMatchObject({ kind: "event", type: "github:push", topic: "github:push" })
+    expect(row).toEqual({ type: "session", kind: "event", topic: "daemon:session", delivery: "pull" })
+    expect(inserted[0]).toMatchObject({ kind: "event", type: "session", topic: "daemon:session" })
 
     const deliveredBefore = db.prepare("SELECT last_delivered_seq FROM sessions WHERE id = 'sess-obs'").get()
     const fetched = parseToolJson(handleToolCall(observer, "tribe.fetch", {}, makeOpts()))
