@@ -56,6 +56,9 @@ export type DaemonCallOpts = {
   timeoutMs?: number
 }
 
+/** The advice a generic call timeout carries; a send replaces it with how to check whether it landed (#43396). */
+export const DAEMON_CALL_TIMEOUT_ADVICE = "; check Tribe daemon health before retrying"
+
 class DaemonCallTimeoutError extends Error {
   readonly code = "TRIBE_DAEMON_CALL_TIMEOUT" as const
 
@@ -64,7 +67,7 @@ class DaemonCallTimeoutError extends Error {
     readonly timeoutMs: number,
     readonly stallSample?: StallSample,
   ) {
-    const base = `Request ${method} timed out after ${timeoutMs}ms; check Tribe daemon health before retrying`
+    const base = `Request ${method} timed out after ${timeoutMs}ms${DAEMON_CALL_TIMEOUT_ADVICE}`
     super(stallSample === undefined ? base : `${base}; stallSample=${JSON.stringify(stallSample)}`)
     this.name = "DaemonCallTimeoutError"
   }

@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto"
 
-import { isClosedConnectionError, isDaemonCallTimeoutError, type DaemonClient } from "../client.ts"
+import {
+  DAEMON_CALL_TIMEOUT_ADVICE,
+  isClosedConnectionError,
+  isDaemonCallTimeoutError,
+  type DaemonClient,
+} from "../client.ts"
 import { oversizedMessageError } from "./send-validation.ts"
 import {
   DEFAULT_MCP_INBOX_WAIT_TIMEOUT_MS,
@@ -20,6 +25,26 @@ export interface CallTribeToolOpts {
 
 const SEND_RETRY_DEADLINE_MS = 8_000
 const SEND_RETRY_DELAY_MS = 250
+
+/**
+ * #43396: a send's deadline passing is not a refusal. The request was written, and a slow daemon can still store
+ * it after the client stops waiting (four such sends landed on 2026-12-09 while each reported a timeout). The
+ * generic "check Tribe daemon health before retrying" reads as "not sent" and invites a duplicate, so a send's
+ * timeout says it may have landed and names how to check: the message_id the daemon received (a resend under it is
+ * deduped), or, for a recipient list, which carries none, the sender's own history. Code, name and class stay the
+ * client's, so every timeout classifier still recognises it.
+ */
+function sendTimeoutMayHaveLanded(err: unknown, messageId: string | undefined): unknown {
+  if (!isDaemonCallTimeoutError(err)) return err
+  const base = err.message.replace(DAEMON_CALL_TIMEOUT_ADVICE, "")
+  err.message =
+    messageId === undefined
+      ? `${base}; it may still have been written: a recipient list carries no message_id, so read your sent ` +
+        `history (tribe fetch --from <your seat>) before resending`
+      : `${base}; it may still have been written: check with tribe fetch --ids ${messageId} before resending, ` +
+        `and resend only under the same message_id ${messageId} (the daemon dedupes it)`
+  return Object.assign(err, { messageId: messageId ?? null })
+}
 
 /**
  * 28900 (NO SILENT ERRORS): a tribe.send whose connection closes mid-send
@@ -58,12 +83,13 @@ async function callSendWithClosedConnectionRetry(
       return await client.call(method, args, remainingMs === undefined ? undefined : { timeoutMs: remainingMs })
     } catch (err) {
       // The bound's own per-call timeout ends the window; a timeout on the
-      // first attempt propagates untouched, like every non-closed refusal.
+      // first attempt is not retried and says it may have landed (#43396);
+      // every other non-closed refusal propagates untouched.
       if (firstClosedAt !== undefined && isDaemonCallTimeoutError(err)) {
         lastError = err
         break
       }
-      if (!isClosedConnectionError(err)) throw err
+      if (!isClosedConnectionError(err)) throw sendTimeoutMayHaveLanded(err, messageId)
       lastError = err
       firstClosedAt ??= Date.now()
       const leftMs = deadlineMs - (Date.now() - firstClosedAt)
@@ -105,6 +131,11 @@ export async function callTribeTool(
     const messageId = args.message_id === undefined ? randomUUID() : String(args.message_id)
     const withId = args.message_id === undefined ? { ...args, message_id: messageId } : args
     return callSendWithClosedConnectionRetry(client, method, withId, messageId, opts)
+  }
+  if (name === "send") {
+    return client.call(method, args).catch((err: unknown) => {
+      throw sendTimeoutMayHaveLanded(err, undefined)
+    })
   }
   if (name !== "inbox.wait") return client.call(method, args)
 
