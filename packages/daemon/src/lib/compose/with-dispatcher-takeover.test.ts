@@ -5801,7 +5801,13 @@ describe("a live duplicate of one generation (#42100)", () => {
     const warnings: string[] = []
     const infos: string[] = []
     const previousLevel = getLogLevel()
-    const quiet = [vi.spyOn(console, "warn").mockImplementation(() => {}), vi.spyOn(console, "info").mockImplementation(() => {})]
+    // loggily routes info lines to console.error under the harness, as the #42100 one-shot test above also silences;
+    // the writer below is how this test reads them (#43606).
+    const quiet = [
+      vi.spyOn(console, "warn").mockImplementation(() => {}),
+      vi.spyOn(console, "info").mockImplementation(() => {}),
+      vi.spyOn(console, "error").mockImplementation(() => {}),
+    ]
     setLogLevel("info")
     const unsubscribe = addWriter((_formatted, level, _namespace, event) => {
       if (!("message" in event)) return
@@ -5810,7 +5816,10 @@ describe("a live duplicate of one generation (#42100)", () => {
     })
     try {
       for (const attempt of [1, 2, 3]) {
-        const refusal = parseError(await join(`claimant-${attempt}`, claimantPid)) as { message: string; data?: Record<string, unknown> }
+        const refusal = parseError(await join(`claimant-${attempt}`, claimantPid)) as {
+          message: string
+          data?: Record<string, unknown>
+        }
         expect(refusal.data).toMatchObject({
           kind: "foreign-identity-transport",
           reason: "identity-generation-duplicate",
@@ -5825,7 +5834,11 @@ describe("a live duplicate of one generation (#42100)", () => {
       harness.dropClient("holder")
       const joined = parseResult<RegisterResult>(await join("claimant-4", claimantPid))
       expect(joined.name).toBe("@dev/7")
-      expect(infos.filter((line) => line.includes("@dev/7: registered after 3 refused attempts (foreign-identity-transport)"))).toHaveLength(1)
+      expect(
+        infos.filter((line) =>
+          line.includes("@dev/7: registered after 3 refused attempts (foreign-identity-transport)"),
+        ),
+      ).toHaveLength(1)
     } finally {
       unsubscribe()
       setLogLevel(previousLevel)
