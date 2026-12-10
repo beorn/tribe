@@ -293,11 +293,10 @@ export function startVaultQueryEmbedding(
       } finally {
         clearTimeout(timer)
         if (timedOut) {
-          // Production dispose waits for the load; awaiting it here would let a slow load outlast the cap (CTO
-          // 0edff0e3 fix 2). The CLI ends the process after printing a degraded result.
-          model.dispose().catch((error: unknown) => {
-            log(`vault semantic: disposing the timed-out query model failed: ${String(error)}`)
-          })
+          // #43299: a timed-out model is never disposed. Its native load or embed may still be running, and disposing
+          // it under them crashed Bun's main thread (segfault at 0xAC) during synthesis. The CLI ends the process
+          // after printing a degraded result (CTO 0edff0e3 fix 2), which frees it.
+          log("vault semantic: the timed-out query model is left to the process exit, not disposed")
         } else {
           await model.dispose()
         }
