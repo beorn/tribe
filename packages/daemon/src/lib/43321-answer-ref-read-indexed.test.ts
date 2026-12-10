@@ -10,6 +10,7 @@
  *           Stop hook and health cadence's inbox-stale.
  * @testonly the plan is read from a fresh database with no sqlite_stat1, like the live one.
  */
+import { assertSingleStatement } from "@bearly/sqlite"
 import type { Database } from "bun:sqlite"
 import { mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -36,7 +37,9 @@ function fresh(): { db: Database; path: string } {
 }
 
 function plan(db: Database, sql: string): string[] {
-  return (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((row) => row.detail)
+  return (db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all() as { detail: string }[]).map(
+    (row) => row.detail,
+  )
 }
 
 const indexNames = (db: Database) =>
@@ -72,8 +75,8 @@ describe("an owner's ref answer is read through an index, never a scan (#43321 s
     const { db, path } = fresh()
     // The state a live database can be in after the revert: version 54 recorded, no delivered_at, no answer indexes.
     for (const table of ["messages", "messages_archive"]) {
-      db.run(`DROP INDEX IF EXISTS idx_${table}_answer_ref_read`)
-      db.run(`ALTER TABLE ${table} DROP COLUMN delivered_at`)
+      db.run(assertSingleStatement(`DROP INDEX IF EXISTS idx_${table}_answer_ref_read`))
+      db.run(assertSingleStatement(`ALTER TABLE ${table} DROP COLUMN delivered_at`))
     }
     db.run("UPDATE _schema_meta SET value = '54' WHERE key = 'version'")
     db.close()
@@ -82,7 +85,9 @@ describe("an owner's ref answer is read through an index, never a scan (#43321 s
     const reopened = openDatabase(path)
     dbs.push(reopened)
     for (const table of ["messages", "messages_archive"]) {
-      const columns = (reopened.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name)
+      const columns = (
+        reopened.prepare(assertSingleStatement(`PRAGMA table_info(${table})`)).all() as { name: string }[]
+      ).map((c) => c.name)
       expect(columns).toContain("delivered_at")
     }
     expect(indexNames(reopened)).toEqual(["idx_messages_answer_ref_read", "idx_messages_archive_answer_ref_read"])

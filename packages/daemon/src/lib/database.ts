@@ -446,7 +446,9 @@ export function openDatabase(path: string): Database {
   // archive half was a full SCAN per probe, and the daemon read about 4 GB/s (stop-the-line 2026-12-09 23:18).
   // SQLite uses a partial index only when the query repeats its WHERE term, so the two must stay identical.
   db.run(
-    `CREATE INDEX IF NOT EXISTS idx_messages_answer_ref_read ON messages(sender, recipient, ref) WHERE ${ANSWER_REF_READ_WHERE_SQL}`,
+    assertSingleStatement(
+      `CREATE INDEX IF NOT EXISTS idx_messages_answer_ref_read ON messages(sender, recipient, ref) WHERE ${ANSWER_REF_READ_WHERE_SQL}`,
+    ),
   )
   // Outer drive. Without a recipient-leading index the planner chose
   // idx_messages_kind_ts and walked every direct message in the journal, then
@@ -468,7 +470,9 @@ export function openDatabase(path: string): Database {
     "CREATE INDEX IF NOT EXISTS idx_messages_archive_status_ref_retire ON messages_archive(sender, recipient, ref) WHERE kind = 'direct' AND type = 'status' AND ref IS NOT NULL",
   )
   db.run(
-    `CREATE INDEX IF NOT EXISTS idx_messages_archive_answer_ref_read ON messages_archive(sender, recipient, ref) WHERE ${ANSWER_REF_READ_WHERE_SQL}`,
+    assertSingleStatement(
+      `CREATE INDEX IF NOT EXISTS idx_messages_archive_answer_ref_read ON messages_archive(sender, recipient, ref) WHERE ${ANSWER_REF_READ_WHERE_SQL}`,
+    ),
   )
   // The health response-latency projection pairs every in-window response with
   // the request it answers (`reply = request`) once per physical table. No
