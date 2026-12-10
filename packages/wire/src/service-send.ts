@@ -4,6 +4,8 @@
  * yrd-notify. Recipient diagnostic reads need no identity. Emitter reads and sends register as the launch's identity token names, so every
  * producer has one answer to "who am I on the wire" (25689 moved the client here from hab-cli so both CLIs share it).
  */
+import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
+import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
 import { connectTribeLaunch } from "./launch-registration.ts"
 import {
   oneShotRegisterParams,
@@ -145,6 +147,33 @@ export async function releaseLaunchSender(client: DaemonClient, sender: LaunchSe
 }
 
 /**
+ * #43642 (@cto d631d1de, plan A): the host lock one service name's senders take in turn. Every one-shot of a service
+ * registers its own launch under the service's one name, and the daemon refuses a second live holder of a name
+ * (name-conflict), so two senders of one service that overlap by milliseconds (Yrd's notify drain, a release worker
+ * and an outbox entry, all "yrd-hightea") made one of them fail. Held from before register until the connection
+ * closes, it turns that overlap into a short wait the daemon never sees. Beside the daemon's socket, per name.
+ */
+export function serviceSendLockPath(socketPath: string, name: string): string {
+  return `${socketPath}.service-${name.replace(/[^A-Za-z0-9._-]/g, "_")}.lock`
+}
+
+/** Take `path` without parking the thread, until `stillWanted` says no; null when it is no longer wanted. */
+async function takeServiceSendLock(
+  path: string,
+  name: string,
+  stillWanted: () => boolean,
+): Promise<FlockHandle | null> {
+  for (let waitMs = 10; stillWanted(); waitMs = Math.min(waitMs * 2, 200)) {
+    const held = tryAcquireFlock(path, { body: `${String(process.pid)} ${name}\n`, noFollow: true })
+    if (held !== null) return held
+    await new Promise((resolve) => {
+      setTimeout(resolve, waitMs)
+    })
+  }
+  return null
+}
+
+/**
  * Register `client` as `sender`; the name the daemon granted. A service registers its own launch on its token; a seat
  * registers under the daemon's own launch tuple, so the connection joins the live seat without takeover. A caller
  * that sends several messages on one connection (yrd-notify) registers it here once.
@@ -161,43 +190,58 @@ export async function registerLaunchSender(
     // an explicit failure. The caller owns one client, so a retry after that
     // client closes cannot be used to send its message.
     let deadline: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    let lock: FlockHandle | null = null
+    const lockPath = serviceSendLockPath(context.socketPath, sender.name)
     try {
       // connectTribeLaunch refuses any grant but the name it asked for.
       await Promise.race([
-        connectTribeLaunch(
-          {
-            name: sender.name,
-            idToken: sender.idToken,
-            principalClass: "service",
-            cwd: process.cwd(),
-            domains: ["service"],
-            takeover: false,
-          },
-          {
-            connect: () => Promise.resolve(client),
-            socketPath: () => context.socketPath,
-            sleep: (ms) =>
-              new Promise((resolve) => {
-                setTimeout(resolve, ms)
-              }),
-            processId: () => process.pid,
-          },
-        ),
-        new Promise<never>((_resolve, reject) => {
-          deadline = setTimeout(
-            () =>
-              reject(
-                new Error(
-                  `could not register service ${sender.name} at ${context.socketPath} within 20s; no message was sent`,
-                ),
-              ),
-            TRIBE_DAEMON_DEADLINE_MS * 2,
+        (async () => {
+          lock = await takeServiceSendLock(lockPath, sender.name, () => !timedOut)
+          if (lock === null) return
+          // Released when this connection closes, after the caller's leave (#43260) has given the name back.
+          const held = lock
+          client.socket.once("close", () => held.release())
+          await connectTribeLaunch(
+            {
+              name: sender.name,
+              idToken: sender.idToken,
+              principalClass: "service",
+              cwd: process.cwd(),
+              domains: ["service"],
+              takeover: false,
+            },
+            {
+              connect: () => Promise.resolve(client),
+              socketPath: () => context.socketPath,
+              sleep: (ms) =>
+                new Promise((resolve) => {
+                  setTimeout(resolve, ms)
+                }),
+              processId: () => process.pid,
+            },
           )
+        })(),
+        new Promise<never>((_resolve, reject) => {
+          deadline = setTimeout(() => {
+            timedOut = true
+            reject(
+              new Error(
+                lock === null
+                  ? `could not register service ${sender.name} at ${context.socketPath} within 20s: another sender of ${sender.name} on this host held ${lockPath} the whole time (${formatLockHolders(fileLockHolders([lockPath], { self: process.pid }))}); no message was sent`
+                  : `could not register service ${sender.name} at ${context.socketPath} within 20s; no message was sent`,
+              ),
+            )
+          }, TRIBE_DAEMON_DEADLINE_MS * 2)
         }),
       ])
       // A one-shot caller must keep the socket live until its final call and close.
       client.socket.ref()
       return sender.name
+    } catch (error) {
+      // A refused or timed-out registration sends nothing on this connection: the next sender need not wait for it.
+      ;(lock as FlockHandle | null)?.release()
+      throw error
     } finally {
       if (deadline !== undefined) clearTimeout(deadline)
     }
