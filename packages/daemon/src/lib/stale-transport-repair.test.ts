@@ -650,6 +650,32 @@ describe("stale transport registration repair (@ag/tribe/21669)", () => {
     expect(survivors).toEqual(["grace-gone", "live-owner"])
   })
 
+  // 2ba08197 (@cto c600dd7d): a wire restart at promotion (11:01:12Z on 2026-12-10) left every seat's durable row
+  // without its transport for the seconds the seats took to reconnect, and coordination-watch paged 14 live seats
+  // bridge-dropped. Health now reports the daemon's own startup reconnect grace, so a reader can hold those rows.
+  it("health reports the startup reconnect grace it is still inside, 0 once over, and nothing from a builder without it", () => {
+    const watcher = makeContext(db, stmts, "watcher", "@watcher")
+    const read = (extra: Partial<HandlerOpts>) =>
+      parseToolJson(
+        handleToolCall(watcher, "tribe.health", {}, {
+          cleanup: () => {},
+          userRenamed: false,
+          setUserRenamed: () => {},
+          getActiveSessionIds: () => new Set<string>(),
+          hasActiveTransport: () => false,
+          isReconnectGraceProtected: () => false,
+          getActiveSessionInfo: () => [],
+          ...extra,
+        } as HandlerOpts),
+      ) as { startup_reconnect_grace_remaining_ms?: number }
+
+    expect(read({ startupReconnectGraceRemainingMs: () => 271_640.4 }).startup_reconnect_grace_remaining_ms).toBe(
+      271_640,
+    )
+    expect(read({ startupReconnectGraceRemainingMs: () => 0 }).startup_reconnect_grace_remaining_ms).toBe(0)
+    expect("startup_reconnect_grace_remaining_ms" in read({})).toBe(false)
+  })
+
   it("health names as litter exactly what the sweep would reap, never a row the grace still holds", () => {
     const deadPid = spawnSync("true").pid
     if (typeof deadPid !== "number" || deadPid <= 0) throw new Error("expected a real dead pid")
