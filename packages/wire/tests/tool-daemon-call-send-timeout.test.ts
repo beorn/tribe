@@ -7,10 +7,17 @@
  * @consumer @i/21-wire/43396-tribe-send-false-timeout; stdio + http MCP adapters via callTribeTool.
  * @testonly none
  */
+import { mkdtempSync, rmSync } from "node:fs"
+import { createServer, type Server, type Socket } from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
 import { describe, expect, it, vi } from "vitest"
 
-import { isDaemonCallTimeoutError, type DaemonClient } from "../src/client.ts"
+import { createReconnectingClient, isDaemonCallTimeoutError, type DaemonClient } from "../src/client.ts"
 import { callTribeTool } from "../src/lib/tool-daemon-call.ts"
+import { createLineParser } from "../src/parser.ts"
+import { isRequest, makeResponse } from "../src/rpc.ts"
 
 const SEND_ARGS = { to: "@chief", message: "hello", type: "notify", summary: "hi" }
 
@@ -74,6 +81,56 @@ describe("callTribeTool send whose deadline passes before the daemon answers (#4
     expect(failure.message).toContain("may still have been written")
     expect(failure.message).toContain("tribe fetch --from")
     expect(failure.message).not.toContain("check Tribe daemon health before retrying")
+  })
+
+  it("through the real client, a daemon that stores the send and answers after the deadline: the error names that row's id", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-send-late-"))
+    const sock = join(dir, "daemon.sock")
+    const stored: string[] = []
+    let answered: (() => void) | undefined
+    const lateAnswer = new Promise<void>((resolve) => {
+      answered = resolve
+    })
+    const server: Server = createServer((socket: Socket) => {
+      socket.on(
+        "data",
+        createLineParser((msg) => {
+          if (!isRequest(msg)) return
+          if (msg.method !== "tribe.send") {
+            socket.write(makeResponse(msg.id, null))
+            return
+          }
+          // The daemon commits the row at once but answers only after the client's 100 ms deadline.
+          const id = String((msg.params as Record<string, unknown>).message_id)
+          stored.push(id)
+          setTimeout(() => {
+            if (!socket.destroyed) socket.write(makeResponse(msg.id, { content: [{ type: "text", text: "{}" }] }))
+            answered?.()
+          }, 300)
+        }),
+      )
+      socket.on("error", () => {})
+    })
+    await new Promise<void>((resolve) => {
+      server.listen(sock, () => resolve())
+    })
+    const client = await createReconnectingClient({ socketPath: sock, noSpawn: true, callTimeoutMs: 100 })
+    try {
+      const failure = (await callTribeTool(client, "send", { ...SEND_ARGS }).catch((err: unknown) => err)) as Error & {
+        messageId?: unknown
+      }
+      await lateAnswer
+
+      expect(isDaemonCallTimeoutError(failure)).toBe(true)
+      expect(stored).toHaveLength(1)
+      expect(failure.messageId).toBe(stored[0])
+      expect(failure.message).toContain(`tribe fetch --ids ${stored[0]}`)
+      expect(failure.message).not.toContain("check Tribe daemon health before retrying")
+    } finally {
+      client.close()
+      server.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it("leaves a daemon refusal that is not a timeout untouched", async () => {
