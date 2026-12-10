@@ -11,7 +11,7 @@
  * seat. No token refuses before the daemon, naming HAB_ID_TOKEN, the producer and the cure; nothing is minted.
  */
 import { mkdtempSync, realpathSync } from "node:fs"
-import { createServer, type Server } from "node:net"
+import { createServer, type Server, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { safeRemoveSync } from "removely"
@@ -22,6 +22,8 @@ import {
   resolveLaunchSeatFromEnvironment,
   tribeDaemonCalls,
 } from "../src/service-send.ts"
+import { tryAcquireFlock } from "@bearly/flock"
+import { serviceSendLockPath } from "../src/service-send.ts"
 import { launchToken } from "./launch-token.ts"
 
 const SEAT = "@dev/2"
@@ -440,5 +442,151 @@ describe("a timed-out read says how long it waited and what it was reading (3393
     )
     expect(outcome.kind).toBe("timeout")
     expect(describeDaemonOutcome(outcome)).toBe(`timed out after 0.3 s reading ${call}`)
+  })
+})
+
+/**
+ * #43642: a daemon that holds each name for one live connection, as the real one does (deduplicateName,
+ * with-dispatcher.ts): a register while another connection holds the name is refused name-conflict; leave or a close
+ * frees it. A send whose message is "slow" answers after `slowMs`, so its sender holds the name that long.
+ */
+async function nameKeepingDaemon(slowMs: number): Promise<{ socketPath: string; refusals: string[]; sent: string[] }> {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "tribe-service-names-"))
+  const socketPath = join(root, "tribe.sock")
+  const refusals: string[] = []
+  const sent: string[] = []
+  const holders = new Map<string, Socket>()
+  const server: Server = createServer((socket) => {
+    let buffer = ""
+    let mine: { name: string; launchId: unknown } | undefined
+    const free = () => {
+      if (mine !== undefined && holders.get(mine.name) === socket) holders.delete(mine.name)
+    }
+    socket.on("close", free)
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8")
+      for (let newline = buffer.indexOf("\n"); newline >= 0; newline = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, newline)
+        buffer = buffer.slice(newline + 1)
+        if (!line.trim()) continue
+        const request = JSON.parse(line) as { id: number; method: string; params?: Record<string, unknown> }
+        const params = request.params ?? {}
+        const answer = (result: unknown) => {
+          if (!socket.destroyed) socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`)
+        }
+        if (request.method === "register") {
+          const name = String(params["name"])
+          if (holders.has(name)) {
+            refusals.push(name)
+            const message = `Name "${name}" is already taken by live pid ${String(process.pid)}`
+            socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message } })}\n`)
+            continue
+          }
+          holders.set(name, socket)
+          mine = { name, launchId: params["launchId"] }
+          answer({
+            name,
+            role: "member",
+            principalClass: params["principalClass"],
+            launchId: params["launchId"],
+            launchParentPid: process.pid,
+          })
+        } else if (request.method === "tribe.members") {
+          const row = {
+            name: mine?.name,
+            launch_id: mine?.launchId,
+            launch_parent_pid: process.pid,
+            transport_state: "connected",
+            delivery: "pull",
+            alive: true,
+          }
+          answer({ content: [{ text: JSON.stringify({ sessions: [row] }) }] })
+        } else if (request.method === "tribe.send") {
+          const message = String(params["message"])
+          const done = () => {
+            sent.push(message)
+            answer({ content: [{ text: JSON.stringify({ sent: true }) }] })
+          }
+          if (message === "slow") setTimeout(done, slowMs)
+          else done()
+        } else if (request.method === "leave") {
+          free()
+          answer({ left: true })
+        } else {
+          answer({ error: `unexpected call ${request.method}` })
+        }
+      }
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(socketPath, () => resolve())
+  })
+  cleanups.push(() => {
+    server.close()
+    safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
+  })
+  return { socketPath, refusals, sent }
+}
+
+describe("two senders of one service on one host take its name in turn (#43642)", () => {
+  /**
+   * @failure Yrd's notify drain, a release worker and the release outbox all send as "yrd-hightea"; when two overlap,
+   *          the daemon refuses the later register name-conflict and its message is lost (07:28:53 PST 2026-12-10)
+   * @level l1
+   * @consumer every service one-shot through registerLaunchSender: tribe.fetch, tribe.send, incident-send, sendAs
+   */
+  it("a sender that starts while another holds the name waits for it, and both messages arrive with no refusal", async () => {
+    const { socketPath, refusals, sent } = await nameKeepingDaemon(700)
+    const env = { HAB_ID_TOKEN: launchToken("yrd-hightea:launch", "yrd-hightea", "service") }
+    const first = tribeDaemonCalls("yrd-notify", { socketPath, deadlineMs: 5000, env }).sendAs({
+      to: "@dev/30",
+      message: "slow",
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const second = tribeDaemonCalls("release-on-merge", { socketPath, deadlineMs: 5000, env }).sendAs({
+      to: "@dev/hallo",
+      message: "m",
+    })
+    const outcomes = await Promise.all([first, second])
+    expect(
+      outcomes.map((outcome) => outcome.kind),
+      JSON.stringify(outcomes),
+    ).toEqual(["ok", "ok"])
+    expect(refusals).toEqual([])
+    expect(sent).toEqual(["slow", "m"])
+  })
+
+  it("a sender that waits past the deadline is refused loud, naming the lock and its holders, and sends nothing", async () => {
+    const { socketPath, refusals, sent } = await nameKeepingDaemon(0)
+    const held = tryAcquireFlock(serviceSendLockPath(socketPath, "yrd-hightea"))
+    expect(held).not.toBeNull()
+    cleanups.push(() => held?.release())
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const env = { HAB_ID_TOKEN: launchToken("yrd-hightea:launch", "yrd-hightea", "service") }
+      const waiting = tribeDaemonCalls("release-on-merge", { socketPath, deadlineMs: 60_000, env }).sendAs({
+        to: "@dev/hallo",
+        message: "m",
+      })
+      // The connect is real socket I/O; the clock moves only between real turns, so the 20 s deadline is set first.
+      let settled: Awaited<typeof waiting> | undefined
+      void waiting.then((outcome) => {
+        settled = outcome
+      })
+      for (let step = 0; step < 60 && settled === undefined; step++) {
+        await new Promise((resolve) => setImmediate(resolve))
+        await vi.advanceTimersByTimeAsync(500)
+      }
+      const outcome = await waiting
+      expect(outcome.kind).toBe("error")
+      expect(describeDaemonOutcome(outcome)).toMatch(
+        /could not register service yrd-hightea at .* within 20s: another sender of yrd-hightea on this host held .*tribe\.sock\.service-yrd-hightea\.lock the whole time \(locks: .*\); no message was sent/,
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(refusals).toEqual([])
+    expect(sent).toEqual([])
   })
 })
