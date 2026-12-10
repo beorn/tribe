@@ -771,7 +771,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             type: "array",
             items: { type: "string" },
             description:
-              "Message ids (full or unique 8+ character prefix), or full tracked request ids expanded to member ids and settlement state; snapshot, no cursor move. Archived bodies are omitted and marked body_archived.",
+              "Message ids (full or unique 8+ character prefix), or full tracked request ids expanded to member ids and settlement state. No cursor move, but with the default receipt each of your own actionable rows it returns counts as read (inbox-stale stops counting it); receipt:false leaves it unread. Archived bodies are omitted and marked body_archived.",
           },
           topics: {
             type: "array",
