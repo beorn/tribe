@@ -1401,6 +1401,7 @@ export function withDispatcher<
       // 34069 — the same grace rule the reap sweep uses, wired into the opts that
       // serve `tribe health`, so the report cannot call a held row litter.
       isReconnectGraceProtected: (sessionId: string) => registry.isReconnectGraceProtected(sessionId, Date.now()),
+      startupReconnectGraceRemainingMs: (nowMs: number) => registry.startupReconnectGraceRemainingMs(nowMs),
       getActiveSessionInfo: () => registry.getActiveSessionInfo(),
       // 29686 (@cto ruling 1): the store holds the last register refusal, and the wire's `foreign_transport` is
       // DERIVED from it, so a reader of that field sees exactly the shape it saw before this change.
