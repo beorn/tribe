@@ -38,6 +38,7 @@
     "./trust": "./src/trust.ts",
     "./records": "./src/barrels/records.ts",
     "./service-send": "./src/service-send.ts",
+    "./service-send-core": "./src/service-send-core.ts",
     "./cli": "./src/cli.ts",
     "./stdio": "./src/stdio-adapter.ts",
     "./lib/socket": "./src/lib/socket.ts",
@@ -106,6 +107,10 @@
       "./service-send": {
         "types": "./dist/service-send.d.mts",
         "import": "./dist/service-send.mjs"
+      },
+      "./service-send-core": {
+        "types": "./dist/service-send-core.d.mts",
+        "import": "./dist/service-send-core.mjs"
       },
       "./cli": {
         "types": "./dist/cli.d.mts",
@@ -298,6 +303,7 @@
       "src/trust.ts",
       "src/barrels/records.ts",
       "src/service-send.ts",
+      "src/service-send-core.ts",
       "src/cli.ts",
       "src/stdio-adapter.ts",
       "src/lib/socket.ts",
