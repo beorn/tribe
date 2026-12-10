@@ -312,6 +312,13 @@ export type HandlerOpts = {
    */
   isReconnectGraceProtected: (sessionId: string, nowMs: number) => boolean
   /**
+   * #2ba08197 (@cto c600dd7d) — milliseconds left of the reconnect grace that starts with this daemon, 0 once it is
+   * over. `tribe.health` reports it as `startup_reconnect_grace_remaining_ms` so a watcher reading the first passes
+   * after a restart can tell seats that have not reconnected yet from a dropped bridge. Absent: the field is omitted,
+   * which readers treat as a daemon that predates it, never as a grace of 0.
+   */
+  startupReconnectGraceRemainingMs?: (nowMs: number) => number
+  /**
    * 24284 — whether the caller can still receive the response this handler is
    * about to build. A one-shot CLI (`cli_self_inbox_v1` / `cli_inbox_drain*`)
    * writes into a socket whose client may have already hit its 10 s
@@ -5157,6 +5164,9 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
     transport_wedges: liveTransportWedges,
     stale_transport_rows: staleTransportRows,
     reconnect_grace_rows: reconnectGraceRows,
+    ...(opts.startupReconnectGraceRemainingMs === undefined
+      ? {}
+      : { startup_reconnect_grace_remaining_ms: Math.max(0, Math.round(opts.startupReconnectGraceRemainingMs(now))) }),
     // Retain unidentified durable history without manufacturing named-seat
     // alarms. One known producer is @ag/tribe/no-tribe-flag-does-not-gate-the-join.
     anonymous_disconnected: disconnected.anonymousDurable.length,
