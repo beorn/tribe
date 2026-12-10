@@ -72,7 +72,7 @@ export interface DeclaredRoster {
  */
 // One spelling: the constants live beside the sanitizer that also reads them (24644).
 export { TRIBE_EXPECTED_MEMBERS_ENV, TRIBE_EXPECTED_MEMBERS_FILE_ENV } from "../../../wire/src/daemon-environment.ts"
-/** Must match @hab/plugin-ag pin-expected-members. */
+/** Must match hab-ext-ag pin-expected-members. */
 export const TRIBE_EXPECTED_MEMBERS_HABITAT_FILE = "tribe-expected-members.json"
 
 function resolvedRosterFile(env: Readonly<NodeJS.ProcessEnv>): string | undefined {
