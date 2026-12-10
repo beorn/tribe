@@ -21,6 +21,25 @@ export const EMPTY_LEDGER: AlertLedger<never> = { reassertedAt: null, open: {} }
 export const REASSERT_EVERY_MS = 24 * 3_600_000
 
 /**
+ * The one splitter for an alert-ledger key, `${emitter}:${subject}:${condition}` (hh #43413, @cto 76c6eb09): it splits
+ * on the first two colons only, so a condition may hold `:` (the shared-main updater's per-phase
+ * `shared-main-update-failed:<phase>`, hh 34337) while a subject never does. Null when the key is not `emitter`'s or
+ * either part is empty.
+ */
+export function splitAlertLedgerKey(
+  emitter: string,
+  key: string,
+): Readonly<{ subject: string; condition: string }> | null {
+  const prefix = `${emitter}:`
+  if (!key.startsWith(prefix)) return null
+  const split = key.indexOf(":", prefix.length)
+  if (split < 0) return null
+  const subject = key.slice(prefix.length, split)
+  const condition = key.slice(split + 1)
+  return subject === "" || condition === "" ? null : { subject, condition }
+}
+
+/**
  * Read-only metric-policy projection of accepted observations. This never
  * grants CLEAR authority: conditional writes still need the full snapshot.
  * Missing/unsupported legacy metadata cannot manufacture an accepted revision.
@@ -96,12 +115,12 @@ export function planAlertSends<Family extends string>(
         ? entry.to
         : (holdings?.find((row) => row.request_id === key && row.recipient !== alert.to)?.recipient ?? entry.to)
     if (alert !== undefined && alert.to === recipient) continue
-    const prefix = `${emitter}:`
-    if (!key.startsWith(prefix)) throw new Error(`incident ledger key ${key} does not belong to emitter ${emitter}`)
-    const split = key.indexOf(":", prefix.length)
-    if (split < 0) throw new Error(`incident ledger key ${key} has no condition`)
-    const subject = key.slice(prefix.length, split)
-    const condition = key.slice(split + 1)
+    if (!key.startsWith(`${emitter}:`)) {
+      throw new Error(`incident ledger key ${key} does not belong to emitter ${emitter}`)
+    }
+    const parts = splitAlertLedgerKey(emitter, key)
+    if (parts === null) throw new Error(`incident ledger key ${key} has no non-empty subject and condition`)
+    const { subject, condition } = parts
     sends.push({
       key,
       class: entry.class,
