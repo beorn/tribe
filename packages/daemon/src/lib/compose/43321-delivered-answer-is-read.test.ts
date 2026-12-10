@@ -11,7 +11,7 @@
  *           actedSinceDeliverySql via readAttentionProjection (inbox-status unread_ids, the Stop hook, inbox-stale).
  * @testonly the recipient's socket is an in-memory writer; the registry, the fanout, SQLite and the projection are real.
  */
-import type { Socket as NetSocket } from "node:net"
+import { Socket } from "node:net"
 import { mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -78,21 +78,22 @@ function harness(): Harness {
   const base = withClientRegistry()(createBaseTribe({ scope }))
   const { broadcast, registry } = withBroadcast()({ ...base, db, stmts, daemonCtx })
   const writes: string[] = []
-  const socket = {
-    destroyed: false,
-    writable: true,
-    write(payload: string | Uint8Array) {
-      writes.push(String(payload))
-      return true
-    },
-  } as unknown as NetSocket
-  const client = {
+  const connectionId = "conn-worker"
+  const socket = new Socket()
+  socket.write = (payload: string | Uint8Array) => {
+    writes.push(String(payload))
+    return true
+  }
+  const client: ClientSession = {
     socket,
+    id: connectionId,
     name: "@worker",
     role: "member",
+    domains: [],
     delivery: "push",
     pid: 4_332_199,
-    cwd: dir,
+    launchId: null,
+    launchParentPid: null,
     project: dir,
     projectName: "43321",
     projectId: "43321",
@@ -102,9 +103,9 @@ function harness(): Harness {
     ctx: worker,
     registeredAt: Date.now(),
     lastActivityAt: Date.now(),
-    recall: {},
+    recall: { sessionId: null, claudePid: null },
     protocolVersion: 11,
-  } as unknown as ClientSession
+  }
   const h: Harness = {
     db,
     stmts,
@@ -118,10 +119,11 @@ function harness(): Harness {
       await broadcast.toConnected(info)
     },
     attachWorker() {
-      registry.attachTransport("conn-worker", client)
+      registry.attachTransport(connectionId, client)
     },
     close() {
       void scope[Symbol.asyncDispose]?.()
+      socket.destroy()
       db.close()
       safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
     },

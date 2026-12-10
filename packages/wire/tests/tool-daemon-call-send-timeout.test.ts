@@ -8,7 +8,7 @@
  * @testonly none
  */
 import { mkdtempSync, rmSync } from "node:fs"
-import { createServer, type Server, type Socket } from "node:net"
+import { createServer, type Server, Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -21,8 +21,15 @@ import { isRequest, makeResponse } from "../src/rpc.ts"
 
 const SEND_ARGS = { to: "@chief", message: "hello", type: "notify", summary: "hi" }
 
-function fakeClient(call: (...args: never[]) => Promise<unknown>): DaemonClient {
-  return { call } as unknown as DaemonClient
+function fakeClient(call: DaemonClient["call"]): DaemonClient {
+  const socket = new Socket()
+  return {
+    call,
+    notify: () => undefined,
+    onNotification: () => undefined,
+    close: () => socket.destroy(),
+    socket,
+  }
 }
 
 /** The client's own deadline error, as client.ts builds it (name + code are what classifiers read). */
