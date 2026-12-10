@@ -1267,9 +1267,12 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
   it("skips a persisted persona rename when the registering launch has no verified token", async () => {
     const harness = createDispatcherHarness({ identityVerifier })
     cleanup = harness.dispose
+    // #43635: the launch's own row carries the stale persona label (there is no second store any more).
     harness.db
-      .prepare("INSERT INTO launch_renames (launch_id, launch_parent_pid, name, renamed_at) VALUES (?, ?, ?, ?)")
-      .run("bare-launch", 4101, "@dev/9", Date.now())
+      .prepare(
+        "INSERT INTO sessions (id, name, role, pid, started_at, updated_at, launch_id, launch_parent_pid) VALUES (?, ?, 'member', 0, ?, ?, ?, ?)",
+      )
+      .run("seed-bare", "@dev/9", Date.now(), Date.now(), "bare-launch", 4101)
     harness.addPendingClient("conn-bare")
     const registered = parseResult<RegisterResult>(
       await harness.register("conn-bare", {
@@ -1958,15 +1961,15 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
         }),
       ).name,
     ).toBe("standalone")
-    // A saved persona rename against this launch identity. No runtime call can write it any more: tribe.rename
-    // refuses a persona while `sessions.identity_sid` is null, and a verified session may rename only to the name its
-    // token proves (wire-rename-refuse). The row stands for one written before those rules.
+    // A stored persona label on this launch's row. No runtime call can write it any more: tribe.rename refuses a
+    // persona while `sessions.identity_sid` is null, and a verified session may rename only to the name its token
+    // proves (wire-rename-refuse). The label stands for one written before those rules.
     const launch = harness.db
       .prepare("SELECT launch_id, launch_parent_pid FROM sessions WHERE name = 'standalone'")
       .get() as { launch_id: string; launch_parent_pid: number }
     harness.db
-      .prepare("INSERT INTO launch_renames (launch_id, launch_parent_pid, name, renamed_at) VALUES (?, ?, '@dev/7', ?)")
-      .run(launch.launch_id, launch.launch_parent_pid, Date.now())
+      .prepare("UPDATE sessions SET name = '@dev/7' WHERE launch_id = ? AND launch_parent_pid = ?")
+      .run(launch.launch_id, launch.launch_parent_pid)
     harness.dropClient("conn-standalone")
 
     harness.addPendingClient("conn-standalone-2")
@@ -2032,9 +2035,6 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
         )
         .all(),
       balls: harness.db.prepare("SELECT request_id, recipient, sender FROM pending_request ORDER BY request_id").all(),
-      saved: harness.db
-        .prepare("SELECT launch_id, launch_parent_pid, name FROM launch_renames ORDER BY launch_id")
-        .all(),
       messages: harness.db.prepare("SELECT count(*) AS n FROM messages").get(),
     })
 
@@ -2229,21 +2229,20 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
      * @failure A verified session's reconnect re-applies a saved runtime rename that differs from its verified name,
      *          so the fault returns at the next reconnect even with the join/rename refusal in place.
      * @level l1
-     * @consumer wire-rename-refuse: @cto 71cf50a5 condition 3 (skip with a warn naming both; stale row removed).
+     * @consumer wire-rename-refuse: @cto 71cf50a5 condition 3 (skip with a warn naming both); #43635: the row takes the
+     *           verified name, so no later reconnect reads the stale label.
      */
-    it("skips and removes a saved rename that differs from the verified name on a verified register", async () => {
+    it("skips a stored label that differs from the verified name on a verified register, and the row takes the verified name", async () => {
       const harness = createDispatcherHarness({ identityVerifier: lunaVerifier() })
       cleanup = harness.dispose
       await registerLuna(harness, "conn-luna", 7101)
       const launch = harness.db
         .prepare("SELECT launch_id, launch_parent_pid FROM sessions WHERE name = '@dev/luna5'")
         .get() as { launch_id: string; launch_parent_pid: number }
-      // The stale row the live fault left behind: written by the accepted "dev/luna5" join before this rule existed.
+      // The stale label the live fault left behind: written by the accepted "dev/luna5" join before this rule existed.
       harness.db
-        .prepare(
-          "INSERT INTO launch_renames (launch_id, launch_parent_pid, name, renamed_at) VALUES (?, ?, 'dev/luna5', ?)",
-        )
-        .run(launch.launch_id, launch.launch_parent_pid, Date.now())
+        .prepare("UPDATE sessions SET name = 'dev/luna5' WHERE launch_id = ? AND launch_parent_pid = ?")
+        .run(launch.launch_id, launch.launch_parent_pid)
       harness.dropClient("conn-luna")
 
       const warnings: string[] = []
@@ -2265,8 +2264,12 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
       expect(line).toBeDefined()
       expect(line).toContain('"dev/luna5"')
       expect(line).toContain('"@dev/luna5"')
-      expect(line).toContain("removed")
-      expect(harness.db.prepare("SELECT count(*) AS n FROM launch_renames").get()).toEqual({ n: 0 })
+      expect(line).toContain("the row takes that name")
+      expect(
+        harness.db
+          .prepare("SELECT name FROM sessions WHERE launch_id = ? AND launch_parent_pid = ?")
+          .all(launch.launch_id, launch.launch_parent_pid),
+      ).toEqual([{ name: "@dev/luna5" }])
       expect(await membersAuthority(harness)).toMatchObject({ "@dev/luna5": "verified" })
     })
 
@@ -2381,7 +2384,9 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
 
       const reconnected = await registerHandoffSeat(harness, "conn-next-2", "@chief/next", 7602)
       expect(reconnected.name).toBe("@chief")
-      expect(harness.db.prepare("SELECT name FROM launch_renames").all()).toEqual([{ name: "@chief" }])
+      expect(harness.db.prepare("SELECT name FROM sessions WHERE launch_id = 'sid-chief-next@1'").all()).toEqual([
+        { name: "@chief" },
+      ])
       expect(
         toolText<{ joined: boolean; name: string }>(await call(harness, "conn-next-2", "tribe.join", {})),
       ).toMatchObject({ joined: true, name: "@chief" })
@@ -2397,11 +2402,10 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
      * Two verified actors under one launch key exist only in test fixtures: hab signs one token per launch
      * (ag/packages/hab-identity/src/index.ts:2), and a token-keyed register's launch key is the token's <sid>@<gen>.
      * Under the plain item-3 rule such a connection never takes the saved name: it registers under its own verified name
-     * and its direct join is refused. The plain rule judges the saved row against the REGISTERING connection's pair, so
-     * this unreachable register does delete the successor's row; the assertion pins that, so nobody reads the rule as
-     * protecting the row.
+     * and its direct join is refused. Since #43635 the label lives on the successor's own row, which this register does
+     * not adopt while the successor is connected, so the successor keeps <base>.
      */
-    it("refuses an outside-the-pair connection the launch's saved name; the plain rule deletes the row", async () => {
+    it("refuses an outside-the-pair connection the launch's saved name; the successor's row keeps it", async () => {
       const harness = createDispatcherHarness({ identityVerifier: handoffVerifier() })
       cleanup = harness.dispose
       await registerHandoffSeat(harness, "conn-next", "@chief/next", 7601)
@@ -2418,7 +2422,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
         }),
       )
       expect(other.name).toBe("oneshot-seat")
-      expect(harness.db.prepare("SELECT count(*) AS n FROM launch_renames").get()).toEqual({ n: 0 })
+      expect(harness.db.prepare("SELECT count(*) AS n FROM sessions WHERE name = '@chief'").get()).toEqual({ n: 1 })
       const refusal = parseError(await call(harness, "conn-other", "tribe.join", { name: "@chief" }))
       expect(refusal.code).toBe(-32003)
       expect(refusal.message).toContain('requested "@chief", verified "oneshot-seat"')
