@@ -22,6 +22,8 @@ import {
   resolveLaunchSeatFromEnvironment,
   tribeDaemonCalls,
 } from "../src/service-send.ts"
+import { tryAcquireFlock } from "@bearly/flock"
+import { serviceSendLockPath } from "../src/service-send.ts"
 import { launchToken } from "./launch-token.ts"
 
 const SEAT = "@dev/2"
@@ -482,9 +484,22 @@ async function nameKeepingDaemon(slowMs: number): Promise<{ socketPath: string; 
           }
           holders.set(name, socket)
           mine = { name, launchId: params["launchId"] }
-          answer({ name, role: "member", principalClass: params["principalClass"], launchId: params["launchId"], launchParentPid: process.pid })
+          answer({
+            name,
+            role: "member",
+            principalClass: params["principalClass"],
+            launchId: params["launchId"],
+            launchParentPid: process.pid,
+          })
         } else if (request.method === "tribe.members") {
-          const row = { name: mine?.name, launch_id: mine?.launchId, launch_parent_pid: process.pid, transport_state: "connected", delivery: "pull", alive: true }
+          const row = {
+            name: mine?.name,
+            launch_id: mine?.launchId,
+            launch_parent_pid: process.pid,
+            transport_state: "connected",
+            delivery: "pull",
+            alive: true,
+          }
           answer({ content: [{ text: JSON.stringify({ sessions: [row] }) }] })
         } else if (request.method === "tribe.send") {
           const message = String(params["message"])
@@ -524,12 +539,54 @@ describe("two senders of one service on one host take its name in turn (#43642)"
   it("a sender that starts while another holds the name waits for it, and both messages arrive with no refusal", async () => {
     const { socketPath, refusals, sent } = await nameKeepingDaemon(700)
     const env = { HAB_ID_TOKEN: launchToken("yrd-hightea:launch", "yrd-hightea", "service") }
-    const first = tribeDaemonCalls("yrd-notify", { socketPath, deadlineMs: 5000, env }).sendAs({ to: "@dev/30", message: "slow" })
+    const first = tribeDaemonCalls("yrd-notify", { socketPath, deadlineMs: 5000, env }).sendAs({
+      to: "@dev/30",
+      message: "slow",
+    })
     await new Promise((resolve) => setTimeout(resolve, 50))
-    const second = tribeDaemonCalls("release-on-merge", { socketPath, deadlineMs: 5000, env }).sendAs({ to: "@dev/hallo", message: "m" })
+    const second = tribeDaemonCalls("release-on-merge", { socketPath, deadlineMs: 5000, env }).sendAs({
+      to: "@dev/hallo",
+      message: "m",
+    })
     const outcomes = await Promise.all([first, second])
-    expect(outcomes.map((outcome) => outcome.kind), JSON.stringify(outcomes)).toEqual(["ok", "ok"])
+    expect(
+      outcomes.map((outcome) => outcome.kind),
+      JSON.stringify(outcomes),
+    ).toEqual(["ok", "ok"])
     expect(refusals).toEqual([])
     expect(sent).toEqual(["slow", "m"])
+  })
+
+  it("a sender that waits past the deadline is refused loud, naming the lock and its holders, and sends nothing", async () => {
+    const { socketPath, refusals, sent } = await nameKeepingDaemon(0)
+    const held = tryAcquireFlock(serviceSendLockPath(socketPath, "yrd-hightea"))
+    expect(held).not.toBeNull()
+    cleanups.push(() => held?.release())
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const env = { HAB_ID_TOKEN: launchToken("yrd-hightea:launch", "yrd-hightea", "service") }
+      const waiting = tribeDaemonCalls("release-on-merge", { socketPath, deadlineMs: 60_000, env }).sendAs({
+        to: "@dev/hallo",
+        message: "m",
+      })
+      // The connect is real socket I/O; the clock moves only between real turns, so the 20 s deadline is set first.
+      let settled: Awaited<typeof waiting> | undefined
+      void waiting.then((outcome) => {
+        settled = outcome
+      })
+      for (let step = 0; step < 60 && settled === undefined; step++) {
+        await new Promise((resolve) => setImmediate(resolve))
+        await vi.advanceTimersByTimeAsync(500)
+      }
+      const outcome = await waiting
+      expect(outcome.kind).toBe("error")
+      expect(describeDaemonOutcome(outcome)).toMatch(
+        /could not register service yrd-hightea at .* within 20s: another sender of yrd-hightea on this host held .*tribe\.sock\.service-yrd-hightea\.lock the whole time \(locks: .*\); no message was sent/,
+      )
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(refusals).toEqual([])
+    expect(sent).toEqual([])
   })
 })
