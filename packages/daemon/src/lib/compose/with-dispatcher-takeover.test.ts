@@ -1164,6 +1164,54 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     ])
   })
 
+  // @failure An extra adapter missing launch credentials pages Wire while the authorized seat is still served.
+  // @level l2 @consumer Hab service health reads the daemon's registration issues.
+  it("pages on a missing identity only after the verified seat loses its transport", async () => {
+    const harness = createDispatcherHarness({ identityVerifier })
+    cleanup = harness.dispose
+    harness.addPendingClient("conn-verified")
+    const primary = parseResult<RegisterResult>(
+      await harness.register("conn-verified", {
+        name: "@dev/7",
+        pid: process.pid,
+        project: "/tmp/p",
+        idToken: "token-dev7",
+        launchParentPid: process.pid,
+      }),
+    )
+    harness.addPendingClient("conn-extra")
+    const refusal = parseError(await harness.register("conn-extra", { name: "@dev/7", pid: 10390, project: "/tmp/p" }))
+    expect(refusal).toMatchObject({ code: -32003, data: { kind: "identity-token-missing", reason: "missing" } })
+    expect(harness.registry.getActiveSessionInfo()).toEqual([
+      expect.objectContaining({ id: primary.sessionId, name: "@dev/7", pid: process.pid }),
+    ])
+    expect(harness.healthLogs).toEqual([
+      { type: "health:identity-token-missing", message: expect.stringContaining("@dev/7") },
+    ])
+
+    type RegistrationHealth = { registration_issues: string[]; registration_notes: string[] }
+    const served = parseResult<RegistrationHealth>(await harness.cliStatus())
+    harness.db
+      .prepare("UPDATE sessions SET launch_parent_start_time = ? WHERE id = ?")
+      .run("old-birth", primary.sessionId)
+    const unprovedLaunch = parseResult<RegistrationHealth>(await harness.cliStatus())
+    harness.dropClient("conn-verified")
+    const disconnected = parseResult<RegistrationHealth>(await harness.cliStatus())
+
+    expect(disconnected.registration_issues).toEqual([expect.stringContaining("no live transport holds the name")])
+    expect(served.registration_issues).toEqual([])
+    expect(served.registration_notes).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `^1 refused tokenless registrations for @dev/7 since .+, latest .+; primary ${process.pid} verified$`,
+        ),
+      ),
+    ])
+    expect(unprovedLaunch.registration_issues).toHaveLength(1)
+    expect(unprovedLaunch.registration_notes).toEqual([])
+    expect(disconnected.registration_notes).toEqual([])
+  })
+
   it("keeps a tokenless bare name and unnamed child claimed under a managed daemon", async () => {
     const harness = createDispatcherHarness({ identityVerifier })
     cleanup = harness.dispose

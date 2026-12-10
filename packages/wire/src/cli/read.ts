@@ -1166,6 +1166,7 @@ export function evaluateWireHealthDocument(
     authority_issues?: unknown
     /** 33946: registrations the daemon refused and no live transport has since taken over. */
     registration_issues?: unknown
+    registration_notes?: unknown
   } | null,
   error?: unknown,
   socketPath = resolveSocketPath(),
@@ -1225,11 +1226,32 @@ export function evaluateWireHealthDocument(
       },
     }
   }
+  const registrationNotes = result?.registration_notes
+  if (
+    registrationNotes !== undefined &&
+    (!Array.isArray(registrationNotes) ||
+      !registrationNotes.every((note): note is string => typeof note === "string" && note.trim().length > 0))
+  ) {
+    return {
+      exitCode: 3,
+      document: {
+        schema: "hab-service-health/2",
+        service: "wire",
+        state: "unknown",
+        verdict: {
+          kind: "unknown",
+          reason: "unparsed",
+          observed: "cli_status supplied malformed registration notes; inspect the running daemon version",
+        },
+      },
+    }
+  }
   const facts = {
     pid: result?.daemon?.pid,
     uptime: result?.daemon?.uptime,
     clients: result?.daemon?.clients,
     sessions: Array.isArray(result?.sessions) ? result.sessions.length : 0,
+    ...(registrationNotes?.length ? { registrationNotes } : {}),
   }
   // 33946: "a managed seat cannot register" is an unavailable rail, and it leaves no live session for the
   // mailbox-authority arm to read. Absent (an older daemon) is not a measurement; present-but-malformed is.
@@ -1419,6 +1441,7 @@ async function cmdHealth(opts?: { json?: boolean; full?: boolean }): Promise<voi
       daemon: { pid: number; uptime: number; clients: number }
       authority_issues?: unknown
       registration_issues?: unknown
+      registration_notes?: unknown
     }
     try {
       try {

@@ -4122,8 +4122,9 @@ export function withDispatcher<
           case "cli_status": {
             const now = Date.now()
             const sessions = canonicalSessionRows(now)
+            const activeMembers = registry.getActiveSessionInfo()
             const authorityIssues = projectMailboxReadIssues(
-              registry.getActiveSessionInfo().map((member) => {
+              activeMembers.map((member) => {
                 const stored = stmts.selectSessionAuthority.get({ $id: member.id }) as {
                   identity_sid: string | null
                 } | null
@@ -4146,18 +4147,23 @@ export function withDispatcher<
             const liveUndeclared = [...new Set(sessions.map((session) => session.name))]
               .filter((name) => !declaredSet.has(name))
               .sort()
-            const registrationIssues = registrationRefusals.unresolved(
-              now,
-              registry.getActiveSessionInfo().map((member) => ({
-                name: member.name,
-                pid: member.pid,
-                launchId: member.launchId,
-              })),
-            )
+            const registrationHealth = registrationRefusals.unresolved(now, activeMembers, (name) => {
+              const member = activeMembers.find((candidate) => candidate.name === name)
+              if (!member || member.pid <= 0 || member.launchParentPid === null || member.launchId === null) {
+                return undefined
+              }
+              const holder = holderIdentity(member.id)
+              if (holder.authority !== "verified" || provenInstanceId(holder.sid, holder.gen) !== member.launchId) {
+                return undefined
+              }
+              const launch = judgeLaunchParentSafely(member.launchParentPid, holder.birth)
+              return launch.state === "alive" && launch.comparison === "start-time" ? member.pid : undefined
+            })
             return makeResponse(id, {
               sessions,
               authority_issues: authorityIssues,
-              registration_issues: registrationIssues,
+              registration_issues: registrationHealth.issues,
+              registration_notes: registrationHealth.notes,
               reload_peers: { declared, live_undeclared: liveUndeclared },
               daemon: {
                 pid: process.pid,

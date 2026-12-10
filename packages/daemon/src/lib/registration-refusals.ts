@@ -19,6 +19,7 @@ type Refusal = {
   readonly at: number
   readonly pid: number
   readonly launchId: string | null
+  readonly missingCredential: boolean
   readonly foreignReason: string | null
   /** Register attempts refused for this name since it last succeeded (#39476): one is a one-off, several in seconds
    *  is a transport replaying, and the page has to be able to say which. */
@@ -50,7 +51,8 @@ export type RegistrationRefusals = {
   unresolved(
     now: number,
     live: ReadonlyArray<{ readonly name: string; readonly pid: number; readonly launchId: string | null }>,
-  ): string[]
+    verifiedPrimary: (name: string) => number | undefined,
+  ): { issues: string[]; notes: string[] }
 }
 
 export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals {
@@ -67,6 +69,8 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
         at: Date.now(),
         pid: identity.pid,
         launchId: identity.launchId,
+        missingCredential:
+          kind === "identity-token-missing" && detail?.reason === "missing" && (previous?.missingCredential ?? true),
         foreignReason: foreign ? (detail?.reason ?? "no reason given") : null,
         attempts: (previous?.attempts ?? 0) + 1,
         since: previous?.since ?? Date.now(),
@@ -77,7 +81,9 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
     registered(name) {
       const cleared = refusals.get(name)
       refusals.delete(name)
-      return cleared === undefined ? undefined : { kind: cleared.kind, attempts: cleared.attempts, since: cleared.since }
+      return cleared === undefined
+        ? undefined
+        : { kind: cleared.kind, attempts: cleared.attempts, since: cleared.since }
     },
     episode(name) {
       const open = refusals.get(name)
@@ -95,8 +101,9 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
      * not resolution: in the 2026-11-12 incident the holder was each seat's own `ag code` process, so "some live
      * transport holds the name" was exactly the wedge. Resolution is the refused identity registering, or the TTL.
      */
-    unresolved(now, live) {
+    unresolved(now, live, verifiedPrimary) {
       const issues: string[] = []
+      const notes: string[] = []
       for (const [key, refusal] of refusals) {
         const refusedTransportGotIn = live.some(
           (session) =>
@@ -105,6 +112,14 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
         )
         if (refusedTransportGotIn || now - refusal.at >= ttlMs) {
           refusals.delete(key)
+          continue
+        }
+        const primaryPid =
+          refusal.missingCredential && refusal.launchId === null ? verifiedPrimary(refusal.name) : undefined
+        if (primaryPid !== undefined) {
+          notes.push(
+            `${refusal.attempts} refused tokenless registrations for ${refusal.name} since ${new Date(refusal.since).toISOString()}, latest ${new Date(refusal.at).toISOString()}; primary ${primaryPid} verified`,
+          )
           continue
         }
         const age = `${Math.max(1, Math.round((now - refusal.at) / 1000))}s ago`
@@ -127,7 +142,7 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
             : `another habitat's token claiming ${refusal.name} was refused (${refusal.kind}) ${age}: ${refusal.foreignReason}; this habitat's ${refusal.name} is unaffected`,
         )
       }
-      return issues.sort()
+      return { issues: issues.sort(), notes: notes.sort() }
     },
   }
 }
