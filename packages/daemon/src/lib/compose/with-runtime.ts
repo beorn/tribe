@@ -384,6 +384,10 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
       // countDurableSessions() if the census ran after the db closed. Setting
       // the latch here, synchronously before any of shutdown()'s own I/O
       // starts, guarantees no later close event can observe it unset.
+      // #43790 — close the dispatcher's request gate in the same synchronous window, before sockets end and the
+      // scope-deferred db.close() runs, so a request racing shutdown is refused at the gate (or, if already in flight,
+      // classified as the expected shutdown race) instead of throwing `RangeError: Cannot use a closed database`.
+      t.dispatcher.beginShutdown()
       t.idleQuit.stop()
       // GOAWAY before socket teardown lets long-poll clients redial
       // deliberately instead of discovering shutdown through EOF.

@@ -43,8 +43,9 @@ export type RegistrationRefusals = {
   /** A successful register under `name` clears that member's own refusal and returns it; another habitat's expires by
    *  TTL only. */
   registered(name: string): Readonly<{ kind: string; attempts: number; since: number }> | undefined
-  /** This name's current run of refusals, if one is open: how many, and since when (#42100). */
-  episode(name: string): Readonly<{ attempts: number; since: number }> | undefined
+  /** This name's current run of refusals, if one is open: how many, and since when (#42100). `foreign` reads a
+   *  foreign-habitat refusal kept apart from the member's own (#38997), e.g. probe attempts. */
+  episode(name: string, foreign?: boolean): Readonly<{ attempts: number; since: number }> | undefined
   /** Whether a refusal of `name` that keeps repeating is due a log line now: its first, then one every `everyMs`
    *  (#42100). A true answer marks it said. Call before {@link note} so the first refusal of a run reads as due. */
   sayDue(name: string, now: number, everyMs: number): boolean
@@ -85,8 +86,9 @@ export function createRegistrationRefusals(ttlMs: number): RegistrationRefusals 
         ? undefined
         : { kind: cleared.kind, attempts: cleared.attempts, since: cleared.since }
     },
-    episode(name) {
-      const open = refusals.get(name)
+    episode(name, foreign = false) {
+      const key = foreign ? `foreign-habitat\u0000${name}` : name
+      const open = refusals.get(key)
       return open === undefined ? undefined : { attempts: open.attempts, since: open.since }
     },
     sayDue(name, now, everyMs) {

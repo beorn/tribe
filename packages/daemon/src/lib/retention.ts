@@ -974,7 +974,8 @@ function noteIgnoredZeroCursors(ignored: LiveCursorFloor["ignoredZero"]): void {
   const total = ignored.length >= 101 ? "101 or more" : String(ignored.length)
   const shown = ignored.slice(0, 20).map((cursor) => `${cursor.family}:${cursor.name}`)
   const more = ignored.length > shown.length ? ` (first ${String(shown.length)})` : ""
-  log.warn?.(
+  // #43790 level row 5: the message already explains the deliberate no-op (a 0 sets no floor), so this is INFO.
+  log.info?.(
     `archive-delete: cursor floor ignored ${total} never-advanced (0) cursor(s)${more}: ${shown.join(", ")}. ` +
       `A 0 is not a position — it sets no floor in either family and holds no archived row back.`,
   )

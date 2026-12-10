@@ -343,7 +343,14 @@ function connectToDaemonOnce(
       timers.clearTimeout(connectTimer)
       socket.removeListener("error", onConnectError)
       socket.on("error", (err) => {
-        log.error?.(`Connection error: ${err.message}`)
+        // #43790 level row 1: a peer closing its end (ECONNRESET/EPIPE) is one line, not an error; every other
+        // socket error stays an error, named with its code.
+        const code = (err as NodeJS.ErrnoException).code
+        if (code === "ECONNRESET" || code === "EPIPE") {
+          log.warn?.(`Connection reset by peer (${code}): ${err.message}`)
+        } else {
+          log.error?.(`Connection error${code ? ` (${code})` : ""}: ${err.message}`)
+        }
         rejectPending(err)
       })
       socket.on("close", () => {
@@ -924,11 +931,15 @@ function createHandoffLog(now: () => number = Date.now) {
       run.refusals += 1
       if (at - run.saidAt < HANDOFF_STILL_SAID_EVERY_MS) return
       run.saidAt = at
-      log.warn?.(`${text}; still refused after ${run.refusals} attempts over ${Math.round((at - run.since) / 60_000)} min`)
+      log.warn?.(
+        `${text}; still refused after ${run.refusals} attempts over ${Math.round((at - run.since) / 60_000)} min`,
+      )
     },
     cleared(): void {
       if (run === undefined) return
-      log.info?.(`registered after ${run.refusals} refusals as a live duplicate over ${Math.round((now() - run.since) / 1000)} s`)
+      log.info?.(
+        `registered after ${run.refusals} refusals as a live duplicate over ${Math.round((now() - run.since) / 1000)} s`,
+      )
       run = undefined
     },
   }

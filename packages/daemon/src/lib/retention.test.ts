@@ -20,6 +20,7 @@ import { gunzipSync, gzipSync } from "node:zlib"
 import { connect } from "node:net"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { assertSingleStatement } from "@bearly/sqlite"
+import { getLogLevel, setLogLevel } from "loggily"
 import { createScope } from "tribe-wire"
 
 import { createTribeContext } from "./context.ts"
@@ -528,7 +529,7 @@ describe("journal retention sweep", () => {
         daemonCtx: ctx,
         recall: null,
         idleQuit: { stop: () => {} },
-        dispatcher: { shutdown: () => {} },
+        dispatcher: { shutdown: () => {}, beginShutdown: () => {} },
       } as never)
       runSettled2 = subject2.run().then(
         () => "resolved" as const,
@@ -606,7 +607,7 @@ describe("journal retention sweep", () => {
         daemonCtx: ctx,
         recall: null,
         idleQuit: { stop: () => {} },
-        dispatcher: { shutdown: () => {} },
+        dispatcher: { shutdown: () => {}, beginShutdown: () => {} },
       } as never)
       runSettled = subject.run().then(
         () => "resolved" as const,
@@ -1116,7 +1117,9 @@ describe("journal retention sweep", () => {
 
     it("ignores a LIVE mailbox cursor that has never advanced (a 0 is not a position)", () => {
       const { db, stmts } = setup()
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+      const prevLevel = getLogLevel()
+      setLogLevel("info")
+      const infoSpy = vi.spyOn(console, "error").mockImplementation(() => {})
       try {
         insertArchived(db, { id: "probe-row", seq: 100, ts: Date.now() - 200 * DAY, recipient: "@probe/28571" })
         db.prepare(
@@ -1130,13 +1133,14 @@ describe("journal retention sweep", () => {
         expect(result.archiveDelete.excludedByCursor).toBe(0)
         expect(result.archiveDelete.deleted).toBe(1)
         expect(archivedIds(db)).toEqual([])
-        expect(warnSpy).toHaveBeenCalledTimes(1)
-        expect(warnSpy).toHaveBeenCalledWith(
-          expect.any(String),
-          expect.stringContaining("ignored 1 never-advanced (0) cursor(s): mailbox:@probe/28571"),
-        )
+        const ignoredLines = infoSpy.mock.calls
+          .map((call) => call.map((arg) => String(arg)).join(" "))
+          .filter((line) => line.includes("never-advanced"))
+        expect(ignoredLines).toHaveLength(1)
+        expect(ignoredLines[0]).toContain("ignored 1 never-advanced (0) cursor(s): mailbox:@probe/28571")
       } finally {
-        warnSpy.mockRestore()
+        infoSpy.mockRestore()
+        setLogLevel(prevLevel)
         db.close()
       }
     })
@@ -1158,9 +1162,11 @@ describe("journal retention sweep", () => {
            VALUES ('sess-zero', '@agent/zero', 'member', '[]', 1, ?, ?, 0)`,
         ).run(Date.now(), Date.now())
 
-        const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+        const prevLevel = getLogLevel()
+        setLogLevel("info")
+        const infoSpy = vi.spyOn(console, "error").mockImplementation(() => {})
         const ignoredLines = () =>
-          warnSpy.mock.calls
+          infoSpy.mock.calls
             .map((call) => call.map((arg) => String(arg)).join(" "))
             .filter((line) => line.includes("never-advanced"))
         try {
@@ -1176,7 +1182,8 @@ describe("journal retention sweep", () => {
           expect(ignoredLines()[0]).toContain("mailbox:@probe/28571")
           expect(ignoredLines()[0]).toContain("session:@agent/zero")
         } finally {
-          warnSpy.mockRestore()
+          infoSpy.mockRestore()
+          setLogLevel(prevLevel)
         }
       } finally {
         db.close()

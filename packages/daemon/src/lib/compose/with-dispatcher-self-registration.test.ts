@@ -1204,7 +1204,7 @@ describe("dispatcher operational logging", () => {
     },
   )
 
-  it("logs a failed operation with its error type and code only, never the message or stack", async () => {
+  it("logs a failed operation with type, code and sanitized stack frames — never the message", async () => {
     const logs = captureDispatcherLogs()
     const harness = createDispatcherHarness()
     cleanup = harness.dispose
@@ -1231,10 +1231,38 @@ describe("dispatcher operational logging", () => {
     const failed = logs.find((event) => event.level === "warn" && event.message === "operation.failed")?.props
     expect(failed).toMatchObject({ operation: "tribe.send", "error.type": "UNKNOWN" })
     expect(typeof failed?.["exception.type"]).toBe("string")
+    // #43790: the diagnostic keeps the raise site as sanitized stack FRAMES (the "at …" lines only, never the
+    // "Name: message" first line that could carry the caller's data), so a plain Error names where it came from.
+    const frames = failed?.["exception.stack"] as string[] | undefined
+    expect(Array.isArray(frames)).toBe(true)
+    expect(frames && frames.length > 0).toBe(true)
+    for (const frame of frames ?? []) expect(frame.startsWith("at ")).toBe(true)
     for (const key of ["exception.message", "exception.stacktrace", "error_code", "error_type"]) {
       expect(failed).not.toHaveProperty(key)
     }
     expect(JSON.stringify(logs)).not.toContain("sensitive request content")
+  })
+
+  it("refuses a request after shutdown begins with a reconnect error, not an operation failure", async () => {
+    const logs = captureDispatcherLogs()
+    const harness = createDispatcherHarness()
+    cleanup = harness.dispose
+    const client = harness.connectClient()
+    await harness.register(client.connId, { name: "@agent/9", pid: liveHolderPid, project: "/tmp/km-wt9" })
+    harness.dispatcher.beginShutdown()
+
+    const response = await harness.dispatcher.handleRequest(
+      {
+        jsonrpc: "2.0",
+        id: "send-after-shutdown",
+        method: "tribe.send",
+        params: { to: "@agent/7", message: "after shutdown", type: "notify" },
+      },
+      client.connId,
+    )
+
+    expect(JSON.parse(response) as { error?: { code: number } }).toMatchObject({ error: { code: -32003 } })
+    expect(logs.find((event) => event.message === "operation.failed")).toBeUndefined()
   })
 
   it("preserves the socket-error reason through a real Unix socket close", async () => {

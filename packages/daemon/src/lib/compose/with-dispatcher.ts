@@ -126,7 +126,12 @@ import {
   type LoadedIdentityVerifier,
   type SessionAuthority,
 } from "../identity-verifier.ts"
-import { createRegistrationRefusals, DUPLICATE_STILL_SAID_EVERY_MS } from "../registration-refusals.ts"
+import {
+  createRegistrationRefusals,
+  DUPLICATE_STILL_SAID_EVERY_MS,
+  FOREIGN_HABITAT_RULE,
+} from "../registration-refusals.ts"
+import { failureStackFrames, isClosedDatabaseError } from "./operation-failure.ts"
 
 const log = createLogger("tribe:dispatcher")
 // Known non-journal operations only: new routes stay visible until classified.
@@ -225,6 +230,10 @@ export interface Dispatcher {
   register: (method: string, handler: MethodHandler) => void
   /** Answer pending long-polls before the daemon closes client sockets. */
   shutdown: () => void
+  /** #43790 — close the request gate before sockets end and the db closes. A request then short-circuits to a
+   *  reconnect refusal instead of running a statement against a closing database, and any closed-db error that still
+   *  escapes an in-flight handler is attributed to shutdown (INFO) rather than logged as an operation failure. */
+  beginShutdown: () => void
   /** Seats by transport from tribe.health's membership projection, for the bridge-lost check (25662). */
   seatTransportFacts: () => ReturnType<typeof readSeatTransportFacts>
 }
@@ -377,6 +386,10 @@ export function withDispatcher<
       if (!client || client.role === "pending") return { connection_id: connId }
       return identityLogFields(client)
     }
+
+    /** #43790 — set once shutdown begins: gates new requests and tells the catch that a closed-db error is the
+     *  expected shutdown race, not a fault. */
+    let shuttingDown = false
 
     function errorCode(error: Error): string {
       const code = (error as NodeJS.ErrnoException).code
@@ -2632,6 +2645,11 @@ export function withDispatcher<
     ): Promise<string> {
       const { method, params, id } = req
       const p = (params ?? {}) as Record<string, unknown>
+      // #43790 — once shutdown has begun the db is about to close; refuse at the gate so a client still redialling
+      // the dying daemon is told to reconnect instead of dispatching into a closed database.
+      if (shuttingDown) {
+        return makeError(id, -32003, "daemon is shutting down; reconnect")
+      }
       const callerSocket = captureCallerTransport(connId)
       // 39440 — a mailbox acknowledgement whose rows the caller must receive.
       // With a socket-backed caller it runs after the response write; MCP
@@ -2765,7 +2783,18 @@ export function withDispatcher<
             // A verifier fault stays a refusal whatever launch id the register carries (@cto ab05bc5c): the adapter
             // retries until its token verifies (P2-A), and a bootstrap has 3c-1's client-side fallback.
             if ("refusal" in identity) {
-              log.warn?.(identity.refusal.message)
+              // #43790 level row 4: a token from ANOTHER habitat (a probe presenting a garage token) is the
+              // isolation check WORKING, not this habitat's member failing. INFO, with the attempt tally so a
+              // genuine spike is still visible.
+              if (identity.refusal.data.rule === FOREIGN_HABITAT_RULE) {
+                const presented = typeof p.name === "string" ? p.name : "(no name)"
+                const attempts = (registrationRefusals.episode(presented, true)?.attempts ?? 0) + 1
+                log.info?.(
+                  `${identity.refusal.message} (foreign-habitat probe refusal #${attempts}; the isolation check is working)`,
+                )
+              } else {
+                log.warn?.(identity.refusal.message)
+              }
               // A transport carrying seat B's token as seat A is a foreign transport on A (24767): A's owner reads
               // the roster, not this log, so A's newest session row carries it (@cto eabd0565, kept through 3d-3).
               // 29686 (@cto ruling 2): every kind, the impersonation case included, now leaves through the one
@@ -4971,13 +5000,26 @@ export function withDispatcher<
           })
         }
         const msg = err instanceof Error ? err.message : String(err)
+        // #43790: a handler that ran after daemon shutdown closed the database throws
+        // `RangeError: Cannot use a closed database`. That is an expected shutdown race (a request received, then
+        // "Shutting down..." closes the db while the handler is still in flight), not a fault — tell the caller to
+        // reconnect and keep it out of the WARN/ERROR group.
+        if (shuttingDown && isClosedDatabaseError(err)) {
+          log.info?.("operation.during-shutdown", {
+            ...connectionLogIdentity(clients.get(connId), connId),
+            operation: operationLogName(method),
+          })
+          return makeError(id, -32003, "daemon is shutting down; reconnect")
+        }
         const failedClient = clients.get(connId)
         log.warn?.("operation.failed", {
           ...connectionLogIdentity(failedClient, connId),
           operation: operationLogName(method),
-          // Type and code only, never the message or stack: they can carry a peer's request content.
+          // Type and code only; never the message (it can carry a peer's request content). The sanitized stack
+          // FRAMES name the code that raised it (#43790) — the message line is dropped, so no peer data leaks.
           "exception.type": err instanceof Error ? err.name : "NonError",
           "error.type": err instanceof Error ? errorCode(err) : "UNKNOWN",
+          ...(err instanceof Error ? { "exception.stack": failureStackFrames(err) } : {}),
         })
         return makeError(id, -32603, msg)
       }
@@ -5037,12 +5079,19 @@ export function withDispatcher<
           .then((response) => {
             deliverResponseThenAcknowledge(sock, response, acknowledgeOnDelivery, {
               onWithheld: (reason) => {
-                log.warn?.("operation.acknowledgement-withheld", {
+                const event = {
                   ...connectionLogIdentity(clients.get(connId), connId),
                   operation: operationLogName(msg.method),
                   pending_acknowledgements: acknowledgeOnDelivery.length,
                   reason,
-                })
+                }
+                // #43790 level row 3: the caller's transport closed before the response (a one-shot CLI that hit
+                // its deadline) is ordinary; every other withheld reason stays a warning.
+                if (reason === "caller transport closed before the response") {
+                  log.debug?.("operation.acknowledgement-withheld", event)
+                } else {
+                  log.warn?.("operation.acknowledgement-withheld", event)
+                }
               },
               onAcknowledgeFailed: (error) => {
                 log.error?.("operation.acknowledgement-failed", {
@@ -5121,13 +5170,19 @@ export function withDispatcher<
       sock.on("error", (err) => {
         const code = errorCode(err)
         const client = clients.get(connId)
-        log.warn?.("connection.error", {
+        const event = {
           ...connectionLogIdentity(client, connId),
           reason: "socket-error",
-          // Type and code only, never the message: one exception shape (loggily 0.14), selective on purpose.
           "error.type": code,
           "exception.type": err.name,
-        })
+        }
+        // #43790 level row 2: EPIPE is the client closing its end first — ordinary; every other socket error stays
+        // a warning with its code. Type and code only, never the message (loggily 0.14), selective on purpose.
+        if (code === "EPIPE") {
+          log.debug?.("connection.error", event)
+        } else {
+          log.warn?.("connection.error", event)
+        }
         sock.destroy()
       })
     }
@@ -5146,6 +5201,9 @@ export function withDispatcher<
         handleConnection,
         handleRequest,
         register,
+        beginShutdown: () => {
+          shuttingDown = true
+        },
         shutdown: inboxWait.shutdown,
         seatTransportFacts: () => readSeatTransportFacts(daemonCtx, DAEMON_HANDLER_OPTS),
       },
