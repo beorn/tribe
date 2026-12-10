@@ -48,10 +48,11 @@ import { createTribeContext } from "../../daemon/src/lib/context.ts"
 import { sendMessage } from "../../daemon/src/lib/messaging.ts"
 import { connectToDaemon, type DaemonClient } from "../src/client.ts"
 import { connectTribeLaunch } from "../src/launch-registration.ts"
+import { mcpJsonContent } from "../src/cli/mcp-json-content.ts"
 import { TRIBE_PROTOCOL_VERSION } from "../src/lib/socket.ts"
 import { tribeAmbientEnvironmentNames } from "../src/daemon-environment.ts"
 import { launchToken, writeClaimsVerifier } from "./launch-token.ts"
-import { tribeDaemonCalls } from "../src/service-send.ts"
+import { launchSender, registerLaunchSender, releaseLaunchSender, tribeDaemonCalls } from "../src/service-send.ts"
 import { activityLogDir } from "../src/activity-log-contract.ts"
 import { daemonStderrLogFilename } from "../src/lib/daemon-stderr-log.ts"
 
@@ -2975,6 +2976,74 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
       }
       expect(readFileSync(join(tmpDir, "daemon.log"), "utf8")).not.toMatch(/NameConflict on register: "yrd-hightea"/)
     } finally {
+      recipient.close()
+    }
+  }, 60_000)
+
+  // #43642 acceptance row 1: the two real callers due in one round. The submitter notifier (yrd-notify: one connection,
+  // registered once, sends, then leaves) holds the service name "yrd-hightea" while the release outbox's approval read
+  // (the `tribe fetch --ids` CLI under the same service token) starts. At 07:28:53 PST that read failed with 'managed
+  // Tribe bootstrap failed after 3 attempts: Name "yrd-hightea" is already taken'; now it waits for the notifier's
+  // leave and reads.
+  it("the release approval read and a submitter notification due together both complete as yrd-hightea (#43642)", async () => {
+    const socketPath = join(tmpDir, "release-round.sock")
+    const dbPath = join(tmpDir, "release-round.db")
+    daemonProc = spawnDaemon(socketPath, dbPath, { identityVerifier: launchVerifier() })
+    await waitForDaemonSocket(daemonProc, socketPath)
+    const recipient = await connectToDaemon(socketPath)
+    const serviceToken = launchToken("yrd-hightea:release-round", "yrd-hightea", "service")
+    let notifier: DaemonClient | undefined
+    try {
+      await recipient.call("register", {
+        name: "@dev/hallo",
+        idToken: launchToken("release-round-recipient", "@dev/hallo"),
+        launchId: "release-round-recipient",
+        launchParentPid: process.pid,
+        role: "member",
+        domains: ["test"],
+        project: tmpDir,
+        projectName: "test",
+        protocolVersion: TRIBE_PROTOCOL_VERSION,
+        pid: process.pid,
+        delivery: "pull",
+      })
+      const ask = mcpJsonContent(
+        await recipient.call("tribe.send", { to: "@dev/hallo", message: "release approval ask", type: "request" }),
+      ) as { id?: string }
+      expect(typeof ask.id).toBe("string")
+
+      notifier = await connectToDaemon(socketPath)
+      const sender = launchSender("yrd-notify", { HAB_ID_TOKEN: serviceToken })
+      expect(await registerLaunchSender(notifier, sender, { producer: "yrd-notify", socketPath })).toBe("yrd-hightea")
+      const readStarted = Date.now()
+      const approvalRead = runCli(
+        ["fetch", "--ids", String(ask.id), "--json"],
+        { ...BASE_ENV, TRIBE_SOCKET: socketPath },
+        { idToken: serviceToken },
+      )
+      // Hold the name well past the CLI's own three register attempts, as the slow daemon did at 07:28.
+      await Bun.sleep(1_500)
+      await notifier.call("tribe.send", { to: "@dev/hallo", message: "submitter verdict", type: "notify" })
+      await releaseLaunchSender(notifier, sender)
+      notifier.close()
+      notifier = undefined
+
+      const read = await approvalRead
+      expect(read.exitCode, `${read.stderr}\n${read.stdout}`).toBe(0)
+      expect(read.stdout).toContain(String(ask.id))
+      expect(Date.now() - readStarted).toBeGreaterThanOrEqual(1_400)
+      const db = openDatabase(dbPath)
+      try {
+        const verdicts = db.prepare("SELECT sender FROM messages WHERE content = 'submitter verdict'").all() as {
+          sender: string
+        }[]
+        expect(verdicts).toEqual([{ sender: "yrd-hightea" }])
+      } finally {
+        db.close()
+      }
+      expect(readFileSync(join(tmpDir, "daemon.log"), "utf8")).not.toMatch(/NameConflict on register: "yrd-hightea"/)
+    } finally {
+      notifier?.close()
       recipient.close()
     }
   }, 60_000)
