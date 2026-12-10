@@ -9,10 +9,11 @@
  * so every re-register restores the stale name: ball-close replies no-op,
  * chief-absent:critical fires, and the fleet loses its coordination identity.
  *
- * Contract pinned here: an explicit runtime rename (tribe.rename, or an
- * explicit tribe.join to a different name) WRITES THROUGH to a persisted
- * authority record keyed by launch identity (launch_id, launch_parent_pid).
- * Registration re-applies that record, so the renamed identity survives:
+ * Contract pinned here (#43635, @cto d1742978): an explicit runtime rename
+ * (tribe.rename, or an explicit tribe.join to a different name) edits the
+ * session row's name in place, and a returning launch finds that row by its
+ * launch tuple (launch_id, launch_parent_pid), never by the label it presents.
+ * It keeps the row's id and its label, so the renamed identity survives:
  *   (1) daemon restart + adapter re-exec (new transport pid, same launch),
  *   (2) transport reconnect within one daemon generation (same launch),
  *   (4) explicit-join renames, symmetrically with tribe.rename.
@@ -122,6 +123,9 @@ describe("runtime rename persists across reconnect/restart (@ag/tribe/21454)", (
     )
     // The whole bead: this came back "@chief/next" three times on 2026-07-17.
     expect(reg2.name).toBe("@chief")
+    // #43635: the same registration, not a second row carrying a copied label.
+    expect(reg2.sessionId).toBe(reg1.sessionId)
+    expect(daemon2.db.prepare("SELECT count(*) AS n FROM sessions WHERE launch_id = 'launch-chief-a'").get()).toEqual({ n: 1 })
   })
 
   it("transport reconnect: a re-registering adapter in the same daemon generation keeps the rename", async () => {
@@ -129,7 +133,7 @@ describe("runtime rename persists across reconnect/restart (@ag/tribe/21454)", (
     cleanups.push(daemon.dispose)
 
     daemon.addPendingClient("conn-t1")
-    parseResult<RegisterResult>(
+    const reg1 = parseResult<RegisterResult>(
       await daemon.register("conn-t1", {
         name: "@chief/next",
         pid: 5301,
@@ -155,6 +159,7 @@ describe("runtime rename persists across reconnect/restart (@ag/tribe/21454)", (
       }),
     )
     expect(reg2.name).toBe("@chief")
+    expect(reg2.sessionId).toBe(reg1.sessionId)
   })
 
   it("guard: re-application never steals a name held by a LIVE session of a different launch", async () => {
@@ -195,8 +200,8 @@ describe("runtime rename persists across reconnect/restart (@ag/tribe/21454)", (
       const bRename = parseToolJson<{ renamed: boolean; new_name: string }>(await daemon.rename("conn-b", "@chief"))
       expect(bRename).toMatchObject({ renamed: true, new_name: "@chief" })
 
-      // Launch A's zombie adapter reconnects. Its persisted rename says @chief,
-      // but a live DIFFERENT launch holds it — A must NOT displace B.
+      // Launch A's zombie adapter reconnects. B's rename reclaimed @chief from A's
+      // non-active row (tombstoned), so A no longer owns it and must NOT displace B.
       daemon.addPendingClient("conn-a2")
       const regA2 = parseResult<RegisterResult>(
         await daemon.register("conn-a2", {
@@ -213,9 +218,9 @@ describe("runtime rename persists across reconnect/restart (@ag/tribe/21454)", (
         name: string
       } | null
       expect(bRow?.name).toBe("@chief")
-      // The refusal is LOUD — the guard names the launch and the kept name.
-      expect(warnSpy.mock.calls.map((call) => call.join(" ")).join("\n")).toContain(
-        'persisted rename "@chief" for launch launch-old-chief is held by a live different-launch session',
+      // The refusal is LOUD — it names the reclaimed label, the launch and the name it registers as.
+      expect(warnSpy.mock.calls.map((call) => call.join(" ")).join("\n")).toMatch(
+        /stored label "@chief-dead-[0-9a-f]{8}" for launch launch-old-chief was reclaimed by another session; registering as "@chief\/next"/,
       )
     } finally {
       warnSpy.mockRestore()
@@ -223,14 +228,14 @@ describe("runtime rename persists across reconnect/restart (@ag/tribe/21454)", (
     }
   })
 
-  it("explicit tribe.join writes through like tribe.rename; no launch identity means no persistence", async () => {
+  it("explicit tribe.join edits the row like tribe.rename; no launch identity means nothing to return to", async () => {
     const dir = sharedDir()
     const daemon1 = createDispatcherHarness(dir)
     cleanups.push(daemon1.dispose)
 
     // Join-based rename (the /up hat-claim shape) with a launch identity.
     daemon1.addPendingClient("conn-j1")
-    parseResult<RegisterResult>(
+    const reg1 = parseResult<RegisterResult>(
       await daemon1.register("conn-j1", {
         name: "@agent/5",
         pid: 5501,
@@ -247,13 +252,13 @@ describe("runtime rename persists across reconnect/restart (@ag/tribe/21454)", (
       await daemon1.register("conn-legacy", { name: "roving-cli", pid: 5502, project: "/repo/hh" }),
     )
     parseToolJson<{ renamed: boolean }>(await daemon1.rename("conn-legacy", "roving-cli-2"))
-    const persisted = daemon1.db
-      .prepare("SELECT launch_id, name FROM launch_renames ORDER BY launch_id")
-      .all() as Array<{
-      launch_id: string
-      name: string
-    }>
-    expect(persisted).toEqual([{ launch_id: "launch-worker-5", name: "@agent/7" }])
+    const labels = daemon1.db
+      .prepare("SELECT launch_id, name FROM sessions WHERE name IN ('@agent/7', 'roving-cli-2') ORDER BY name")
+      .all() as Array<{ launch_id: string | null; name: string }>
+    expect(labels).toEqual([
+      { launch_id: "launch-worker-5", name: "@agent/7" },
+      { launch_id: null, name: "roving-cli-2" },
+    ])
 
     // Restart: the stale-name re-register gets the joined name back.
     await daemon1.dispose()
@@ -272,6 +277,15 @@ describe("runtime rename persists across reconnect/restart (@ag/tribe/21454)", (
       }),
     )
     expect(reg2.name).toBe("@agent/7")
+    expect(reg2.sessionId).toBe(reg1.sessionId)
+
+    // A launch-less session has no launch to be found by: a new process presenting its old label gets that label,
+    // as before #43635, and never the rename its predecessor made.
+    daemon2.addPendingClient("conn-legacy2")
+    const legacy2 = parseResult<RegisterResult>(
+      await daemon2.register("conn-legacy2", { name: "roving-cli", pid: 5504, project: "/repo/hh" }),
+    )
+    expect(legacy2.name).toBe("roving-cli")
   })
 
   it("join refuses a still-connected name holder even when its heartbeat is stale", async () => {

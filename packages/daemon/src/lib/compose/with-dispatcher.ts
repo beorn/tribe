@@ -1209,16 +1209,6 @@ export function withDispatcher<
       if (!Number.isSafeInteger(launchSession.launch_parent_pid) || Number(launchSession.launch_parent_pid) <= 0) {
         return { errorCode: -32003, errorMessage: "Inbox launch identity has no authoritative parent pid" }
       }
-      const persistedRename = stmts.getLaunchRename.get({
-        $launch_id: launchId,
-        $launch_parent_pid: launchSession.launch_parent_pid,
-      }) as { name: string } | null
-      if (persistedRename && persistedRename.name !== launchSession.name) {
-        return {
-          errorCode: -32003,
-          errorMessage: "Inbox launch authorities disagree; refusing ambiguous mailbox",
-        }
-      }
       return {
         sessionName: launchSession.name,
         launchId: launchSession.launch_id,
@@ -1465,18 +1455,10 @@ export function withDispatcher<
     type RegistrationRefusal = { readonly message: string; readonly data: { kind: string } & Record<string, unknown> }
     type PersonaTokenDefect = "missing" | "malformed" | "absent"
 
-    /** The session's saved runtime rename (21454) when it is one of the verified persona's two names, else null. */
+    /** The session's own stored label (#43635: the one label) when it is one of the verified persona's two names. */
     function savedExemptName(sessionId: string, allowed: readonly string[]): string | null {
-      const launch = db.prepare("SELECT launch_id, launch_parent_pid FROM sessions WHERE id = ?").get(sessionId) as {
-        launch_id: string | null
-        launch_parent_pid: number | null
-      } | null
-      if (!launch?.launch_id || !launch.launch_parent_pid) return null
-      const saved = stmts.getLaunchRename.get({
-        $launch_id: launch.launch_id,
-        $launch_parent_pid: launch.launch_parent_pid,
-      }) as { name: string } | null
-      return saved !== null && allowed.includes(saved.name) ? saved.name : null
+      const row = db.prepare("SELECT name FROM sessions WHERE id = ?").get(sessionId) as { name: string } | null
+      return row !== null && allowed.includes(row.name) ? row.name : null
     }
 
     /** The participant namespace (`@ext/<slug>`): an outside principal hab does not launch, so `launch through hab`
@@ -2937,8 +2919,36 @@ export function withDispatcher<
             // A verified token names its own launch. A different session in the same process may share pid/cwd;
             // adopting that session would silently replace the token's actor with its name.
             const pidCwdAdopted = verifiedSid === null ? adoptByPidCwd(db, clientPid, clientCwd, isActive) : null
+            // #43635 (@cto d1742978): a returning launch is its registration, found by the launch tuple, never by
+            // the label it presents. The adapter presents its frozen spawn-time label, and a rename edits the row's
+            // label in place, so a by-label lookup missed every renamed launch. A stored parent start time must still
+            // match: a reused parent pid under the same launch id never adopts a stranger's row.
+            const launchTupleCandidate = launchIdentity
+              ? (db
+                  .prepare(
+                    `SELECT id, name, role, launch_id, launch_parent_pid, launch_parent_start_time, identity_sid, identity_gen
+                     FROM sessions WHERE launch_id = ? AND launch_parent_pid = ? ORDER BY updated_at DESC LIMIT 1`,
+                  )
+                  .get(launchIdentity.id, launchIdentity.parentPid) as
+                  | (PriorSession & {
+                      launch_id: string
+                      launch_parent_pid: number
+                      launch_parent_start_time: string | null
+                      identity_sid: string | null
+                      identity_gen: number | null
+                    })
+                  | null)
+              : null
+            const launchTupleRow =
+              launchTupleCandidate !== null &&
+              (launchTupleCandidate.launch_parent_start_time === null ||
+                judgeLaunchParent(launchTupleCandidate.launch_parent_pid, launchTupleCandidate.launch_parent_start_time)
+                  .alive)
+                ? launchTupleCandidate
+                : null
             const launchPersisted =
-              launchIdentity && typeof p.name === "string"
+              launchTupleRow ??
+              (launchIdentity && typeof p.name === "string"
                 ? (db
                     .prepare(
                       `SELECT id, name, role, launch_id, launch_parent_pid, launch_parent_start_time, identity_sid, identity_gen
@@ -2953,7 +2963,7 @@ export function withDispatcher<
                         identity_gen: number | null
                       })
                     | null)
-                : null
+                : null)
             const inactiveLaunch = launchPersisted && !isActive(launchPersisted.id) ? launchPersisted : null
             let launchAdopted = inactiveLaunch?.launch_id === launchIdentity?.id ? inactiveLaunch : null
             let persistedPromotionFrom: LaunchIdentity | null = null
@@ -3062,20 +3072,21 @@ export function withDispatcher<
               )
             }
             let resolvedName = nameChoice.name
-            // 21454 — re-apply a persisted runtime rename. tribe.rename /
-            // explicit tribe.join wrote the session's chosen name through to
-            // `launch_renames` keyed by launch identity; the adapter's register
-            // params still carry the frozen SPAWN-TIME name, so without this a
-            // reconnect or daemon-restart re-register silently reverts the
-            // identity (three chief-rename losses, 2026-07-17). Guard: never
-            // adopt a name held by a LIVE session of a DIFFERENT launch — a
-            // demoted predecessor reconnecting must not displace the current
-            // legitimate holder.
+            // 21454, #43635 — keep the launch's own label. tribe.rename and explicit tribe.join edit the row's name
+            // in place; the adapter's register params still carry the frozen SPAWN-TIME name, so without this a
+            // reconnect or daemon-restart re-register silently reverts the identity (three chief-rename losses,
+            // 2026-07-17). Guard: never adopt a name held by a LIVE session of a DIFFERENT launch — a demoted
+            // predecessor reconnecting must not displace the current legitimate holder.
             if (launchIdentity) {
-              const persistedRename = stmts.getLaunchRename.get({
-                $launch_id: launchIdentity.id,
-                $launch_parent_pid: launchIdentity.parentPid,
-              }) as { name: string } | null
+              // A tombstoned label was reclaimed by another session (rename/join tombstone a non-active holder): the
+              // launch no longer owns it, so it registers under the presented name, said out loud.
+              const reclaimed = launchTupleRow !== null && isTombstonedSessionName(launchTupleRow.name)
+              if (reclaimed) {
+                log.warn?.(
+                  `stored label "${launchTupleRow.name}" for launch ${launchIdentity.id} was reclaimed by another session; registering as "${resolvedName}"`,
+                )
+              }
+              const persistedRename = launchTupleRow === null || reclaimed ? null : { name: launchTupleRow.name }
               if (persistedRename && persistedRename.name !== resolvedName) {
                 if (
                   hooks.identityVerifier &&
@@ -3090,15 +3101,12 @@ export function withDispatcher<
                   !namesHeldByVerifiedPersona(identity.actor).includes(persistedRename.name)
                 ) {
                   // wire-rename-refuse (@cto 71cf50a5 condition 3, 5d2291ef item 3): a verified session answers only to
-                  // the two names its persona may hold, so a saved rename to any other name is stale. Re-applying it
-                  // would bring back the fault the join/rename refusal closes; the row is deleted so no later reconnect
-                  // reads it again. A saved exempt rename (a successor's claimed <base>) falls through and is honoured.
-                  db.prepare("DELETE FROM launch_renames WHERE launch_id = ? AND launch_parent_pid = ?").run(
-                    launchIdentity.id,
-                    launchIdentity.parentPid,
-                  )
+                  // the two names its persona may hold, so a stored label to any other name is stale. Re-applying it
+                  // would bring back the fault the join/rename refusal closes; the register restates the row under the
+                  // presented name, so no later reconnect reads it again. An exempt label (a successor's claimed
+                  // <base>) falls through and is honoured.
                   log.warn?.(
-                    `skipped saved rename "${persistedRename.name}" for launch ${launchIdentity.id}: its ${HAB_ID_TOKEN_ENV} verifies "${identity.actor}"; registering as "${resolvedName}" and removed the saved row`,
+                    `skipped saved rename "${persistedRename.name}" for launch ${launchIdentity.id}: its ${HAB_ID_TOKEN_ENV} verifies "${identity.actor}"; registering as "${resolvedName}" and the row takes that name`,
                   )
                 } else {
                   const liveHolder = Array.from(clients.values()).find(

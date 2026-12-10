@@ -239,18 +239,6 @@ export function openDatabase(path: string): Database {
 		last_attention_read_at INTEGER
 	)`)
 
-  // 21454 — persisted runtime-rename authority. An explicit tribe.rename /
-  // tribe.join writes the session's chosen name here keyed by launch identity;
-  // registration re-applies it so a reconnect/daemon-restart re-register (which
-  // carries the frozen spawn-time name) cannot silently revert the identity.
-  db.run(`CREATE TABLE IF NOT EXISTS launch_renames (
-		launch_id         TEXT NOT NULL,
-		launch_parent_pid INTEGER NOT NULL,
-		name              TEXT NOT NULL,
-		renamed_at        INTEGER NOT NULL,
-		PRIMARY KEY (launch_id, launch_parent_pid)
-	)`)
-
   // 21576 S3 — daemon-authenticated provider turn-start receipts. Identity is
   // stamped from the registered connection; callers cannot self-assert the
   // launch/session columns. Provider turns are idempotent within one launch.
@@ -1953,7 +1941,56 @@ const MIGRATIONS: readonly Migration[] = [
       db.run("CREATE INDEX IF NOT EXISTS idx_messages_recipient_seq ON messages(recipient)")
     },
   },
+  {
+    version: 57,
+    name: "launch-renames-converge",
+    /** #43635 (@cto d1742978): sessions.name is the one label, so the second store converges once and goes. */
+    up(db) {
+      for (const line of convergeLaunchRenames(db)) console.warn(`tribe:database: ${line}`)
+    },
+  },
 ]
+
+/**
+ * #43635: fold each saved runtime rename (21454's `launch_renames`) into its launch's own session row, then drop the
+ * table. A saved label is applied only where no other row holds that name; otherwise the row keeps its name and the
+ * dropped label is named, with its launch tuple and both names, so nothing rolls back silently. A verified row's
+ * adopted label still passes the persona check at its next register. Safe to run twice: the drop is last, and a
+ * database without the table answers one line saying so.
+ */
+export function convergeLaunchRenames(db: Database): string[] {
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'launch_renames'").get()
+  if (exists === null) return ["launch_renames converge: table already gone, nothing to fold"]
+  const lines: string[] = []
+  const saved = db
+    .prepare("SELECT launch_id, launch_parent_pid, name FROM launch_renames ORDER BY launch_id, launch_parent_pid")
+    .all() as Array<{ launch_id: string; launch_parent_pid: number; name: string }>
+  for (const rename of saved) {
+    const tuple = `launch ${rename.launch_id} parent ${rename.launch_parent_pid}`
+    const row = db
+      .prepare("SELECT id, name FROM sessions WHERE launch_id = ? AND launch_parent_pid = ? ORDER BY updated_at DESC LIMIT 1")
+      .get(rename.launch_id, rename.launch_parent_pid) as { id: string; name: string } | null
+    if (row === null) {
+      lines.push(`launch_renames converge: dropped "${rename.name}" for ${tuple}: no session row holds that launch`)
+      continue
+    }
+    if (row.name === rename.name) continue
+    const holder = db.prepare("SELECT id FROM sessions WHERE name = ? AND id != ?").get(rename.name, row.id) as
+      | { id: string }
+      | null
+    if (holder !== null) {
+      lines.push(
+        `launch_renames converge: kept "${row.name}" for ${tuple}, dropped saved "${rename.name}": session ${holder.id} holds that name`,
+      )
+      continue
+    }
+    db.prepare("UPDATE sessions SET name = ? WHERE id = ?").run(rename.name, row.id)
+    lines.push(`launch_renames converge: ${tuple} session ${row.id} "${row.name}" -> saved "${rename.name}"`)
+  }
+  db.run("DROP TABLE launch_renames")
+  lines.push(`launch_renames converge: folded ${saved.length} saved renames and dropped the table`)
+  return lines
+}
 
 /** The schema terminus `openDatabase` upgrades to — derived from the same
  * `MIGRATIONS.at(-1)` it uses, so a test can never pin a stale literal. */
@@ -3394,16 +3431,6 @@ export function createStatements(db: Database) {
 
     renameSession: db.prepare("UPDATE sessions SET name = $new_name, updated_at = $now WHERE id = $session_id"),
 
-    // 21454 — runtime-rename write-through + register-time re-application.
-    upsertLaunchRename: db.prepare(
-      assertSingleStatement(
-        "INSERT INTO launch_renames (launch_id, launch_parent_pid, name, renamed_at) VALUES ($launch_id, $launch_parent_pid, $name, $now) " +
-          "ON CONFLICT(launch_id, launch_parent_pid) DO UPDATE SET name = $name, renamed_at = $now",
-      ),
-    ),
-    getLaunchRename: db.prepare(
-      "SELECT name FROM launch_renames WHERE launch_id = $launch_id AND launch_parent_pid = $launch_parent_pid",
-    ),
     getSessionsByLaunchId: db.prepare(
       "SELECT name, launch_parent_pid FROM sessions WHERE launch_id = $launch_id ORDER BY id",
     ),
@@ -3455,7 +3482,6 @@ export function createStatements(db: Database) {
       ON CONFLICT (recipient, message_id) DO UPDATE SET
         read_at = MAX(message_reads.read_at, excluded.read_at)
     `),
-    gcOldLaunchRenames: db.prepare("DELETE FROM launch_renames WHERE renamed_at < $cutoff"),
 
     updateSessionMeta: db.prepare(`
 		UPDATE sessions SET name = $name, role = $role, domains = $domains,
