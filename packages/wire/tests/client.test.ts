@@ -1815,7 +1815,12 @@ describe("a register refused as a live duplicate of this generation (#42100)", (
           registers += 1
           socket.write(
             holderPresent()
-              ? makeError(msg.id, -32003, "register refused: @dev/11 generation 89 is already held by a live instance (pid 972150) under another launch parent", refusal(reason))
+              ? makeError(
+                  msg.id,
+                  -32003,
+                  "register refused: @dev/11 generation 89 is already held by a live instance (pid 972150) under another launch parent",
+                  refusal(reason),
+                )
               : makeResponse(msg.id, { ok: true }),
           )
           return
@@ -1833,6 +1838,8 @@ describe("a register refused as a live duplicate of this generation (#42100)", (
     const sock = join(tmpDir, "duplicate.sock")
     let holderPresent = true
     const daemon = await daemonRefusingWhile(sock, "identity-generation-duplicate", () => holderPresent)
+    // The retry warns once per refused register: that warn is the behavior, so it is read here, not leaked.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     try {
       const connecting = createReconnectingClient({
         socketPath: sock,
@@ -1846,8 +1853,10 @@ describe("a register refused as a live duplicate of this generation (#42100)", (
       holderPresent = false
       const client = await connecting
       expect(await client.call("echo", { hi: true })).toEqual({ echoed: { hi: true } })
+      expect(warn.mock.calls.flat().join(" ")).toContain("already held by a live instance")
       client.close()
     } finally {
+      warn.mockRestore()
       await new Promise<void>((resolve) => daemon.server.close(() => resolve()))
     }
   }, 15_000)
