@@ -157,8 +157,7 @@ export function openDatabase(path: string): Database {
 		sender_authority TEXT,
 		incident_data TEXT,
 		incident_via TEXT,
-		alarm TEXT,
-		delivered_at INTEGER
+		alarm TEXT
 	)`)
 
   db.run(`CREATE TABLE IF NOT EXISTS messages_archive (
@@ -187,8 +186,7 @@ export function openDatabase(path: string): Database {
 		sender_authority TEXT,
 		incident_data TEXT,
 		incident_via TEXT,
-		alarm TEXT,
-		delivered_at INTEGER
+		alarm TEXT
 	)`)
 
   // Ball-tracker: per-(request_id, recipient) row for every open request.
@@ -1883,23 +1881,6 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
-  {
-    version: 54,
-    name: "message-delivered-at",
-    /**
-     * #43321 (@cto ca910efd item 2): when the socket wrote this direct row WITH its body to its recipient, on the
-     * daemon's clock. Per row, where `sessions.last_delivered_seq` is only a high-water mark: a focus-skipped row and
-     * the bodyless catch-up on attach sit under that mark but never set this. NULL means never written with a body.
-     */
-    up(db) {
-      for (const table of ["messages", "messages_archive"]) {
-        const columns = tableColumnNames(db, table)
-        if (columns.size > 0 && !columns.has("delivered_at")) {
-          db.run(assertSingleStatement(`ALTER TABLE ${table} ADD COLUMN delivered_at INTEGER`))
-        }
-      }
-    },
-  },
 ]
 
 /** The schema terminus `openDatabase` upgrades to — derived from the same
@@ -2036,7 +2017,6 @@ export const MESSAGE_ARCHIVE_COLUMNS = [
   "incident_data",
   "incident_via",
   "alarm",
-  "delivered_at",
 ].join(", ")
 
 type TakingStatusSubjectSql = {
@@ -2054,19 +2034,6 @@ function takingStatusSubjectMatchSql(receipt: string, subject: TakingStatusSubje
 /** Structured owner receipt: status threads the request without settling its ball. */
 function takingStatusMatchSql(receipt: string, subject: TakingStatusSubjectSql, ref: string): string {
   return `${takingStatusSubjectMatchSql(receipt, subject)}
-      AND ${receipt}.ref IS NOT NULL
-      AND ${receipt}.ref = ${ref}`
-}
-
-/**
- * #43321 (@cto ca910efd): the owner's own in-flight answer naming the request by ref, a status (a TAKING receipt) or
- * a response (progress), reads that request. Only the read: a response by ref never counts as taking the ball.
- */
-function refAnswerMatchSql(receipt: string, subject: TakingStatusSubjectSql, ref: string): string {
-  return `${receipt}.kind = 'direct'
-      AND ${receipt}.type IN ('status', 'response')
-      AND ${receipt}.sender = ${subject.owner}
-      AND ${receipt}.recipient = ${subject.requester}
       AND ${receipt}.ref IS NOT NULL
       AND ${receipt}.ref = ${ref}`
 }
@@ -2140,7 +2107,7 @@ export function unretiredAttentionPredicateSql(
   const noTakingStatusRefIn = (table: string, sequence: string, as: string, ref: string) => `NOT EXISTS (
     SELECT 1
     FROM ${table} AS ${as}
-    WHERE ${refAnswerMatchSql(
+    WHERE ${takingStatusMatchSql(
       as,
       {
         owner: `${row}recipient`,
@@ -2181,15 +2148,7 @@ export function unretiredAttentionPredicateSql(
     AND ${noExplicitRead}`
 }
 
-/**
- * `match` decides what counts: a TAKING status for owed accounting (the default), or #43321's wider own answer by
- * ref (status or response) for attention, which only reads the request and never takes its ball.
- */
-function untakenPendingBallPredicateSql(
-  alias: string,
-  originalSequence: string,
-  match: typeof takingStatusMatchSql = takingStatusMatchSql,
-): string {
+function untakenPendingBallPredicateSql(alias: string, originalSequence: string): string {
   const subject = {
     owner: `${alias}.recipient`,
     requester: `${alias}.sender`,
@@ -2197,7 +2156,7 @@ function untakenPendingBallPredicateSql(
   const noTakingStatusRefIn = (table: string, receipt: string, sequence: string, ref: string) => `NOT EXISTS (
     SELECT 1
     FROM ${table} AS ${receipt}
-    WHERE ${match(receipt, subject, ref)}
+    WHERE ${takingStatusMatchSql(receipt, subject, ref)}
       AND ${receipt}.${sequence} > ${originalSequence}
   )`
   const noTakingStatusIn = (table: string, sequence: string, suffix: string) =>
@@ -2242,7 +2201,7 @@ function trackedAttentionPredicateSql(ownerParameter = "$name"): string {
   return `p.recipient = ${ownerParameter}
     AND p.request_kind != 'incident'
     AND COALESCE(m.kind, a.kind) IN (${NON_EVENT_KINDS_SQL})
-    AND ${untakenPendingBallPredicateSql("p", TRACKED_ATTENTION_SEQUENCE_SQL, refAnswerMatchSql)}
+    AND ${untakenPendingBallPredicateSql("p", TRACKED_ATTENTION_SEQUENCE_SQL)}
     AND ${trackedResponseCursorGateSql(ownerParameter)}`
 }
 
@@ -3698,11 +3657,6 @@ export function createStatements(db: Database) {
 
     updateLastDelivered: db.prepare(
       "UPDATE sessions SET last_delivered_ts = $ts, last_delivered_seq = $seq, last_delivered_at = $at, updated_at = $ts WHERE id = $id",
-    ),
-
-    /** #43321: the socket wrote this direct row with its body. The first write stamps it; a later one never moves it. */
-    markMessageDelivered: db.prepare(
-      "UPDATE messages SET delivered_at = $at WHERE rowid = $rowid AND kind = 'direct' AND delivered_at IS NULL",
     ),
 
     getLastDelivered: db.prepare("SELECT last_delivered_ts, last_delivered_seq FROM sessions WHERE id = $id"),
