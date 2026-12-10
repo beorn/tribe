@@ -157,7 +157,8 @@ export function openDatabase(path: string): Database {
 		sender_authority TEXT,
 		incident_data TEXT,
 		incident_via TEXT,
-		alarm TEXT
+		alarm TEXT,
+		delivered_at INTEGER
 	)`)
 
   db.run(`CREATE TABLE IF NOT EXISTS messages_archive (
@@ -186,7 +187,8 @@ export function openDatabase(path: string): Database {
 		sender_authority TEXT,
 		incident_data TEXT,
 		incident_via TEXT,
-		alarm TEXT
+		alarm TEXT,
+		delivered_at INTEGER
 	)`)
 
   // Ball-tracker: per-(request_id, recipient) row for every open request.
@@ -439,6 +441,13 @@ export function openDatabase(path: string): Database {
   db.run(
     "CREATE INDEX IF NOT EXISTS idx_messages_status_ref_retire ON messages(sender, recipient, ref) WHERE kind = 'direct' AND type = 'status' AND ref IS NOT NULL",
   )
+  // #43321: the owner's answer naming a request by ref (status or response) reads it. Its probe says
+  // `type IN ('status', 'response')`, which the status-only index above cannot serve: without this one the
+  // archive half was a full SCAN per probe, and the daemon read about 4 GB/s (stop-the-line 2026-12-09 23:18).
+  // SQLite uses a partial index only when the query repeats its WHERE term, so the two must stay identical.
+  db.run(
+    `CREATE INDEX IF NOT EXISTS idx_messages_answer_ref_read ON messages(sender, recipient, ref) WHERE ${ANSWER_REF_READ_WHERE_SQL}`,
+  )
   // Outer drive. Without a recipient-leading index the planner chose
   // idx_messages_kind_ts and walked every direct message in the journal, then
   // sorted through a temp B-tree so `ORDER BY rowid DESC LIMIT 1` could not
@@ -457,6 +466,9 @@ export function openDatabase(path: string): Database {
   )
   db.run(
     "CREATE INDEX IF NOT EXISTS idx_messages_archive_status_ref_retire ON messages_archive(sender, recipient, ref) WHERE kind = 'direct' AND type = 'status' AND ref IS NOT NULL",
+  )
+  db.run(
+    `CREATE INDEX IF NOT EXISTS idx_messages_archive_answer_ref_read ON messages_archive(sender, recipient, ref) WHERE ${ANSWER_REF_READ_WHERE_SQL}`,
   )
   // The health response-latency projection pairs every in-window response with
   // the request it answers (`reply = request`) once per physical table. No
@@ -1881,6 +1893,45 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 54,
+    name: "message-delivered-at",
+    /**
+     * #43321 (@cto ca910efd item 2): when the socket wrote this direct row WITH its body to its recipient, on the
+     * daemon's clock. Per row, where `sessions.last_delivered_seq` is only a high-water mark: a focus-skipped row and
+     * the bodyless catch-up on attach sit under that mark but never set this. NULL means never written with a body.
+     */
+    up(db) {
+      for (const table of ["messages", "messages_archive"]) {
+        const columns = tableColumnNames(db, table)
+        if (columns.size > 0 && !columns.has("delivered_at")) {
+          db.run(assertSingleStatement(`ALTER TABLE ${table} ADD COLUMN delivered_at INTEGER`))
+        }
+      }
+    },
+  },
+  {
+    version: 55,
+    name: "answer-ref-read-indexes",
+    /**
+     * #43321 re-land (@cto tribe-sidecar-go, 2026-12-09): the 23:13 head shipped as migration 54, then was reverted, so a
+     * live db can record 54 with or without delivered_at. Add it again only where it is missing, and index the ref-answer
+     * read probe on both tables so it never scans messages_archive (stop-the-line 23:18). Every step is idempotent.
+     */
+    up(db) {
+      for (const table of ["messages", "messages_archive"]) {
+        const columns = tableColumnNames(db, table)
+        if (columns.size === 0) continue
+        if (!columns.has("delivered_at"))
+          db.run(assertSingleStatement(`ALTER TABLE ${table} ADD COLUMN delivered_at INTEGER`))
+        db.run(
+          assertSingleStatement(
+            `CREATE INDEX IF NOT EXISTS idx_${table}_answer_ref_read ON ${table}(sender, recipient, ref) WHERE ${ANSWER_REF_READ_WHERE_SQL}`,
+          ),
+        )
+      }
+    },
+  },
 ]
 
 /** The schema terminus `openDatabase` upgrades to — derived from the same
@@ -1920,6 +1971,13 @@ export const CORRELATED_REPLY_TYPES_SQL = CORRELATED_REPLY_TYPES.map((type) => `
 /** One canonical durable-attention classification: default-wake actionables
  * plus rows atomically classified at insertion (currently direct responses,
  * ref-bound persona status/notify, and verified persona broadcasts with topic IS NULL — #38796). */
+/**
+ * #43321: the rows an owner's ref answer can be (refAnswerMatchSql), as the partial indexes
+ * idx_messages_answer_ref_read and idx_messages_archive_answer_ref_read declare them. refAnswerMatchSql repeats
+ * these terms so the planner can use the index; a test pins that both probes SEARCH and never SCAN.
+ */
+export const ANSWER_REF_READ_WHERE_SQL = "kind = 'direct' AND type IN ('status', 'response') AND ref IS NOT NULL"
+
 export const ATTENTION_PREDICATE_SQL = `(type IN (${ACTIONABLE_TYPES_SQL}) OR attention_required = 1)`
 
 /**
@@ -2017,6 +2075,7 @@ export const MESSAGE_ARCHIVE_COLUMNS = [
   "incident_data",
   "incident_via",
   "alarm",
+  "delivered_at",
 ].join(", ")
 
 type TakingStatusSubjectSql = {
@@ -2034,6 +2093,19 @@ function takingStatusSubjectMatchSql(receipt: string, subject: TakingStatusSubje
 /** Structured owner receipt: status threads the request without settling its ball. */
 function takingStatusMatchSql(receipt: string, subject: TakingStatusSubjectSql, ref: string): string {
   return `${takingStatusSubjectMatchSql(receipt, subject)}
+      AND ${receipt}.ref IS NOT NULL
+      AND ${receipt}.ref = ${ref}`
+}
+
+/**
+ * #43321 (@cto ca910efd): the owner's own in-flight answer naming the request by ref, a status (a TAKING receipt) or
+ * a response (progress), reads that request. Only the read: a response by ref never counts as taking the ball.
+ */
+function refAnswerMatchSql(receipt: string, subject: TakingStatusSubjectSql, ref: string): string {
+  return `${receipt}.kind = 'direct'
+      AND ${receipt}.type IN ('status', 'response')
+      AND ${receipt}.sender = ${subject.owner}
+      AND ${receipt}.recipient = ${subject.requester}
       AND ${receipt}.ref IS NOT NULL
       AND ${receipt}.ref = ${ref}`
 }
@@ -2107,7 +2179,7 @@ export function unretiredAttentionPredicateSql(
   const noTakingStatusRefIn = (table: string, sequence: string, as: string, ref: string) => `NOT EXISTS (
     SELECT 1
     FROM ${table} AS ${as}
-    WHERE ${takingStatusMatchSql(
+    WHERE ${refAnswerMatchSql(
       as,
       {
         owner: `${row}recipient`,
@@ -2148,7 +2220,15 @@ export function unretiredAttentionPredicateSql(
     AND ${noExplicitRead}`
 }
 
-function untakenPendingBallPredicateSql(alias: string, originalSequence: string): string {
+/**
+ * `match` decides what counts: a TAKING status for owed accounting (the default), or #43321's wider own answer by
+ * ref (status or response) for attention, which only reads the request and never takes its ball.
+ */
+function untakenPendingBallPredicateSql(
+  alias: string,
+  originalSequence: string,
+  match: typeof takingStatusMatchSql = takingStatusMatchSql,
+): string {
   const subject = {
     owner: `${alias}.recipient`,
     requester: `${alias}.sender`,
@@ -2156,7 +2236,7 @@ function untakenPendingBallPredicateSql(alias: string, originalSequence: string)
   const noTakingStatusRefIn = (table: string, receipt: string, sequence: string, ref: string) => `NOT EXISTS (
     SELECT 1
     FROM ${table} AS ${receipt}
-    WHERE ${takingStatusMatchSql(receipt, subject, ref)}
+    WHERE ${match(receipt, subject, ref)}
       AND ${receipt}.${sequence} > ${originalSequence}
   )`
   const noTakingStatusIn = (table: string, sequence: string, suffix: string) =>
@@ -2201,7 +2281,7 @@ function trackedAttentionPredicateSql(ownerParameter = "$name"): string {
   return `p.recipient = ${ownerParameter}
     AND p.request_kind != 'incident'
     AND COALESCE(m.kind, a.kind) IN (${NON_EVENT_KINDS_SQL})
-    AND ${untakenPendingBallPredicateSql("p", TRACKED_ATTENTION_SEQUENCE_SQL)}
+    AND ${untakenPendingBallPredicateSql("p", TRACKED_ATTENTION_SEQUENCE_SQL, refAnswerMatchSql)}
     AND ${trackedResponseCursorGateSql(ownerParameter)}`
 }
 
@@ -3657,6 +3737,11 @@ export function createStatements(db: Database) {
 
     updateLastDelivered: db.prepare(
       "UPDATE sessions SET last_delivered_ts = $ts, last_delivered_seq = $seq, last_delivered_at = $at, updated_at = $ts WHERE id = $id",
+    ),
+
+    /** #43321: the socket wrote this direct row with its body. The first write stamps it; a later one never moves it. */
+    markMessageDelivered: db.prepare(
+      "UPDATE messages SET delivered_at = $at WHERE rowid = $rowid AND kind = 'direct' AND delivered_at IS NULL",
     ),
 
     getLastDelivered: db.prepare("SELECT last_delivered_ts, last_delivered_seq FROM sessions WHERE id = $id"),
