@@ -1113,6 +1113,79 @@ describe("recall search output", () => {
     }
   })
 
+  // #40877: the README promises that only an EMPTY partial answer is unproven; a partial answer that found hits
+  // stays exit 0. The #40868 test above covers the empty half only, so this drives the real refresh over a
+  // transcript the query does contain: the pass names an unreadable provider and still answers cleanly.
+  test("a partial refresh that found the hit it was asked for stays exit 0", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "recall-partial-hit-"))
+    try {
+      const dbPath = join(dir, "index.db")
+      const claudeDir = join(dir, "claude")
+      const projectDir = join(claudeDir, "projects", "proj")
+      mkdirSync(projectDir, { recursive: true })
+      writeFileSync(
+        join(projectDir, "sess-partialhit.jsonl"),
+        JSON.stringify({
+          sessionId: "sess-partialhit",
+          type: "user",
+          timestamp: "2026-11-21T12:00:00.000Z",
+          message: { role: "user", content: "partialhitneedle survives a partial refresh" },
+        }) + "\n",
+        "utf8",
+      )
+      const baseEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        CLAUDE_DIR: claudeDir,
+        RECALL_DB_PATH: dbPath,
+        RECALL_PROFILE_ROOTS: "off",
+        RECALL_AGENT: "0",
+      }
+      // Same schema seed the empty-answer test uses; only the schema is taken from it.
+      await runRecallCli(["seedneedle", "--raw", "--json", "--no-refresh"], baseEnv)
+      // Stamp the index fresh so the age verdict alone is complete; only the refresh receipt can lower it.
+      const seeded = new Database(dbPath)
+      try {
+        seeded.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_rebuild', ?)").run(
+          new Date().toISOString(),
+        )
+      } finally {
+        seeded.close()
+      }
+      const agStub = join(dir, "ag-stub")
+      writeFileSync(
+        agStub,
+        [
+          "#!/bin/sh",
+          `printf '%s\\n' '{"kind":"schema","version":1}'`,
+          `printf '%s\\n' '{"kind":"done","providerScopes":[{"provider":"codex","status":"incomplete"}]}'`,
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      )
+      const env = { ...baseEnv, AG_BIN: agStub }
+
+      const json = await runRecallCli(["partialhitneedle", "--raw", "--json", "-i", "m"], env)
+      const payload = JSON.parse(json.stdout) as {
+        provenance: string
+        total: number | null
+        results: unknown[] | null
+      }
+      expect(payload.provenance).toBe("partial")
+      expect(payload.results).not.toBeNull()
+      expect(payload.results!.length).toBeGreaterThan(0)
+      expect(payload.total).not.toBeNull()
+      expect(json.code, json.stderr).toBe(0)
+
+      const human = await runRecallCli(["partialhitneedle", "--raw", "-i", "m"], env)
+      expect(human.code, human.stderr).toBe(0)
+      expect(human.stdout).toContain("UNPROVEN (partial refresh")
+      expect(human.stdout).not.toMatch(/No matches found/)
+    } finally {
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  })
+
+
   // @failure Raw JSON omits message UUIDs, making message-level matches unidentifiable.
   // @level l1
   // @consumer cmdSearch raw JSON for Claude and Codex message hits
