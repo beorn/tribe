@@ -51,9 +51,19 @@ export function loadPlugins(plugins: TribePluginApi[], api: TribeClientApi): Loa
     try {
       const isAvailable = plugin.available()
       if (!isAvailable) {
-        const reason = plugin.unavailableReason?.()
-        active.push(reason ? { name: plugin.name, active: false, reason } : { name: plugin.name, active: false })
-        log.info?.(`plugin ${plugin.name}: not available (${reason ?? "skipped"})`)
+        // #43728: WARN, not INFO. A line below WARN never reaches the central
+        // error read that pages the unit's owner, so an unavailable plugin went
+        // dark for six days (Wire's github plugin, Dec 4-10). One line names the
+        // plugin, why it is unavailable, and the cure; the reason is recorded on
+        // the handle even when the plugin supplies none, so `tribe status` can
+        // show it.
+        const reason = plugin.unavailableReason?.() ?? "its dependency is absent and the plugin gave no reason"
+        active.push({ name: plugin.name, active: false, reason })
+        log.warn?.(
+          `plugin ${plugin.name}: not available — ${reason}. ` +
+            `Cure: provide what it needs, or remove it from Wire's service declaration if it is off on purpose. ` +
+            `Its signals are NOT being observed until then.`,
+        )
         continue
       }
       const cleanup = plugin.start(api)
@@ -72,7 +82,8 @@ export function loadPlugins(plugins: TribePluginApi[], api: TribeClientApi): Loa
       }
       log.error?.(
         `plugin ${plugin.name}: DISABLED — failed to start, daemon continues without it. ` +
-          `Coordination is unaffected; this plugin's signals are not being observed. Cause: ${cause}`,
+          `Coordination is unaffected; this plugin's signals are not being observed. Cause: ${cause}. ` +
+          `Cure: fix the cause and restart Wire, or remove it from Wire's service declaration.`,
       )
       active.push({ name: plugin.name, active: false, error: cause })
     }

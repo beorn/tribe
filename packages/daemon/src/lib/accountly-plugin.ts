@@ -14,8 +14,7 @@
  */
 
 import { existsSync } from "node:fs"
-import { homedir } from "node:os"
-import { dirname, resolve } from "node:path"
+import { dirname } from "node:path"
 import { createLogger } from "loggily"
 import { HAB_CLI_BIN_ENV } from "tribe-wire/lib/hab-session-env"
 import { createTimers } from "./timers.ts"
@@ -123,13 +122,17 @@ export function getActiveMaxUtilization(status: AccountlyStatus): number {
 // Plugin
 // ---------------------------------------------------------------------------
 
-const ACCOUNTLY_CONFIG_PATH = resolve(homedir(), ".config/ag/accounts.json")
-
 export const accountlyPlugin: TribePluginApi = {
   name: "accountly",
 
   available() {
-    return existsSync(ACCOUNTLY_CONFIG_PATH)
+    // #43728: the old gate was `~/.config/ag/accounts.json`, the retired
+    // accountly CLI's config. Nothing writes that file any more, so the plugin
+    // was silently off on every Wire start while its real dependency —
+    // `ag status --json` via the promoted-release pointer — went unpolled.
+    // The poll names a missing CLI loudly each cycle, so the plugin itself is
+    // always loadable.
+    return true
   },
 
   start(api: TribeClientApi) {

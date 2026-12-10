@@ -328,28 +328,30 @@ const INBOX_WAIT_UNAVAILABLE_GRACE_MS = 2_000
 // ---------------------------------------------------------------------------
 
 /**
- * A plugin that refused to load is reported here and nowhere else the operator
- * routinely looks. Printing it unconditionally — including when the session
- * list is empty — is the point: the 2026-08-13 outage was a plugin failure that
- * no status surface named.
+ * Every plugin the daemon considered, with its state, printed on every status
+ * read — including when the session list is empty. A plugin that is off must be
+ * visible without reading Wire's log (#43728: Wire's GitHub plugin was off for
+ * six days and no status surface named it; an unavailable plugin with no reason
+ * printed nothing here at all).
  */
-function printDegradedPlugins(plugins: PluginStatus[] | undefined): void {
-  const failed = (plugins ?? []).filter((plugin) => plugin.error !== undefined)
-  if (failed.length) {
-    console.log(`\n  DEGRADED — ${failed.length} plugin${failed.length !== 1 ? "s" : ""} disabled by a load failure:`)
-    for (const plugin of failed) {
-      console.log(`    ${plugin.name}: ${plugin.error?.split("\n")[0] ?? "(no cause recorded)"}`)
+function printPlugins(plugins: PluginStatus[] | undefined): void {
+  const rows = plugins ?? []
+  if (!rows.length) return
+  console.log(`\n  Plugins:`)
+  for (const plugin of rows) {
+    if (plugin.active) {
+      console.log(`    ${plugin.name}: active`)
+    } else if (plugin.error !== undefined) {
+      console.log(`    ${plugin.name}: DOWN — ${plugin.error.split("\n")[0] ?? "(no cause recorded)"}`)
+    } else {
+      console.log(`    ${plugin.name}: inactive — ${plugin.reason ?? "no reason recorded"}`)
     }
-    console.log(`  Coordination is unaffected; these plugins' signals are NOT being observed.`)
   }
-  const unavailable = (plugins ?? []).filter(
-    (plugin) => !plugin.active && plugin.error === undefined && plugin.reason !== undefined,
-  )
-  if (unavailable.length) {
-    console.log(`\n  Inactive plugins:`)
-    for (const plugin of unavailable) {
-      console.log(`    ${plugin.name}: ${plugin.reason}`)
-    }
+  const down = rows.filter((plugin) => !plugin.active).length
+  if (down > 0) {
+    console.log(
+      `  Coordination is unaffected; ${down === 1 ? "this plugin's signals are" : "these plugins' signals are"} NOT being observed.`,
+    )
   }
 }
 
@@ -369,7 +371,7 @@ async function cmdStatus(): Promise<void> {
 
   if (!sessions.length) {
     console.log("No active tribe sessions.")
-    printDegradedPlugins(daemon?.plugins)
+    printPlugins(daemon?.plugins)
     return
   }
 
@@ -391,7 +393,7 @@ async function cmdStatus(): Promise<void> {
     )
   }
   console.log(`\n  Daemon: pid=${daemon.pid}, uptime=${fmtDur(daemon.uptime * 1000)}, clients=${daemon.clients}`)
-  printDegradedPlugins(daemon.plugins)
+  printPlugins(daemon.plugins)
 }
 
 async function cmdSessions(showAll: boolean): Promise<void> {

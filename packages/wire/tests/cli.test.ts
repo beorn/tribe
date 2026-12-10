@@ -3588,4 +3588,81 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
     expect(stdout).toMatch(/2\s+the daemon refused or returned an unusable snapshot/)
     expect(stdout).toMatch(/1\s+the JSON payload could not be written/)
   })
+
+  it("status names every plugin and its state: active, inactive with reason, or down (#43728)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-wire-status-plugins-"))
+    const socketPath = join(dir, "tribe.sock")
+    const holder = {
+      id: "holder-session",
+      name: "@chief",
+      role: "member",
+      domains: ["coordination"],
+      pid: 4242,
+      claudeSessionId: null,
+      connectedAt: Date.now(),
+      uptimeMs: 1_000,
+      idleMs: 0,
+      cwd: "/repo",
+      source: "daemon",
+      protocol_versions: [TRIBE_PROTOCOL_VERSION],
+      version_state: "current",
+    }
+    const server = createServer((socket) => {
+      let buffer = ""
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8")
+        let newline = buffer.indexOf("\n")
+        while (newline >= 0) {
+          const line = buffer.slice(0, newline)
+          buffer = buffer.slice(newline + 1)
+          newline = buffer.indexOf("\n")
+          if (!line.trim()) continue
+          const request = JSON.parse(line) as { id: number; method: string }
+          const result =
+            request.method === "cli_status"
+              ? {
+                  sessions: [holder],
+                  daemon: {
+                    pid: 99,
+                    uptime: 10,
+                    clients: 1,
+                    dbPath: join(dir, "tribe.db"),
+                    socketPath,
+                    plugins: [
+                      { name: "github", active: true },
+                      { name: "accountly", active: false, reason: "~/.config/ag/accounts.json is missing" },
+                      { name: "broken", active: false, error: "boom\nstack line" },
+                    ],
+                  },
+                }
+              : { error: `unexpected method ${request.method}` }
+          socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`)
+        }
+      })
+    })
+
+    try {
+      await new Promise<void>((resolveListen, rejectListen) => {
+        server.once("error", rejectListen)
+        server.listen(socketPath, () => {
+          server.off("error", rejectListen)
+          resolveListen()
+        })
+      })
+      const { stdout, code } = await runCliAsync(["status"], {
+        ...process.env,
+        TRIBE_SOCKET: socketPath,
+        TRIBE_NO_AUTOSTART: "1",
+      })
+      expect(code, stdout).toBe(0)
+      expect(stdout).toContain("github: active")
+      expect(stdout).toContain("accountly: inactive — ~/.config/ag/accounts.json is missing")
+      expect(stdout).toContain("broken: DOWN — boom")
+      expect(stdout).not.toContain("stack line")
+      expect(stdout).toContain("NOT being observed")
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
