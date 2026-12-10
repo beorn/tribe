@@ -90,9 +90,19 @@ describe("a seat's own answer naming a request reads it (#43321, @cto d40262fd r
       delivered(directive)
       expect(unread(worker)).toContain(directive.id)
       expect(staleRows()).toBe(1)
-      const answer = sendMessage(worker, "@chief", "done", "response", undefined, undefined, "direct", {}, {
-        reply: directive.id,
-      })
+      const answer = sendMessage(
+        worker,
+        "@chief",
+        "done",
+        "response",
+        undefined,
+        undefined,
+        "direct",
+        {},
+        {
+          reply: directive.id,
+        },
+      )
       expect(answer.tracker?.closed).toBe(1)
       expect(unread(worker)).not.toContain(directive.id)
       expect(staleRows()).toBe(0)

@@ -48,7 +48,8 @@ export function actedSinceDeliverySql(sequence: string): string {
   const ownReply = "m.type IN ('verdict', 'response') AND m.correlated_reply_requester IS m.recipient"
   // #43321 (@cto ca910efd item 2): a response or verdict is the answer itself, so the socket writing it with its body to
   // this session (`delivered_at`, stamped per row, never by a focus skip or the bodyless catch-up) is its read.
-  const deliveredAnswer = "m.type IN ('verdict', 'response') AND m.delivered_at IS NOT NULL AND m.delivered_at >= $sessionStartedAt"
+  const deliveredAnswer =
+    "m.type IN ('verdict', 'response') AND m.delivered_at IS NOT NULL AND m.delivered_at >= $sessionStartedAt"
   return `${deliveredInlineRowSql(sequence)}
       AND m.request IS NULL
       AND m.ts >= $sessionStartedAt
