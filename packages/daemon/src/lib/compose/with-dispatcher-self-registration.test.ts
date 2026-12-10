@@ -4566,4 +4566,85 @@ describe("26523 — cli_inbox_status_by_launch_v1 attention-read receipt and del
       nowSpy.mockRestore()
     }
   })
+  it("a by-id read of a verdict leaves the health:inbox-stale count, through MCP and the CLI fetch, but a receipt:false snapshot does not (#43456)", async () => {
+    const baseNow = 1_800_200_000_000
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow)
+    try {
+      const harness = createDispatcherHarness({ identityVerifier })
+      cleanup = harness.dispose
+      const pullClient = harness.connectClient()
+      await harness.register(pullClient.connId, {
+        name: "@dev/pull",
+        pid: liveHolderPid,
+        project: "/tmp/p",
+        launchId: "sid-pull-26523",
+        launchParentPid: process.pid,
+        idToken: token,
+        identitySid: "sid-pull-26523",
+      })
+      const senderClient = harness.connectClient()
+      await harness.register(senderClient.connId, {
+        name: "@chief",
+        pid: liveHolderPid,
+        project: "/tmp/p",
+        launchId: "sid-chief-26523",
+        launchParentPid: process.pid,
+        idToken: senderToken,
+        identitySid: "sid-chief-26523",
+      })
+      // A GO verdict is acted on, never replied to: only a read can retire it.
+      const sendVerdict = async (label: string): Promise<string> => {
+        await harness.dispatcher.handleRequest(
+          {
+            jsonrpc: "2.0",
+            id: `send-${label}`,
+            method: "tribe.send",
+            params: { to: "@dev/pull", type: "verdict", message: `GO ${label}`, summary: `GO ${label}` },
+          },
+          senderClient.connId,
+        )
+        const row = harness.db
+          .prepare("SELECT id FROM messages WHERE recipient = '@dev/pull' AND content = ? ORDER BY rowid DESC LIMIT 1")
+          .get(`GO ${label}`) as { id: string } | null
+        expect(row).not.toBeNull()
+        return row!.id
+      }
+
+      const snapshotId = await sendVerdict("snapshot")
+      expect(readActionableLagRows(harness.db, "@dev/pull")).toBe(1)
+      await harness.dispatcher.handleRequest(
+        {
+          jsonrpc: "2.0",
+          id: "fetch-snapshot",
+          method: "tribe.fetch",
+          params: { ids: [snapshotId], receipt: false, advance: false },
+        },
+        pullClient.connId,
+      )
+      // A receipt:false peek is a relay's read, never the model's: still counted.
+      expect(readActionableLagRows(harness.db, "@dev/pull")).toBe(1)
+
+      await harness.dispatcher.handleRequest(
+        { jsonrpc: "2.0", id: "fetch-mcp-ids", method: "tribe.fetch", params: { ids: [snapshotId] } },
+        pullClient.connId,
+      )
+      expect(readActionableLagRows(harness.db, "@dev/pull")).toBe(0)
+
+      const cliId = await sendVerdict("cli")
+      expect(readActionableLagRows(harness.db, "@dev/pull")).toBe(1)
+      const cliOneShot = harness.connectClient()
+      await harness.dispatcher.handleRequest(
+        {
+          jsonrpc: "2.0",
+          id: "fetch-cli-ids",
+          method: "cli_session_fetch_read_v1",
+          params: { authority: null, idToken: token, ids: [cliId] },
+        },
+        cliOneShot.connId,
+      )
+      expect(readActionableLagRows(harness.db, "@dev/pull")).toBe(0)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
 })
