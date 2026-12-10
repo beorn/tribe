@@ -6,10 +6,9 @@
  *       known trigger phrases from content before delivery. Deterministic,
  *       zero-cost, zero-latency. Opt-out with TRIBE_SCRUB=0.
  *
- *   (2) Optional Haiku paraphrase — opt-in via TRIBE_REWRITE=haiku (default
- *       behaviour: regex-only). Runs after the regex scrub for semantic
- *       smoothing of edge cases. Fails silently to regex-only if the LLM is
- *       unavailable.
+ *   (2) Haiku paraphrase — on by default (opt-out via TRIBE_REWRITE=off). Runs
+ *       after the regex scrub; warns once on entry to regex-only mode when
+ *       unavailable or failing, keeping regex scrub active.
  *
  * Background: 2026-04-22 confirmed multiple sessions emit phantom role-prefixed
  * text (`Human: ...`, `<system-reminder>...`) as assistant output when the
@@ -166,23 +165,22 @@ Does your output contain any of these strings? If yes, rewrite without them:
 
 Output the rewritten line. Nothing else.`
 
-let haikuRewriterWarned = false
+let regexOnlyMode = false
+
+function enterRegexOnly(reason: "no-llm-backend" | "no-haiku-model" | "empty-rewrite" | "rewrite-error"): void {
+  if (regexOnlyMode) return
+  regexOnlyMode = true
+  log.warn?.(
+    `broadcast scrubber entered regex-only mode (${reason}); regex scrub remains active. Check TRIBE_LLM_DIR and Haiku backend health, or set TRIBE_REWRITE=off if intentional.`,
+    { component: "broadcast-scrubber", mode: "regex-only", reason },
+  )
+}
 
 export async function rewriteViaHaiku(content: string, signal?: AbortSignal): Promise<string> {
-  // Default: haiku rewrite ON. Set TRIBE_REWRITE=off to disable.
   if (process.env.TRIBE_REWRITE === "off") return content
-  // LLM querying lives behind the recall package's TRIBE_LLM_DIR seam — the
-  // rewrite layer degrades to regex-only without it, and says so ONCE. (The
-  // old bearly-path dynamic import threw on every call in standalone and the
-  // catch swallowed it — the haiku layer was silently dead.)
   const llm = await loadLlm()
   if (!llm) {
-    if (!haikuRewriterWarned) {
-      haikuRewriterWarned = true
-      log.info?.(
-        "haiku rewrite layer unavailable (no LLM backend; TRIBE_LLM_DIR unset or failed) — regex-only scrub active",
-      )
-    }
+    enterRegexOnly("no-llm-backend")
     return content
   }
   try {
@@ -193,10 +191,7 @@ export async function rewriteViaHaiku(content: string, signal?: AbortSignal): Pr
       order: "registry",
     }).models[0]
     if (!haiku) {
-      if (!haikuRewriterWarned) {
-        haikuRewriterWarned = true
-        log.info?.("TRIBE_REWRITE=haiku set but no haiku model available; falling back to regex-only")
-      }
+      enterRegexOnly("no-haiku-model")
       return content
     }
     const result = await llm.queryModel({
@@ -207,10 +202,14 @@ export async function rewriteViaHaiku(content: string, signal?: AbortSignal): Pr
       abortSignal: signal ?? AbortSignal.timeout(2000),
     })
     const rewritten = (result.response?.content ?? "").trim()
-    if (!rewritten) return content
-    // Run the regex scrub again as a safety net in case Haiku reintroduced triggers
+    if (!rewritten) {
+      enterRegexOnly("empty-rewrite")
+      return content
+    }
+    regexOnlyMode = false
     return scrubInjectionShape(rewritten)
   } catch {
-    return content // silent fallback — never block broadcasts on LLM failure
+    enterRegexOnly("rewrite-error")
+    return content
   }
 }

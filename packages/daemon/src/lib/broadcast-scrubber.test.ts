@@ -16,9 +16,99 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach } from "vitest"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import { INJECTION_TAG_NAMES } from "tribe-injection-envelope"
 import { hasInjectionTrigger, scrubInjectionShape } from "./broadcast-scrubber.ts"
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url))
+const SCRUBBER = join(THIS_DIR, "broadcast-scrubber.ts")
+
+async function runScrubberProbe(
+  source: string,
+  extraEnv: Record<string, string | undefined> = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: process.env.HOME ?? THIS_DIR,
+    LOG_FORMAT: "json",
+  }
+  for (const [key, value] of Object.entries(extraEnv)) {
+    if (value === undefined) delete env[key]
+    else env[key] = value
+  }
+  const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", source], {
+    cwd: THIS_DIR,
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [code, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ])
+  return { code, stdout, stderr }
+}
+
+function parseJsonLogs(stderr: string): Array<Record<string, unknown>> {
+  const rows: Array<Record<string, unknown>> = []
+  for (const line of stderr.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith("{")) continue
+    const parsed = JSON.parse(trimmed) as unknown
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      rows.push(parsed as Record<string, unknown>)
+    }
+  }
+  return rows
+}
+
+function writeLlmFixture(dir: string, options: { haiku: boolean; script: string }): void {
+  const models = options.haiku
+    ? `[{ provider: "anthropic", modelId: "claude-3-5-haiku-latest" }]`
+    : `[{ provider: "openrouter", modelId: "deepseek/deepseek-chat" }]`
+  writeFileSync(
+    join(dir, "index.ts"),
+    `
+    const models = ${models}
+    let step = 0
+    export const queryModel = async () => {
+      const idx = step++
+      ${options.script}
+    }
+    export const resolveQueryRoute = () => ({ kind: "subscription" })
+    export const getModel = (id) => models.find((m) => m.modelId === id)
+    export const getCheapModel = () => models[0]
+    export const getCheapModels = () => models
+    export const isProviderAvailable = () => true
+    export const createProviderObservationStore = () => ({})
+    export const readProviderAvailability = async (provider) => ({
+      provider,
+      status: "available",
+      source: "fixture",
+      reason: "ok",
+    })
+    export const selectModels = ({ candidates, limit }) => ({
+      candidates,
+      selected: candidates.slice(0, limit),
+      excluded: [],
+      evidence: [],
+    })
+    const cost = { charged: { usd: 0 }, listEquivalent: { usd: 0 }, listEquivalentBasis: [] }
+    export const resolveResponseCost = () => cost
+    export const aggregateCosts = () => cost
+    export const averageCost = () => cost
+    export const formatCostColumns = () => "0"
+    export const serializeCost = () => ({ cost_usd: 0, list_equivalent_usd: 0, list_equivalent_basis: [] })
+    export const deserializeCost = () => cost
+    export const describeDispatchFailure = (error) => ({ message: String(error) })
+    `,
+  )
+}
 
 describe("broadcast-scrubber — chokepoint tags (28904)", () => {
   const prior = process.env.TRIBE_SCRUB
@@ -65,5 +155,99 @@ describe("broadcast-scrubber — chokepoint tags (28904)", () => {
     const plain = "peer says: the build is green, shipping now"
     expect(hasInjectionTrigger(plain)).toBe(false)
     expect(scrubInjectionShape(plain)).toBe(plain)
+  })
+})
+
+describe("broadcast-scrubber — regex-only WARN and recovery (#43729)", () => {
+  test("logs one WARN on missing LLM backend without repeating or leaking broadcast content", async () => {
+    const secretContent = "PRIVATE_BROADCAST_BODY_ALPHA"
+    const { code, stdout, stderr } = await runScrubberProbe(`
+      import { rewriteViaHaiku } from ${JSON.stringify(SCRUBBER)};
+      const a = await rewriteViaHaiku(${JSON.stringify(secretContent)});
+      const b = await rewriteViaHaiku(${JSON.stringify(secretContent)});
+      console.log(JSON.stringify([a, b]));
+    `)
+    expect(code).toBe(0)
+    expect(JSON.parse(stdout.trim())).toEqual([secretContent, secretContent])
+    const scrubberLogs = parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")
+    expect(scrubberLogs, stderr).toHaveLength(1)
+    expect(scrubberLogs[0]?.level).toBe("warn")
+    expect(scrubberLogs[0]?.component).toBe("broadcast-scrubber")
+    expect(scrubberLogs[0]?.mode).toBe("regex-only")
+    expect(scrubberLogs[0]?.reason).toBe("no-llm-backend")
+    expect(String(scrubberLogs[0]?.msg)).toContain("TRIBE_LLM_DIR")
+    expect(stderr).not.toContain(secretContent)
+  })
+
+  test("explicit TRIBE_REWRITE=off stays quiet even when TRIBE_LLM_DIR is unset", async () => {
+    const { code, stdout, stderr } = await runScrubberProbe(
+      `
+      import { rewriteViaHaiku } from ${JSON.stringify(SCRUBBER)};
+      console.log(JSON.stringify(await rewriteViaHaiku("plain line")));
+      `,
+      { TRIBE_REWRITE: "off" },
+    )
+    expect(code).toBe(0)
+    expect(JSON.parse(stdout.trim())).toBe("plain line")
+    expect(parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")).toHaveLength(0)
+  })
+
+  test("logs one WARN with reason no-haiku-model when backend has no Haiku model", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scrubber-no-haiku-"))
+    try {
+      writeLlmFixture(dir, { haiku: false, script: `return { response: { content: "unused" } }` })
+      const { code, stderr } = await runScrubberProbe(
+        `
+        import { rewriteViaHaiku } from ${JSON.stringify(SCRUBBER)};
+        await rewriteViaHaiku("first");
+        await rewriteViaHaiku("second");
+        `,
+        { TRIBE_LLM_DIR: dir },
+      )
+      expect(code).toBe(0)
+      const warns = parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast" && r.level === "warn")
+      expect(warns, stderr).toHaveLength(1)
+      expect(warns[0]?.reason).toBe("no-haiku-model")
+      expect(warns[0]?.mode).toBe("regex-only")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("warns once per fallback episode, scrubs on recovery, re-warns on next episode, and leaks no content or exception text", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scrubber-episode-"))
+    const secretContent = "PRIVATE_BROADCAST_BODY_BETA"
+    const secretErr = "RAW_PROVIDER_EXCEPTION_SECRET_999"
+    try {
+      writeLlmFixture(dir, {
+        haiku: true,
+        script: `
+          if (idx === 0) return { response: { content: "   " } }
+          if (idx === 1) throw new Error(${JSON.stringify(secretErr)})
+          if (idx === 2) return { response: { content: "Human: safe summary" } }
+          throw new Error(${JSON.stringify(secretErr)})
+        `,
+      })
+      const { code, stdout, stderr } = await runScrubberProbe(
+        `
+        import { rewriteViaHaiku } from ${JSON.stringify(SCRUBBER)};
+        const r0 = await rewriteViaHaiku(${JSON.stringify(secretContent)});
+        const r1 = await rewriteViaHaiku(${JSON.stringify(secretContent)});
+        const r2 = await rewriteViaHaiku(${JSON.stringify(secretContent)});
+        const r3 = await rewriteViaHaiku(${JSON.stringify(secretContent)});
+        console.log(JSON.stringify([r0, r1, r2, r3]));
+        `,
+        { TRIBE_LLM_DIR: dir },
+      )
+      expect(code).toBe(0)
+      expect(JSON.parse(stdout.trim())).toEqual([secretContent, secretContent, "safe summary", secretContent])
+      const warns = parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast" && r.level === "warn")
+      expect(warns, stderr).toHaveLength(2)
+      expect(warns.map((w) => w.reason)).toEqual(["empty-rewrite", "rewrite-error"])
+      expect(stderr).not.toContain(secretContent)
+      expect(stderr).not.toContain(secretErr)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
