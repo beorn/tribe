@@ -157,7 +157,8 @@ export function openDatabase(path: string): Database {
 		sender_authority TEXT,
 		incident_data TEXT,
 		incident_via TEXT,
-		alarm TEXT
+		alarm TEXT,
+		delivered_at INTEGER
 	)`)
 
   db.run(`CREATE TABLE IF NOT EXISTS messages_archive (
@@ -186,7 +187,8 @@ export function openDatabase(path: string): Database {
 		sender_authority TEXT,
 		incident_data TEXT,
 		incident_via TEXT,
-		alarm TEXT
+		alarm TEXT,
+		delivered_at INTEGER
 	)`)
 
   // Ball-tracker: per-(request_id, recipient) row for every open request.
@@ -1881,6 +1883,23 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 54,
+    name: "message-delivered-at",
+    /**
+     * #43321 (@cto ca910efd item 2): when the socket wrote this direct row WITH its body to its recipient, on the
+     * daemon's clock. Per row, where `sessions.last_delivered_seq` is only a high-water mark: a focus-skipped row and
+     * the bodyless catch-up on attach sit under that mark but never set this. NULL means never written with a body.
+     */
+    up(db) {
+      for (const table of ["messages", "messages_archive"]) {
+        const columns = tableColumnNames(db, table)
+        if (columns.size > 0 && !columns.has("delivered_at")) {
+          db.run(assertSingleStatement(`ALTER TABLE ${table} ADD COLUMN delivered_at INTEGER`))
+        }
+      }
+    },
+  },
 ]
 
 /** The schema terminus `openDatabase` upgrades to — derived from the same
@@ -2017,6 +2036,7 @@ export const MESSAGE_ARCHIVE_COLUMNS = [
   "incident_data",
   "incident_via",
   "alarm",
+  "delivered_at",
 ].join(", ")
 
 type TakingStatusSubjectSql = {
@@ -3678,6 +3698,11 @@ export function createStatements(db: Database) {
 
     updateLastDelivered: db.prepare(
       "UPDATE sessions SET last_delivered_ts = $ts, last_delivered_seq = $seq, last_delivered_at = $at, updated_at = $ts WHERE id = $id",
+    ),
+
+    /** #43321: the socket wrote this direct row with its body. The first write stamps it; a later one never moves it. */
+    markMessageDelivered: db.prepare(
+      "UPDATE messages SET delivered_at = $at WHERE rowid = $rowid AND kind = 'direct' AND delivered_at IS NULL",
     ),
 
     getLastDelivered: db.prepare("SELECT last_delivered_ts, last_delivered_seq FROM sessions WHERE id = $id"),

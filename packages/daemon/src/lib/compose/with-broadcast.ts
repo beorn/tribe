@@ -213,6 +213,17 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
       }
     }
 
+    /** #43321: stamp one direct row as written to its recipient with its body (`messages.delivered_at`). */
+    function markDelivered(rowid: number, recipient: string): void {
+      try {
+        stmts.markMessageDelivered.run({ $rowid: rowid, $at: Date.now() })
+      } catch (error) {
+        // The row was written; only its read mark failed, so it stays unread (the safe side) and this line says why.
+        const said = `fanout: row ${rowid} was written to ${recipient} but its delivered_at mark failed (${error instanceof Error ? error.message : String(error)}); it stays unread until a fetch or reply`
+        process.stderr.write(`tribe-daemon: ${said}\n`)
+      }
+    }
+
     const coalescer = createCoalescer({
       batchMs: broadcastBatchMs(),
       maxEventsPerBatch: 50,
@@ -342,12 +353,16 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
 
         // Direct messages bypass coalescing — they're time-sensitive.
         if (info.kind === "direct") {
+          let written = false
           try {
             client.socket.write(singleEventNotification(pending))
             persistDeliveredCursor(client.ctx.sessionId, info.ts, info.rowid)
+            written = true
           } catch {
             /* dead */
           }
+          // #43321: the recipient's own socket took the row with its body; a watch dashboard's copy never counts.
+          if (written && !isWatch && client.name === info.recipient) markDelivered(info.rowid, client.name)
           continue
         }
 
