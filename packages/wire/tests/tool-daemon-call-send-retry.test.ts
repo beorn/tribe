@@ -17,7 +17,8 @@ import { describe, expect, it, vi } from "vitest"
 import { createReconnectingClient, type DaemonClient } from "../src/client.ts"
 import { createLineParser } from "../src/parser.ts"
 import { isRequest, makeResponse } from "../src/rpc.ts"
-import { callTribeTool } from "../src/lib/tool-daemon-call.ts"
+import { callTribeTool, SEND_RETRY_DEADLINE_MS, SEND_RETRY_RESTART_MARGIN_MS } from "../src/lib/tool-daemon-call.ts"
+import { DEFAULT_INBOX_WAIT_READINESS_MS } from "../src/lib/inbox-wait-options.ts"
 
 const SEND_ARGS = { to: "@chief", message: "hello", type: "notify", summary: "hi" }
 const OK = { content: [{ type: "text", text: JSON.stringify({ sent: true, id: "daemon-id" }) }] }
@@ -70,21 +71,42 @@ describe("callTribeTool send on a closed daemon connection (28900)", () => {
     expect(call.mock.calls.length).toBeGreaterThan(1)
   })
 
-  // #44350: the 2026-12-11 promotion restart left the socket gone 57 s; the default window must outlast a restart
-  // up to wire's 55 s readiness bound, not the 8 s a reconnect needs.
-  it("keeps retrying a restarting daemon past 8 s by default, then lands", async () => {
+  // #44350: the 2026-12-11 promotion restart left the socket gone 57 s; the default window is wire's declared
+  // readiness (25 s) plus the restart margin (30 s), derived from the one declaration, not the 8 s a reconnect needs.
+  it("derives the default window from wire's declared readiness plus the restart margin", () => {
+    expect(SEND_RETRY_DEADLINE_MS).toBe(DEFAULT_INBOX_WAIT_READINESS_MS + SEND_RETRY_RESTART_MARGIN_MS)
+    expect(SEND_RETRY_DEADLINE_MS).toBe(55_000)
+  })
+
+  it("keeps retrying a restarting daemon until just inside the default window, then lands", async () => {
     vi.useFakeTimers()
     try {
       const startedAt = Date.now()
       const call = vi.fn(async () => {
-        if (Date.now() - startedAt < 30_000) throw new Error("daemon connection closed; reconnecting")
+        if (Date.now() - startedAt < SEND_RETRY_DEADLINE_MS - 1_000) {
+          throw new Error("daemon connection closed; reconnecting")
+        }
         return OK
       })
       const sending = callTribeTool(fakeClient(call), "send", { ...SEND_ARGS })
       const listSending = callTribeTool(fakeClient(call), "send", { ...SEND_ARGS, to: ["@a", "@b"] })
-      await vi.advanceTimersByTimeAsync(31_000)
+      await vi.advanceTimersByTimeAsync(SEND_RETRY_DEADLINE_MS)
       await expect(sending).resolves.toEqual(OK)
       await expect(listSending).resolves.toEqual(OK)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("fails loud by name once the default window passes with the daemon still gone", async () => {
+    vi.useFakeTimers()
+    try {
+      const call = vi.fn().mockRejectedValue(new Error("daemon connection closed; reconnecting"))
+      const failure = callTribeTool(fakeClient(call), "send", { ...SEND_ARGS }).catch((err: unknown) => err)
+      await vi.advanceTimersByTimeAsync(SEND_RETRY_DEADLINE_MS + 1_000)
+      expect(((await failure) as Error).message).toContain(
+        `tribe.send not durably accepted within ${SEND_RETRY_DEADLINE_MS}ms`,
+      )
     } finally {
       vi.useRealTimers()
     }

@@ -9,6 +9,7 @@ import {
 } from "../client.ts"
 import { oversizedMessageError } from "./send-validation.ts"
 import {
+  DEFAULT_INBOX_WAIT_READINESS_MS,
   DEFAULT_MCP_INBOX_WAIT_TIMEOUT_MS,
   deriveInboxWaitCallTimeoutMs,
   inboxWaitHostCutResult,
@@ -25,12 +26,19 @@ export interface CallTribeToolOpts {
 }
 
 /**
- * #44350: a send keeps retrying a restarting daemon for as long as Hab gives wire to come back: 55 s is wire's
- * declared readiness bound (boundMs) in the hab plan (@cto 2026-12-11). The former 8 s outlived a reconnect but not a
- * restart: the 2026-12-11 19:17Z promotion restart left the socket gone 57 s, and sends failed. A daemon still gone
- * past this bound is not restarting, and the send fails loud by name.
+ * #44350: the time a restart spends before the new daemon's readiness clock starts: the old daemon's stop, the
+ * controller's respawn, and the client's own reconnect backoff (capped at 10 s, REGISTRATION_RETRY_CAP_MS).
  */
-const SEND_RETRY_DEADLINE_MS = 55_000
+export const SEND_RETRY_RESTART_MARGIN_MS = 30_000
+/**
+ * #44350: a send keeps retrying a restarting daemon for wire's declared readiness window
+ * (DEFAULT_INBOX_WAIT_READINESS_MS, the value wire's service declaration in hab.projects.ts gives Hab as
+ * readyWithinMs) plus the restart margin: 25 s + 30 s = 55 s (@cto 2026-12-11). Derived, never restated, so the two
+ * cannot drift. The former 8 s outlived a reconnect but not a restart: the 2026-12-11 19:17Z promotion restart left
+ * the socket gone 57 s, and sends failed. A daemon still gone past this bound is not restarting, and the send fails
+ * loud by name.
+ */
+export const SEND_RETRY_DEADLINE_MS = DEFAULT_INBOX_WAIT_READINESS_MS + SEND_RETRY_RESTART_MARGIN_MS
 const SEND_RETRY_DELAY_MS = 250
 
 /**
