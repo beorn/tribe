@@ -1,0 +1,444 @@
+/**
+ * #44360 lane 1: the one WebSocket from this Tribe to its team's Gateway, as an AHP host.
+ *
+ * Dials `wss://<origin>/gateway/<workspaceId>/host` with the host's secret and id, answers the Gateway's `initialize`,
+ * and hands every other request and notification to the host tables. Shapes and cadence follow Hightea's reference host
+ * (ahpd-ext-hi link.ts): HOST_PING every 30 s (the first spread over the first 30), 90 s with no frame is a lost socket,
+ * and a close 4003 (revoked) or 4004 (too old) is final: said once, by name, never redialed. Every other loss, 4000
+ * (replaced) included, redials with capped exponential backoff and jitter, as ahpd-ext-hi does.
+ *
+ * Every log line is `ahp-host: <CODE>: …` with a code from contract.ts. A loss is an error line when the link changes
+ * state (up → down, or the first failed dial); further failed dials while down are info lines. Nothing here throws into
+ * the daemon, and nothing logs a frame, a header or the secret.
+ */
+import type { AhpLinkCode, HostContext } from "./contract.ts"
+import { HostRefusal } from "./contract.ts"
+import {
+  AHP_PROTOCOL_VERSION,
+  HOST_PING,
+  HOST_PONG,
+  initializeResult,
+  internalError,
+  methodNotFoundError,
+  notInitializedError,
+  refusalError,
+  unsupportedProtocolVersionError,
+} from "./frames.ts"
+import type { HostTablesView } from "./tables.ts"
+
+export const HOST_PING_INTERVAL_MS = 30_000
+export const HOST_SILENCE_MS = 90_000
+export const REDIAL_BASE_MS = 1_000
+export const REDIAL_CAP_MS = 60_000
+
+/** Closes the Gateway means for good: redialing cannot cure them. */
+export type TerminalCode = "AHP_LINK_REVOKED" | "AHP_LINK_REFUSED"
+export const FINAL_CLOSE_CODES: Readonly<Record<number, TerminalCode>> = {
+  4003: "AHP_LINK_REVOKED",
+  4004: "AHP_LINK_REFUSED",
+}
+
+/** Only the socket operations the link uses: a browser-style WebSocket (Bun's and Node's globals both fit). */
+export interface LinkSocket {
+  readonly readyState: number
+  send(data: string): void
+  close(code?: number, reason?: string): void
+  addEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void
+  addEventListener(type: "close", listener: (event: { readonly code: number; readonly reason: string }) => void): void
+  addEventListener(type: "open" | "error", listener: () => void): void
+}
+
+export interface LinkTimers {
+  set(fn: () => void, ms: number): unknown
+  clear(handle: unknown): void
+}
+
+export interface LinkLog {
+  info(line: string): void
+  error(line: string): void
+}
+
+export interface HostLinkOptions {
+  readonly tables: HostTablesView
+  /** The team's Hightea origin, as the join stored it (https://…; http://loopback dials ws://). */
+  readonly origin: string
+  readonly workspaceId: string
+  readonly hostId: string
+  readonly secret: string
+  readonly serverInfo: { readonly name: string; readonly version: string }
+  /** Fires on every up/down: up once initialize is answered, down on any loss. Seats read unwakable while down. */
+  readonly onLinkChange?: (up: boolean) => void
+  /** Fires once when the Gateway closes this host for good (4003/4004); the link stays down after it. */
+  readonly onTerminal?: (code: TerminalCode, closeCode: number, reason: string) => void
+  readonly log: LinkLog
+  readonly timers?: LinkTimers
+  /** A number in [0, 1) that spreads redials and the first ping; default Math.random. */
+  readonly jitter?: () => number
+  readonly dial?: (url: string, headers: Readonly<Record<string, string>>) => LinkSocket
+}
+
+export interface HostLink {
+  linkUp(): boolean
+  stop(): void
+}
+
+const realTimers: LinkTimers = {
+  set(fn, ms) {
+    const handle = setTimeout(fn, ms)
+    ;(handle as { unref?: () => void }).unref?.()
+    return handle
+  },
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
+
+function defaultDial(url: string, headers: Readonly<Record<string, string>>): LinkSocket {
+  // Bun and undici both take `{headers}` as the second argument; the DOM type does not know it.
+  const Socket = WebSocket as unknown as new (url: string, init: { headers: Record<string, string> }) => LinkSocket
+  return new Socket(url, { headers: { ...headers } })
+}
+
+/** The Gateway URL for a workspace: https→wss, http→ws. */
+export function gatewayUrl(origin: string, workspaceId: string): string {
+  const url = new URL(`/gateway/${encodeURIComponent(workspaceId)}/host`, origin)
+  url.protocol = url.protocol === "http:" ? "ws:" : "wss:"
+  return url.href
+}
+
+/** The far end's close reason is its own short text: one line, at most 120 characters. */
+function closeReason(reason: unknown): string {
+  return String(reason ?? "")
+    .replace(/\p{Cc}+/gu, " ")
+    .trim()
+    .slice(0, 120)
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
+const describe = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+type RequestId = string | number
+
+interface Connection {
+  socket?: LinkSocket
+  live: boolean
+  initialized: boolean
+  ping?: unknown
+  idle?: unknown
+}
+
+export function startHostLink(options: HostLinkOptions): HostLink {
+  const { tables, log } = options
+  const timers = options.timers ?? realTimers
+  const jitter = options.jitter ?? Math.random
+  const dial = options.dial ?? defaultDial
+  const url = gatewayUrl(options.origin, options.workspaceId)
+  let stopped = false
+  let up = false
+  /** Failed dials since the link was last up; 0 means the next loss is a state change. */
+  let failures = 0
+  let retry: unknown
+  let current: Connection | undefined
+  const unknownNotifications = new Set<string>()
+
+  const say = (level: "info" | "error", code: AhpLinkCode, text: string) => log[level](`ahp-host: ${code}: ${text}`)
+
+  const setUp = (next: boolean) => {
+    if (up === next) return
+    up = next
+    try {
+      options.onLinkChange?.(next)
+    } catch (error) {
+      say("error", "AHP_LINK_OBSERVER_FAILED", `the link-change observer threw: ${describe(error)}`)
+    }
+  }
+
+  const stopKeepalive = (connection: Connection) => {
+    if (connection.ping !== undefined) timers.clear(connection.ping)
+    if (connection.idle !== undefined) timers.clear(connection.idle)
+    connection.ping = undefined
+    connection.idle = undefined
+  }
+
+  const closeSocket = (socket: LinkSocket | undefined, code?: number, reason?: string) => {
+    if (socket === undefined || socket.readyState >= 2) return
+    try {
+      socket.close(code, reason)
+    } catch {
+      // A socket that will not close is already gone for this link; the exception can name the URL, so it stays here.
+    }
+  }
+
+  const sendOn = (connection: Connection, value: unknown): boolean => {
+    if (stopped || connection !== current || !connection.live || connection.socket?.readyState !== 1) return false
+    try {
+      connection.socket.send(JSON.stringify(value))
+      return true
+    } catch {
+      // The socket can close after the ready-state read; the exception is never logged.
+      return false
+    }
+  }
+
+  /** The next redial delay: base doubling per failure, capped, spread by ±20%. */
+  const redialDelay = () => {
+    const base = Math.min(REDIAL_BASE_MS * 2 ** Math.min(failures, 30), REDIAL_CAP_MS)
+    return Math.round(base * (0.8 + 0.4 * jitter()))
+  }
+
+  const lost = (connection: Connection, why: string) => {
+    if (stopped || connection !== current || !connection.live) return
+    connection.live = false
+    stopKeepalive(connection)
+    setUp(false)
+    closeSocket(connection.socket)
+    const delay = redialDelay()
+    say(
+      failures === 0 ? "error" : "info",
+      "AHP_LINK_DOWN",
+      `${why}; redialing in ${String(Math.round(delay / 100) / 10)}s`,
+    )
+    failures++
+    if (retry !== undefined) return
+    retry = timers.set(() => {
+      retry = undefined
+      connect()
+    }, delay)
+  }
+
+  const final = (connection: Connection, closeCode: number, reason: string) => {
+    if (stopped || connection !== current) return
+    const code = FINAL_CLOSE_CODES[closeCode]!
+    connection.live = false
+    stopped = true
+    stopKeepalive(connection)
+    // An error event can come first and schedule a redial; a final close cancels it.
+    if (retry !== undefined) timers.clear(retry)
+    retry = undefined
+    setUp(false)
+    const said = reason === "" ? "" : `: ${reason}`
+    const what =
+      closeCode === 4003 ? `the team revoked host ${options.hostId}` : `the Gateway refused this host's version`
+    say(
+      "error",
+      code,
+      `closed ${String(closeCode)}${said}; ${what}, so Tribe will not redial until it restarts after a cure (a new join, or an update)`,
+    )
+    try {
+      options.onTerminal?.(code, closeCode, reason)
+    } catch (error) {
+      say("error", "AHP_LINK_OBSERVER_FAILED", `the terminal observer threw: ${describe(error)}`)
+    }
+  }
+
+  const answer = (
+    connection: Connection,
+    id: RequestId,
+    body: { result: unknown } | { error: unknown },
+    method: string,
+  ) => {
+    if (!sendOn(connection, { jsonrpc: "2.0", id, ...body })) {
+      say("error", "AHP_ANSWER_DROPPED", `the link closed before the answer to ${method} could be sent`)
+    }
+  }
+
+  const contextFor = (connection: Connection, frame: Record<string, unknown>): HostContext => {
+    const params = isRecord(frame.params) ? frame.params : undefined
+    const meta = isRecord(frame._meta) ? frame._meta : isRecord(params?._meta) ? params._meta : undefined
+    return {
+      notify: (method, value) => {
+        if (!sendOn(connection, { jsonrpc: "2.0", method, params: value })) {
+          say("error", "AHP_NOTIFY_DROPPED", `the link is down, so ${method} was not sent`)
+        }
+      },
+      linkUp: () => up && connection === current && connection.live,
+      meta,
+    }
+  }
+
+  const initialize = (connection: Connection, id: RequestId, params: unknown) => {
+    const offered =
+      isRecord(params) && Array.isArray(params.protocolVersions)
+        ? params.protocolVersions.filter((version): version is string => typeof version === "string")
+        : []
+    if (!offered.includes(AHP_PROTOCOL_VERSION)) {
+      say(
+        "error",
+        "AHP_PROTOCOL_UNSUPPORTED",
+        `the Gateway offered ${JSON.stringify(offered.slice(0, 8))}; this host speaks only ${AHP_PROTOCOL_VERSION}`,
+      )
+      answer(connection, id, { error: unsupportedProtocolVersionError() }, "initialize")
+      return
+    }
+    const result = initializeResult({
+      name: options.serverInfo.name,
+      version: options.serverInfo.version,
+      capabilities: tables.capabilities(),
+    })
+    if (!sendOn(connection, { jsonrpc: "2.0", id, result })) {
+      say("error", "AHP_ANSWER_DROPPED", "the link closed before the initialize answer could be sent")
+      return
+    }
+    connection.initialized = true
+    failures = 0
+    say(
+      "info",
+      "AHP_LINK_UP",
+      `host ${options.hostId} answered initialize (${result._meta.capabilities.join(", ") || "no capabilities"})`,
+    )
+    setUp(true)
+  }
+
+  const request = async (connection: Connection, frame: Record<string, unknown>, id: RequestId, method: string) => {
+    if (method === "initialize") {
+      initialize(connection, id, frame.params)
+      return
+    }
+    if (!connection.initialized) {
+      say("error", "AHP_NOT_INITIALIZED", `${method} arrived before initialize; refused`)
+      answer(connection, id, { error: notInitializedError() }, method)
+      return
+    }
+    const handler = tables.handler(method)
+    if (handler === undefined) {
+      say("error", "AHP_METHOD_NOT_FOUND", `the Gateway asked ${method}, which no lane registered`)
+      answer(connection, id, { error: methodNotFoundError(method) }, method)
+      return
+    }
+    try {
+      const result = await handler(frame.params, contextFor(connection, frame))
+      answer(connection, id, { result: result === undefined ? null : result }, method)
+    } catch (error) {
+      if (error instanceof HostRefusal) {
+        say("info", "AHP_METHOD_REFUSED", `${method} refused ${error.code}: ${error.message}`)
+        answer(connection, id, { error: refusalError(error) }, method)
+        return
+      }
+      say("error", "AHP_HOST_INTERNAL", `${method} failed: ${describe(error)}`)
+      answer(connection, id, { error: internalError() }, method)
+    }
+  }
+
+  const notification = async (connection: Connection, frame: Record<string, unknown>, method: string) => {
+    const handler = tables.notificationHandler(method)
+    if (handler === undefined) {
+      // A notification has no answer to carry a refusal, so the first of each method is named in the log.
+      if (!unknownNotifications.has(method)) {
+        unknownNotifications.add(method)
+        say(
+          "error",
+          "AHP_NOTIFICATION_UNKNOWN",
+          `the Gateway sent ${method}, which no lane registered; further ones are dropped quietly`,
+        )
+      }
+      return
+    }
+    try {
+      await handler(frame.params, contextFor(connection, frame))
+    } catch (error) {
+      say("error", "AHP_NOTIFICATION_FAILED", `${method} failed: ${describe(error)}`)
+    }
+  }
+
+  const receive = (connection: Connection, data: unknown) => {
+    const text = String(data)
+    if (text === HOST_PONG) return
+    let frame: unknown
+    try {
+      frame = JSON.parse(text)
+    } catch {
+      say("error", "AHP_FRAME_INVALID", "the Gateway sent a frame that is not JSON; dropped")
+      return
+    }
+    if (!isRecord(frame)) {
+      say("error", "AHP_FRAME_INVALID", "the Gateway sent a frame that is not a JSON-RPC object; dropped")
+      return
+    }
+    const method = typeof frame.method === "string" ? frame.method : undefined
+    const id = typeof frame.id === "string" || typeof frame.id === "number" ? frame.id : undefined
+    if (method !== undefined && id !== undefined) void request(connection, frame, id, method)
+    else if (method !== undefined) void notification(connection, frame, method)
+    else
+      say(
+        "error",
+        "AHP_ANSWER_UNEXPECTED",
+        `the Gateway answered id ${JSON.stringify(frame.id ?? null)}, which this host never asked`,
+      )
+  }
+
+  const connect = () => {
+    if (stopped) return
+    const connection: Connection = { live: true, initialized: false }
+    current = connection
+    const listen = () => {
+      if (connection.idle !== undefined) timers.clear(connection.idle)
+      connection.idle = timers.set(
+        () => lost(connection, `no frame arrived for ${String(HOST_SILENCE_MS / 1_000)} seconds`),
+        HOST_SILENCE_MS,
+      )
+    }
+    const ping = () => {
+      connection.ping = undefined
+      if (stopped || connection !== current || !connection.live || connection.socket?.readyState !== 1) return
+      try {
+        connection.socket.send(HOST_PING)
+      } catch {
+        lost(connection, "the keepalive ping could not be sent")
+        return
+      }
+      connection.ping = timers.set(ping, HOST_PING_INTERVAL_MS)
+    }
+    try {
+      const socket = dial(url, { Authorization: `Bearer ${options.secret}`, "Hightea-Host": options.hostId })
+      connection.socket = socket
+      socket.addEventListener("open", () => {
+        if (stopped || connection !== current || !connection.live) return
+        listen()
+        connection.ping = timers.set(ping, Math.round(jitter() * HOST_PING_INTERVAL_MS))
+      })
+      socket.addEventListener("message", (event) => {
+        if (stopped || connection !== current || !connection.live) return
+        listen()
+        receive(connection, event.data)
+      })
+      socket.addEventListener("error", () =>
+        lost(connection, "the socket failed (an upgrade the Gateway refused, or a dropped connection)"),
+      )
+      socket.addEventListener("close", (event) => {
+        const reason = closeReason(event.reason)
+        if (FINAL_CLOSE_CODES[event.code] !== undefined) final(connection, event.code, reason)
+        else if (event.code === 4000) {
+          lost(
+            connection,
+            `the Gateway closed this socket 4000 because a newer one for host ${options.hostId} took over (replaced)`,
+          )
+        } else
+          lost(
+            connection,
+            `the Gateway closed the socket with ${String(event.code)}${reason === "" ? " and no reason" : `: ${reason}`}`,
+          )
+      })
+    } catch {
+      // The constructor's exception can carry the URL or headers; it is never logged.
+      lost(connection, "the socket could not be opened")
+    }
+  }
+
+  connect()
+  return {
+    linkUp: () => up,
+    stop: () => {
+      const connection = current
+      stopped = true
+      if (retry !== undefined) timers.clear(retry)
+      retry = undefined
+      if (connection !== undefined) {
+        connection.live = false
+        stopKeepalive(connection)
+        closeSocket(connection.socket, 1000, "tribe host stopping")
+      }
+      current = undefined
+      setUp(false)
+    },
+  }
+}

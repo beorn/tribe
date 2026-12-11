@@ -1,0 +1,665 @@
+/**
+ * #44360 lane 1 step 2: the session host's real handlers, driven through the host tables with a fake HostContext.
+ *
+ * The Gateway frames below are the ones Hightea recorded for this host (hicloud-cf-gw tests/fixtures/host-frames.json,
+ * Hightea 5eec4d9fa5), with their placeholders filled. The pinned contract test against that file is lane 3's; these
+ * prove the behaviour: answers, the id-only wake, named refusals, the turn's end, and the token never leaving memory.
+ */
+import { describe, expect, it } from "vitest"
+import {
+  type AhpSeat,
+  HostRefusal,
+  type HostContext,
+  type ReplyPost,
+  type ReplyPoster,
+  type SeatRoster,
+} from "./contract.ts"
+import type { LinkTimers } from "./link.ts"
+import { createMcpReplyPoster, mcpDoorUrl, REPLY_MAX_BYTES, type ReplyFetch } from "./reply-poster.ts"
+import {
+  createSessionHost,
+  type SessionHost,
+  TOKEN_RENEW_EVERY_MS,
+  TRIBE_TOOLS_CUSTOMIZATION_ID,
+  tribeSeatWaker,
+  WAKE_TOPIC,
+} from "./sessions.ts"
+import { createHostTables, type HostTablesView } from "./tables.ts"
+
+const TOKEN = "tok-1-AAAABBBBCCCCDDDDEEEEFFFF"
+const SESSION = "ahp-session:/7d1c2f8e-0000-4000-8000-000000000001"
+const TURN = "turn-0001"
+const THREAD = "hightea://thread/room-1/msg-1"
+const ORIGIN = "https://hightea.example"
+const WORKSPACE = "hf-44360"
+const DOOR = mcpDoorUrl(ORIGIN, WORKSPACE)
+const SEAT: AhpSeat = { seat: "dev/30", memberId: "agent-seat", nativeAgentId: "tribe:dev/30" }
+const ROUTING = {
+  workspaceId: WORKSPACE,
+  deliveryId: "d1",
+  turnId: TURN,
+  agentMemberId: "agent-seat",
+  threadRef: THREAD,
+}
+/** Members a test makes the roster forget (the seat file edited mid-turn). */
+const SEAT_FORGET = new Set<string>()
+
+// host-frames.json, placeholders filled.
+const createSessionFrame = (session = SESSION, meta: Record<string, unknown> = ROUTING) => ({
+  jsonrpc: "2.0",
+  id: `create:${JSON.stringify(["d1", TURN])}`,
+  method: "createSession",
+  params: { channel: session, _meta: { ...meta, triggeringMessageIds: ["msg-1"] } },
+})
+const subscribeFrame = (channel: string) => ({
+  jsonrpc: "2.0",
+  id: `session-subscribe:${JSON.stringify(["d1", TURN])}`,
+  method: "subscribe",
+  params: { channel, _meta: ROUTING },
+})
+const authenticateFrame = (token: string, session = SESSION) => ({
+  jsonrpc: "2.0",
+  id: "host-request:a1",
+  method: "authenticate",
+  params: {
+    target: { kind: "mcpServer", session, customizationId: TRIBE_TOOLS_CUSTOMIZATION_ID },
+    resource: DOOR,
+    token,
+    ...(token === "" ? {} : { expiresIn: 900 }),
+  },
+  _meta: {},
+})
+const listSessionsFrame = {
+  jsonrpc: "2.0",
+  id: "host-request:l1",
+  method: "listSessions",
+  params: { channel: "ahp-root://" },
+  _meta: {},
+}
+const turnStartedFrame = (chat: string, meta: Record<string, unknown> = ROUTING) => ({
+  jsonrpc: "2.0",
+  method: "dispatchAction",
+  params: {
+    channel: chat,
+    clientSeq: 1,
+    action: {
+      type: "chat/turnStarted",
+      turnId: TURN,
+      message: { text: `wake ${THREAD}`, origin: { kind: "user" } },
+      _meta: { ...meta, triggeringMessageIds: ["msg-1"] },
+    },
+  },
+})
+// gateway.ts #requestWakeRemoval: member removal (no marker), owner Stop (cancelIfRunning), waiting cancel (cancelIfQueued).
+const removalFrame = (chat: string, placement: "queued" | "running", mark?: "cancelIfRunning" | "cancelIfQueued") => ({
+  jsonrpc: "2.0",
+  id: "member-removal:r1",
+  method: "dispatchAction",
+  params: {
+    channel: chat,
+    clientSeq: 1,
+    action:
+      placement === "running"
+        ? { type: "chat/turnCancelled", turnId: TURN, duration: 0 }
+        : { type: "chat/pendingMessageRemoved", kind: "queued", id: TURN },
+    _meta: { ...ROUTING, ...(mark === undefined ? {} : { [mark]: true }) },
+  },
+})
+
+function manualTimers() {
+  let next = 1
+  const pending = new Map<number, { fn: () => void; ms: number }>()
+  const timers: LinkTimers = {
+    set(fn, ms) {
+      const id = next++
+      pending.set(id, { fn, ms })
+      return id
+    },
+    clear: (handle) => void pending.delete(handle as number),
+  }
+  return {
+    timers,
+    pending,
+    /** Fire every timer due within `ms`. */
+    advance(ms: number) {
+      for (const [id, entry] of [...pending]) {
+        if (entry.ms <= ms) {
+          pending.delete(id)
+          entry.fn()
+        }
+      }
+    },
+  }
+}
+
+interface Harness {
+  host: SessionHost
+  tables: HostTablesView
+  sent: Array<{ method: string; params: unknown }>
+  tribe: Array<{ recipient: string; content: string; type: string; classification: unknown }>
+  logs: string[]
+  posts: ReplyPost[]
+  clock: ReturnType<typeof manualTimers>
+  connected: Set<string>
+  linkUp: { value: boolean }
+  request(frame: { method: string; params?: unknown; _meta?: unknown }): Promise<unknown>
+  notification(frame: { method: string; params?: unknown }): Promise<void>
+  /** createSession → subscribe → listSessions → authenticate → turnStarted, as the Gateway drives one turn. */
+  openTurn(): Promise<{ chat: string }>
+}
+
+function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean } = {}): Harness {
+  const sent: Harness["sent"] = []
+  const tribe: Harness["tribe"] = []
+  const logs: string[] = []
+  const posts: ReplyPost[] = []
+  const clock = manualTimers()
+  const connected = new Set([SEAT.seat])
+  const linkUp = { value: true }
+  const roster: SeatRoster = {
+    seats: () => [SEAT],
+    byMember: (memberId) => (memberId === SEAT.memberId && !SEAT_FORGET.has(memberId) ? SEAT : undefined),
+    bySeat: (seat) => (seat === SEAT.seat ? SEAT : undefined),
+    wakeOf: (seat, up) => (up && connected.has(seat.seat) ? "awake" : "unwakable"),
+    onChange: () => () => {},
+  }
+  const api = {
+    send(recipient: string, content: string, type: string, _bead?: string, classification?: unknown) {
+      if (opts.wakeFails === true) throw new Error("SQLITE_FULL: database or disk is full")
+      tribe.push({ recipient, content, type, classification })
+    },
+  }
+  const fakePoster: ReplyPoster = {
+    async post(reply) {
+      posts.push(reply)
+      return { ok: true }
+    },
+  }
+  const poster = opts.poster === null ? undefined : (opts.poster ?? fakePoster)
+  const host = createSessionHost({
+    roster,
+    waker: tribeSeatWaker(api),
+    ...(poster === undefined ? {} : { poster }),
+    toolsResource: DOOR,
+    log: { info: (line) => logs.push(line), error: (line) => logs.push(line) },
+    timers: clock.timers,
+    now: () => 1_000,
+  })
+  const tables = createHostTables()
+  host.register(tables)
+  const ctxFor = (frame: { params?: unknown; _meta?: unknown }): HostContext => {
+    const params = frame.params as { _meta?: unknown } | undefined
+    const meta = (frame._meta ?? params?._meta) as Record<string, unknown> | undefined
+    return { notify: (method, value) => void sent.push({ method, params: value }), linkUp: () => linkUp.value, meta }
+  }
+  const h: Harness = {
+    host,
+    tables,
+    sent,
+    tribe,
+    logs,
+    posts,
+    clock,
+    connected,
+    linkUp,
+    async request(frame) {
+      const handler = tables.handler(frame.method)
+      if (handler === undefined) throw new Error(`no handler for ${frame.method}`)
+      const result = await handler(frame.params, ctxFor(frame))
+      return result === undefined ? null : result
+    },
+    async notification(frame) {
+      const handler = tables.notificationHandler(frame.method)
+      if (handler === undefined) throw new Error(`no notification handler for ${frame.method}`)
+      await handler(frame.params, ctxFor(frame))
+    },
+    async openTurn() {
+      await h.request(createSessionFrame())
+      const snapshot = (await h.request(subscribeFrame(SESSION))) as { snapshot: { state: { defaultChat: string } } }
+      const chat = snapshot.snapshot.state.defaultChat
+      await h.request(listSessionsFrame)
+      await h.request(authenticateFrame(TOKEN))
+      await h.notification(turnStartedFrame(chat))
+      return { chat }
+    },
+  }
+  return h
+}
+
+/** The token is in no frame sent to the Gateway, no Tribe row and no log line. */
+function expectTokenNowhere(h: Harness) {
+  for (const value of [...h.sent, ...h.tribe, ...h.logs]) expect(JSON.stringify(value)).not.toContain(TOKEN)
+}
+
+async function refusal(promise: Promise<unknown> | unknown): Promise<HostRefusal> {
+  try {
+    await promise
+  } catch (error) {
+    if (error instanceof HostRefusal) return error
+    throw error
+  }
+  throw new Error("expected a HostRefusal")
+}
+
+describe("ahp-host sessions: the Gateway's session path", () => {
+  it("answers createSession with null and session/ready, subscribe with the snapshots, listSessions with the server", async () => {
+    const h = harness()
+    expect(await h.request(createSessionFrame())).toBeNull()
+    expect(h.sent).toEqual([
+      { method: "action", params: { channel: SESSION, action: { type: "session/ready", turnId: TURN } } },
+    ])
+    const session = (await h.request(subscribeFrame(SESSION))) as {
+      snapshot: { resource: string; state: { defaultChat: string } }
+    }
+    expect(session.snapshot.resource).toBe(SESSION)
+    const chat = session.snapshot.state.defaultChat
+    expect(chat).toMatch(/^ahp-chat:\/[0-9a-f-]{36}$/u)
+    // No running turn, empty queue.
+    expect(await h.request(subscribeFrame(chat))).toEqual({
+      snapshot: { resource: chat, state: { queuedMessages: [] } },
+    })
+    expect(await h.request(listSessionsFrame)).toEqual({
+      items: [
+        {
+          resource: SESSION,
+          _meta: {
+            "hh/agentMemberId": "agent-seat",
+            "hh/hostTools": {
+              available: true,
+              server: { resource: DOOR, customizationId: TRIBE_TOOLS_CUSTOMIZATION_ID },
+            },
+          },
+        },
+      ],
+    })
+    expect(await h.request(authenticateFrame(TOKEN))).toBeNull()
+    expect(h.host.stats()).toEqual({ sessions: 1, turns: 0, tokens: 1 })
+    // A replayed create keeps the same chat and says session/ready again.
+    await h.request(createSessionFrame())
+    expect(((await h.request(subscribeFrame(SESSION))) as typeof session).snapshot.state.defaultChat).toBe(chat)
+    expect(h.sent).toHaveLength(2)
+    expectTokenNowhere(h)
+  })
+
+  it("refuses a createSession for a member no seat names, and a subscribe or token for a session it does not hold", async () => {
+    const h = harness()
+    const create = await refusal(h.request(createSessionFrame(SESSION, { ...ROUTING, agentMemberId: "agent-other" })))
+    expect(create.code).toBe("AGENT_NOT_MAPPED")
+    expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_SEAT_UNKNOWN: "))).toBe(true)
+    expect((await refusal(h.request(subscribeFrame("ahp-session:/nope")))).code).toBe("FOREIGN_SESSION")
+    expect((await refusal(h.request(authenticateFrame(TOKEN, "ahp-session:/nope")))).code).toBe("FOREIGN_SESSION")
+    expect(h.host.stats().tokens).toBe(0)
+  })
+
+  it("wakes the seat with one id-only Tribe row, then acknowledges with chat/turnStarted echoing the clientSeq", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    expect(h.tribe).toEqual([
+      {
+        recipient: "dev/30",
+        type: "request",
+        content: `hightea turn: thread ${THREAD} delivery d1 turn ${TURN} session ${SESSION}`,
+        classification: { delivery: "push", topic: WAKE_TOPIC, summary: `Hightea turn ${TURN} (delivery d1)` },
+      },
+    ])
+    expect(h.sent.at(-1)).toEqual({
+      method: "action",
+      params: {
+        channel: chat,
+        origin: { clientId: "hightea-gateway", clientSeq: 1 },
+        action: { type: "chat/turnStarted", turnId: TURN, startedAt: new Date(1_000).toISOString() },
+      },
+    })
+    // The chat snapshot now names the running turn.
+    expect(await h.request(subscribeFrame(chat))).toEqual({
+      snapshot: { resource: chat, state: { activeTurn: { id: TURN }, queuedMessages: [] } },
+    })
+    // A re-sent wake (lost ack) is acknowledged again, never woken twice.
+    await h.notification(turnStartedFrame(chat))
+    expect(h.tribe).toHaveLength(1)
+    expect(
+      h.sent.filter((frame) => (frame.params as { action?: { type?: string } }).action?.type === "chat/turnStarted"),
+    ).toHaveLength(2)
+    expectTokenNowhere(h)
+  })
+
+  it("ends a wake for a seat not connected to Tribe at once SEAT_UNREACHABLE, without waking anyone", async () => {
+    const h = harness()
+    await h.request(createSessionFrame())
+    const chat = ((await h.request(subscribeFrame(SESSION))) as { snapshot: { state: { defaultChat: string } } })
+      .snapshot.state.defaultChat
+    h.connected.clear()
+    await h.notification(turnStartedFrame(chat))
+    expect(h.sent.at(-1)).toEqual({
+      method: "action",
+      params: {
+        channel: chat,
+        action: {
+          type: "chat/error",
+          turnId: TURN,
+          duration: 0,
+          part: { kind: "error", error: { errorType: "SEAT_UNREACHABLE", message: "AHP_SEAT_UNREACHABLE" } },
+        },
+      },
+    })
+    expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_SEAT_UNREACHABLE: delivery d1: seat dev/30"))).toBe(
+      true,
+    )
+    expect(h.tribe).toEqual([])
+    expect(h.host.stats().turns).toBe(0)
+  })
+
+  it("ends a wake at once AGENT_NOT_MAPPED when the seat file lost the member after the session was made", async () => {
+    const h = harness()
+    await h.request(createSessionFrame())
+    const chat = ((await h.request(subscribeFrame(SESSION))) as { snapshot: { state: { defaultChat: string } } })
+      .snapshot.state.defaultChat
+    SEAT_FORGET.add(SEAT.memberId)
+    try {
+      await h.notification(turnStartedFrame(chat))
+    } finally {
+      SEAT_FORGET.clear()
+    }
+    expect(h.sent.at(-1)).toEqual({
+      method: "action",
+      params: {
+        channel: chat,
+        action: {
+          type: "chat/error",
+          turnId: TURN,
+          duration: 0,
+          part: { kind: "error", error: { errorType: "AGENT_NOT_MAPPED", message: "AHP_SEAT_UNKNOWN" } },
+        },
+      },
+    })
+    expect(h.tribe).toEqual([])
+  })
+
+  it("refuses a wake on a chat it does not hold FOREIGN_SESSION, so the Gateway creates the session again", async () => {
+    const h = harness()
+    await h.notification(turnStartedFrame("ahp-chat:/forgotten"))
+    expect(h.sent).toEqual([
+      {
+        method: "action",
+        params: {
+          channel: "ahp-chat:/forgotten",
+          origin: { clientId: "hightea-gateway", clientSeq: 1 },
+          rejectionReason: "FOREIGN_SESSION",
+          action: { type: "chat/turnStarted", turnId: TURN },
+        },
+      },
+    ])
+    expect(h.tribe).toEqual([])
+  })
+
+  it("ends a wake SEAT_UNREACHABLE by name when Tribe cannot store the wake row", async () => {
+    const h = harness({ wakeFails: true })
+    await h.openTurn()
+    const last = h.sent.at(-1)?.params as { action: { type: string; part: { error: { errorType: string } } } }
+    expect(last.action.type).toBe("chat/error")
+    expect(last.action.part.error.errorType).toBe("SEAT_UNREACHABLE")
+    expect(h.logs.some((line) => line.includes("AHP_SEAT_WAKE_FAILED") && line.includes("SQLITE_FULL"))).toBe(true)
+    expect(h.host.stats().turns).toBe(0)
+  })
+})
+
+describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
+  it("refuses a caller that is not the seat the delivery named, and keeps the turn", async () => {
+    const h = harness()
+    await h.openTurn()
+    const wrong = await refusal(h.host.finishTurn({ caller: "dev/31", deliveryId: "d1", replyText: "hi" }, "done"))
+    expect(wrong.code).toBe("AHP_TURN_NOT_YOURS")
+    expect(h.posts).toEqual([])
+    expect(h.host.stats()).toMatchObject({ turns: 1, tokens: 1 })
+    expect((await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d9" }, "done"))).code).toBe(
+      "AHP_TURN_UNKNOWN",
+    )
+  })
+
+  it("posts the reply under the token from the host's own record, then sends turnComplete and forgets the token", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    const before = h.sent.length
+    const done = await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "Done: fixed it." }, "done")
+    expect(done).toEqual({ ended: "complete", posted: true })
+    expect(h.posts).toEqual([
+      { roomId: "room-1", rootMessageId: "msg-1", deliveryId: "d1", text: "Done: fixed it.", token: TOKEN },
+    ])
+    expect(h.sent.slice(before)).toEqual([
+      { method: "action", params: { channel: chat, action: { type: "chat/turnComplete", turnId: TURN, duration: 0 } } },
+    ])
+    expect(h.host.stats()).toEqual({ sessions: 1, turns: 0, tokens: 0 })
+    // Exactly one post per delivery: a repeat answers already posted.
+    const again = await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "again" }, "done"))
+    expect(again.code).toBe("AHP_REPLY_ALREADY_POSTED")
+    expect(h.posts).toHaveLength(1)
+    expectTokenNowhere(h)
+  })
+
+  it("ends with turnComplete and no post when the seat gives no reply text; failed ends with a turn error", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    expect(await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "failed")).toEqual({
+      ended: "error",
+      posted: false,
+    })
+    expect(h.posts).toEqual([])
+    expect(h.sent.at(-1)).toEqual({
+      method: "action",
+      params: {
+        channel: chat,
+        action: {
+          type: "chat/error",
+          turnId: TURN,
+          duration: 0,
+          part: { kind: "error", error: { errorType: "AHP_TURN_FAILED", message: "AHP_TURN_FAILED" } },
+        },
+      },
+    })
+  })
+
+  it("refuses reply text by name with no poster wired, past the room's limit, or before the token arrived", async () => {
+    const unwired = harness({ poster: null })
+    await unwired.openTurn()
+    expect(
+      (await refusal(unwired.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "hi" }, "done"))).code,
+    ).toBe("AHP_REPLY_POST_UNWIRED")
+    expect(unwired.host.stats().turns).toBe(1)
+
+    const h = harness()
+    await h.openTurn()
+    const big = "x".repeat(REPLY_MAX_BYTES + 1)
+    expect(
+      (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: big }, "done"))).code,
+    ).toBe("AHP_REPLY_TOO_LARGE")
+    expect(
+      (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "  " }, "done"))).code,
+    ).toBe("AHP_REPLY_EMPTY")
+    // An empty authenticate token revokes it; a reply then waits for a fresh one.
+    expect(await h.request(authenticateFrame(""))).toBeNull()
+    expect(h.host.stats().tokens).toBe(0)
+    expect(
+      (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "hi" }, "done"))).code,
+    ).toBe("AHP_REPLY_TOKEN_MISSING")
+    expect(h.posts).toEqual([])
+    expect(h.host.stats().turns).toBe(1)
+  })
+
+  it("ends the turn with the door's code when the post fails, once, with no retry", async () => {
+    let calls = 0
+    const h = harness({
+      poster: {
+        async post() {
+          calls++
+          return { ok: false, code: "RATE_LIMITED", detail: "the door refused the post" }
+        },
+      },
+    })
+    const { chat } = await h.openTurn()
+    expect(await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "hi" }, "done")).toEqual({
+      ended: "error",
+      posted: false,
+      code: "RATE_LIMITED",
+    })
+    expect(calls).toBe(1)
+    expect(h.sent.at(-1)).toMatchObject({
+      method: "action",
+      params: { channel: chat, action: { type: "chat/error", part: { error: { errorType: "RATE_LIMITED" } } } },
+    })
+    expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+    expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_REPLY_POST_FAILED: delivery d1: RATE_LIMITED"))).toBe(
+      true,
+    )
+  })
+
+  it("asks a fresh token every TOKEN_RENEW_EVERY_MS while the turn runs, and stops when it ends", async () => {
+    const h = harness()
+    await h.openTurn()
+    expect([...h.clock.pending.values()].map((entry) => entry.ms)).toEqual([TOKEN_RENEW_EVERY_MS])
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    expect(h.sent.at(-1)).toEqual({
+      method: "auth/required",
+      params: { channel: SESSION, resource: DOOR, reason: "expired" },
+    })
+    expect(h.clock.pending.size).toBe(1)
+    await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "done")
+    expect(h.clock.pending.size).toBe(0)
+  })
+})
+
+describe("ahp-host sessions: removal and link loss", () => {
+  it("answers a member removal null and forgets the turn and its token (queued and running)", async () => {
+    for (const placement of ["queued", "running"] as const) {
+      const h = harness()
+      const { chat } = await h.openTurn()
+      expect(await h.request(removalFrame(chat, placement))).toBeNull()
+      expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+      expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_TURN_REMOVED: delivery d1"))).toBe(true)
+      expect(h.clock.pending.size).toBe(0)
+      // The seat's later finish finds the turn ended, by name.
+      expect(
+        (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "late" }, "done"))).code,
+      ).toBe("AHP_REPLY_ALREADY_POSTED")
+      expect(h.posts).toEqual([])
+    }
+  })
+
+  it("answers a waiting cancel (cancelIfQueued) null, as an older host does", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    expect(await h.request(removalFrame(chat, "queued", "cancelIfQueued"))).toBeNull()
+  })
+
+  it("refuses an owner Stop of a running turn (cancelIfRunning) by name, and keeps the turn", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    const stop = await refusal(h.request(removalFrame(chat, "running", "cancelIfRunning")))
+    expect(stop.code).toBe("TURN_CANCEL_UNSUPPORTED")
+    expect(h.host.stats()).toMatchObject({ turns: 1, tokens: 1 })
+  })
+
+  it("forgets every session, turn and token when the link drops; a later wake on the old chat is FOREIGN_SESSION", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    h.host.linkChanged(false)
+    expect(h.host.stats()).toEqual({ sessions: 0, turns: 0, tokens: 0 })
+    expect(h.clock.pending.size).toBe(0)
+    expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_SESSIONS_DROPPED: "))).toBe(true)
+    expect((await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "done"))).code).toBe(
+      "AHP_TURN_UNKNOWN",
+    )
+    await h.notification(turnStartedFrame(chat))
+    expect((h.sent.at(-1)?.params as { rejectionReason?: string }).rejectionReason).toBe("FOREIGN_SESSION")
+    expectTokenNowhere(h)
+  })
+})
+
+describe("ahp-host reply poster (Hightea's MCP door)", () => {
+  const reply = { roomId: "room-1", rootMessageId: "msg-1", deliveryId: "d1", text: "Done.", token: TOKEN }
+
+  function fakeFetch(status: number, body: string) {
+    const calls: Array<{ url: string; headers: Record<string, string>; body: string }> = []
+    const fetch: ReplyFetch = async (url, init) => {
+      calls.push({ url, headers: init.headers, body: init.body })
+      return { ok: status >= 200 && status < 300, status, text: async () => body }
+    }
+    return { calls, fetch }
+  }
+
+  it("posts one room_post tools/call with the token only in the Authorization header", async () => {
+    const { calls, fetch } = fakeFetch(
+      200,
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{}" }] } }),
+    )
+    const poster = createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch })
+    expect(await poster.post(reply)).toEqual({ ok: true })
+    expect(calls).toHaveLength(1)
+    const call = calls[0]!
+    expect(call.url).toBe("https://hightea.example/w/hf-44360")
+    expect(call.headers).toEqual({
+      authorization: `Bearer ${TOKEN}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "idempotency-key": "d1",
+    })
+    expect(JSON.parse(call.body)).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "room_post", arguments: { roomId: "room-1", text: "Done.", deliveryId: "d1", replyId: "d1" } },
+    })
+    expect(call.body).not.toContain(TOKEN)
+    expect(call.url).not.toContain(TOKEN)
+  })
+
+  it("names the door's refusal: a tool error's code, a refused bearer's code, an unreadable answer, an unreachable door", async () => {
+    const toolError = fakeFetch(
+      200,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { content: [{ type: "text", text: "RATE_LIMITED: wait" }], isError: true },
+      }),
+    )
+    expect(
+      await createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: toolError.fetch }).post(reply),
+    ).toMatchObject({
+      ok: false,
+      code: "RATE_LIMITED",
+    })
+    const bearer = fakeFetch(401, JSON.stringify({ error: "token expired", code: "TOKEN_EXPIRED_OR_REVOKED" }))
+    expect(
+      await createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: bearer.fetch }).post(reply),
+    ).toMatchObject({
+      ok: false,
+      code: "TOKEN_EXPIRED_OR_REVOKED",
+    })
+    const sse = fakeFetch(
+      200,
+      `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } })}\n\n`,
+    )
+    expect(
+      await createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: sse.fetch }).post(reply),
+    ).toEqual({ ok: true })
+    const junk = fakeFetch(200, "<html>")
+    expect(
+      await createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: junk.fetch }).post(reply),
+    ).toMatchObject({
+      ok: false,
+      code: "AHP_REPLY_POST_UNREADABLE",
+    })
+    let tries = 0
+    const down = createMcpReplyPoster({
+      origin: ORIGIN,
+      workspaceId: WORKSPACE,
+      fetch: async () => {
+        tries++
+        throw new TypeError(`fetch failed for ${DOOR}`)
+      },
+    })
+    const unreachable = await down.post(reply)
+    expect(unreachable).toMatchObject({ ok: false, code: "AHP_REPLY_POST_UNREACHABLE" })
+    expect(tries).toBe(1)
+    expect(JSON.stringify(unreachable)).not.toContain(TOKEN)
+  })
+})

@@ -1,0 +1,192 @@
+/**
+ * #44360: the Tribe daemon as an AHP host for one Hightea team, as a daemon plugin named "ahp-host".
+ *
+ * Unavailable, by name, until this Tribe has joined (`tribe ahp join` writes the secret and the join record). Once joined,
+ * start() builds the host tables, lets each lane register its rows, and keeps one link to the Gateway. Lane 1 registers
+ * the rows below; a later lane passes its own registration (e.g. agent-wake@1 and x-hh/agents/list) in
+ * `registrations`, on the same tables and the same connection, never a second host.
+ *
+ * The three terminal states (not joined, revoked 4003, refused 4004) are raised as alert observations through the
+ * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
+ * alarm; each clears when the state does.
+ */
+import { createLogger } from "loggily"
+import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
+import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
+import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
+import { resourceNotServed } from "./frames.ts"
+import { type HostLinkOptions, startHostLink } from "./link.ts"
+import {
+  type AhpHostPaths,
+  AhpHostFileError,
+  ahpHostPaths,
+  readHostSecret,
+  readJoinRecord,
+  TRIBE_HOST_SERVER_INFO,
+} from "tribe-wire/lib/ahp-host-join"
+import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
+import { createSessionHost, type SessionHost, tribeSeatWaker } from "./sessions.ts"
+import { createHostTables } from "./tables.ts"
+
+/** Requests carry no workspaceId/hostId in `_meta` (hi-ahp-ext META_ROUTING_IDS_CAPABILITY). */
+export const META_ROUTING_IDS = "meta-routing-ids@1"
+/** The Gateway sends x-hh/agents/list (not the old x-ahpd name) and turnStarted as an id-less notification. */
+export const WAKE_NOTIFICATION = "wake-notification@1"
+
+/** One lane's rows on the host tables. */
+export type HostRegistration = (tables: HostTables) => void
+
+/**
+ * Lane 1's link rows: the two capabilities the link itself honours, and the services backup pull (`resourceRead`)
+ * the Gateway sends after initialize. Its readiness `listSessions` is the session host's (sessions.ts).
+ */
+export const registerLinkRows: HostRegistration = (tables) => {
+  tables.capability({ capability: META_ROUTING_IDS, enabled: () => true })
+  tables.capability({ capability: WAKE_NOTIFICATION, enabled: () => true })
+  tables.method("resourceRead", (params) => {
+    const uri = typeof params === "object" && params !== null ? (params as { uri?: unknown }).uri : undefined
+    throw resourceNotServed(typeof uri === "string" ? uri : "(no uri)")
+  })
+}
+
+/** The alert observation's labels: one emitter, one subject, a condition per terminal state. */
+export const AHP_HOST_ALERT_EMITTER = "tribe-ahp-host"
+export const AHP_HOST_ALERT_SUBJECT = "ahp-host"
+export const AHP_HOST_ALERT_CONDITIONS = ["AHP_HOST_NOT_JOINED", "AHP_LINK_REVOKED", "AHP_LINK_REFUSED"] as const
+type AlertCondition = (typeof AHP_HOST_ALERT_CONDITIONS)[number]
+
+export interface AhpHostPluginOptions {
+  readonly paths?: AhpHostPaths
+  /** Rows to register after lane 1's, in order. */
+  readonly registrations?: readonly HostRegistration[]
+  readonly onLinkChange?: (up: boolean) => void
+  /** Who owns the terminal-state alarms (default @chief, as the GitHub watchlist's incidents). */
+  readonly alertOwner?: string
+  /** Where alert observation lines go (default stdout, which Hab's supervisor reads). */
+  readonly writeAlert?: (line: string) => void
+  /** Test seams for the link: timers, jitter, dial, log. */
+  readonly link?: Pick<HostLinkOptions, "timers" | "jitter" | "dial" | "log">
+  /**
+   * Lane 2's seat list, built from the plugin api at start. Absent: no member is a seat, so every createSession is
+   * refused AGENT_NOT_MAPPED by name (said once at start).
+   */
+  readonly roster?: (api: TribeClientApi) => SeatRoster
+  /** Test seams for the session host: the waker (default: an id-only Tribe row), the poster, or its fetch. */
+  readonly sessions?: { readonly waker?: SeatWaker; readonly poster?: ReplyPoster; readonly fetch?: ReplyFetch }
+}
+
+/** Nobody is a seat: the session host's roster until lane 2's is wired. */
+const NO_SEATS: SeatRoster = {
+  seats: () => [],
+  byMember: () => undefined,
+  bySeat: () => undefined,
+  wakeOf: () => "unwakable",
+  onChange: () => () => {},
+}
+
+export interface AhpHostPlugin extends TribePluginApi {
+  /** The running session host (finishTurn for the seat's turn-end call), or undefined while stopped. */
+  sessions(): SessionHost | undefined
+}
+
+const log = createLogger("tribe:ahp-host")
+const daemonLog = {
+  info: (line: string) => log.info?.(line),
+  error: (line: string) => log.error?.(line),
+}
+
+export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHostPlugin {
+  let sessions: SessionHost | undefined
+  const paths = options.paths ?? ahpHostPaths()
+  const linkLog = options.link?.log ?? daemonLog
+  const alerts = createEdgeAlertEmitter(options.writeAlert ?? ((line) => process.stdout.write(line)))
+  const alert = (condition: AlertCondition, state: "firing" | "resolved", summary: string) => {
+    alerts.emit({
+      emitter: AHP_HOST_ALERT_EMITTER,
+      subject: AHP_HOST_ALERT_SUBJECT,
+      condition,
+      state,
+      owner: options.alertOwner ?? "@chief",
+      summary,
+    })
+  }
+  const missing = (): string | undefined => {
+    try {
+      readHostSecret(paths)
+      readJoinRecord(paths)
+      alert("AHP_HOST_NOT_JOINED", "resolved", "this Tribe holds a usable host secret and join record")
+      return undefined
+    } catch (error) {
+      if (!(error instanceof AhpHostFileError)) throw error
+      alert("AHP_HOST_NOT_JOINED", "firing", `AHP_HOST_NOT_JOINED: ${error.message}`)
+      return error.message
+    }
+  }
+  return {
+    name: "ahp-host",
+    available: () => missing() === undefined,
+    unavailableReason: missing,
+    sessions: () => sessions,
+    start(api) {
+      const secret = readHostSecret(paths)
+      const joined = readJoinRecord(paths)
+      const tables = createHostTables()
+      registerLinkRows(tables)
+      if (options.roster === undefined) {
+        linkLog.error(
+          "ahp-host: AHP_SEAT_UNKNOWN: no seat roster is wired, so every createSession is refused AGENT_NOT_MAPPED",
+        )
+      }
+      const host = createSessionHost({
+        roster: options.roster?.(api) ?? NO_SEATS,
+        waker: options.sessions?.waker ?? tribeSeatWaker(api),
+        poster:
+          options.sessions?.poster ??
+          createMcpReplyPoster({
+            origin: joined.origin,
+            workspaceId: joined.workspaceId,
+            ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
+          }),
+        toolsResource: mcpDoorUrl(joined.origin, joined.workspaceId),
+        log: linkLog,
+        ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
+      })
+      sessions = host
+      host.register(tables)
+      for (const register of options.registrations ?? []) register(tables)
+      const link = startHostLink({
+        tables,
+        origin: joined.origin,
+        workspaceId: joined.workspaceId,
+        hostId: joined.hostId,
+        secret,
+        serverInfo: TRIBE_HOST_SERVER_INFO,
+        onLinkChange: (up) => {
+          host.linkChanged(up)
+          if (up) {
+            alert("AHP_LINK_REVOKED", "resolved", `host ${joined.hostId} is linked`)
+            alert("AHP_LINK_REFUSED", "resolved", `host ${joined.hostId} is linked`)
+          }
+          options.onLinkChange?.(up)
+        },
+        onTerminal: (code, closeCode, reason) => {
+          const said = reason === "" ? "" : `: ${reason}`
+          alert(
+            code,
+            "firing",
+            `${code}: the Gateway closed host ${joined.hostId} with ${String(closeCode)}${said}; Tribe will not redial`,
+          )
+        },
+        log: linkLog,
+        ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
+        ...(options.link?.jitter === undefined ? {} : { jitter: options.link.jitter }),
+        ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
+      })
+      return () => {
+        link.stop()
+        host.linkChanged(false)
+        sessions = undefined
+      }
+    },
+  }
+}

@@ -1,0 +1,251 @@
+/**
+ * #44360: join this Tribe to a Hightea team as an AHP host, once (`tribe ahp join`). The host mints its own secret
+ * (ahp-host-secret.ts), presents it as `credentialSecret` on the team's join route (the body ahpd-ext-hi join.ts sends),
+ * and keeps the answer's `{workspaceId, hostId, state, agentMemberId?}` beside the secret. The Gateway stores only the
+ * secret's digest; nothing returns it. The daemon's ahp-host plugin reads both files through this module.
+ */
+import wirePackage from "../../package.json" with { type: "json" }
+import {
+  type AhpHostJoinRecord,
+  type AhpHostPaths,
+  ahpHostPaths,
+  ensureHostSecret,
+  isJoinRecord,
+  readJoinRecord,
+  AhpHostFileError,
+  writeJoinRecord,
+} from "./ahp-host-secret.ts"
+
+export * from "./ahp-host-secret.ts"
+
+/**
+ * Who joins and answers the Gateway: Tribe's published package and its real version (@cto 12:10 ruling 3: never a faked
+ * one). The join sends it as both pluginVersion and ahpdVersion (the route requires both); initialize reports the same.
+ */
+export const TRIBE_HOST_SERVER_INFO: { readonly name: string; readonly version: string } = {
+  name: wirePackage.name,
+  version: wirePackage.version,
+}
+
+/** Every code a refused join carries (the daemon's AHP_HOST_CODES includes these). */
+export const AHP_JOIN_CODES = [
+  "AHP_JOIN_INPUT_MISSING",
+  "AHP_JOIN_INPUT_INVALID",
+  "AHP_JOIN_ALREADY_JOINED",
+  "AHP_JOIN_CODE_UNKNOWN",
+  "AHP_JOIN_CODE_EXPIRED",
+  "AHP_JOIN_CANCELLED",
+  "AHP_JOIN_CONFLICT",
+  "AHP_JOIN_NOT_AUTHORIZED",
+  "AHP_JOIN_TEAM_UNKNOWN",
+  "AHP_JOIN_UNSETTLED",
+  "AHP_JOIN_REFUSED",
+  "AHP_JOIN_REMOTE_UNAVAILABLE",
+  "AHP_JOIN_NETWORK_FAILED",
+  "AHP_JOIN_RECEIPT_INVALID",
+  "AHP_JOIN_FAILED",
+] as const
+export type AhpJoinErrorCode = (typeof AHP_JOIN_CODES)[number]
+
+/** A join that did not complete. The message names the refusal and the cure; never the server's prose, never the secret. */
+export class AhpJoinError extends Error {
+  constructor(
+    readonly code: AhpJoinErrorCode,
+    detail: string,
+    readonly status?: number,
+    readonly serverCode?: string,
+  ) {
+    super(`${code}: ${detail}`)
+    this.name = "AhpJoinError"
+  }
+}
+
+export interface JoinOptions {
+  /** The team's Hightea origin, e.g. https://hightea.example. http:// only for a loopback host (tests). */
+  readonly origin: string
+  readonly teamSlug: string
+  /** The one-use host code the team's Add a computer dialog mints (10 minutes). */
+  readonly code: string
+  readonly paths?: AhpHostPaths
+  readonly fetch?: typeof fetch
+}
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"])
+/** A server `error.code` is echoed only when it is a bare code; the server's message is never printed. */
+const SERVER_CODE = /^[A-Z][A-Z0-9_]{0,63}$/u
+
+function normalizeOrigin(raw: string): string {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new AhpJoinError(
+      "AHP_JOIN_INPUT_INVALID",
+      `origin ${JSON.stringify(raw)} is not a URL; give the team's Hightea address, e.g. https://hightea.example`,
+    )
+  }
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.has(url.hostname))) {
+    throw new AhpJoinError(
+      "AHP_JOIN_INPUT_INVALID",
+      `origin ${url.origin} must be https (http only for a loopback address)`,
+    )
+  }
+  return url.origin
+}
+
+async function serverCodeOf(response: Response): Promise<string | undefined> {
+  try {
+    const body: unknown = await response.json()
+    const error = typeof body === "object" && body !== null ? (body as { error?: unknown }).error : undefined
+    const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined
+    return typeof code === "string" && SERVER_CODE.test(code) ? code : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function refusal(status: number, serverCode: string | undefined): AhpJoinError {
+  const named = serverCode === undefined ? `HTTP ${String(status)}` : `HTTP ${String(status)} ${serverCode}`
+  if (serverCode === "HOST_REGISTRATION_CANCELLED")
+    return new AhpJoinError(
+      "AHP_JOIN_CANCELLED",
+      `${named}: the owner cancelled this registration; mint a new code`,
+      status,
+      serverCode,
+    )
+  if (status === 410)
+    return new AhpJoinError(
+      "AHP_JOIN_CODE_EXPIRED",
+      `${named}: the code is spent or expired (codes live 10 minutes, one use); mint a new code`,
+      status,
+      serverCode,
+    )
+  if (serverCode === "JOIN_LINK_NOT_FOUND")
+    return new AhpJoinError(
+      "AHP_JOIN_CODE_UNKNOWN",
+      `${named}: this team has no such code; check it, or mint a new one`,
+      status,
+      serverCode,
+    )
+  if (serverCode === "WORKSPACE_NOT_FOUND")
+    return new AhpJoinError(
+      "AHP_JOIN_TEAM_UNKNOWN",
+      `${named}: no team has this slug at this origin; check --team and --origin`,
+      status,
+      serverCode,
+    )
+  if (serverCode === "HOST_REGISTRATION_UNSETTLED")
+    return new AhpJoinError(
+      "AHP_JOIN_UNSETTLED",
+      `${named}: Hightea did not settle the registration in time; the code is unspent, run the same command again in a minute`,
+      status,
+      serverCode,
+    )
+  if (status === 409)
+    return new AhpJoinError(
+      "AHP_JOIN_CONFLICT",
+      `${named}: this code or an agent in it is bound to another host; revoke that host, then mint a new code`,
+      status,
+      serverCode,
+    )
+  if (status === 401 || status === 403)
+    return new AhpJoinError(
+      "AHP_JOIN_NOT_AUTHORIZED",
+      `${named}: the team refused this host; mint a new code as a member who owns the agents`,
+      status,
+      serverCode,
+    )
+  if (status === 404)
+    return new AhpJoinError(
+      "AHP_JOIN_CODE_UNKNOWN",
+      `${named}: nothing answers this team and code; check --team, --code and --origin`,
+      status,
+      serverCode,
+    )
+  if (status >= 500)
+    return new AhpJoinError(
+      "AHP_JOIN_REMOTE_UNAVAILABLE",
+      `${named}: Hightea is unavailable; try again later`,
+      status,
+      serverCode,
+    )
+  return new AhpJoinError("AHP_JOIN_REFUSED", `${named}: the team refused this join`, status, serverCode)
+}
+
+function required(name: string, value: string | undefined): string {
+  if (value === undefined || value.trim() === "")
+    throw new AhpJoinError("AHP_JOIN_INPUT_MISSING", `${name} is required`)
+  return value.trim()
+}
+
+/**
+ * Redeem a host code. Mints the secret first when absent, so a retried join presents the same one. Refuses by name when
+ * this Tribe already holds a join: one Tribe is one host.
+ */
+export async function join(opts: JoinOptions): Promise<AhpHostJoinRecord> {
+  const origin = normalizeOrigin(required("origin", opts.origin))
+  const teamSlug = required("team", opts.teamSlug)
+  const code = required("code", opts.code)
+  const paths = opts.paths ?? ahpHostPaths()
+  try {
+    const existing = readJoinRecord(paths)
+    throw new AhpJoinError(
+      "AHP_JOIN_ALREADY_JOINED",
+      `this Tribe is already host ${existing.hostId} of ${existing.origin} (${paths.join}); remove the folder ${paths.dir} to join afresh`,
+    )
+  } catch (error) {
+    if (!(error instanceof AhpHostFileError && error.code === "AHP_HOST_JOIN_MISSING")) throw error
+  }
+  const secret = ensureHostSecret(paths)
+  const body = {
+    // The members route reads `Bearer <secret>` and hashes only the secret (hi-ahp-ext host-credential.ts).
+    credentialSecret: `Bearer ${secret}`,
+    pluginVersion: TRIBE_HOST_SERVER_INFO.version,
+    ahpdVersion: TRIBE_HOST_SERVER_INFO.version,
+  }
+  const url = `${origin}/api/ws/${encodeURIComponent(teamSlug)}/join/${encodeURIComponent(code)}`
+  let response: Response
+  try {
+    response = await (opts.fetch ?? fetch)(url, {
+      method: "POST",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify(body),
+    })
+  } catch {
+    // The exception can carry the request; it is never printed.
+    throw new AhpJoinError(
+      "AHP_JOIN_NETWORK_FAILED",
+      `could not reach ${origin}; check the origin and the network, then run the same command again`,
+    )
+  }
+  if (!response.ok) throw refusal(response.status, await serverCodeOf(response))
+  let receipt: unknown
+  try {
+    receipt = await response.json()
+  } catch {
+    throw new AhpJoinError(
+      "AHP_JOIN_RECEIPT_INVALID",
+      `${origin} answered HTTP ${String(response.status)} with no JSON receipt`,
+      response.status,
+    )
+  }
+  const fields = typeof receipt === "object" && receipt !== null ? (receipt as Record<string, unknown>) : {}
+  const record = {
+    origin,
+    workspaceId: fields.workspaceId,
+    hostId: fields.hostId,
+    state: fields.state,
+    ...(fields.agentMemberId === undefined ? {} : { agentMemberId: fields.agentMemberId }),
+  }
+  if (!isJoinRecord(record)) {
+    throw new AhpJoinError(
+      "AHP_JOIN_RECEIPT_INVALID",
+      `${origin} answered a receipt without a valid workspaceId, hostId and state (or with an invalid agentMemberId)`,
+      response.status,
+    )
+  }
+  writeJoinRecord(paths, record)
+  return record
+}
