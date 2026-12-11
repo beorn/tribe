@@ -180,7 +180,15 @@ describe("#42663 one wake rule: the alarm counts a row iff push would wake the s
     // … but #29535 keeps it quiet: focus push never wakes the seat for it …
     expect(pushWakes(f, status.id)).toBe(false)
     // … so the alarm's lag must not count it either.
-    expect(lag(f)).toMatchObject({ waking_rows: 0, waking_oldest_age_ms: 0 })
+    expect(lag(f)).toMatchObject({ waking_rows: 0, waking_oldest_age_ms: 0, waking_oldest_id: null })
+
+    // When a later waking request arrives behind the non-waking status, oldest_actionable keeps the status
+    // while waking_oldest_id names the exact waking request whose age is waking_oldest_age_ms.
+    const req = sendMessage(f.peer, SEAT, "please review this", "request")
+    const afterReq = lag(f)
+    expect(afterReq.oldest_actionable?.id).toBe(status.id)
+    expect(afterReq.waking_rows).toBe(1)
+    expect(afterReq.waking_oldest_id).toBe(req.id)
   })
 
   for (const [rowClass, { setup, send }] of Object.entries(ROW_CLASSES)) {

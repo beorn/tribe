@@ -158,6 +158,8 @@ export type HealthCadenceProjection = ProjectionStamp & {
       /** Actionable rows push would wake the owner for under its filter mode (#42663: the one wake rule). */
       waking_rows: number
       waking_oldest_age_ms: number
+      /** #42663: literal message ID of the exact row whose age is `waking_oldest_age_ms`; null when `waking_rows` is 0. */
+      waking_oldest_id: string | null
       /** When this connected seat began being observable for read silence. */
       tracking_since_ms: number
       /** Null until the seat receives a canonical fetch/inbox-wait attention projection. */
@@ -295,6 +297,19 @@ export function attentionLagSql(
     SELECT COUNT(*) AS rows, MIN(ts) AS oldest_ts
     FROM ${table} AS m
     WHERE ${attentionWhereSql(table, `${extraPredicate}${grace}`)}
+  `
+}
+
+/** #42663: literal identity + timestamp of the exact oldest waking row (same predicate as `waking_rows`). */
+function oldestWakingSql(table: "messages" | "messages_archive", extraPredicate: string): string {
+  const sequence = table === "messages" ? "rowid" : "seq"
+  const grace = `\n      AND NOT (${inlineGraceExemptSql(sequence)})`
+  return `
+    SELECT m.id, m.ts, m.${sequence} AS seq
+    FROM ${table} AS m
+    WHERE ${attentionWhereSql(table, `${extraPredicate}${grace}`)}
+    ORDER BY m.ts ASC, m.${sequence} ASC
+    LIMIT 1
   `
 }
 
@@ -529,6 +544,22 @@ function olderCandidate(
 ): OldestActionableCandidate | null {
   if (a === null) return b
   if (b === null) return a
+  return a.seq <= b.seq ? a : b
+}
+
+type OldestWakingCandidate = {
+  id: string
+  ts: number
+  seq: number
+}
+
+function olderWakingCandidate(
+  a: OldestWakingCandidate | null,
+  b: OldestWakingCandidate | null,
+): OldestWakingCandidate | null {
+  if (a === null) return b
+  if (b === null) return a
+  if (a.ts !== b.ts) return a.ts < b.ts ? a : b
   return a.seq <= b.seq ? a : b
 }
 
@@ -842,6 +873,10 @@ function inboxLagProjection(
   const wakingLagQueryArchive = db.prepare(
     assertSingleStatement(attentionLagSql("messages_archive", wakingFor("seq"), { excludeInlineGrace: true })),
   )
+  const oldestWakingQueryMessages = db.prepare(assertSingleStatement(oldestWakingSql("messages", wakingFor("rowid"))))
+  const oldestWakingQueryArchive = db.prepare(
+    assertSingleStatement(oldestWakingSql("messages_archive", wakingFor("seq"))),
+  )
   // Selects the shared seq/rowid position too (absent from the original
   // SELECT list, which only ever needed it in ORDER BY against the single
   // CTE) so olderCandidate() below can compare the two halves' candidates the
@@ -922,6 +957,10 @@ function inboxLagProjection(
       wakingLagQueryMessages.get(graceParams) as LagRow,
       wakingLagQueryArchive.get(graceParams) as LagRow,
     )
+    const wakingOldest = olderWakingCandidate(
+      oldestWakingQueryMessages.get(graceParams) as OldestWakingCandidate | null,
+      oldestWakingQueryArchive.get(graceParams) as OldestWakingCandidate | null,
+    )
     const oldestCandidate = olderCandidate(
       oldestActionableQueryMessages.get(graceParams) as OldestActionableCandidate | null,
       oldestActionableQueryArchive.get(graceParams) as OldestActionableCandidate | null,
@@ -959,7 +998,8 @@ function inboxLagProjection(
           oldest_age_ms: ageFrom(now, entry.oldest_ts),
         })),
         waking_rows: wakingLag.rows,
-        waking_oldest_age_ms: ageFrom(now, wakingLag.oldest_ts),
+        waking_oldest_age_ms: ageFrom(now, wakingOldest?.ts ?? null),
+        waking_oldest_id: wakingOldest?.id ?? null,
         tracking_since_ms: cursor?.started_at ?? now,
         last_attention_read_at_ms: lastAttentionReadAt,
         last_attention_read_age_ms: lastAttentionReadAt === null ? null : Math.max(0, now - lastAttentionReadAt),
