@@ -38,6 +38,22 @@ describe("github watchlist cursor store", () => {
     expect(existsSync(stateDir)).toBe(false)
   })
 
+  it("persists a rate-limit pause with no item cursors and reopens it (#44339)", () => {
+    const stateDir = join(dir, "paused")
+    const store = openGitHubWatchlistCursorStore({ stateDir })
+    store.save({ items: {}, rateLimitPausedUntilMs: 1_900_000_000_000 })
+    expect(existsSync(join(stateDir, "github-watchlist-cursor.json"))).toBe(true)
+    const reopened = openGitHubWatchlistCursorStore({ stateDir })
+    expect(reopened.state.rateLimitPausedUntilMs).toBe(1_900_000_000_000)
+    expect(reopened.state.items).toEqual({})
+  })
+
+  it("refuses a negative rate-limit pause loudly (#44339)", () => {
+    const stateDir = join(dir, "bad-pause")
+    const store = openGitHubWatchlistCursorStore({ stateDir })
+    expect(() => store.save({ items: {}, rateLimitPausedUntilMs: -1 })).toThrow(/rateLimitPausedUntilMs/)
+  })
+
   it("writes a non-empty state and creates the state dir", () => {
     const stateDir = join(dir, "nested")
     const store = openGitHubWatchlistCursorStore({ stateDir })

@@ -26,6 +26,11 @@ export const GITHUB_WATCHLIST_INCIDENT_CONDITION = "poll-failed"
 export const GITHUB_WATCHLIST_OPERATOR_SEAT = "@chief/chat"
 /** Raise when under this share of the observed limit (60 anonymous calls an hour: under 6). */
 export const GITHUB_RATE_LIMIT_LOW_FRACTION = 0.1
+/**
+ * Pause when GitHub sends no usable reset header (#44339): three poll intervals. When a reset
+ * header exists it governs instead — backing off to anything shorter re-hits the same window.
+ */
+export const GITHUB_RATE_LIMIT_FALLBACK_PAUSE_MS = 30 * 60_000
 
 export interface GitHubIssuePayload {
   readonly number: number
@@ -108,6 +113,9 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
   const expiryMs = options.expiryMs ?? GITHUB_WATCHLIST_EXPIRY_MS
   const incidentOwner = options.incidentOwner?.trim() || "@chief"
   let nextAllowedPollAtMs = 0
+  // The persisted rate-limit horizon (#44339): survives daemon restarts, so a restart inside a
+  // limit window neither re-polls from cold nor re-pages the same episode.
+  let persistedPauseUntilMs = options.cursorStore.state.rateLimitPausedUntilMs ?? 0
   const watchlistEdgeAlerts = createEdgeAlertEmitter((line) => {
     process.stdout.write(line)
   })
@@ -156,7 +164,7 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
   return {
     async pollOnce() {
       const nowMs = now()
-      if (nowMs < nextAllowedPollAtMs) {
+      if (nowMs < Math.max(nextAllowedPollAtMs, persistedPauseUntilMs)) {
         return { skipped: true, polledItems: 0, notificationsSent: 0, expiredTargets: [], errors: [] }
       }
       const gate = options.pollHealth.checkGate()
@@ -386,7 +394,20 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       if (expiredKeys.size > 0) {
         removeGitHubWatchEntriesByKey(options.watchlistPath, expiredKeys)
       }
-      if (cursorDirty) {
+      // Back off to the reset on a rate limit (#44339): the reset header governs when GitHub sent
+      // one; otherwise the fallback pause. Persisted, so a daemon restart inside the window
+      // neither re-polls nor re-pages the same episode.
+      let pauseDirty = false
+      if (rateLimit !== null) {
+        const pauseUntilMs = rateLimit.resetAtMs ?? nowMs + GITHUB_RATE_LIMIT_FALLBACK_PAUSE_MS
+        if (pauseUntilMs > nextAllowedPollAtMs) nextAllowedPollAtMs = pauseUntilMs
+        if (pauseUntilMs > persistedPauseUntilMs) {
+          persistedPauseUntilMs = pauseUntilMs
+          pauseDirty = true
+        }
+      }
+
+      if (cursorDirty || pauseDirty) {
         // Mutate the live state map and persist atomically.
         for (const existingKey of Object.keys(options.cursorStore.state.items)) {
           if (nextCursors[existingKey] === undefined) {
@@ -394,7 +415,10 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
           }
         }
         Object.assign(options.cursorStore.state.items, nextCursors)
-        options.cursorStore.save({ items: nextCursors })
+        options.cursorStore.save({
+          items: nextCursors,
+          ...(persistedPauseUntilMs > 0 ? { rateLimitPausedUntilMs: persistedPauseUntilMs } : {}),
+        })
       }
 
       if (maxPollIntervalSec > 0) {

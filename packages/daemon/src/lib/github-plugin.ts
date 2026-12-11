@@ -17,6 +17,7 @@
 
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import { createLogger } from "loggily"
+import { existsSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { resolveGitHubWatchlistPath } from "tribe-wire/lib/github-watchlist"
 import { resolveGitHubWatchlistCursorPath, openGitHubWatchlistCursorStore } from "./github-watchlist-cursor-store.ts"
@@ -62,6 +63,41 @@ const GITHUB_REQUEST_HEADERS: Readonly<Record<string, string>> = {
 // ETag / Last-Modified cache: an unchanged item answers 304 with the cached body.
 const etagCache = new Map<string, { etag?: string; lastModified?: string; data: unknown }>()
 const ETAG_CACHE_MAX = 400
+
+/**
+ * Persist the response cache across daemon restarts (#44339): a cold cache re-fetches every
+ * watched item in full, which is how restarts burned the anonymous budget. A 304 costs nothing
+ * against the primary limit, so a warm cache keeps polling under it. Fail loud on a corrupt
+ * file, the cursor store's precedent: a silent cold start is the bug being fixed.
+ */
+export function loadGitHubResponseCache(path: string): void {
+  if (!existsSync(path)) return
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"))
+  } catch (error) {
+    throw new Error(
+      `GitHub response cache ${path} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`GitHub response cache ${path} must be an object of URL to cached response`)
+  }
+  etagCache.clear()
+  for (const [url, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) continue
+    const entry = value as { etag?: unknown; lastModified?: unknown; data?: unknown }
+    etagCache.set(url, {
+      ...(typeof entry.etag === "string" ? { etag: entry.etag } : {}),
+      ...(typeof entry.lastModified === "string" ? { lastModified: entry.lastModified } : {}),
+      data: entry.data,
+    })
+  }
+}
+
+export function persistGitHubResponseCache(path: string): void {
+  atomicWriteFileSync(path, `${JSON.stringify(Object.fromEntries(etagCache))}\n`, 0o600)
+}
 
 let rateLimitRemaining = 60
 let rateLimitTotal = 60
@@ -394,6 +430,8 @@ export const githubPlugin: TribePluginApi = {
 
     const watchlistPath = resolveGitHubWatchlistPath()
     const stateDir = dirname(resolveGitHubWatchlistCursorPath())
+    const responseCachePath = join(stateDir, "github-response-cache.json")
+    loadGitHubResponseCache(responseCachePath)
     const cursorStore = openGitHubWatchlistCursorStore({ stateDir })
     const progressPath =
       process.env.TRIBE_GITHUB_WATCHLIST_PROGRESS === "1" ? join(stateDir, "github-watchlist-progress") : undefined
@@ -418,6 +456,7 @@ export const githubPlugin: TribePluginApi = {
       intervalMs: GITHUB_WATCHLIST_POLL_INTERVAL_MS,
       run: async () => {
         await poller.pollOnce()
+        persistGitHubResponseCache(responseCachePath)
         if (progressPath === undefined) return
         try {
           atomicWriteFileSync(progressPath, "", 0o600)
@@ -435,6 +474,7 @@ export const githubPlugin: TribePluginApi = {
     return () => {
       ac.abort()
       cursorStore.save(cursorStore.state)
+      persistGitHubResponseCache(responseCachePath)
     }
   },
 
