@@ -33,7 +33,7 @@ import type {
   WakeIds,
   WakeReason,
 } from "./contract.ts"
-import { HostRefusal, WAKE_REASONS } from "./contract.ts"
+import { HostRefusal, WAKE_REASONS, WakeBallGone } from "./contract.ts"
 import {
   authRequired,
   chatSnapshot,
@@ -240,11 +240,22 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     return undefined
   }
 
-  /** Settle the wake ball as the seat. A Tribe write failure is said by name and never thrown into the link. */
+  /**
+   * Settle the wake ball as the seat. A ball already gone, or a Tribe write failure, is said by name and never thrown
+   * into the link.
+   */
   const settleBall = (turn: OpenTurn, ballId: string, outcome: string) => {
     try {
       waker.settle(turn.seat, ballId, outcome)
     } catch (error) {
+      if (error instanceof WakeBallGone) {
+        say(
+          "error",
+          "AHP_TURN_BALL_GONE",
+          `delivery ${turn.deliveryId}: ball ${ballId} was not settled (${outcome}): it was closed some other way than hightea.turn.end`,
+        )
+        return
+      }
       const why = error instanceof Error ? error.message : String(error)
       say("error", "AHP_TURN_BALL_UNSETTLED", `delivery ${turn.deliveryId}: ball ${ballId} (${outcome}): ${why}`)
     }
@@ -465,12 +476,20 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         try {
           waker.redue(open.seat, open.ballId, now() + TURN_QUIET_DEADLINE_MS)
         } catch (error) {
-          const why = error instanceof Error ? error.message : String(error)
-          say(
-            "error",
-            "AHP_TURN_BALL_UNSETTLED",
-            `delivery ${open.deliveryId}: ball ${open.ballId} kept its due: ${why}`,
-          )
+          if (error instanceof WakeBallGone) {
+            say(
+              "error",
+              "AHP_TURN_BALL_GONE",
+              `delivery ${open.deliveryId}: ball ${open.ballId} kept no due: it was closed some other way than hightea.turn.end`,
+            )
+          } else {
+            const why = error instanceof Error ? error.message : String(error)
+            say(
+              "error",
+              "AHP_TURN_BALL_UNSETTLED",
+              `delivery ${open.deliveryId}: ball ${open.ballId} kept its due: ${why}`,
+            )
+          }
         }
       }
     }
@@ -827,10 +846,10 @@ export function tribeSeatWaker(api: TribeSend): SeatWaker {
       return Promise.resolve(requestId)
     },
     redue(seat, ballId, dueAtMs) {
-      requests().redue(ballId, seat.seat, dueAtMs)
+      if (!requests().redue(ballId, seat.seat, dueAtMs)) throw new WakeBallGone(ballId)
     },
     settle(seat, ballId, outcome) {
-      requests().settleAs(ballId, seat.seat, ballSettleText(outcome))
+      if (!requests().settleAs(ballId, seat.seat, ballSettleText(outcome))) throw new WakeBallGone(ballId)
     },
     settleLeftover(outcome) {
       const left = requests().openOf(WAKE_SENDER, WAKE_TOPIC)

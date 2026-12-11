@@ -112,6 +112,8 @@ export const AHP_SESSION_CODES = [
   "AHP_THREAD_REF_INVALID",
   // The wake ball (@cto 1cc8d6ae): settled on every end of the turn; one a restart left open closes AHP_HOST_RESTARTED.
   "AHP_TURN_BALL_UNSETTLED",
+  // @cto pmr-1211-D MED 1: the ball the host moves or settles is no longer open (closed outside hightea.turn.end).
+  "AHP_TURN_BALL_GONE",
   "AHP_HOST_RESTARTED",
   // The seat's hightea.turn.end call (turn-end.ts).
   "AHP_HOST_NOT_ACTIVE",
@@ -209,12 +211,20 @@ export type WakeReason = (typeof WAKE_REASONS)[number]
  * host identity, never a seat (@cto 1cc8d6ae). The ball lives exactly as long as the turn: its due is the turn's
  * deadline, and every end of the turn settles it once, on the seat's behalf, with a named outcome.
  */
+/** The wake ball the host moves or settles is no longer open: closed some other way than hightea.turn.end. */
+export class WakeBallGone extends Error {
+  constructor(readonly ballId: string) {
+    super(`ball ${ballId} is no longer open`)
+    this.name = "WakeBallGone"
+  }
+}
+
 export interface SeatWaker {
   /** Store the wake and open its ball, due at `dueAtMs`; resolves with the ball's id once Tribe holds both. */
   wake(seat: AhpSeat, ids: WakeIds, dueAtMs: number): Promise<string>
-  /** The turn's deadline moved (a renewal was answered): the ball's due moves with it. */
+  /** The turn's deadline moved (a renewal was answered): the ball's due moves with it. Throws WakeBallGone if not open. */
   redue(seat: AhpSeat, ballId: string, dueAtMs: number): void
-  /** Settle the ball as the seat, naming how the turn ended. Throws only when Tribe cannot write. */
+  /** Settle the ball as the seat, naming how the turn ended. Throws WakeBallGone if not open, or when Tribe cannot write. */
   settle(seat: AhpSeat, ballId: string, outcome: string): void
   /** At host start: settle every wake ball a previous run left open, with `outcome`; returns how many. */
   settleLeftover(outcome: string): number
