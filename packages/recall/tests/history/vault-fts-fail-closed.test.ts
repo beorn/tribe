@@ -17,7 +17,17 @@ import { describe, test, expect, beforeEach, afterEach, vi } from "vitest"
 import ts from "typescript"
 import { Database } from "bun:sqlite"
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve, dirname, extname, relative } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -306,6 +316,44 @@ describe("vault-fts fail-closed guards", () => {
 
       // The read-only ItemIndex refuses rebuild/writes.
       await expect(idx!.rebuild("not allowed")).rejects.toThrow(/read-only|follow: false/u)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("REBUILD SWAP: detects atomic rename-over inode replacement without restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-vault-guard-swap-"))
+    const dbPath = join(dir, "index.db")
+    const freshPath = join(dir, "index.db.rebuild")
+    try {
+      await makeKmVaultDb(dbPath)
+      bindVaultDb(dbPath)
+
+      // Initial cached handle serves original content and does not contain the rebuilt-only term.
+      expect((await searchVault("termless", 5, getVaultDbPath())).matches.length).toBeGreaterThan(0)
+      expect((await searchVault("postrebuildneedle", 5, getVaultDbPath())).matches).toHaveLength(0)
+
+      // Simulate km2-vault's atomic index.db.rebuild -> index.db rename swap (ds-core item-index.ts swap()).
+      const oldIno = statSync(dbPath).ino
+      await makeKmVaultDb(freshPath, [
+        {
+          id: "hub/@km/tribe/99999-rebuilt.md",
+          fsPath: "hub/@km/tribe/99999-rebuilt.md",
+          title: "Rebuilt vault document",
+          content: "postrebuildneedle only exists after atomic swap",
+        },
+      ])
+      const ckpt = new Database(freshPath)
+      ckpt.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+      ckpt.close()
+      for (const suffix of ["-wal", "-shm"]) rmSync(`${dbPath}${suffix}`, { force: true })
+      renameSync(freshPath, dbPath)
+      for (const suffix of ["-wal", "-shm"]) rmSync(`${freshPath}${suffix}`, { force: true })
+      expect(statSync(dbPath).ino).not.toBe(oldIno)
+
+      const swappedHits = (await searchVault("postrebuildneedle", 5, getVaultDbPath())).matches
+      expect(swappedHits).toHaveLength(1)
+      expect(swappedHits[0]?.fsPath).toBe("hub/@km/tribe/99999-rebuilt.md")
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

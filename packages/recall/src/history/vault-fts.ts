@@ -9,7 +9,7 @@
  */
 
 import { openIndex, type Filter, type ItemIndex } from "@ds/core"
-import { existsSync } from "node:fs"
+import { statSync } from "node:fs"
 import { posix } from "node:path"
 import { resolveVaultDbFlag } from "../lib/vault-db.ts"
 import { isStopword } from "./recall-shared.ts"
@@ -18,6 +18,7 @@ export { isStopword }
 
 let cachedIndex: ItemIndex | null = null
 let cachedPath: string | null = null
+let cachedIdentity: { readonly dev: number; readonly ino: number } | null = null
 let boundVaultDb: string | null = null
 
 /**
@@ -32,20 +33,33 @@ export function bindVaultDb(path: string): void {
 }
 
 /**
- * The vault index at `path`, opened read-only (`follow: false`) and kept while the same path is asked for.
+ * The vault index at `path`, opened read-only (`follow: false`) and kept while the same file (`path`, `dev`, `ino`)
+ * remains in place. When `km2-vault` atomically replaces `index.db` via rename-over-swap after a rebuild, the
+ * changed `(dev, ino)` transparently drops the stale unlinked handle and opens the new file.
  * `recall()` and the vault anchor name their vault on each call (`RecallOptions.vaultDb`, @cto 456e6e77).
  */
 export async function openVaultIndex(path: string): Promise<ItemIndex> {
-  if (cachedIndex && cachedPath === path) return cachedIndex
-  if (!existsSync(path)) throw vaultDbError(path, "does not exist")
+  let st: { readonly dev: number; readonly ino: number }
+  try {
+    st = statSync(path)
+  } catch (error) {
+    await resetVaultIndexCache()
+    const code = (error as NodeJS.ErrnoException).code
+    const reason = code === "ENOENT" ? "does not exist" : `could not be stat'd (${errorMessage(error)})`
+    throw vaultDbError(path, reason, error)
+  }
+  if (cachedIndex && cachedPath === path && cachedIdentity?.dev === st.dev && cachedIdentity?.ino === st.ino) {
+    return cachedIndex
+  }
   await resetVaultIndexCache()
   try {
     const index = await openIndex({ path, follow: false })
     cachedIndex = index
     cachedPath = path
+    cachedIdentity = { dev: st.dev, ino: st.ino }
     return index
   } catch (error) {
-    throw vaultDbError(path, `could not be opened read-only (${errorMessage(error)})`)
+    throw vaultDbError(path, `could not be opened read-only (${errorMessage(error)})`, error)
   }
 }
 
@@ -64,6 +78,7 @@ async function resetVaultIndexCache(): Promise<void> {
   const prev = cachedIndex
   cachedIndex = null
   cachedPath = null
+  cachedIdentity = null
   if (prev) {
     try {
       await prev.close()
@@ -294,9 +309,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function vaultDbError(path: string, reason: string): Error {
+function vaultDbError(path: string, reason: string, cause?: unknown): Error {
   return new Error(
     `Vault index ${path} (bound by --vault-db) ${reason}. ` +
       `Verify the vault index path, or drop the binding to disable vault search.`,
+    cause === undefined ? undefined : { cause },
   )
 }
