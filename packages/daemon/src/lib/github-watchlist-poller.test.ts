@@ -17,7 +17,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { addGitHubWatchEntry } from "tribe-wire/lib/github-watchlist"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createPollHealth, GITHUB_WATCHLIST_POLL_INTERVAL_MS, githubPlugin } from "./github-plugin.ts"
+import {
+  createPollHealth,
+  GITHUB_WATCHLIST_POLL_INTERVAL_MS,
+  ghFetchWithMeta,
+  githubPlugin,
+  loadGitHubResponseCache,
+  persistGitHubResponseCache,
+} from "./github-plugin.ts"
 import { openGitHubWatchlistCursorStore } from "./github-watchlist-cursor-store.ts"
 import { createWatchlistPoller, type WatchlistFetchResult } from "./github-watchlist-poller.ts"
 
@@ -56,7 +63,7 @@ function makePoller(answer: (path: string) => Answer, clock: { now: number }) {
     api: { send: (to, content) => void sent.push({ to, content }) },
     pollHealth: createPollHealth(() => clock.now),
     now: () => clock.now,
-    fetchJson: async <T,>(path: string): Promise<WatchlistFetchResult<T>> => {
+    fetchJson: async <T>(path: string): Promise<WatchlistFetchResult<T>> => {
       const res = answer(path)
       if (res.status !== 200) throw new Error(`GitHub API ${res.status}: {"message":"Not Found"}`)
       return { data: res.data as T, rateLimitRemaining: res.remaining ?? 50, rateLimitTotal: 60 }
@@ -232,8 +239,20 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
       watchlistPath,
       JSON.stringify({
         entries: [
-          { kind: "repo", target: "ahpio/ahpd", owner: "@dev/15", operatorFollows: false, addedAt: "2026-12-01T00:00:00Z" },
-          { kind: "item", target: "ahpio/ahpd#287", owner: "@dev/15", operatorFollows: false, addedAt: "2026-12-01T00:00:00Z" },
+          {
+            kind: "repo",
+            target: "ahpio/ahpd",
+            owner: "@dev/15",
+            operatorFollows: false,
+            addedAt: "2026-12-01T00:00:00Z",
+          },
+          {
+            kind: "item",
+            target: "ahpio/ahpd#287",
+            owner: "@dev/15",
+            operatorFollows: false,
+            addedAt: "2026-12-01T00:00:00Z",
+          },
         ],
       }),
     )
@@ -255,7 +274,9 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
     addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#287", owner: "@chief/chat", operatorFollows: false })
 
     await poller.pollOnce() // seeds the cursor
-    comments = [{ id: 9, body: "fixed upstream", html_url: "https://github.com/ahpio/ahpd/issues/287#c9", user: { login: "m" } }]
+    comments = [
+      { id: 9, body: "fixed upstream", html_url: "https://github.com/ahpio/ahpd/issues/287#c9", user: { login: "m" } },
+    ]
     clock.now += 60_000
     await poller.pollOnce()
     expect(sent).toEqual([
@@ -264,6 +285,79 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
         content: "[watch] ahpio/ahpd#287 comment by m: fixed upstream https://github.com/ahpio/ahpd/issues/287#c9",
       },
     ])
+  })
+
+  it("backs off to the reset after a primary rate limit, across a restart, paging once (#44339)", async () => {
+    const clock = { now: T0 }
+    const resetAtMs = T0 + 3_600_000
+    const watchlistPath = join(dir, "github-watchlist.json")
+    addGitHubWatchEntry(watchlistPath, { target: "o/r#1", owner: "@dev/13", operatorFollows: false })
+    let limited = true
+    let fetches = 0
+    const fetchJson = async <T>(path: string): Promise<WatchlistFetchResult<T>> => {
+      fetches++
+      if (limited) {
+        throw Object.assign(new Error("GitHub API 403: API rate limit exceeded"), {
+          rateLimit: { kind: "primary" as const, resetAtMs },
+        })
+      }
+      const data = path.endsWith("/comments?per_page=100")
+        ? []
+        : { number: 1, title: "t", state: "open", html_url: "u", closed_at: null }
+      return { data: data as T, rateLimitRemaining: 50, rateLimitTotal: 60 }
+    }
+    const make = () =>
+      createWatchlistPoller({
+        watchlistPath,
+        cursorStore: openGitHubWatchlistCursorStore({ stateDir: dir }),
+        api: { send: () => {} },
+        pollHealth: createPollHealth(() => clock.now),
+        now: () => clock.now,
+        fetchJson,
+        incidentOwner: "@chief",
+      })
+
+    const first = make()
+    await first.pollOnce()
+    expect(fetches).toBe(1)
+    expect((await first.pollOnce()).skipped).toBe(true)
+    expect(fetches).toBe(1)
+
+    // A daemon restart inside the window reads the persisted pause: no re-poll, no second page.
+    const restarted = make()
+    expect((await restarted.pollOnce()).skipped).toBe(true)
+    expect(fetches).toBe(1)
+    expect(incidentLines.filter((line) => line.state === "firing")).toHaveLength(1)
+
+    clock.now = resetAtMs + 1
+    limited = false
+    expect((await restarted.pollOnce()).skipped).toBe(false)
+    expect(fetches).toBeGreaterThan(1)
+  })
+
+  it("persists the response cache so a restart revalidates with If-None-Match (#44339)", async () => {
+    const cachePath = join(dir, "github-response-cache.json")
+    const body = { number: 1, title: "t", state: "open", html_url: "u", closed_at: null }
+    const first = await ghFetchWithMeta<typeof body>("/repos/o/r/issues/1", {
+      fetchFn: (async () =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { etag: '"v1"', "x-ratelimit-remaining": "59", "x-ratelimit-limit": "60" },
+        })) as unknown as typeof fetch,
+    })
+    expect(first.data).toEqual(body)
+    persistGitHubResponseCache(cachePath)
+
+    loadGitHubResponseCache(cachePath)
+    let sentEtag: string | null = null
+    const second = await ghFetchWithMeta<typeof body>("/repos/o/r/issues/1", {
+      fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+        sentEtag = new Headers(init?.headers).get("if-none-match")
+        return new Response(null, { status: 304, headers: { "x-ratelimit-remaining": "59" } })
+      }) as typeof fetch,
+    })
+    expect(sentEtag).toBe('"v1"')
+    expect(second.data).toEqual(body)
   })
 
   it("refuses a repo-wide watch by name", () => {
