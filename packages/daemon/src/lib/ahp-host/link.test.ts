@@ -13,7 +13,7 @@
 import { afterEach, describe, expect, it } from "vitest"
 import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
 import { HostRefusal } from "./contract.ts"
-import { emptySessionList, HOST_PING, HOST_PONG } from "./frames.ts"
+import { HOST_PING, HOST_PONG } from "./frames.ts"
 import { registerLinkRows } from "./index.ts"
 import {
   HOST_PING_INTERVAL_MS,
@@ -249,7 +249,7 @@ describe("ahp-host link: requests", () => {
   it("names an unknown method, answers listSessions empty, refuses resourceRead and a handler's HostRefusal by name", async () => {
     const { gateway } = start({
       register: (tables) => {
-        tables.method("listSessions", () => emptySessionList())
+        tables.method("listSessions", () => ({ items: [] }))
         tables.method("x-test/refuse", () => {
           throw new HostRefusal("SEAT_UNKNOWN", "no seat @dev/99 in the seat file")
         })

@@ -13,7 +13,7 @@ import { join as joinPath } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import type { TribeClientApi } from "../plugin-api.ts"
 import { HOST_PONG, HOST_PING } from "./frames.ts"
-import { AHP_HOST_ALERT_EMITTER, createAhpHostPlugin } from "./index.ts"
+import { AHP_HOST_ALERT_EMITTER, ahpHostPlugins, createAhpHostPlugin } from "./index.ts"
 import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
 
 const cleanups: Array<() => void> = []
@@ -64,6 +64,16 @@ describe("ahp-host plugin", () => {
     // A secret alone is still not joined.
     ensureHostSecret(paths)
     expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_JOIN_MISSING: /u)
+  })
+
+  it("the daemon list holds no plugin for a Tribe that never joined, and the plugin once it has", () => {
+    const paths = freshPaths()
+    expect(ahpHostPlugins({ paths, writeAlert: () => {} })).toEqual([])
+    ensureHostSecret(paths)
+    writeJoinRecord(paths, { origin: "https://h.example", workspaceId: "ws_a", hostId: "host_a", state: "registered" })
+    const plugins = ahpHostPlugins({ paths, writeAlert: () => {} })
+    expect(plugins.map((plugin) => plugin.name)).toEqual(["ahp-host"])
+    expect(plugins[0]?.available()).toBe(true)
   })
 
   it("names a secret file wider than 0600", () => {

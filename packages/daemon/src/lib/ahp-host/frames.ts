@@ -69,11 +69,6 @@ export function resourceNotServed(uri: string): HostRefusal {
   )
 }
 
-/** listSessions on the root channel with no session open (ahpd answers `{items}`); sessions.ts lists its own. */
-export function emptySessionList() {
-  return { items: [] as unknown[] }
-}
-
 /** A handler that threw something other than a HostRefusal: a bounded code, never the exception text. */
 export const HOST_INTERNAL_ERROR = "HOST_INTERNAL_ERROR"
 export function internalError() {

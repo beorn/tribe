@@ -10,6 +10,7 @@
  * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
  * alarm; each clears when the state does.
  */
+import { existsSync } from "node:fs"
 import { createLogger } from "loggily"
 import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
@@ -94,6 +95,22 @@ const log = createLogger("tribe:ahp-host")
 const daemonLog = {
   info: (line: string) => log.info?.(line),
   error: (line: string) => log.error?.(line),
+}
+
+/**
+ * The daemon's plugin list entry. A Tribe that was never joined (no join record) is off on purpose: no plugin, so the
+ * loader's "not available" warning never pages for it, and one info line says how to turn it on. A joined Tribe gets
+ * the plugin, whose own NOT_JOINED alarm then names a secret or record that went bad.
+ */
+export function ahpHostPlugins(options: AhpHostPluginOptions = {}): TribePluginApi[] {
+  const paths = options.paths ?? ahpHostPaths()
+  if (!existsSync(paths.join)) {
+    log.info?.(
+      `ahp-host: off, this Tribe has not joined a Hightea team (no ${paths.join}); run \`tribe ahp join\` to join`,
+    )
+    return []
+  }
+  return [createAhpHostPlugin({ ...options, paths })]
 }
 
 export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHostPlugin {
