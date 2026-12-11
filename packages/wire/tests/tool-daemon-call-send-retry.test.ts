@@ -70,6 +70,26 @@ describe("callTribeTool send on a closed daemon connection (28900)", () => {
     expect(call.mock.calls.length).toBeGreaterThan(1)
   })
 
+  // #44350: the 2026-12-11 promotion restart left the socket gone 57 s; the default window must outlast a restart
+  // up to wire's 55 s readiness bound, not the 8 s a reconnect needs.
+  it("keeps retrying a restarting daemon past 8 s by default, then lands", async () => {
+    vi.useFakeTimers()
+    try {
+      const startedAt = Date.now()
+      const call = vi.fn(async () => {
+        if (Date.now() - startedAt < 30_000) throw new Error("daemon connection closed; reconnecting")
+        return OK
+      })
+      const sending = callTribeTool(fakeClient(call), "send", { ...SEND_ARGS })
+      const listSending = callTribeTool(fakeClient(call), "send", { ...SEND_ARGS, to: ["@a", "@b"] })
+      await vi.advanceTimersByTimeAsync(31_000)
+      await expect(sending).resolves.toEqual(OK)
+      await expect(listSending).resolves.toEqual(OK)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("bounds a slow retry by the remaining window, then reports unknown acceptance", async () => {
     const timeoutError = Object.assign(new Error("Request tribe.send timed out after 20ms"), {
       name: "DaemonCallTimeoutError",
@@ -114,13 +134,39 @@ describe("callTribeTool send on a closed daemon connection (28900)", () => {
     expect(call).toHaveBeenCalledTimes(1)
   })
 
-  it("does not invent a message_id or retry for recipient lists (daemon refuses ids there)", async () => {
-    const call = vi.fn().mockRejectedValue(new Error("daemon connection closed; reconnecting"))
+  // #44350: a list carries no message_id (daemon refuses ids there), so only a refusal raised BEFORE the write
+  // may be retried: nothing was written, so nothing can duplicate.
+  it("retries a recipient list only on the pre-write reconnecting refusal, never inventing a message_id", async () => {
+    const call = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("daemon connection closed; reconnecting"))
+      .mockResolvedValueOnce(OK)
     await expect(
       callTribeTool(fakeClient(call), "send", { ...SEND_ARGS, to: ["@a", "@b"] }, { sendRetryDelayMs: 1 }),
-    ).rejects.toThrow(/daemon connection closed/)
+    ).resolves.toEqual(OK)
+    expect(call).toHaveBeenCalledTimes(2)
+    for (const [, args] of call.mock.calls) expect((args as Record<string, unknown>).message_id).toBeUndefined()
+  })
+
+  it("does not retry a recipient list after a rejection that may follow its write", async () => {
+    const call = vi.fn().mockRejectedValue(new Error("Connection closed"))
+    await expect(
+      callTribeTool(fakeClient(call), "send", { ...SEND_ARGS, to: ["@a", "@b"] }, { sendRetryDelayMs: 1 }),
+    ).rejects.toThrow("Connection closed")
     expect(call).toHaveBeenCalledTimes(1)
-    expect((call.mock.calls[0]![1] as Record<string, unknown>).message_id).toBeUndefined()
+  })
+
+  it("fails a recipient list loud by name when the daemon never comes back within the bound", async () => {
+    const call = vi.fn().mockRejectedValue(new Error("daemon connection closed; reconnecting"))
+    const failure = await callTribeTool(
+      fakeClient(call),
+      "send",
+      { ...SEND_ARGS, to: ["@a", "@b"] },
+      { sendRetryDelayMs: 1, sendRetryDeadlineMs: 20 },
+    ).catch((err: unknown) => err)
+    expect((failure as Error).message).toContain("tribe.send not durably accepted within 20ms")
+    expect((failure as Error).message).toContain("refused every attempt before it was written")
+    expect(call.mock.calls.length).toBeGreaterThan(1)
   })
 
   // M2 SHOULD: the REAL reconnecting client against a socket that closes on

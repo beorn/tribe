@@ -109,6 +109,19 @@ export function isClosedConnectionError(err: unknown): boolean {
   return code === "ECONNRESET" || code === "EPIPE"
 }
 
+/** The reconnecting proxy's refusal while it has no live connection; raised BEFORE any write. */
+const RECONNECTING_REFUSAL = "daemon connection closed; reconnecting"
+
+/**
+ * #44350: the one closed-connection rejection that proves the request was never written: the reconnecting proxy
+ * refuses before the write while the daemon is gone (socket missing or refusing, as during a restart). A retry of
+ * such a call cannot duplicate it, even with no message_id to dedupe by. Every other member of
+ * {@link isClosedConnectionError} may follow a write that committed.
+ */
+export function isUnwrittenClosedConnectionError(err: unknown): boolean {
+  return err instanceof Error && err.message === RECONNECTING_REFUSAL
+}
+
 /** A per-call deadline expiry: which call, and how long it waited. */
 export type DaemonCallTimeout = Error & {
   readonly code: "TRIBE_DAEMON_CALL_TIMEOUT"
@@ -1145,7 +1158,7 @@ export async function createReconnectingClient(opts: ReconnectingClientOpts): Pr
           // can retry. Never replay a call that was written before transport
           // death: a mutating request may already have committed remotely.
           if (current.socket.destroyed) {
-            return Promise.reject(new Error("daemon connection closed; reconnecting"))
+            return Promise.reject(new Error(RECONNECTING_REFUSAL))
           }
           return current.call(...args)
         }
