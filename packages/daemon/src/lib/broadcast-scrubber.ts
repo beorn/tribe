@@ -167,12 +167,21 @@ Output the rewritten line. Nothing else.`
 
 let regexOnlyMode = false
 
-function enterRegexOnly(reason: "no-llm-backend" | "no-haiku-model" | "empty-rewrite" | "rewrite-error"): void {
+function enterRegexOnly(
+  reason: "no-llm-backend" | "no-haiku-model" | "empty-rewrite" | "rewrite-error",
+  error?: unknown,
+): void {
   if (regexOnlyMode) return
   regexOnlyMode = true
+  const errorMessage = error === undefined ? undefined : error instanceof Error ? error.message : String(error)
   log.warn?.(
     `broadcast scrubber entered regex-only mode (${reason}); regex scrub remains active. Check TRIBE_LLM_DIR and Haiku backend health, or set TRIBE_REWRITE=off if intentional.`,
-    { component: "broadcast-scrubber", mode: "regex-only", reason },
+    {
+      component: "broadcast-scrubber",
+      mode: "regex-only",
+      reason,
+      ...(errorMessage === undefined ? {} : { error: errorMessage }),
+    },
   )
 }
 
@@ -208,8 +217,8 @@ export async function rewriteViaHaiku(content: string, signal?: AbortSignal): Pr
     }
     regexOnlyMode = false
     return scrubInjectionShape(rewritten)
-  } catch {
-    enterRegexOnly("rewrite-error")
+  } catch (error) {
+    enterRegexOnly("rewrite-error", error)
     return content
   }
 }

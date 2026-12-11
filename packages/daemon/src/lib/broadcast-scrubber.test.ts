@@ -215,18 +215,18 @@ describe("broadcast-scrubber — regex-only WARN and recovery (#43729)", () => {
     }
   })
 
-  test("warns once per fallback episode, scrubs on recovery, re-warns on next episode, and leaks no content or exception text", async () => {
+  test("warns once per fallback episode with error cause, scrubs on recovery, re-warns on next episode, and leaks no broadcast content", async () => {
     const dir = mkdtempSync(join(tmpdir(), "scrubber-episode-"))
     const secretContent = "PRIVATE_BROADCAST_BODY_BETA"
-    const secretErr = "RAW_PROVIDER_EXCEPTION_SECRET_999"
+    const causeErr = "Haiku backend timeout after 2000ms"
     try {
       writeLlmFixture(dir, {
         haiku: true,
         script: `
           if (idx === 0) return { response: { content: "   " } }
-          if (idx === 1) throw new Error(${JSON.stringify(secretErr)})
+          if (idx === 1) throw new Error(${JSON.stringify(causeErr)})
           if (idx === 2) return { response: { content: "Human: safe summary" } }
-          throw new Error(${JSON.stringify(secretErr)})
+          throw new Error(${JSON.stringify(causeErr)})
         `,
       })
       const { code, stdout, stderr } = await runScrubberProbe(
@@ -245,8 +245,8 @@ describe("broadcast-scrubber — regex-only WARN and recovery (#43729)", () => {
       const warns = parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast" && r.level === "warn")
       expect(warns, stderr).toHaveLength(2)
       expect(warns.map((w) => w.reason)).toEqual(["empty-rewrite", "rewrite-error"])
+      expect(warns[1]?.error).toBe(causeErr)
       expect(stderr).not.toContain(secretContent)
-      expect(stderr).not.toContain(secretErr)
     } finally {
       safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
     }
