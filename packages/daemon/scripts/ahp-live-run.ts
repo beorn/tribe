@@ -298,7 +298,7 @@ async function pluginStatus(options: Options): Promise<Record<string, unknown>> 
   return parsePluginStatus(status.stdout.toString())
 }
 
-async function join(options: Options): Promise<void> {
+async function joinHost(options: Options): Promise<void> {
   const { httpsBase, team, joinCode } = options
   if (!httpsBase || !team || !joinCode) {
     throw new LiveRunError("join needs --https-base, --team and --join-code (or their env names below)")
@@ -418,7 +418,7 @@ async function status(options: Options): Promise<void> {
 async function main(argv: string[]): Promise<void> {
   const { step, options } = parseOptions(argv)
   switch (step) {
-    case "join": return join(options)
+    case "join": return joinHost(options)
     case "seat": return seat(options)
     case "restart": return restart(options)
     case "capture": return capture(options)
@@ -428,7 +428,7 @@ async function main(argv: string[]): Promise<void> {
       if (existsSync(hostPath(options)) && !options.joinCode) {
         say(options, `all: host record exists at ${hostPath(options)}; skipping join (pass --join-code to re-join)`)
       } else {
-        await join(options)
+        await joinHost(options)
       }
       await seat(options)
       await restart(options)
