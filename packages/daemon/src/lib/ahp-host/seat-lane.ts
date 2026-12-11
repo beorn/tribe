@@ -35,7 +35,9 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
         stateDir: options.dir,
         presence: () => api.getActiveSessions().map((session) => session.name),
         log: (event, detail) =>
-          event === "seat-file-refused" ? options.log.error(`ahp-host: ${detail}`) : options.log.info(`ahp-host: ${detail}`),
+          event === "seat-file-refused"
+            ? options.log.error(`ahp-host: ${detail}`)
+            : options.log.info(`ahp-host: ${detail}`),
         ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
       })
       return roster
@@ -43,7 +45,9 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
     registrations: [
       (tables) => {
         // Lane 1 builds the roster before any registration runs; without one there is no seat to answer for.
-        if (roster === undefined) throw new Error("ahp-host: AHP_SEAT_UNKNOWN: the seat lane registered before its roster was built")
+        if (roster === undefined) {
+          throw new Error("ahp-host: AHP_SEAT_UNKNOWN: the seat lane registered before its roster was built")
+        }
         registerAgentsList(
           tables,
           roster,

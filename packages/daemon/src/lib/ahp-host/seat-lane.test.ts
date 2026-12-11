@@ -44,7 +44,14 @@ async function joinedHost(seatFile: string | undefined) {
     websocket: {
       open(ws) {
         socket = ws
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id: "initialize:1", method: "initialize", params: { protocolVersions: ["1.1.0"] } }))
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: "initialize:1",
+            method: "initialize",
+            params: { protocolVersions: ["1.1.0"] },
+          }),
+        )
       },
       message(ws, message) {
         if (String(message) === HOST_PING) return void ws.send(HOST_PONG)
@@ -52,19 +59,31 @@ async function joinedHost(seatFile: string | undefined) {
       },
     },
   })
-  cleanups.push(() => server.stop(true))
-  writeJoinRecord(paths, { origin: `http://127.0.0.1:${String(server.port)}`, workspaceId: "ws_hh", hostId: "host_tribe", state: "registered" })
+  cleanups.push(() => void server.stop(true))
+  writeJoinRecord(paths, {
+    origin: `http://127.0.0.1:${String(server.port)}`,
+    workspaceId: "ws_hh",
+    hostId: "host_tribe",
+    state: "registered",
+  })
   const logs: string[] = []
   const log = { info: (line: string) => logs.push(line), error: (line: string) => logs.push(line) }
   const lane = seatLane({ dir: paths.dir, log, pollMs: 20 })
   const api = { getActiveSessions: () => [{ name: "@dev/4", pid: 1, role: "member" }] } as unknown as TribeClientApi
   const changes: boolean[] = []
   const plugin = createAhpHostPlugin({
-    paths, writeAlert: () => {}, roster: lane.roster, registrations: lane.registrations,
-    onLinkChange: (up) => changes.push(up), link: { log, jitter: () => 0.5 },
+    paths,
+    writeAlert: () => {},
+    roster: lane.roster,
+    registrations: lane.registrations,
+    onLinkChange: (up) => changes.push(up),
+    link: { log, jitter: () => 0.5 },
   })
   const dispose = plugin.start(api)
-  cleanups.push(() => { dispose?.(); lane.current()?.close() })
+  cleanups.push(() => {
+    dispose?.()
+    lane.current()?.close()
+  })
   await until(() => changes.includes(true), "link up")
   const ask = async (id: string, method: string, params: unknown) => {
     socket!.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
@@ -75,16 +94,27 @@ async function joinedHost(seatFile: string | undefined) {
 }
 
 it("declares agent-wake@1 on lane 1's link and answers the agents read with the seat file's seats, connected = awake", async () => {
-  const host = await joinedHost(JSON.stringify({ v: 1, workspaceId: "ws_hh", seats: [
-    { seat: "@dev/4", memberId: "mem_dev4" }, { seat: "@dev/9", memberId: "mem_dev9" },
-  ] }))
+  const host = await joinedHost(
+    JSON.stringify({
+      v: 1,
+      workspaceId: "ws_hh",
+      seats: [
+        { seat: "@dev/4", memberId: "mem_dev4" },
+        { seat: "@dev/9", memberId: "mem_dev9" },
+      ],
+    }),
+  )
   const initialized = JSON.stringify(host.frames.find((frame) => frame.id === "initialize:1")?.result)
   expect(initialized).toContain("agent-wake@1")
   expect(initialized, "agents-changed@1 stays dark until its notice is named").not.toContain("agents-changed@1")
   const listed = await host.ask("list:1", "x-hh/agents/list", { reads: ["wake"] })
   expect(listed.error).toBeUndefined()
-  const entries = (listed.result as { configuredAgents: { entries: { memberId: string; wake?: string }[] } }).configuredAgents.entries
-  expect(entries.map(({ memberId, wake }) => [memberId, wake])).toEqual([["mem_dev4", "awake"], ["mem_dev9", "unwakable"]])
+  const entries = (listed.result as { configuredAgents: { entries: { memberId: string; wake?: string }[] } })
+    .configuredAgents.entries
+  expect(entries.map(({ memberId, wake }) => [memberId, wake])).toEqual([
+    ["mem_dev4", "awake"],
+    ["mem_dev9", "unwakable"],
+  ])
   const retired = await host.ask("list:2", "x-ahpd/agents/list", {})
   expect(JSON.stringify(retired.error)).toContain("METHOD_RETIRED")
   expect(host.logs.join("\n")).not.toContain("no seat roster is wired")
