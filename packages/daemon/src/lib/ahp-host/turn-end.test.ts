@@ -12,7 +12,7 @@ import type { Database } from "bun:sqlite"
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ensureHostSecret, writeJoinRecord, ahpHostPaths } from "tribe-wire/lib/ahp-host-join"
 
 import { createTribeContext, type TribeContext } from "../context.ts"
@@ -76,6 +76,17 @@ function makeOpts(): HandlerOpts {
 
 const json = (result: unknown): Record<string, unknown> =>
   JSON.parse((result as { content: Array<{ text: string }> }).content[0]?.text ?? "{}") as Record<string, unknown>
+
+/** The daemon's WARN lines for a refused turn end, captured instead of printed (the suite fails on stray output). */
+function refusalWarnings(): () => string[] {
+  const lines: string[] = []
+  vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+    const text = args.map(String).find((arg) => arg.startsWith("tribe.hightea.turn.end refused"))
+    if (text === undefined) throw new Error(`unexpected console.warn: ${args.map(String).join(" ")}`)
+    lines.push(text)
+  })
+  return () => lines
+}
 
 describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () => {
   let tmpDir: string
@@ -202,6 +213,7 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     withdraw()
     host.linkChanged(false)
     db.close()
@@ -245,6 +257,7 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
   })
 
   it("another seat is refused AHP_TURN_NOT_YOURS, and the turn and its ball stay as they were", async () => {
+    const warned = refusalWarnings()
     const { ballId } = await openTurn()
     const result = await handleToolCall(
       dev31,
@@ -266,9 +279,15 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
     )
     expect(json(claimed)).toMatchObject({ code: "AHP_TURN_NOT_YOURS" })
     expectTokenNowhere(result, claimed)
+    // Each refusal is said once by name in the daemon log, naming the caller and the seat it was given to.
+    expect(warned()).toEqual([
+      "tribe.hightea.turn.end refused for @dev/31: AHP_TURN_NOT_YOURS: delivery d1 was given to @dev/30, not @dev/31",
+      "tribe.hightea.turn.end refused for @dev/31: AHP_TURN_NOT_YOURS: delivery d1 was given to @dev/30, not @dev/31",
+    ])
   })
 
   it("refuses AHP_HOST_NOT_ACTIVE by name when no ahp-host runs, and bad input AHP_TURN_END_INVALID", async () => {
+    const warned = refusalWarnings()
     withdraw()
     expect(activeTurnEnder()).toBeUndefined()
     const none = await handleToolCall(
@@ -287,6 +306,7 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
       makeOpts(),
     )
     expect(json(bad)).toMatchObject({ code: "AHP_TURN_END_INVALID" })
+    expect(warned().map((line) => line.split(": ")[1])).toEqual(["AHP_HOST_NOT_ACTIVE", "AHP_TURN_END_INVALID"])
   })
 
   it("an ordinary Tribe reply to the wake is refused by name and the ball stays open", async () => {
