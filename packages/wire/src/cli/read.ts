@@ -1,6 +1,7 @@
 /** Read and inspect verbs for the canonical `tribe-wire` CLI. */
 
-import { readFileSync } from "node:fs"
+import { readFileSync, writeSync } from "node:fs"
+import { constants as osConstants } from "node:os"
 import { parseMembersObservation, type MemberObservation } from "../lib/member-observation.ts"
 import { inspect } from "node:util"
 import { Command, int } from "@silvery/commander"
@@ -3023,6 +3024,22 @@ export function formatInboxWaitTimeoutLine(result: InboxWaitResult, timeoutMs: n
   return `${result.session}: no unanswered actionables within ${Math.round(timeoutMs / 1000)}s (exit 64: wait window expired normally).`
 }
 
+const INBOX_WAIT_STOP_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const
+type InboxWaitStopSignal = (typeof INBOX_WAIT_STOP_SIGNALS)[number]
+
+/** One-line diagnostic emitted synchronously when a signal interrupts `tribe inbox-wait` (#44058). */
+export function formatInboxWaitSignalLine(opts: {
+  verb: string
+  signal: InboxWaitStopSignal
+  waitedMs: number
+  exitCode: number
+  session?: string
+}): string {
+  const who = opts.session ?? `tribe ${opts.verb}`
+  const waited = Math.max(0, Math.round(opts.waitedMs))
+  return `${who}: interrupted by ${opts.signal} after ${(waited / 1000).toFixed(1)}s (${waited}ms) (exit ${opts.exitCode}).`
+}
+
 async function cmdInboxWait(opts: {
   session?: string
   timeoutMs?: number
@@ -3031,62 +3048,99 @@ async function cmdInboxWait(opts: {
   verb?: string
 }): Promise<void> {
   const verb = opts.verb ?? "inbox-wait"
+  const startedAt = performance.now()
+  let signalHandled = false
+  const signalListeners = new Map<InboxWaitStopSignal, () => void>()
+  const cleanupSignals = (): void => {
+    for (const [sig, listener] of signalListeners) {
+      process.off(sig, listener)
+    }
+    signalListeners.clear()
+  }
+  for (const sig of INBOX_WAIT_STOP_SIGNALS) {
+    const listener = (): void => {
+      if (signalHandled) return
+      signalHandled = true
+      cleanupSignals()
+      const exitCode = 128 + osConstants.signals[sig]
+      const line = formatInboxWaitSignalLine({
+        verb,
+        signal: sig,
+        waitedMs: performance.now() - startedAt,
+        exitCode,
+        session: opts.session,
+      })
+      try {
+        writeSync(2, `${line}\n`)
+      } catch {
+        // silent-fallback-allow: stderr fd may already be closed (EPIPE/EBADF) when re-raising the fatal signal
+      }
+      process.kill(process.pid, sig)
+    }
+    signalListeners.set(sig, listener)
+    process.once(sig, listener)
+  }
+
   // The whole requested time, not the per-call cap (30526); waitForInboxWithReconnect refuses a bad value.
   const controls = {
     timeoutMs: opts.timeoutMs ?? DEFAULT_INBOX_WAIT_TIMEOUT_MS,
     wakeOnCorrelatedReply: opts.wakeOnCorrelatedReply === true,
   }
-  const target = cliInboxTargetParams(verb, opts.session)
-  let result: InboxWaitResult
   try {
-    result = await waitForInboxWithReconnect({
-      session: opts.session,
-      timeoutMs: controls.timeoutMs,
-      wakeOnCorrelatedReply: controls.wakeOnCorrelatedReply,
-      readinessBudgetMs: DEFAULT_INBOX_WAIT_READINESS_MS,
-      call: ({ timeoutMs: chunkTimeoutMs, wakeOnCorrelatedReply, afterSeq, readiness }) =>
-        callInboxWaitChunk(
-          cliInboxMethod("wait", opts.session),
-          target,
-          chunkTimeoutMs,
-          wakeOnCorrelatedReply,
-          afterSeq,
-          readiness,
-        ),
-    })
-  } catch (err) {
-    if ((err as { code?: unknown }).code === INBOX_WAIT_READINESS_TIMEOUT) {
-      console.error((err as Error).message)
+    const target = cliInboxTargetParams(verb, opts.session)
+    let result: InboxWaitResult
+    try {
+      result = await waitForInboxWithReconnect({
+        session: opts.session,
+        timeoutMs: controls.timeoutMs,
+        wakeOnCorrelatedReply: controls.wakeOnCorrelatedReply,
+        readinessBudgetMs: DEFAULT_INBOX_WAIT_READINESS_MS,
+        call: ({ timeoutMs: chunkTimeoutMs, wakeOnCorrelatedReply, afterSeq, readiness }) =>
+          callInboxWaitChunk(
+            cliInboxMethod("wait", opts.session),
+            target,
+            chunkTimeoutMs,
+            wakeOnCorrelatedReply,
+            afterSeq,
+            readiness,
+          ),
+      })
+    } catch (err) {
+      if ((err as { code?: unknown }).code === INBOX_WAIT_READINESS_TIMEOUT) {
+        console.error((err as Error).message)
+        process.exitCode = 1
+        return
+      }
+      if ((err as { code?: unknown }).code !== INBOX_WAIT_PROTOCOL_MISMATCH) throw err
+      console.error(`tribe ${verb}: ${(err as Error).message}`)
       process.exitCode = 1
       return
     }
-    if ((err as { code?: unknown }).code !== INBOX_WAIT_PROTOCOL_MISMATCH) throw err
-    console.error(`tribe ${verb}: ${(err as Error).message}`)
-    process.exitCode = 1
-    return
+    if (opts.json) {
+      await writeJsonStdout(result)
+      return
+    }
+    if (result.aborted) {
+      console.log(`${result.session}: inbox wait aborted.`)
+      return
+    }
+    if (result.timed_out) {
+      console.log(formatInboxWaitTimeoutLine(result, controls.timeoutMs))
+      process.exitCode = 64
+      return
+    }
+    if (result.unread_count === 0) {
+      console.log(`${result.session}: actionable inbox attention is available.`)
+      return
+    }
+    const n = result.unread_count
+    console.log(
+      `${result.session}: ${n} unanswered actionable item${n === 1 ? "" : "s"}, ` +
+        `oldest ${result.oldest_unread_age_min}min ago (waited ${Math.round(result.waited_ms / 1000)}s).`,
+    )
+  } finally {
+    cleanupSignals()
   }
-  if (opts.json) {
-    await writeJsonStdout(result)
-    return
-  }
-  if (result.aborted) {
-    console.log(`${result.session}: inbox wait aborted.`)
-    return
-  }
-  if (result.timed_out) {
-    console.log(formatInboxWaitTimeoutLine(result, controls.timeoutMs))
-    process.exitCode = 64
-    return
-  }
-  if (result.unread_count === 0) {
-    console.log(`${result.session}: actionable inbox attention is available.`)
-    return
-  }
-  const n = result.unread_count
-  console.log(
-    `${result.session}: ${n} unanswered actionable item${n === 1 ? "" : "s"}, ` +
-      `oldest ${result.oldest_unread_age_min}min ago (waited ${Math.round(result.waited_ms / 1000)}s).`,
-  )
 }
 
 export type RepairCliOptions = {

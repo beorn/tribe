@@ -3413,6 +3413,111 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
     }
   })
 
+  it.each([
+    { signal: "SIGTERM" as const, exitCode: 143, json: true },
+    { signal: "SIGINT" as const, exitCode: 130, json: false },
+    { signal: "SIGHUP" as const, exitCode: 129, json: true },
+  ])(
+    "prints one line naming the signal and elapsed wait when inbox-wait is ended by $signal (json=$json) (#44058)",
+    async ({ signal, exitCode, json }) => {
+      const dir = mkdtempSync(join(tmpdir(), "tribe-wire-inbox-wait-signal-"))
+      const socketPath = join(dir, "tribe.sock")
+      const sockets = new Set<Socket>()
+      let resolveWaiting!: () => void
+      const waiting = new Promise<void>((resolveWait) => {
+        resolveWaiting = resolveWait
+      })
+      const server = createServer((socket) => {
+        sockets.add(socket)
+        socket.on("close", () => sockets.delete(socket))
+        let buffer = ""
+        socket.on("data", (chunk) => {
+          buffer += chunk.toString("utf8")
+          let newline = buffer.indexOf("\n")
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline)
+            buffer = buffer.slice(newline + 1)
+            newline = buffer.indexOf("\n")
+            if (!line.trim()) continue
+            const request = JSON.parse(line) as { id: number; method: string }
+            if (request.method === "cli_protocol") {
+              socket.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocol_version: TRIBE_PROTOCOL_VERSION } })}\n`,
+              )
+              continue
+            }
+            if (request.method === "cli_inbox_wait") {
+              resolveWaiting()
+              // Hold the wait open until the test delivers the signal.
+            }
+          }
+        })
+      })
+
+      try {
+        await new Promise<void>((resolveListen, rejectListen) => {
+          server.once("error", rejectListen)
+          server.listen(socketPath, () => {
+            server.off("error", rejectListen)
+            resolveListen()
+          })
+        })
+
+        const args = ["inbox-wait", "--session", "@chief", "--timeout", "30s", ...(json ? ["--json"] : [])]
+        const child = spawn(BUN_BIN, [CLI, ...args], {
+          env: {
+            ...process.env,
+            BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(dir, "bun-transpiler-cache"),
+            TRIBE_SOCKET: socketPath,
+            TRIBE_NO_AUTOSTART: "1",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        let stdout = ""
+        let stderr = ""
+        child.stdout.on("data", (chunk) => (stdout += chunk.toString("utf8")))
+        child.stderr.on("data", (chunk) => (stderr += chunk.toString("utf8")))
+
+        const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+          child.once("exit", (code, sig) => resolveExit({ code, signal: sig }))
+        })
+
+        const ready = await Promise.race([
+          waiting.then(() => "waiting" as const),
+          exited.then((outcome) => ({ kind: "exited" as const, outcome })),
+        ])
+        if (ready !== "waiting") {
+          throw new Error(
+            `inbox-wait exited before entering wait: code=${ready.outcome.code} signal=${ready.outcome.signal} stderr=${stderr}`,
+          )
+        }
+
+        await new Promise((r) => setTimeout(r, 120))
+        child.kill(signal)
+        const outcome = await exited
+
+        expect(outcome.signal).toBe(signal)
+        expect(outcome.code).toBeNull()
+        expect(stdout).toBe("")
+        const lines = stripAnsi(stderr)
+          .trim()
+          .split("\n")
+          .filter((line) => line.length > 0)
+        expect(lines, `stderr was: ${JSON.stringify(stderr)}`).toHaveLength(1)
+        expect(lines[0]).toContain(signal)
+        expect(lines[0]).toContain(`exit ${exitCode}`)
+        expect(lines[0]).toMatch(/after \d+\.\ds \(\d+ms\)/)
+        const msMatch = lines[0]?.match(/\((\d+)ms\)/)
+        expect(Number(msMatch?.[1])).toBeGreaterThanOrEqual(50)
+      } finally {
+        for (const s of sockets) s.destroy()
+        await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+        safeRemoveSync(dir, { within: tmpdir(), recursive: true, force: true })
+      }
+    },
+    15_000,
+  )
+
   it("stop refuses without --force outside the hab supervisor context — before touching any socket", async () => {
     // TRIBE_SOCKET points at a guaranteed-absent path anyway: this test must
     // never be able to reach a real daemon even if the guard regressed.
