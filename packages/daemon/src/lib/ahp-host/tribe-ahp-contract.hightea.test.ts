@@ -14,9 +14,10 @@
  * @level    l1
  * @consumer #44360 Tribe as an AHP host (plan GO condition 7)
  * @testonly none
+ * @reach    fs-walk <fixture-only: lists Hightea's recorded host-frames*.json under HIGHTEA_ROOT, outside this repo>
  */
 import { execFileSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { afterAll, describe, expect, test } from "vitest"
 import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
@@ -53,7 +54,8 @@ const HIGHTEA_SYMBOLS = [
 
 const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
 const ENTRY = join(HIGHTEA_ROOT, "packages/hi-ahp-ext/src/index.ts")
-const FRAMES = join(HIGHTEA_ROOT, "packages/hicloud-cf-gw/tests/fixtures/host-frames.json")
+/** Hightea keeps one recording per capability set Tribe has declared (host-frames*.json), so a new one can land first. */
+const FIXTURES = join(HIGHTEA_ROOT, "packages/hicloud-cf-gw/tests/fixtures")
 const CURE = `clone the Hightea repo at ${HIGHTEA_ROOT}, or set HIGHTEA_ROOT to a checkout that has packages/hi-ahp-ext`
 
 function highteaHead(): string {
@@ -96,19 +98,52 @@ type Hightea = {
 }
 const hi = loaded as unknown as Hightea
 
-if (!existsSync(FRAMES)) {
-  throw new Error(
-    `tribe-ahp contract: the Gateway's recorded host frames ${FRAMES} are missing at Hightea ${HEAD}; pull Hightea main (the file arrived with hicloud-cf-gw tests/44360-host-frames.test.ts) or ${CURE}`,
-  )
-}
 type Recorded = {
   capabilities: string[]
   frames: Record<string, { id?: unknown; method: string; params: Record<string, any> }>
 }
+
+/** What the Tribe host declares, read from its own registrations (lanes 1 and 2), never a list kept here. */
+function declaredCapabilities(): string[] {
+  const quiet = { info: () => {}, error: () => {} }
+  const roster: SeatRoster = {
+    seats: () => [],
+    byMember: () => undefined,
+    bySeat: () => undefined,
+    wakeOf: () => "unwakable",
+    onChange: () => () => {},
+  }
+  const waker: SeatWaker = { wake: async () => "", redue: () => {}, settle: () => {}, settleLeftover: () => 0 }
+  const tables = createHostTables()
+  registerLinkRows(tables)
+  createSessionHost({ roster, waker, toolsResource: "https://hightea.example/mcp", log: quiet }).register(tables)
+  registerAgentsList(tables, roster)
+  return tables.capabilities().sort()
+}
+const TRIBE_CAPABILITIES = declaredCapabilities()
+
+if (!existsSync(FIXTURES)) {
+  throw new Error(`tribe-ahp contract: Hightea's gateway fixtures ${FIXTURES} are missing at Hightea ${HEAD}; ${CURE}`)
+}
+const recordings = readdirSync(FIXTURES)
+  .filter((name) => /^host-frames.*\.json$/u.test(name))
+  .sort()
+  .map((name) => ({
+    file: join(FIXTURES, name),
+    record: JSON.parse(readFileSync(join(FIXTURES, name), "utf8")) as Recorded,
+  }))
+const sameSet = (left: readonly string[], right: readonly string[]) =>
+  JSON.stringify([...left].sort()) === JSON.stringify([...right].sort())
+const chosen = recordings.find((one) => sameSet(one.record.capabilities, TRIBE_CAPABILITIES))
+if (chosen === undefined) {
+  const held = recordings.map((one) => `${one.file} [${one.record.capabilities.join(", ")}]`).join("; ") || "none"
+  throw new Error(
+    `tribe-ahp contract: Hightea ${HEAD} holds no recording of the Gateway's frames made under Tribe's capabilities [${TRIBE_CAPABILITIES.join(", ")}] (it holds: ${held}); record one with hicloud-cf-gw tests/44360-host-frames.test.ts, or ${CURE}`,
+  )
+}
+const FRAMES = chosen.file
 /** The frames the real Gateway sent a host declaring Tribe's capabilities, one of each kind, recorded by Hightea's own test. */
-const recorded = JSON.parse(readFileSync(FRAMES, "utf8")) as Recorded
-/** What the Tribe host declares (plan GO 12:10 amendment). */
-const TRIBE_CAPABILITIES = ["meta-routing-ids@1", "wake-notification@1", "wake-context@1", "agent-wake@1"]
+const recorded = chosen.record
 /**
  * Every kind of frame the Gateway sends Tribe's host on the session path. A kind the Gateway adds or drops fails here
  * by name, so lane 1 answers it (or refuses it by name) before a live host meets it.
@@ -212,7 +247,9 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
   })
 
   test("the recording is of Tribe's own capabilities, and holds every kind of frame Tribe answers, and no other", () => {
-    expect(recorded.capabilities, at("capabilities the frames were recorded under")).toEqual(TRIBE_CAPABILITIES)
+    expect([...recorded.capabilities].sort(), at("capabilities the frames were recorded under")).toEqual(
+      TRIBE_CAPABILITIES,
+    )
     expect(Object.keys(recorded.frames).sort(), at("kinds of frame the Gateway sends")).toEqual(
       [...GATEWAY_FRAME_KINDS].sort(),
     )

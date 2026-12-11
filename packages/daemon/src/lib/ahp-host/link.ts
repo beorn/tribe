@@ -184,10 +184,33 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     }
   }
 
-  /** The next redial delay: base doubling per failure, capped, spread by ±20%. */
-  const redialDelay = () => {
-    const base = Math.min(REDIAL_BASE_MS * 2 ** Math.min(failures, 30), REDIAL_CAP_MS)
-    return Math.round(base * (0.8 + 0.4 * jitter()))
+  /** The redial delay before its spread: base doubling per failure, capped. */
+  const redialBase = () => Math.min(REDIAL_BASE_MS * 2 ** Math.min(failures, 30), REDIAL_CAP_MS)
+  /** The next redial delay: the base spread by ±20%. */
+  const redialDelay = () => Math.round(redialBase() * (0.8 + 0.4 * jitter()))
+
+  /**
+   * #44360 P1: every callback below that a timer or the socket runs is outside any caught chain, and the daemon has no
+   * uncaughtException handler, so one throw would end the message bus for every seat. Each is said by name instead.
+   */
+  const guarded = (code: AhpLinkCode, what: string, fn: () => void) => {
+    try {
+      fn()
+    } catch (error) {
+      say("error", code, `${what} threw: ${describe(error)}`)
+    }
+  }
+
+  /** The redial timer's callback. One that throws still schedules the next try (unspread, so a bad jitter cannot stop it). */
+  const redial = () => {
+    retry = undefined
+    try {
+      connect()
+    } catch (error) {
+      say("error", "AHP_LINK_REDIAL_FAILED", `the redial threw: ${describe(error)}; trying again`)
+      failures++
+      if (!stopped && retry === undefined) retry = timers.set(redial, redialBase())
+    }
   }
 
   const lost = (connection: Connection, why: string) => {
@@ -204,10 +227,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     )
     failures++
     if (retry !== undefined) return
-    retry = timers.set(() => {
-      retry = undefined
-      connect()
-    }, delay)
+    retry = timers.set(redial, delay)
   }
 
   const final = (connection: Connection, code: TerminalCode, closeCode: number, reason: string) => {
@@ -361,9 +381,17 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     }
     const method = typeof frame.method === "string" ? frame.method : undefined
     const id = typeof frame.id === "string" || typeof frame.id === "number" ? frame.id : undefined
-    if (method !== undefined && id !== undefined) void request(connection, frame, id, method)
-    else if (method !== undefined) void notification(connection, frame, method)
-    else {
+    // Each runs on its own promise, outside the socket's listener: a throw its own catch missed is said here by name
+    // and never left as an unhandled rejection.
+    if (method !== undefined && id !== undefined) {
+      request(connection, frame, id, method).catch((error: unknown) =>
+        say("error", "AHP_HOST_INTERNAL", `${method} failed outside its handler: ${describe(error)}`),
+      )
+    } else if (method !== undefined) {
+      notification(connection, frame, method).catch((error: unknown) =>
+        say("error", "AHP_NOTIFICATION_FAILED", `${method} failed outside its handler: ${describe(error)}`),
+      )
+    } else {
       say(
         "error",
         "AHP_ANSWER_UNEXPECTED",
@@ -379,7 +407,10 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     const listen = () => {
       if (connection.idle !== undefined) timers.clear(connection.idle)
       connection.idle = timers.set(
-        () => lost(connection, `no frame arrived for ${String(HOST_SILENCE_MS / 1_000)} seconds`),
+        () =>
+          guarded("AHP_LINK_KEEPALIVE_FAILED", "the silence timer", () =>
+            lost(connection, `no frame arrived for ${String(HOST_SILENCE_MS / 1_000)} seconds`),
+          ),
         HOST_SILENCE_MS,
       )
     }
@@ -392,40 +423,49 @@ export function startHostLink(options: HostLinkOptions): HostLink {
         lost(connection, "the keepalive ping could not be sent")
         return
       }
-      connection.ping = timers.set(ping, HOST_PING_INTERVAL_MS)
+      connection.ping = timers.set(pingGuarded, HOST_PING_INTERVAL_MS)
     }
+    const pingGuarded = () => guarded("AHP_LINK_KEEPALIVE_FAILED", "the keepalive ping", ping)
     try {
       const socket = dial(url, { Authorization: `Bearer ${options.secret}`, "Hightea-Host": options.hostId })
       connection.socket = socket
-      socket.addEventListener("open", () => {
-        if (stopped || connection !== current || !connection.live) return
-        listen()
-        connection.ping = timers.set(ping, Math.round(jitter() * HOST_PING_INTERVAL_MS))
-      })
-      socket.addEventListener("message", (event) => {
-        if (stopped || connection !== current || !connection.live) return
-        listen()
-        receive(connection, event.data)
-      })
-      socket.addEventListener("error", () =>
-        lost(connection, "the socket failed (an upgrade the Gateway refused, or a dropped connection)"),
+      socket.addEventListener("open", () =>
+        guarded("AHP_LINK_EVENT_FAILED", "the socket's open event", () => {
+          if (stopped || connection !== current || !connection.live) return
+          listen()
+          connection.ping = timers.set(pingGuarded, Math.round(jitter() * HOST_PING_INTERVAL_MS))
+        }),
       )
-      socket.addEventListener("close", (event) => {
-        const reason = closeReason(event.reason)
-        const terminal = FINAL_CLOSE_CODES[event.code]
-        if (terminal !== undefined) final(connection, terminal, event.code, reason)
-        else if (event.code === 4000) {
-          lost(
-            connection,
-            `the Gateway closed this socket 4000 because a newer one for host ${options.hostId} took over (replaced)`,
-          )
-        } else {
-          lost(
-            connection,
-            `the Gateway closed the socket with ${String(event.code)}${reason === "" ? " and no reason" : `: ${reason}`}`,
-          )
-        }
-      })
+      socket.addEventListener("message", (event) =>
+        guarded("AHP_LINK_EVENT_FAILED", "the socket's message event", () => {
+          if (stopped || connection !== current || !connection.live) return
+          listen()
+          receive(connection, event.data)
+        }),
+      )
+      socket.addEventListener("error", () =>
+        guarded("AHP_LINK_EVENT_FAILED", "the socket's error event", () =>
+          lost(connection, "the socket failed (an upgrade the Gateway refused, or a dropped connection)"),
+        ),
+      )
+      socket.addEventListener("close", (event) =>
+        guarded("AHP_LINK_EVENT_FAILED", "the socket's close event", () => {
+          const reason = closeReason(event.reason)
+          const terminal = FINAL_CLOSE_CODES[event.code]
+          if (terminal !== undefined) final(connection, terminal, event.code, reason)
+          else if (event.code === 4000) {
+            lost(
+              connection,
+              `the Gateway closed this socket 4000 because a newer one for host ${options.hostId} took over (replaced)`,
+            )
+          } else {
+            lost(
+              connection,
+              `the Gateway closed the socket with ${String(event.code)}${reason === "" ? " and no reason" : `: ${reason}`}`,
+            )
+          }
+        }),
+      )
     } catch {
       // The constructor's exception can carry the URL or headers; it is never logged.
       lost(connection, "the socket could not be opened")

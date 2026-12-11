@@ -463,6 +463,42 @@ describe("ahp-host link: keepalive and redial", () => {
     expect(clock.redials()).toEqual([1_000])
   })
 
+  // #44360 P1 (@cto): the redial runs from a timer outside any caught chain, and the daemon has no uncaughtException
+  // handler, so one throw there would end the message bus for every seat.
+  it("a redial that throws is said AHP_LINK_REDIAL_FAILED, and the next redial is still scheduled", () => {
+    const tables = createHostTables()
+    const clock = manualTimers()
+    let jitters = 0
+    let dials = 0
+    link = startHostLink({
+      tables,
+      origin: "https://hightea.invalid",
+      workspaceId: WORKSPACE,
+      hostId: HOST,
+      secret: SECRET,
+      serverInfo: { name: "tribe-daemon", version: "0.1.0" },
+      log: { info: (line) => logLines.push(line), error: (line) => logLines.push(line) },
+      timers: clock.timers,
+      // The second spread (inside the first redial's loss) throws; every other one is fine.
+      jitter: () => {
+        jitters++
+        if (jitters === 2) throw new Error("jitter source closed")
+        return 0.5
+      },
+      dial: () => {
+        dials++
+        throw new Error("cannot dial")
+      },
+    })
+    expect(clock.redials()).toEqual([1_000])
+    clock.fireRedial()
+    expect(logLines).toContain("ahp-host: AHP_LINK_REDIAL_FAILED: the redial threw: jitter source closed; trying again")
+    expect(clock.redials()).toHaveLength(1)
+    clock.fireRedial()
+    expect(dials).toBe(3)
+    expect(clock.redials()).toHaveLength(1)
+  })
+
   it("stop() closes the socket, goes down and leaves no timer", async () => {
     const { clock, changes, link } = start()
     await until(() => link.linkUp(), "link up")

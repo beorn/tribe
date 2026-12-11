@@ -125,6 +125,7 @@ interface OpenTurn {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 const str = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : undefined)
+const describe = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 const realTimers: LinkTimers = {
   set(fn, ms) {
@@ -300,20 +301,38 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
    */
   const armClocks = (turn: OpenTurn) => {
     clearTimers(turn)
+    // #44360 P1: both clocks fire from timers, outside any caught chain, and the daemon has no uncaughtException
+    // handler, so a throw in either would end the message bus for every seat. Each is said by name instead.
     const renew = () => {
       if (turns.get(turn.deliveryId) !== turn) return
-      say(
-        "info",
-        "AHP_TOKEN_RENEW_ASKED",
-        `delivery ${turn.deliveryId}: asked a fresh token for session ${turn.session}`,
-      )
-      turn.notify("auth/required", authRequired(turn.session, server.resource))
+      try {
+        say(
+          "info",
+          "AHP_TOKEN_RENEW_ASKED",
+          `delivery ${turn.deliveryId}: asked a fresh token for session ${turn.session}`,
+        )
+        turn.notify("auth/required", authRequired(turn.session, server.resource))
+      } catch (error) {
+        say("error", "AHP_TOKEN_RENEW_FAILED", `delivery ${turn.deliveryId}: the renewal ask threw: ${describe(error)}`)
+      }
+      // The next ask is armed either way; the turn deadline still ends a turn whose renewals never land.
       turn.renew = timers.set(renew, TOKEN_RENEW_EVERY_MS)
     }
     turn.renew = timers.set(renew, TOKEN_RENEW_EVERY_MS)
     turn.deadline = timers.set(() => {
       if (turns.get(turn.deliveryId) !== turn) return
-      renewalRefused(turn, `no fresh token came by the turn deadline (${String(TURN_QUIET_DEADLINE_MS / 60_000)} min)`)
+      try {
+        renewalRefused(
+          turn,
+          `no fresh token came by the turn deadline (${String(TURN_QUIET_DEADLINE_MS / 60_000)} min)`,
+        )
+      } catch (error) {
+        say(
+          "error",
+          "AHP_TURN_DEADLINE_FAILED",
+          `delivery ${turn.deliveryId}: the turn deadline threw: ${describe(error)}`,
+        )
+      }
     }, TURN_QUIET_DEADLINE_MS)
   }
 

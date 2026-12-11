@@ -178,6 +178,8 @@ interface Harness {
   notification(frame: { method: string; params?: unknown }): Promise<void>
   /** createSession → subscribe → listSessions → authenticate → turnStarted, as the Gateway drives one turn. */
   openTurn(opts?: { authenticate?: boolean }): Promise<{ chat: string }>
+  /** While true, every frame the host sends throws (a socket that broke under a timer). */
+  notifyFails: { value: boolean }
 }
 
 function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean; settleFails?: boolean } = {}): Harness {
@@ -241,16 +243,16 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean; settl
   })
   const tables = createHostTables()
   host.register(tables)
+  const notifyFails = { value: false }
   const ctxFor = (frame: { id?: unknown; params?: unknown; _meta?: unknown }): HostContext => {
     const params = frame.params as { _meta?: unknown } | undefined
     const meta = (frame._meta ?? params?._meta) as Record<string, unknown> | undefined
     const requestId = typeof frame.id === "string" || typeof frame.id === "number" ? frame.id : undefined
-    return {
-      notify: (method, value) => void sent.push({ method, params: value }),
-      linkUp: () => linkUp.value,
-      meta,
-      ...(requestId === undefined ? {} : { requestId }),
+    const notify: HostContext["notify"] = (method, value) => {
+      if (notifyFails.value) throw new Error(`socket gone while sending ${method}`)
+      sent.push({ method, params: value })
     }
+    return { notify, linkUp: () => linkUp.value, meta, ...(requestId === undefined ? {} : { requestId }) }
   }
   const h: Harness = {
     host,
@@ -266,6 +268,7 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean; settl
     clock,
     connected,
     linkUp,
+    notifyFails,
     async request(frame) {
       const handler = tables.handler(frame.method)
       if (handler === undefined) throw new Error(`no handler for ${frame.method}`)
@@ -665,6 +668,43 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
     expect(h.settles.map((settle) => settle.content)).toEqual([ballSettleText("TOKEN_RENEWAL_REFUSED")])
     expect(h.clock.pending.size).toBe(0)
+  })
+
+  // #44360 P1 (@cto): both clocks fire from timers outside any caught chain, and the daemon has no uncaughtException
+  // handler, so one throw there would end the message bus for every seat.
+  it("a renewal ask that throws is said AHP_TOKEN_RENEW_FAILED and the renewal clock keeps running", async () => {
+    const h = harness()
+    await h.openTurn()
+    h.notifyFails.value = true
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    expect(h.logs).toContain(
+      "ahp-host: AHP_TOKEN_RENEW_FAILED: delivery d1: the renewal ask threw: socket gone while sending auth/required",
+    )
+    expect([...h.clock.pending.values()].map((entry) => entry.ms).sort((a, b) => a - b)).toEqual([
+      TOKEN_RENEW_EVERY_MS,
+      TURN_QUIET_DEADLINE_MS,
+    ])
+    h.notifyFails.value = false
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    expect(h.sent.at(-1)).toMatchObject({ method: "auth/required" })
+    expect(h.host.stats().turns).toBe(1)
+  })
+
+  it("a turn deadline whose end throws is said AHP_TURN_DEADLINE_FAILED, and the turn still ends", async () => {
+    const h = harness()
+    await h.openTurn()
+    h.notifyFails.value = true
+    h.clock.advance(TURN_QUIET_DEADLINE_MS)
+    expect(h.logs).toContain(
+      "ahp-host: AHP_TURN_DEADLINE_FAILED: delivery d1: the turn deadline threw: socket gone while sending action",
+    )
+    expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+    expect(h.settles.map((settle) => settle.content)).toEqual([ballSettleText("TOKEN_RENEWAL_REFUSED")])
+    expect(h.clock.pending.size).toBe(0)
+    // The host goes on: the next turn opens and runs.
+    h.notifyFails.value = false
+    await h.openTurn()
+    expect(h.host.stats().turns).toBe(1)
   })
 
   it("pins the customization id the Gateway echoes on authenticate", () => {

@@ -87,8 +87,11 @@ export interface SeatRosterOptions {
   readonly stateDir: string
   /** The names of the sessions connected now (the plugin api's getActiveSessions). */
   readonly presence: () => readonly string[]
-  /** Said once per reading: the code and message of a missing or invalid file, or the seat count once it reads. */
-  readonly log: (event: "seat-file-refused" | "seat-file-read", detail: string) => void
+  /**
+   * Said once per reading: the code and message of a missing or invalid file, or the seat count once it reads. A poll
+   * that threw (its read, presence, or a roster listener) is said every time, `AHP_SEATS_POLL_FAILED: …`.
+   */
+  readonly log: (event: "seat-file-refused" | "seat-file-read" | "seat-poll-failed", detail: string) => void
   /** How often the file and presence are re-read for changes, in ms. Default 5000. */
   readonly pollMs?: number
 }
@@ -154,25 +157,43 @@ export function loadSeatRoster(options: SeatRosterOptions): LoadedSeatRoster {
     const names = seatNames()
     return new Set(options.presence().filter((name) => names.has(name)))
   }
+  // #44360 P1: the poll runs from a timer, outside any caught chain, and the daemon has no uncaughtException handler, so
+  // a throw here would end the message bus for every seat. Each one is said by name and the poll goes on.
+  const pollFailed = (what: string, error: unknown): void =>
+    options.log(
+      "seat-poll-failed",
+      `AHP_SEATS_POLL_FAILED: ${what}: ${error instanceof Error ? error.message : String(error)}`,
+    )
   const emit = (): void => {
-    // Set#forEach visits each listener once even if one unsubscribes during the call.
-    listeners.forEach((listener) => listener())
+    // Set#forEach visits each listener once even if one unsubscribes during the call; one that throws never stops the
+    // others hearing this change.
+    listeners.forEach((listener) => {
+      try {
+        listener()
+      } catch (error) {
+        pollFailed("a roster listener threw", error)
+      }
+    })
   }
 
   readFile()
   connected = connectedSeats()
 
   const timer = setInterval(() => {
-    let changed = false
-    if (stampOf() !== fileStamp) {
-      const before = JSON.stringify(file ?? null)
-      readFile()
-      changed = JSON.stringify(file ?? null) !== before
+    try {
+      let changed = false
+      if (stampOf() !== fileStamp) {
+        const before = JSON.stringify(file ?? null)
+        readFile()
+        changed = JSON.stringify(file ?? null) !== before
+      }
+      const now = connectedSeats()
+      if (now.size !== connected.size || [...now].some((name) => !connected.has(name))) changed = true
+      connected = now
+      if (changed) emit()
+    } catch (error) {
+      pollFailed("the seat poll failed", error)
     }
-    const now = connectedSeats()
-    if (now.size !== connected.size || [...now].some((name) => !connected.has(name))) changed = true
-    connected = now
-    if (changed) emit()
   }, options.pollMs ?? 5000)
   timer.unref?.()
 

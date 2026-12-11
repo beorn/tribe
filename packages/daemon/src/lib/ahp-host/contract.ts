@@ -95,6 +95,9 @@ export const AHP_SESSION_CODES = [
   "AHP_TURN_UNKNOWN",
   "AHP_TURN_NOT_YOURS",
   "AHP_TOKEN_RENEW_ASKED",
+  // #44360 P1: a turn clock's callback threw; caught and said by name (the daemon has no uncaughtException handler).
+  "AHP_TOKEN_RENEW_FAILED",
+  "AHP_TURN_DEADLINE_FAILED",
   "AHP_SESSIONS_DROPPED",
   "AHP_REPLY_POST_UNWIRED",
   "AHP_REPLY_ALREADY_POSTED",
@@ -133,6 +136,10 @@ export const AHP_LINK_CODES = [
   "AHP_ANSWER_DROPPED",
   "AHP_NOTIFY_DROPPED",
   "AHP_LINK_OBSERVER_FAILED",
+  // #44360 P1: a link timer or socket event callback threw; caught and said by name.
+  "AHP_LINK_REDIAL_FAILED",
+  "AHP_LINK_KEEPALIVE_FAILED",
+  "AHP_LINK_EVENT_FAILED",
   "AHP_HOST_NOT_JOINED",
 ] as const
 /** Lane 2's codes (seats.ts, agents-list.ts). */
@@ -140,6 +147,8 @@ export const AHP_SEAT_CODES = [
   "SEAT_FILE_MISSING",
   "SEAT_FILE_INVALID",
   "AHP_SEATS_UNREADABLE",
+  // #44360 P1: the seat poll (its read, presence, or a roster listener) threw; caught and said by name.
+  "AHP_SEATS_POLL_FAILED",
   "INVALID_PARAMS",
   "UNKNOWN_READ",
   "METHOD_RETIRED",

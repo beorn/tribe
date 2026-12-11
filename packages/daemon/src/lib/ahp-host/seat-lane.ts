@@ -35,9 +35,9 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
         stateDir: options.dir,
         presence: () => api.getActiveSessions().map((session) => session.name),
         log: (event, detail) =>
-          event === "seat-file-refused"
-            ? options.log.error(`ahp-host: ${detail}`)
-            : options.log.info(`ahp-host: ${detail}`),
+          event === "seat-file-read"
+            ? options.log.info(`ahp-host: ${detail}`)
+            : options.log.error(`ahp-host: ${detail}`),
         ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
       })
       return roster
