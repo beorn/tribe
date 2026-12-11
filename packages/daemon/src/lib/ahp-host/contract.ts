@@ -62,6 +62,42 @@ export const AHP_WIRE_CODES = [
   "TURN_CANCEL_UNSUPPORTED",
   "METHOD_NOT_FOUND",
   "RESOURCE_UNSUPPORTED",
+  // sessions.ts: Hightea's own bounded codes (hi-ahp-ext BOUNDED_ERROR_CODES), so the Gateway keeps them as the
+  // attempt's code instead of reading OPERATION_SHAPE_INVALID.
+  "AGENT_NOT_MAPPED",
+  "FOREIGN_SESSION",
+  "SEAT_UNREACHABLE",
+  "WAKE_NOT_SENT",
+  "OPERATION_SHAPE_INVALID",
+  "OPERATION_NOT_ALLOWLISTED",
+] as const
+/** The session host's own codes (sessions.ts): log lines, refusals to the seat, and a turn error's class. */
+export const AHP_SESSION_CODES = [
+  "AHP_SEAT_UNKNOWN",
+  "AHP_SEAT_UNREACHABLE",
+  "AHP_SEAT_WAKE_FAILED",
+  "AHP_SESSION_UNKNOWN",
+  "AHP_TURN_SHAPE_INVALID",
+  "AHP_TURN_BUSY",
+  "AHP_TURN_STARTED",
+  "AHP_TURN_ENDED",
+  "AHP_TURN_REMOVED",
+  "AHP_TURN_FAILED",
+  "AHP_TURN_UNKNOWN",
+  "AHP_TURN_NOT_YOURS",
+  "AHP_TOKEN_RENEW_ASKED",
+  "AHP_SESSIONS_DROPPED",
+  "AHP_REPLY_POST_UNWIRED",
+  "AHP_REPLY_ALREADY_POSTED",
+  "AHP_REPLY_EMPTY",
+  "AHP_REPLY_TOO_LARGE",
+  "AHP_REPLY_TOKEN_MISSING",
+  "AHP_REPLY_POSTED",
+  "AHP_REPLY_POST_FAILED",
+  "AHP_REPLY_POST_UNREACHABLE",
+  "AHP_REPLY_POST_TIMEOUT",
+  "AHP_REPLY_POST_UNREADABLE",
+  "AHP_THREAD_REF_INVALID",
 ] as const
 /** The link's own log lines (`ahp-host: <CODE>: …`); the terminal ones also raise a health alert. */
 export const AHP_LINK_CODES = [
@@ -97,12 +133,14 @@ export { AHP_HOST_FILE_CODES, AHP_JOIN_CODES }
 export const AHP_HOST_CODES = [
   ...AHP_WIRE_CODES,
   ...AHP_LINK_CODES,
+  ...AHP_SESSION_CODES,
   ...AHP_SEAT_CODES,
   ...AHP_HOST_FILE_CODES,
   ...AHP_JOIN_CODES,
 ] as const
 export type AhpHostCode = (typeof AHP_HOST_CODES)[number]
 export type AhpLinkCode = (typeof AHP_LINK_CODES)[number]
+export type AhpSessionCode = (typeof AHP_SESSION_CODES)[number]
 export type { AhpHostFileCode, AhpJoinErrorCode }
 
 /** The two tables. Each lane registers its rows at module start; a duplicate method or capability throws by name. */
@@ -129,10 +167,36 @@ export interface SeatRoster {
   onChange(fn: () => void): () => void
 }
 
+/** The ids a wake carries: never message text, never a token. `deliveryId` is what the seat names when it finishes. */
+export interface WakeIds {
+  readonly session: string
+  readonly chat: string
+  readonly turnId: string
+  readonly deliveryId: string
+  readonly threadRef: string
+}
+
 /** Lane 1 → the seat: an id-only wake row (topic hightea:delivery), resolved once Tribe has durably stored it. */
 export interface SeatWaker {
-  wake(
-    seat: AhpSeat,
-    ids: { readonly session: string; readonly chat: string; readonly turnId: string; readonly threadRef: string },
-  ): Promise<void>
+  wake(seat: AhpSeat, ids: WakeIds): Promise<void>
+}
+
+/**
+ * The seat's reply, posted through Hightea's MCP door under the turn's delivery token (F4 route, @cto/hightea
+ * 025a9cf1). Room, thread and delivery come from the host's own record of the turn, never from the seat; the token is
+ * read from memory for this one call and goes only into the request's Authorization header.
+ */
+export interface ReplyPost {
+  readonly roomId: string
+  readonly rootMessageId: string
+  readonly deliveryId: string
+  readonly text: string
+  readonly token: string
+}
+/** A post that failed carries the door's own code when it gave one, or a named AHP_REPLY_POST_* code. */
+export type ReplyPostOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: string; readonly detail: string }
+export interface ReplyPoster {
+  post(reply: ReplyPost): Promise<ReplyPostOutcome>
 }

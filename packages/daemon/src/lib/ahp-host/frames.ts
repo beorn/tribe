@@ -68,7 +68,7 @@ export function resourceNotServed(uri: string): HostRefusal {
   )
 }
 
-/** listSessions on the root channel: a Tribe host keeps no AHP sessions of its own yet (ahpd answers `{items}`). */
+/** listSessions on the root channel with no session open (ahpd answers `{items}`); sessions.ts lists its own. */
 export function emptySessionList() {
   return { items: [] as unknown[] }
 }
@@ -106,6 +106,79 @@ export function turnErrorAction(ids: TurnIds, durationMs: number, errorType: str
       part: { kind: "error", error: { errorType, message } },
     },
   }
+}
+
+/**
+ * The `origin.clientId` this host echoes on a wake's acknowledgement. The Gateway pairs the echo by turn id and
+ * clientSeq and reads no particular client id; ahpd-ext-hi falls back to this same name (runtime.ts wakeAckAction).
+ */
+export const GATEWAY_CLIENT_ID = "hightea-gateway"
+
+/** The session a createSession made is ready: AHP's `session/ready` on the session's own channel, naming its turn. */
+export function sessionReadyAction(session: string, turnId: string) {
+  return { channel: session, action: { type: "session/ready", turnId } }
+}
+
+/** The wake started: AHP's own `chat/turnStarted`, echoing the Gateway's clientSeq (its acknowledgement of the wake). */
+export function turnStartedAction(ids: TurnIds, clientSeq: number, startedAtMs: number) {
+  return {
+    channel: ids.chat,
+    origin: { clientId: GATEWAY_CLIENT_ID, clientSeq },
+    action: { type: "chat/turnStarted", turnId: ids.turnId, startedAt: new Date(startedAtMs).toISOString() },
+  }
+}
+
+/**
+ * The wake refused before it started: the Gateway's `chat/turnStarted` echoed with a bounded code as `rejectionReason`
+ * (ahpd-ext-hi wakeAckAction "refused"). FOREIGN_SESSION makes the Gateway drop its session mapping and create again.
+ */
+export function turnRefusedAction(ids: TurnIds, clientSeq: number, code: string) {
+  return {
+    channel: ids.chat,
+    origin: { clientId: GATEWAY_CLIENT_ID, clientSeq },
+    rejectionReason: code,
+    action: { type: "chat/turnStarted", turnId: ids.turnId },
+  }
+}
+
+/** A session's snapshot: the Gateway reads only `defaultChat`, the one place AHP keeps the chat URI. */
+export function sessionSnapshot(session: string, chat: string) {
+  return { snapshot: { resource: session, state: { defaultChat: chat } } }
+}
+
+/** A chat's snapshot: its running turn, if any; this host never queues a wake, so the queue is always empty. */
+export function chatSnapshot(chat: string, runningTurnId: string | undefined) {
+  return {
+    snapshot: {
+      resource: chat,
+      state: { ...(runningTurnId === undefined ? {} : { activeTurn: { id: runningTurnId } }), queuedMessages: [] },
+    },
+  }
+}
+
+/** Where the Gateway aims a session's delivery token (hi-ahp-ext HostToolsServerSchema): a host fact, no content. */
+export interface HostToolsServer {
+  readonly resource: string
+  readonly customizationId: string
+}
+
+/**
+ * One listSessions row (hi-ahp-ext HostSessionRowSchema, strict): the session, its member, and the server its token is
+ * aimed at. Naming the server is what makes the Gateway send `authenticate` with the turn's token.
+ */
+export function sessionRow(session: string, memberId: string, server: HostToolsServer) {
+  return {
+    resource: session,
+    _meta: { "hh/agentMemberId": memberId, "hh/hostTools": { available: true, server: { ...server } } },
+  }
+}
+
+/**
+ * AHP's `auth/required` for a running turn's session (hi-ahp-ext HostAuthRequiredSchema): the Gateway mints a fresh
+ * token, sends it with `authenticate`, and counts the renewal as the turn's heartbeat against its running deadline.
+ */
+export function authRequired(session: string, resource: string) {
+  return { channel: session, resource, reason: "expired" as const }
 }
 
 /** A pane seat cannot be interrupted from the host: a running-turn cancel is refused by name, never dropped. */
