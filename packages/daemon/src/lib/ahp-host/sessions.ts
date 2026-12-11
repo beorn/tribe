@@ -29,8 +29,9 @@ import type {
   SeatRoster,
   SeatWaker,
   WakeIds,
+  WakeReason,
 } from "./contract.ts"
-import { HostRefusal } from "./contract.ts"
+import { HostRefusal, WAKE_REASONS } from "./contract.ts"
 import {
   authRequired,
   chatSnapshot,
@@ -147,6 +148,28 @@ export function threadOfRef(ref: string): { roomId: string; rootMessageId: strin
   }
 }
 
+/** Hightea sends `_meta.reason` only toward a host that declares this (hi-ahp-ext WAKE_CONTEXT_CAPABILITY). */
+export const WAKE_CONTEXT = "wake-context@1"
+
+/**
+ * Why the seat was woken, in Hightea's words (ahpd-ext-hi pipe.ts WAKE_REASON_WORDS, @cpo/hightea; "reply" is #44138
+ * row 6, 018aa23a): what woke it and which message in the thread is for it. A reason this host does not know is left
+ * out, never guessed, and the line reads as it did before wake-context@1.
+ */
+export const WAKE_REASON_WORDS: Readonly<Record<WakeReason, string>> = {
+  mention: "Woken by a mention of you: read the latest message that mentions you.",
+  dm: "Woken by a direct message to you: read the latest message to you.",
+  answer: "Woken by an answer to your ask: read the answer to your ask.",
+  conversation: "Woken by a message in your conversation: read the latest message in your conversation.",
+  issue: "Woken by an issue assigned to you: read the issue's message.",
+  reminder: "Woken by your ask's reminder: read the reminder.",
+  reply:
+    "Woken by a reply to you. Read the thread. Its latest message is a reply to you: it's for you even though it doesn't name you.",
+}
+
+const wakeReasonOf = (value: unknown): WakeReason | undefined =>
+  typeof value === "string" && (WAKE_REASONS as readonly string[]).includes(value) ? (value as WakeReason) : undefined
+
 /** The seat's one call that ends its Hightea turn (turn-end.ts): the Tribe MCP tool's name. */
 export const HIGHTEA_TURN_END_TOOL = "hightea.turn.end"
 
@@ -157,6 +180,7 @@ export const HIGHTEA_TURN_END_TOOL = "hightea.turn.end"
 export function wakeLine(ids: WakeIds): string {
   return (
     `hightea turn: thread ${ids.threadRef} delivery ${ids.deliveryId} turn ${ids.turnId} session ${ids.session}. ` +
+    (ids.reason === undefined ? "" : `${WAKE_REASON_WORDS[ids.reason]} `) +
     `Answer through the Tribe tool ${HIGHTEA_TURN_END_TOOL} with deliveryId ${ids.deliveryId}, outcome done and ` +
     `text your reply (outcome failed and no text if you cannot); a Tribe reply posts nothing to Hightea.`
   )
@@ -366,6 +390,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     const deliveryId = str(meta.deliveryId)
     const memberId = str(meta.agentMemberId)
     const threadRef = str(meta.threadRef)
+    const reason = wakeReasonOf(meta.reason)
     if (deliveryId === undefined || memberId === undefined || threadRef === undefined) {
       say("error", "AHP_TURN_SHAPE_INVALID", `turn ${turnId} came without deliveryId, agentMemberId or threadRef`)
       ctx.notify("action", turnRefusedAction(ids, clientSeq, "OPERATION_SHAPE_INVALID"))
@@ -428,7 +453,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     try {
       ballId = await waker.wake(
         seat,
-        { session, chat, turnId, deliveryId, threadRef },
+        { session, chat, turnId, deliveryId, threadRef, ...(reason === undefined ? {} : { reason }) },
         startedAtMs + TURN_QUIET_DEADLINE_MS,
       )
     } catch (error) {
@@ -615,6 +640,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
 
   return {
     register(tables) {
+      tables.capability({ capability: WAKE_CONTEXT, enabled: () => true })
       tables.method("createSession", createSession)
       tables.method("subscribe", subscribe)
       tables.method("authenticate", authenticate)

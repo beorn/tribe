@@ -184,7 +184,16 @@ export interface WakeIds {
   readonly turnId: string
   readonly deliveryId: string
   readonly threadRef: string
+  /** Why the agent was woken (wake-context@1), one key of {@link WAKE_REASONS}; absent when the Gateway named none. */
+  readonly reason?: WakeReason
 }
+
+/**
+ * #44360 (@cto/hightea 570b2d09): the closed set of wake reasons Hightea names in `_meta.reason` toward a host that
+ * declares wake-context@1 (hi-ahp-ext wake-context.ts WAKE_CONTEXT_REASONS). Words only: it never gates a wake.
+ */
+export const WAKE_REASONS = ["mention", "dm", "answer", "conversation", "issue", "reminder", "reply"] as const
+export type WakeReason = (typeof WAKE_REASONS)[number]
 
 /**
  * Lane 1 → the seat: an id-only wake row (topic hightea:delivery) that opens a request ball the seat owns, sent by the

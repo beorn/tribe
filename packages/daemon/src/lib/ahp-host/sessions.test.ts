@@ -19,6 +19,7 @@ import {
   type ReplyPost,
   type ReplyPoster,
   type SeatRoster,
+  WAKE_REASONS,
 } from "./contract.ts"
 import type { LinkTimers } from "./link.ts"
 import { createMcpReplyPoster, mcpDoorUrl, REPLY_MAX_BYTES, type ReplyFetch } from "./reply-poster.ts"
@@ -34,6 +35,8 @@ import {
   type TribeSend,
   WAKE_SENDER,
   WAKE_TOPIC,
+  WAKE_CONTEXT,
+  WAKE_REASON_WORDS,
   wakeLine,
 } from "./sessions.ts"
 import type { HostRequestOpen } from "../host-requests.ts"
@@ -700,6 +703,38 @@ describe("ahp-host sessions: the wake ball settles on every end of the turn", ()
         (line) => line.startsWith("ahp-host: AHP_TURN_BALL_UNSETTLED: delivery d1") && line.includes("SQLITE_BUSY"),
       ),
     ).toBe(true)
+  })
+
+  it("declares wake-context@1 and words the Gateway's reason; an implied mention arrives as reply", async () => {
+    const h = harness()
+    expect(h.tables.capabilities()).toContain(WAKE_CONTEXT)
+    expect(WAKE_CONTEXT).toBe("wake-context@1")
+    await h.request(createSessionFrame())
+    const snapshot = (await h.request(subscribeFrame(SESSION))) as { snapshot: { state: { defaultChat: string } } }
+    const chat = snapshot.snapshot.state.defaultChat
+    await h.request(listSessionsFrame)
+    await h.request(authenticateFrame(TOKEN))
+    // An unmentioned thread reply: Hightea names it "reply" (#44138), and the seat reads why it is for it.
+    await h.notification(turnStartedFrame(chat, { ...ROUTING, reason: "reply" }))
+    expect(h.tribe).toHaveLength(1)
+    expect(h.tribe[0]?.content).toContain(
+      "Woken by a reply to you. Read the thread. Its latest message is a reply to you: it's for you even though it doesn't name you.",
+    )
+    expect(h.tribe[0]?.content).toContain(`Tribe tool ${HIGHTEA_TURN_END_TOOL} with deliveryId d1`)
+    expectTokenNowhere(h)
+  })
+
+  it("leaves out a reason it does not know, and words every reason Hightea names", async () => {
+    const ids = { session: SESSION, chat: "c", turnId: TURN, deliveryId: "d1", threadRef: THREAD }
+    expect(wakeLine(ids)).not.toContain("Woken by")
+    for (const reason of WAKE_REASONS) expect(wakeLine({ ...ids, reason })).toContain(WAKE_REASON_WORDS[reason])
+    const h = harness()
+    await h.request(createSessionFrame())
+    const snapshot = (await h.request(subscribeFrame(SESSION))) as { snapshot: { state: { defaultChat: string } } }
+    await h.request(listSessionsFrame)
+    await h.notification(turnStartedFrame(snapshot.snapshot.state.defaultChat, { ...ROUTING, reason: "bogus" }))
+    expect(h.tribe).toHaveLength(1)
+    expect(h.tribe[0]?.content).not.toContain("Woken by")
   })
 
   it("the wake line names the one call that ends the turn, and carries ids only", () => {
