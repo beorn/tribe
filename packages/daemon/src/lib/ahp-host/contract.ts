@@ -31,7 +31,13 @@ export type NotificationHandler = (params: unknown, ctx: HostContext) => Promise
 
 /** A refusal the Gateway reads by code. Never a silent drop. */
 export class HostRefusal extends Error {
-  constructor(readonly code: string, message: string) { super(message); this.name = "HostRefusal" }
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = "HostRefusal"
+  }
 }
 
 /** The two tables. Each lane registers its rows at module start; a duplicate method or capability throws by name. */
@@ -42,7 +48,11 @@ export interface HostTables {
 }
 
 /** Lane 2's seat list (seats.ts). The seat file is the list; presence only sets wake. */
-export interface AhpSeat { readonly seat: string; readonly memberId: string; readonly nativeAgentId: string }
+export interface AhpSeat {
+  readonly seat: string
+  readonly memberId: string
+  readonly nativeAgentId: string
+}
 export type SeatWake = "awake" | "wakable" | "unwakable"
 export interface SeatRoster {
   seats(): readonly AhpSeat[]
@@ -56,5 +66,8 @@ export interface SeatRoster {
 
 /** Lane 1 → the seat: an id-only wake row (topic hightea:delivery), resolved once Tribe has durably stored it. */
 export interface SeatWaker {
-  wake(seat: AhpSeat, ids: { readonly session: string; readonly chat: string; readonly turnId: string; readonly threadRef: string }): Promise<void>
+  wake(
+    seat: AhpSeat,
+    ids: { readonly session: string; readonly chat: string; readonly turnId: string; readonly threadRef: string },
+  ): Promise<void>
 }
