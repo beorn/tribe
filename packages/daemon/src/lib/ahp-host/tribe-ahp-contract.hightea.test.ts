@@ -1,0 +1,439 @@
+/**
+ * #44360 lane 3 (@cto plan GO condition 7; @cto 0757c4d6 option A): Tribe's AHP host frames, pinned against Hightea's
+ * own validators, so a Gateway change to a frame Tribe uses fails here.
+ *
+ * Cross-repo by name: this test reads the Hightea checkout at HIGHTEA_ROOT (default /hh/hightea) and imports, by path,
+ * only the exported validators and constants of `@hi/ahp-ext` (packages/hi-ahp-ext/src/index.ts), never Gateway
+ * internals. Nothing here is a package dependency of the daemon. A missing checkout or a missing export fails by name
+ * with the cure; it never skips. The Hightea HEAD it read is in every failure and in the one-line pass log.
+ *
+ * Direction (@cto 0757c4d6 3): it catches a Gateway change when Tribe's suite runs (hab1's full suite, Tribe heads).
+ *
+ * @failure  a Gateway change to a frame the Tribe AHP host sends or answers reaches hab1 unannounced, and seats stop
+ *           getting Hightea mentions
+ * @level    l1
+ * @consumer #44360 Tribe as an AHP host (plan GO condition 7)
+ * @testonly none
+ */
+import { execFileSync } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+import { afterAll, describe, expect, test } from "vitest"
+import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
+import { HostRefusal, type ReplyPost, type SeatRoster, type SeatWaker } from "./contract.ts"
+import { registerAgentsList } from "./agents-list.ts"
+import { registerLinkRows } from "./index.ts"
+import { type LinkSocket, startHostLink } from "./link.ts"
+import { createSessionHost, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
+import { createHostTables } from "./tables.ts"
+import {
+  AHP_PROTOCOL_VERSION,
+  initializeResult,
+  turnCancelledRefusal,
+  turnCompleteAction,
+  turnErrorAction,
+} from "./frames.ts"
+
+/** Every Hightea symbol this test reads, in one list: a rename upstream fails on its own name here. */
+const HIGHTEA_SYMBOLS = [
+  "parseHostActionNotification",
+  "HOST_ACTION_TYPES",
+  "hostCan",
+  "HOST_FEATURES",
+  "HELLO_CAPABILITIES_MAX",
+  "META_ROUTING_IDS_CAPABILITY",
+  "WAKE_NOTIFICATION_CAPABILITY",
+  "AGENT_WAKE_CAPABILITY",
+  "AGENTS_LIST_METHOD",
+  "RENAMED_HOST_METHODS",
+  "readConfiguredAgents",
+  "WakeMetaSchema",
+] as const
+
+const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
+const ENTRY = join(HIGHTEA_ROOT, "packages/hi-ahp-ext/src/index.ts")
+const FRAMES = join(HIGHTEA_ROOT, "packages/hicloud-cf-gw/tests/fixtures/host-frames.json")
+const CURE = `clone the Hightea repo at ${HIGHTEA_ROOT}, or set HIGHTEA_ROOT to a checkout that has packages/hi-ahp-ext`
+
+function highteaHead(): string {
+  try {
+    return execFileSync("git", ["-C", HIGHTEA_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()
+  } catch (error) {
+    throw new Error(`tribe-ahp contract: no Hightea git checkout at ${HIGHTEA_ROOT} (${String(error)}); ${CURE}`)
+  }
+}
+
+if (!existsSync(ENTRY)) throw new Error(`tribe-ahp contract: Hightea's @hi/ahp-ext entry ${ENTRY} is missing; ${CURE}`)
+const HEAD = highteaHead()
+const loaded = (await import(ENTRY)) as Record<string, unknown>
+const missing = HIGHTEA_SYMBOLS.filter((name) => loaded[name] === undefined)
+if (missing.length > 0) {
+  throw new Error(
+    `tribe-ahp contract: @hi/ahp-ext at Hightea ${HEAD} no longer exports ${missing.join(", ")} (${ENTRY})`,
+  )
+}
+type Hightea = {
+  parseHostActionNotification: (input: unknown) => {
+    channel: string
+    action: { type: string; turnId?: string; part?: { error: { errorType: string } } }
+  }
+  HOST_ACTION_TYPES: readonly string[]
+  hostCan: (host: { version?: string | null; capabilities?: readonly string[] }, feature: string) => boolean
+  HOST_FEATURES: Readonly<Record<string, unknown>>
+  HELLO_CAPABILITIES_MAX: number
+  META_ROUTING_IDS_CAPABILITY: string
+  WAKE_NOTIFICATION_CAPABILITY: string
+  AGENT_WAKE_CAPABILITY: string
+  AGENTS_LIST_METHOD: string
+  RENAMED_HOST_METHODS: Readonly<Record<string, string>>
+  readConfiguredAgents: (value: unknown) => { kind: string; reason?: string }
+  WakeMetaSchema: { safeParse: (value: unknown) => { success: boolean } }
+}
+const hi = loaded as unknown as Hightea
+
+if (!existsSync(FRAMES)) {
+  throw new Error(
+    `tribe-ahp contract: the Gateway's recorded host frames ${FRAMES} are missing at Hightea ${HEAD}; pull Hightea main (the file arrived with hicloud-cf-gw tests/44360-host-frames.test.ts) or ${CURE}`,
+  )
+}
+type Recorded = {
+  capabilities: string[]
+  frames: Record<string, { id?: unknown; method: string; params: Record<string, any> }>
+}
+/** The frames the real Gateway sent a host declaring Tribe's capabilities, one of each kind, recorded by Hightea's own test. */
+const recorded = JSON.parse(readFileSync(FRAMES, "utf8")) as Recorded
+/** What the Tribe host declares (plan GO 12:10 amendment). */
+const TRIBE_CAPABILITIES = ["meta-routing-ids@1", "wake-notification@1", "wake-context@1", "agent-wake@1"]
+/**
+ * Every kind of frame the Gateway sends Tribe's host on the session path. A kind the Gateway adds or drops fails here
+ * by name, so lane 1 answers it (or refuses it by name) before a live host meets it.
+ */
+const GATEWAY_FRAME_KINDS = [
+  "authenticate",
+  "authenticate (revoke)",
+  "createSession",
+  "dispatchAction chat/turnStarted",
+  "initialize",
+  "listSessions",
+  "resourceRead",
+  "subscribe",
+  "x-hh/agents/list",
+]
+const frame = (kind: string) => {
+  const one = recorded.frames[kind]
+  if (one === undefined) {
+    throw new Error(`tribe-ahp contract: no recorded ${kind} frame in ${FRAMES} at Hightea ${HEAD}`)
+  }
+  return one
+}
+/** Every assertion names the Hightea revision it read, so a red says which Gateway it disagrees with. */
+const at = (what: string) => `${what} (Hightea ${HEAD})`
+
+afterAll(() => {
+  process.stderr.write(`tribe-ahp contract: pinned against Hightea ${HEAD} at ${HIGHTEA_ROOT}\n`)
+})
+
+const IDS = { chat: "ahp-session:/chat-1", turnId: "turn-1" }
+
+describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () => {
+  test("initialize declares the protocol and the capabilities the Gateway keys the session path on", () => {
+    const capabilities = [hi.META_ROUTING_IDS_CAPABILITY, hi.WAKE_NOTIFICATION_CAPABILITY]
+    const answer = initializeResult({ name: "tribe", version: "0.1.0", capabilities })
+    expect(answer.protocolVersion, at("AHP version")).toBe(AHP_PROTOCOL_VERSION)
+    expect(answer._meta.capabilities.length, at("capabilities the Gateway keeps")).toBeLessThanOrEqual(
+      hi.HELLO_CAPABILITIES_MAX,
+    )
+    const facts = { version: answer.serverInfo.version, capabilities: answer._meta.capabilities }
+    expect(hi.hostCan(facts, "metaRoutingIds"), at("meta-routing-ids@1 read")).toBe(true)
+    expect(hi.hostCan(facts, "wakeNotification"), at("wake-notification@1 read")).toBe(true)
+  })
+
+  test("a seat's done is a chat/turnComplete the Gateway accepts, for the turn it names", () => {
+    const frame = turnCompleteAction(IDS, 1200)
+    const read = hi.parseHostActionNotification(frame)
+    expect(hi.HOST_ACTION_TYPES, at("host action types")).toContain("chat/turnComplete")
+    expect(read, at("turnComplete as read")).toMatchObject({
+      channel: IDS.chat,
+      action: { type: "chat/turnComplete", turnId: IDS.turnId },
+    })
+  })
+
+  test("a seat's failure is a chat/error whose class the Gateway keeps", () => {
+    const frame = turnErrorAction(IDS, 1200, "SEAT_UNREACHABLE", "the seat's pane is gone")
+    const read = hi.parseHostActionNotification(frame)
+    expect(read, at("chat/error as read")).toMatchObject({
+      channel: IDS.chat,
+      action: { type: "chat/error", turnId: IDS.turnId, part: { error: { errorType: "SEAT_UNREACHABLE" } } },
+    })
+  })
+
+  test("a turn cancel is refused by name, never dropped", () => {
+    const refusal = turnCancelledRefusal(IDS.turnId)
+    expect(refusal).toBeInstanceOf(HostRefusal)
+    expect(refusal.code).toBe("TURN_CANCEL_UNSUPPORTED")
+    expect(refusal.message).toContain(IDS.turnId)
+  })
+
+  test("the recording is of Tribe's own capabilities, and holds every kind of frame Tribe answers, and no other", () => {
+    expect(recorded.capabilities, at("capabilities the frames were recorded under")).toEqual(TRIBE_CAPABILITIES)
+    expect(Object.keys(recorded.frames).sort(), at("kinds of frame the Gateway sends")).toEqual(
+      [...GATEWAY_FRAME_KINDS].sort(),
+    )
+  })
+
+  test("initialize offers the AHP version Tribe answers with, on the root channel", () => {
+    const { params } = frame("initialize")
+    expect(params.channel, at("initialize channel")).toBe("ahp-root://")
+    expect(params.protocolVersions, at("initialize versions")).toContain(AHP_PROTOCOL_VERSION)
+  })
+
+  test("createSession and subscribe name the session channel and carry the routing ids Tribe keys a turn on", () => {
+    for (const kind of ["createSession", "subscribe"]) {
+      const { id, params } = frame(kind)
+      expect(id, at(`${kind} is a request`)).toEqual(expect.any(String))
+      expect(params.channel, at(`${kind} channel`)).toMatch(/^ahp-session:\//u)
+      expect(params._meta, at(`${kind} routing ids`)).toMatchObject({
+        deliveryId: expect.any(String),
+        turnId: expect.any(String),
+        agentMemberId: expect.any(String),
+        threadRef: expect.any(String),
+      })
+    }
+  })
+
+  test("the wake is an id-less dispatchAction on the chat channel whose _meta Hightea's own WakeMetaSchema reads", () => {
+    const wake = frame("dispatchAction chat/turnStarted")
+    expect(wake.id, at("the wake is a notification")).toBeUndefined()
+    expect(wake.params.channel, at("wake channel")).toMatch(/^ahp-chat:\//u)
+    expect(wake.params.clientSeq, at("wake clientSeq")).toEqual(expect.any(Number))
+    expect(wake.params.action, at("wake action")).toMatchObject({
+      type: "chat/turnStarted",
+      turnId: expect.any(String),
+    })
+    expect(hi.WakeMetaSchema.safeParse(wake.params.action._meta).success, at("wake _meta under WakeMetaSchema")).toBe(
+      true,
+    )
+  })
+
+  test("authenticate hands the token for one session's server, and the turn's end revokes it with an empty one", () => {
+    const grant = frame("authenticate").params
+    const revoke = frame("authenticate (revoke)").params
+    expect(grant, at("authenticate")).toMatchObject({
+      target: { kind: "mcpServer", session: expect.stringMatching(/^ahp-session:\//u) },
+      token: "<token>",
+      expiresIn: expect.any(Number),
+    })
+    expect(revoke.target, at("revoke names the same target shape")).toEqual(grant.target)
+    expect(revoke.token, at("revoke token")).toBe("")
+  })
+
+  test("the agents read asks for wake, which Tribe answers only because it declares agent-wake@1", () => {
+    const read = frame(hi.AGENTS_LIST_METHOD)
+    expect(read.params.reads, at("agents read")).toEqual(["wake"])
+    expect(TRIBE_CAPABILITIES).toContain(hi.AGENT_WAKE_CAPABILITY)
+  })
+
+  test("the agents read is Hightea's x-hh name, and the old x-ahpd name maps to it", () => {
+    expect(hi.AGENTS_LIST_METHOD, at("agents read method")).toBe("x-hh/agents/list")
+    expect(hi.RENAMED_HOST_METHODS["x-ahpd/agents/list"], at("old agents read name")).toBe(hi.AGENTS_LIST_METHOD)
+  })
+})
+
+/**
+ * @cto 64a22491 (3): the recorded Gateway frames, fed one by one through lane 1's real link (startHostLink over an
+ * in-memory socket) and its real session host, in the order the Gateway sent them. Values the Gateway echoes from the
+ * host (the chat its snapshot named, the tools server listSessions reported) and the placeholders are filled in; every
+ * other field is the recorded one. Each answer and each action the host sends back is read with Hightea's own reader.
+ */
+describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded Gateway frame", () => {
+  const TOKEN = "tok-contract-AAAABBBBCCCCDDDD"
+  const UUID = "7d1c2f8e-0000-4000-8000-000000000044"
+  const TURN = "turn-contract-1"
+  const SEAT = { seat: "@dev/4", memberId: "agent-seat", nativeAgentId: "@dev/4" }
+  const DOOR = "https://hightea.example/api/mcp/hf-44360"
+
+  class MemorySocket implements LinkSocket {
+    readyState = 0
+    readonly sent: Record<string, any>[] = []
+    readonly #listeners = new Map<string, Array<(event?: any) => void>>()
+    addEventListener(type: string, listener: (event?: any) => void): void {
+      this.#listeners.set(type, [...(this.#listeners.get(type) ?? []), listener])
+    }
+    send(data: string): void {
+      this.sent.push(JSON.parse(data) as Record<string, any>)
+    }
+    close(): void {
+      this.readyState = 3
+    }
+    emit(type: string, event?: unknown): void {
+      for (const listener of this.#listeners.get(type) ?? []) listener(event)
+    }
+  }
+
+  /** A recorded frame with its placeholders filled in, every request given its own id. */
+  function filled(kind: string, chat: string): Record<string, any> {
+    const raw = JSON.stringify(frame(kind))
+      .replaceAll("<uuid>", UUID)
+      .replaceAll("<turnId>", TURN)
+      .replaceAll("<token>", TOKEN)
+    const one = JSON.parse(raw) as Record<string, any>
+    if (one.id !== undefined) one.id = `contract:${kind}`
+    if (kind === "dispatchAction chat/turnStarted") one.params.channel = chat
+    if (one.method === "authenticate") {
+      // The Gateway aims the token at the server this host's listSessions reported (gateway.ts host.auth target).
+      one.params.target.customizationId = TRIBE_TOOLS_CUSTOMIZATION_ID
+      one.params.resource = DOOR
+    }
+    return one
+  }
+
+  test("each request is answered (resourceRead refused by name), the wake reaches the seat, and the turn's actions read as Hightea reads them", async () => {
+    const socket = new MemorySocket()
+    const tribe: Array<{ recipient: string; content: string }> = []
+    const posts: ReplyPost[] = []
+    const logs: string[] = []
+    const roster: SeatRoster = {
+      seats: () => [SEAT],
+      byMember: (memberId) => (memberId === SEAT.memberId ? SEAT : undefined),
+      bySeat: (seat) => (seat === SEAT.seat ? SEAT : undefined),
+      wakeOf: (_seat, up) => (up ? "awake" : "unwakable"),
+      onChange: () => () => {},
+    }
+    const timers = { set: () => 0, clear: () => {} }
+    // lane 1 SeatWaker contract: the wake and its ball, as the bus would hold them; Tribe storage is lane 1 own test.
+    const waker: SeatWaker = {
+      wake: async (seat, ids) => (
+        tribe.push({ recipient: seat.seat, content: JSON.stringify(ids) }),
+        `ball-${ids.deliveryId}`
+      ),
+      redue: () => {},
+      settle: () => {},
+      settleLeftover: () => 0,
+    }
+    const log = { info: (line: string) => void logs.push(line), error: (line: string) => void logs.push(line) }
+    const sessions = createSessionHost({
+      roster,
+      waker,
+      poster: { post: async (reply) => (posts.push(reply), { ok: true }) },
+      toolsResource: DOOR,
+      log,
+      timers,
+      now: () => 1_000,
+    })
+    const tables = createHostTables()
+    registerLinkRows(tables)
+    sessions.register(tables)
+    registerAgentsList(tables, roster)
+    // A capability a lane adds changes what the Gateway sends, so the recording must have been made under it.
+    expect([...tables.capabilities()].sort(), at("Tribe declares what the frames were recorded under")).toEqual(
+      [...recorded.capabilities].sort(),
+    )
+    const link = startHostLink({
+      tables,
+      origin: "https://hightea.example",
+      workspaceId: "hf-44360",
+      hostId: "h-contract",
+      secret: "s-contract",
+      serverInfo: TRIBE_HOST_SERVER_INFO,
+      onLinkChange: (up) => sessions.linkChanged(up),
+      log,
+      timers,
+      jitter: () => 0.5,
+      dial: () => socket,
+    })
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+    const answerTo = async (one: Record<string, any>) => {
+      socket.emit("message", { data: JSON.stringify(one) })
+      for (let tries = 0; tries < 50; tries += 1) {
+        const answer = socket.sent.find((sent) => sent.id === one.id)
+        if (answer !== undefined) return answer
+        await settle()
+      }
+      throw new Error(`no answer to the recorded ${String(one.method)} frame`)
+    }
+    try {
+      socket.readyState = 1
+      socket.emit("open")
+      let chat = ""
+      const answered = new Map<string, Record<string, any>>()
+      for (const kind of [
+        "initialize",
+        "listSessions",
+        "resourceRead",
+        hi.AGENTS_LIST_METHOD,
+        "createSession",
+        "subscribe",
+        "authenticate",
+      ]) {
+        const answer = await answerTo(filled(kind, chat))
+        answered.set(kind, answer)
+        if (kind === "subscribe") chat = String(answer.result?.snapshot?.state?.defaultChat ?? "")
+      }
+      for (const [kind, answer] of answered) {
+        if (kind === "resourceRead") continue
+        expect(answer.error, at(`lane 1's answer to the recorded ${kind}`)).toBeUndefined()
+      }
+      expect(JSON.stringify(answered.get("resourceRead")?.error), at("resourceRead refused by name")).toContain(
+        "hh-services://backup",
+      )
+      const init = answered.get("initialize")!.result
+      expect(init.protocolVersion, at("initialize answer")).toBe(AHP_PROTOCOL_VERSION)
+      const facts = { version: init.serverInfo.version, capabilities: init._meta.capabilities }
+      expect(hi.hostCan(facts, "metaRoutingIds"), at("meta-routing-ids@1 as the Gateway reads it")).toBe(true)
+      expect(hi.hostCan(facts, "wakeNotification"), at("wake-notification@1 as the Gateway reads it")).toBe(true)
+      expect(hi.hostCan(facts, "wakeContext"), at("wake-context@1 as the Gateway reads it")).toBe(true)
+      expect(hi.hostCan(facts, "agentWake"), at("agent-wake@1 as the Gateway reads it")).toBe(true)
+      const agents = answered.get(hi.AGENTS_LIST_METHOD)!.result
+      expect(
+        hi.readConfiguredAgents(agents.configuredAgents),
+        at("the agents answer under readConfiguredAgents"),
+      ).toMatchObject({ kind: "ok" })
+      expect(agents.configuredAgents.entries, at("the seat, awake, as the agents read asked")).toEqual([
+        expect.objectContaining({ memberId: SEAT.memberId, wake: "awake" }),
+      ])
+      expect(chat, at("the chat channel the subscribe snapshot names")).toMatch(/^ahp-chat:\//u)
+
+      socket.emit("message", { data: JSON.stringify(filled("dispatchAction chat/turnStarted", chat)) })
+      // Running once the host echoes the start (its own chat/turnStarted), which follows the wake row being stored.
+      const started = () =>
+        socket.sent.some((sent) => sent.method === "action" && sent.params?.action?.type === "chat/turnStarted")
+      for (let tries = 0; tries < 50 && !started(); tries += 1) await settle()
+      expect(
+        tribe.map((row) => row.recipient),
+        "the wake reaches the seat the routing ids name",
+      ).toEqual([SEAT.seat])
+
+      const ended = await sessions.finishTurn({ caller: SEAT.seat, deliveryId: "d1", replyText: "answered" }, "done")
+      expect(ended, "the seat's done ends the turn with its reply posted").toEqual({ ended: "complete", posted: true })
+      expect(posts, "the reply goes to the recorded thread under the turn's token").toEqual([
+        { roomId: "room-1", rootMessageId: "msg-1", deliveryId: "d1", text: "answered", token: TOKEN },
+      ])
+      const revoke = await answerTo(filled("authenticate (revoke)", chat))
+      expect(revoke.error, at("lane 1's answer to the recorded revoke")).toBeUndefined()
+
+      const actions = socket.sent.filter((sent) => sent.method === "action")
+      expect(
+        actions.map((one) => one.params.action.type),
+        "the turn's actions",
+      ).toContain("chat/turnComplete")
+      for (const one of actions) {
+        expect(hi.HOST_ACTION_TYPES, at(`${String(one.params.action.type)} is a host action Hightea reads`)).toContain(
+          one.params.action.type,
+        )
+        expect(
+          () => hi.parseHostActionNotification(one.params),
+          at(`${String(one.params.action.type)} under Hightea's reader`),
+        ).not.toThrow()
+      }
+      for (const value of [...socket.sent, ...tribe, ...logs])
+        expect(JSON.stringify(value), "the token leaves only through the reply post").not.toContain(TOKEN)
+      expect(
+        Object.keys(recorded.frames).filter(
+          (kind) => !answered.has(kind) && !kind.startsWith("dispatchAction") && kind !== "authenticate (revoke)",
+        ),
+      ).toEqual([])
+    } finally {
+      link.stop()
+    }
+  })
+})
