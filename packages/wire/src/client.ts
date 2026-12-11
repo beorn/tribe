@@ -154,6 +154,10 @@ export type ConnectToDaemonOpts = {
   stallSample?: () => StallSample | Promise<StallSample>
   /** @internal test seam — retry cadence for an absent/refused socket. Default 250 ms. */
   connectRetryIntervalMs?: number
+  /** @internal test seam (#44112) — virtual clock for the connect retry window; defaults to Date.now. */
+  connectNowMs?: () => number
+  /** @internal test seam (#44112) — virtual sleep between connect retries; defaults to a real timer. */
+  connectSleepMs?: (ms: number) => Promise<void>
   /**
    * Retry ceiling for an absent/refused socket. Default 6000 ms. 0 disables the restart wait, for a caller
    * that owns its own connect retry.
@@ -199,7 +203,14 @@ export async function connectToDaemon(socketPath: string, opts?: ConnectToDaemon
   const callTimeoutMs = opts?.callTimeoutMs ?? 10_000
   const intervalMs = Math.max(1, opts?.connectRetryIntervalMs ?? CONNECT_RETRY_INTERVAL_MS)
   const windowMs = Math.max(0, opts?.connectRetryWindowMs ?? CONNECT_RETRY_WINDOW_MS)
-  const startedAt = Date.now()
+  const nowMs = opts?.connectNowMs ?? Date.now
+  const sleepMs =
+    opts?.connectSleepMs ??
+    ((ms: number) =>
+      new Promise<void>((resolveSleep) => {
+        setTimeout(resolveSleep, ms)
+      }))
+  const startedAt = nowMs()
   const deadlineAt = startedAt + Math.max(0, callTimeoutMs)
   const retryUntil = Math.min(deadlineAt, startedAt + windowMs)
   let attempts = 0
@@ -210,13 +221,13 @@ export async function connectToDaemon(socketPath: string, opts?: ConnectToDaemon
     // started after the caller's deadline: with callTimeoutMs 150 and the retry sleep delayed 25 ms -> 500 ms, the
     // old loop began a fresh connect at 504 ms and CONNECTED at 512 ms, 362 ms past the budget asked for. A wake
     // that overran therefore fails with the absent error it already held (@dev/1, 28674 peer review).
-    if (lastAbsentError !== undefined && Date.now() + intervalMs > retryUntil) throw lastAbsentError
+    if (lastAbsentError !== undefined && nowMs() + intervalMs > retryUntil) throw lastAbsentError
     attempts++
     try {
       const client = await connectToDaemonOnce(socketPath, opts, deadlineAt)
       if (attempts > 1) {
         log.info?.(
-          `connected to ${socketPath} after ${Date.now() - startedAt} ms and ${attempts} attempts ` +
+          `connected to ${socketPath} after ${nowMs() - startedAt} ms and ${attempts} attempts ` +
             `(the socket was absent or refused, so the connect was retried every ${intervalMs} ms)`,
         )
       }
@@ -225,13 +236,13 @@ export async function connectToDaemon(socketPath: string, opts?: ConnectToDaemon
       const err = error instanceof Error ? error : new Error(String(error))
       if (!isDaemonAbsent(err)) throw err
       lastAbsentError = err
-      const now = Date.now()
+      const now = nowMs()
       if (now + intervalMs > retryUntil) {
         // No log here: the error is already loud (it propagates, and every caller reports it), and a per-caller
         // warning on a real outage is noise the test harness rightly refuses.
         throw err
       }
-      await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, intervalMs))
+      await sleepMs(intervalMs)
     }
   }
 }
