@@ -1,7 +1,7 @@
 /**
  * #44360: the Tribe daemon as an AHP host for one Hightea team, as a daemon plugin named "ahp-host".
  *
- * Unavailable, by name, until this Tribe has joined (join-cli.ts writes the secret and the join record). Once joined,
+ * Unavailable, by name, until this Tribe has joined (`tribe ahp join` writes the secret and the join record). Once joined,
  * start() builds the host tables, lets each lane register its rows, and keeps one link to the Gateway. Lane 1 registers
  * the rows below; a later lane passes its own registration (e.g. agent-wake@1 and x-hh/agents/list) in
  * `registrations`, on the same tables and the same connection, never a second host.
@@ -15,9 +15,15 @@ import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { HostTables } from "./contract.ts"
 import type { TribePluginApi } from "../plugin-api.ts"
 import { emptySessionList, resourceNotServed } from "./frames.ts"
-import { TRIBE_HOST_SERVER_INFO } from "./join.ts"
 import { type HostLinkOptions, startHostLink } from "./link.ts"
-import { type AhpHostPaths, AhpHostFileError, ahpHostPaths, readHostSecret, readJoinRecord } from "./secret.ts"
+import {
+  type AhpHostPaths,
+  AhpHostFileError,
+  ahpHostPaths,
+  readHostSecret,
+  readJoinRecord,
+  TRIBE_HOST_SERVER_INFO,
+} from "tribe-wire/lib/ahp-host-join"
 import { createHostTables } from "./tables.ts"
 
 /** Requests carry no workspaceId/hostId in `_meta` (hi-ahp-ext META_ROUTING_IDS_CAPABILITY). */

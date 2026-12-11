@@ -5,7 +5,7 @@
  * silence and the redial backoff are stepped, never slept.
  */
 import { afterEach, describe, expect, it } from "vitest"
-import daemonPackage from "../../../package.json" with { type: "json" }
+import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
 import { HostRefusal } from "./contract.ts"
 import { HOST_PING, HOST_PONG } from "./frames.ts"
 import { registerLinkRows } from "./index.ts"
@@ -172,7 +172,7 @@ function start(extra: { register?: (tables: ReturnType<typeof createHostTables>)
     workspaceId: WORKSPACE,
     hostId: HOST,
     secret: SECRET,
-    serverInfo: { name: daemonPackage.name, version: daemonPackage.version },
+    serverInfo: TRIBE_HOST_SERVER_INFO,
     onLinkChange: (up) => changes.push(up),
     onTerminal: (code) => terminals.push(code),
     log: { info: (line) => logLines.push(line), error: (line) => logLines.push(line) },
@@ -197,7 +197,7 @@ describe("ahp-host link: initialize", () => {
         id: "initialize:c0",
         result: {
           protocolVersion: "1.1.0",
-          serverInfo: { name: "tribe-daemon", version: daemonPackage.version },
+          serverInfo: { name: "tribe-wire", version: TRIBE_HOST_SERVER_INFO.version },
           _meta: { capabilities: ["meta-routing-ids@1", "wake-notification@1"] },
         },
       },

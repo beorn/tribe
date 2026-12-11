@@ -121,9 +121,11 @@ async function runCommanderSubcommands(argv: readonly string[], options: WireCli
   const { registerReadCommands } = await import("./cli/read.ts")
   const { registerSendCommands } = await import("./cli/send.ts")
   const { registerWatchCommands } = await import("./cli/watch.ts")
+  const { registerAhpCommands } = await import("./cli/ahp.ts")
   registerReadCommands(program, options.doctorSections)
   registerSendCommands(program)
   registerWatchCommands(program)
+  registerAhpCommands(program)
 
   // Commander handles --help and unknown-subcommand errors, and answers them as an exit code.
   try {

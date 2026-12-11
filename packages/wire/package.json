@@ -75,6 +75,7 @@
     "./lib/delivery-ledger": "./src/lib/delivery-ledger.ts",
     "./lib/github-watchlist": "./src/lib/github-watchlist.ts",
     "./lib/alert-observation": "./src/lib/alert-observation.ts",
+    "./lib/ahp-host-join": "./src/lib/ahp-host-join.ts",
     "./lib/retry-backoff": "./src/lib/retry-backoff.ts",
     "./lib/gather-window": "./src/lib/gather-window.ts",
     "./http": "./src/http-adapter.ts"
@@ -256,6 +257,10 @@
         "types": "./dist/lib/alert-observation.d.mts",
         "import": "./dist/lib/alert-observation.mjs"
       },
+      "./lib/ahp-host-join": {
+        "types": "./dist/lib/ahp-host-join.d.mts",
+        "import": "./dist/lib/ahp-host-join.mjs"
+      },
       "./lib/retry-backoff": {
         "types": "./dist/lib/retry-backoff.d.mts",
         "import": "./dist/lib/retry-backoff.mjs"
@@ -340,6 +345,7 @@
       "src/lib/delivery-report.ts",
       "src/lib/github-watchlist.ts",
       "src/lib/alert-observation.ts",
+      "src/lib/ahp-host-join.ts",
       "src/lib/retry-backoff.ts",
       "src/lib/gather-window.ts",
       "src/http-adapter.ts"

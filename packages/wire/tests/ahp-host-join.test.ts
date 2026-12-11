@@ -1,23 +1,24 @@
 /**
- * #44360 lane 1: the host secret, the join, and the one-time join CLI. The secret is 0600, refused by name when wider,
+ * #44360 lane 1: the AHP host's secret, the join, and `tribe ahp join`. The secret is 0600, refused by name when wider,
  * and never appears in an error, a record, stdout or stderr.
  */
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join as joinPath } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import daemonPackage from "../../../package.json" with { type: "json" }
-import { AHP_HOST_CODES } from "./contract.ts"
-import { AhpJoinError, join } from "./join.ts"
-import { runJoinCli } from "./join-cli.ts"
+import wirePackage from "../package.json" with { type: "json" }
+import { runAhpJoin } from "../src/cli/ahp.ts"
 import {
+  AHP_JOIN_CODES,
   AhpHostFileError,
+  AhpJoinError,
   ahpHostPaths,
   ahpHostStateDir,
   ensureHostSecret,
+  join,
   readHostSecret,
   readJoinRecord,
-} from "./secret.ts"
+} from "../src/lib/ahp-host-join.ts"
 
 const dirs: string[] = []
 afterEach(() => {
@@ -126,8 +127,8 @@ describe("ahp-host join", () => {
     expect(calls[0]!.init.method).toBe("POST")
     expect(calls[0]!.body).toEqual({
       credentialSecret: `Bearer ${secret}`,
-      pluginVersion: daemonPackage.version,
-      ahpdVersion: daemonPackage.version,
+      pluginVersion: wirePackage.version,
+      ahpdVersion: wirePackage.version,
     })
     expect(record).toEqual({ origin: "https://hightea.example", ...RECEIPT })
     expect(readJoinRecord(paths)).toEqual(record)
@@ -172,7 +173,7 @@ describe("ahp-host join", () => {
       }).catch((caught: unknown) => caught)
       expect(error).toBeInstanceOf(AhpJoinError)
       expect((error as AhpJoinError).code).toBe(code)
-      expect(AHP_HOST_CODES).toContain(code)
+      expect(AHP_JOIN_CODES).toContain(code)
       expect((error as Error).message).not.toContain("server prose")
       expect((error as Error).message).not.toContain(readHostSecret(paths))
       expect(codeOf(() => readJoinRecord(paths))).toBe("AHP_HOST_JOIN_MISSING")
@@ -221,75 +222,123 @@ describe("ahp-host join", () => {
   })
 })
 
-describe("ahp-host join CLI", () => {
+describe("ahp-host join keeps the agent member", () => {
+  it("stores agentMemberId when the receipt names one, never the secret", async () => {
+    const paths = freshPaths()
+    const { fetcher } = fakeFetch({ status: 200, body: { ...RECEIPT, agentMemberId: "mem_agent_7" } })
+    const record = await join({ origin: "https://h.example", teamSlug: "t", code: "c", paths, fetch: fetcher })
+    expect(record.agentMemberId).toBe("mem_agent_7")
+    expect(readJoinRecord(paths)).toEqual({ origin: "https://h.example", ...RECEIPT, agentMemberId: "mem_agent_7" })
+    expect(mode(paths.join)).toBe(0o600)
+  })
+
+  it("refuses a receipt whose agentMemberId is not an id", async () => {
+    const paths = freshPaths()
+    const { fetcher } = fakeFetch({ status: 200, body: { ...RECEIPT, agentMemberId: "no spaces allowed" } })
+    const error = (await join({ origin: "https://h.example", teamSlug: "t", code: "c", paths, fetch: fetcher }).catch(
+      (caught: unknown) => caught,
+    )) as AhpJoinError
+    expect(error.code).toBe("AHP_JOIN_RECEIPT_INVALID")
+  })
+})
+
+describe("tribe ahp join", () => {
   function io() {
     const out: string[] = []
     const err: string[] = []
-    return { out, err, io: { out: (line: string) => out.push(line), err: (line: string) => err.push(line) } }
+    const json: unknown[] = []
+    return {
+      out,
+      err,
+      json,
+      io: {
+        out: (line: string) => void out.push(line),
+        err: (line: string) => void err.push(line),
+        json: async (value: unknown) => void json.push(value),
+      },
+    }
   }
 
-  it("prints the host, never the secret, and exits 0", async () => {
+  it("prints the host and its agent member, never the secret, and exits 0", async () => {
     const paths = freshPaths()
-    const { fetcher } = fakeFetch({ status: 200, body: RECEIPT })
+    const { fetcher } = fakeFetch({ status: 200, body: { ...RECEIPT, agentMemberId: "mem_agent_7" } })
     const run = io()
     expect(
-      await runJoinCli(["--origin", "https://h.example", "--team", "hab1", "--code", "C0DE"], run.io, {
-        fetch: fetcher,
-        paths,
-      }),
+      await runAhpJoin({ code: "C0DE", origin: "https://h.example", team: "hab1" }, run.io, { fetch: fetcher, paths }),
     ).toBe(0)
-    expect(run.out.join("\n")).toContain("as host host_req_1 (workspace ws_abc123, registered)")
+    expect(run.out[0]).toBe("Joined https://h.example team hab1 as host host_req_1 (workspace ws_abc123, registered).")
+    expect(run.out[1]).toBe("agentMemberId: mem_agent_7")
     const secret = readHostSecret(paths)
     expect([...run.out, ...run.err].join("\n")).not.toContain(secret)
     expect(run.err).toEqual([])
   })
 
-  it("--json prints one record, without the secret", async () => {
+  it("says so when the answer named no agent member", async () => {
     const paths = freshPaths()
     const { fetcher } = fakeFetch({ status: 200, body: RECEIPT })
     const run = io()
     expect(
-      await runJoinCli(["--json", "--origin", "https://h.example", "--team", "hab1", "--code", "C0DE"], run.io, {
+      await runAhpJoin({ code: "C0DE", origin: "https://h.example", team: "hab1" }, run.io, { fetch: fetcher, paths }),
+    ).toBe(0)
+    expect(run.out[1]).toMatch(/^agentMemberId: none/u)
+  })
+
+  it("--json gives one record, without the secret", async () => {
+    const paths = freshPaths()
+    const { fetcher } = fakeFetch({ status: 200, body: { ...RECEIPT, agentMemberId: "mem_agent_7" } })
+    const run = io()
+    expect(
+      await runAhpJoin({ code: "C0DE", origin: "https://h.example", team: "hab1", json: true }, run.io, {
         fetch: fetcher,
         paths,
       }),
     ).toBe(0)
-    expect(run.out).toHaveLength(1)
-    expect(JSON.parse(run.out[0]!)).toEqual({ origin: "https://h.example", ...RECEIPT, stateDir: paths.dir })
-    expect(run.out[0]).not.toContain(readHostSecret(paths))
+    expect(run.out).toEqual([])
+    expect(run.json).toEqual([
+      { ok: true, origin: "https://h.example", ...RECEIPT, agentMemberId: "mem_agent_7", stateDir: paths.dir },
+    ])
+    expect(JSON.stringify(run.json)).not.toContain(readHostSecret(paths))
   })
 
-  it("refuses a missing flag and an unknown argument by name, exit 2, without dialing", async () => {
+  it.each([
+    [{ origin: "https://h.example", team: "hab1" }, "<code> is required"],
+    [{ code: "C", team: "hab1" }, "--origin is required"],
+    [{ code: "C", origin: "https://h.example" }, "--team is required"],
+  ])("refuses missing input %o by name, exit 2, without dialing", async (args, said) => {
     const paths = freshPaths()
     const { fetcher, calls } = fakeFetch({ status: 200, body: RECEIPT })
-    const missing = io()
-    expect(
-      await runJoinCli(["--origin", "https://h.example", "--team", "hab1"], missing.io, { fetch: fetcher, paths }),
-    ).toBe(2)
-    expect(missing.err[0]).toMatch(/^AHP_JOIN_INPUT_MISSING: --code is required/u)
-    const unknown = io()
-    expect(
-      await runJoinCli(["--origin", "https://h.example", "--team", "hab1", "--code", "C", "--force"], unknown.io, {
-        fetch: fetcher,
-        paths,
-      }),
-    ).toBe(2)
-    expect(unknown.err[0]).toMatch(/^AHP_JOIN_INPUT_INVALID: unknown argument "--force"/u)
+    const run = io()
+    expect(await runAhpJoin(args, run.io, { fetch: fetcher, paths })).toBe(2)
+    expect(run.err[0]).toContain(`tribe ahp join: AHP_JOIN_INPUT_MISSING: ${said}`)
+    expect(run.out).toEqual([])
     expect(calls).toHaveLength(0)
-    expect(missing.out).toEqual([])
   })
 
-  it("a refused join exits 1 with the code on stderr and nothing on stdout", async () => {
+  it("a refused join exits 1 with its code on stderr, or as {ok:false} with --json", async () => {
     const paths = freshPaths()
     const { fetcher } = fakeFetch({ status: 410, body: { error: { code: "JOIN_LINK_INVALID" } } })
     const run = io()
     expect(
-      await runJoinCli(["--origin", "https://h.example", "--team", "hab1", "--code", "OLD"], run.io, {
+      await runAhpJoin({ code: "OLD", origin: "https://h.example", team: "hab1" }, run.io, { fetch: fetcher, paths }),
+    ).toBe(1)
+    expect(run.out).toEqual([])
+    expect(run.err[0]).toMatch(/^tribe ahp join: AHP_JOIN_CODE_EXPIRED: HTTP 410 JOIN_LINK_INVALID/u)
+    const asJson = io()
+    expect(
+      await runAhpJoin({ code: "OLD", origin: "https://h.example", team: "hab1", json: true }, asJson.io, {
         fetch: fetcher,
         paths,
       }),
     ).toBe(1)
-    expect(run.out).toEqual([])
-    expect(run.err[0]).toMatch(/^AHP_JOIN_CODE_EXPIRED: HTTP 410 JOIN_LINK_INVALID/u)
+    expect(asJson.json).toEqual([expect.objectContaining({ ok: false, code: "AHP_JOIN_CODE_EXPIRED" })])
+  })
+
+  it("is registered as a verb of the tribe CLI", async () => {
+    const { Command } = await import("@silvery/commander")
+    const { registerAhpCommands } = await import("../src/cli/ahp.ts")
+    const program = new Command("tribe")
+    registerAhpCommands(program)
+    const ahp = program.commands.find((command) => command.name() === "ahp")
+    expect(ahp?.commands.map((command) => command.name())).toEqual(["join"])
   })
 })

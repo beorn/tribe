@@ -1,10 +1,10 @@
 /**
- * #44360: join this Tribe to a Hightea team as an AHP host, once. The host mints its own secret (secret.ts), presents it
- * as `credentialSecret` on the team's join route (the body ahpd-ext-hi join.ts sends), and keeps the answer's
- * `{workspaceId, hostId}` beside the secret. The Gateway stores only the secret's digest; nothing returns it.
+ * #44360: join this Tribe to a Hightea team as an AHP host, once (`tribe ahp join`). The host mints its own secret
+ * (ahp-host-secret.ts), presents it as `credentialSecret` on the team's join route (the body ahpd-ext-hi join.ts sends),
+ * and keeps the answer's `{workspaceId, hostId, state, agentMemberId?}` beside the secret. The Gateway stores only the
+ * secret's digest; nothing returns it. The daemon's ahp-host plugin reads both files through this module.
  */
-import daemonPackage from "../../../package.json" with { type: "json" }
-import type { AhpJoinErrorCode } from "./contract.ts"
+import wirePackage from "../../package.json" with { type: "json" }
 import {
   type AhpHostJoinRecord,
   type AhpHostPaths,
@@ -14,15 +14,38 @@ import {
   readJoinRecord,
   AhpHostFileError,
   writeJoinRecord,
-} from "./secret.ts"
+} from "./ahp-host-secret.ts"
 
-/** Who answers the Gateway: Tribe's own daemon package and its real version (@cto 12:10 ruling 3: never a faked one). */
+export * from "./ahp-host-secret.ts"
+
+/**
+ * Who joins and answers the Gateway: Tribe's published package and its real version (@cto 12:10 ruling 3: never a faked
+ * one). The join sends it as both pluginVersion and ahpdVersion (the route requires both); initialize reports the same.
+ */
 export const TRIBE_HOST_SERVER_INFO: { readonly name: string; readonly version: string } = {
-  name: daemonPackage.name,
-  version: daemonPackage.version,
+  name: wirePackage.name,
+  version: wirePackage.version,
 }
 
-export type { AhpJoinErrorCode }
+/** Every code a refused join carries (the daemon's AHP_HOST_CODES includes these). */
+export const AHP_JOIN_CODES = [
+  "AHP_JOIN_INPUT_MISSING",
+  "AHP_JOIN_INPUT_INVALID",
+  "AHP_JOIN_ALREADY_JOINED",
+  "AHP_JOIN_CODE_UNKNOWN",
+  "AHP_JOIN_CODE_EXPIRED",
+  "AHP_JOIN_CANCELLED",
+  "AHP_JOIN_CONFLICT",
+  "AHP_JOIN_NOT_AUTHORIZED",
+  "AHP_JOIN_TEAM_UNKNOWN",
+  "AHP_JOIN_UNSETTLED",
+  "AHP_JOIN_REFUSED",
+  "AHP_JOIN_REMOTE_UNAVAILABLE",
+  "AHP_JOIN_NETWORK_FAILED",
+  "AHP_JOIN_RECEIPT_INVALID",
+  "AHP_JOIN_FAILED",
+] as const
+export type AhpJoinErrorCode = (typeof AHP_JOIN_CODES)[number]
 
 /** A join that did not complete. The message names the refusal and the cure; never the server's prose, never the secret. */
 export class AhpJoinError extends Error {
@@ -209,11 +232,17 @@ export async function join(opts: JoinOptions): Promise<AhpHostJoinRecord> {
     )
   }
   const fields = typeof receipt === "object" && receipt !== null ? (receipt as Record<string, unknown>) : {}
-  const record = { origin, workspaceId: fields.workspaceId, hostId: fields.hostId, state: fields.state }
+  const record = {
+    origin,
+    workspaceId: fields.workspaceId,
+    hostId: fields.hostId,
+    state: fields.state,
+    ...(fields.agentMemberId === undefined ? {} : { agentMemberId: fields.agentMemberId }),
+  }
   if (!isJoinRecord(record)) {
     throw new AhpJoinError(
       "AHP_JOIN_RECEIPT_INVALID",
-      `${origin} answered a receipt without a valid workspaceId, hostId and state`,
+      `${origin} answered a receipt without a valid workspaceId, hostId and state (or with an invalid agentMemberId)`,
       response.status,
     )
   }

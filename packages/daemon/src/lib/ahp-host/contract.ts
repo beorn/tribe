@@ -6,6 +6,12 @@
  * Steps 2 and 3 of the operator's roadmap (Hab as waker, terminals) add rows to the two tables below on the same
  * connection, never a second host. Nothing here imports Hab or a Hightea package.
  */
+import {
+  AHP_HOST_FILE_CODES,
+  AHP_JOIN_CODES,
+  type AhpHostFileCode,
+  type AhpJoinErrorCode,
+} from "tribe-wire/lib/ahp-host-join"
 
 /** A capability string this host declares in initialize `_meta.capabilities`, e.g. "agent-wake@1". */
 export interface CapabilityRow {
@@ -77,39 +83,27 @@ export const AHP_LINK_CODES = [
   "AHP_LINK_OBSERVER_FAILED",
   "AHP_HOST_NOT_JOINED",
 ] as const
-/** A host file (secret, join record) that cannot be used. */
-export const AHP_HOST_FILE_CODES = [
-  "AHP_HOST_SECRET_MISSING",
-  "AHP_HOST_SECRET_EXPOSED",
-  "AHP_HOST_SECRET_INVALID",
-  "AHP_HOST_JOIN_MISSING",
-  "AHP_HOST_JOIN_EXPOSED",
-  "AHP_HOST_JOIN_INVALID",
-  "AHP_HOST_FILE_UNREADABLE",
+/** Lane 2's codes (seats.ts, agents-list.ts). */
+export const AHP_SEAT_CODES = [
+  "SEAT_FILE_MISSING",
+  "SEAT_FILE_INVALID",
+  "AHP_SEATS_UNREADABLE",
+  "INVALID_PARAMS",
+  "UNKNOWN_READ",
+  "METHOD_RETIRED",
 ] as const
-/** A join that did not complete. */
-export const AHP_JOIN_CODES = [
-  "AHP_JOIN_INPUT_MISSING",
-  "AHP_JOIN_INPUT_INVALID",
-  "AHP_JOIN_ALREADY_JOINED",
-  "AHP_JOIN_CODE_UNKNOWN",
-  "AHP_JOIN_CODE_EXPIRED",
-  "AHP_JOIN_CANCELLED",
-  "AHP_JOIN_CONFLICT",
-  "AHP_JOIN_NOT_AUTHORIZED",
-  "AHP_JOIN_TEAM_UNKNOWN",
-  "AHP_JOIN_UNSETTLED",
-  "AHP_JOIN_REFUSED",
-  "AHP_JOIN_REMOTE_UNAVAILABLE",
-  "AHP_JOIN_NETWORK_FAILED",
-  "AHP_JOIN_RECEIPT_INVALID",
-  "AHP_JOIN_FAILED",
+/** The host files and the join live in tribe-wire (the `tribe ahp join` verb); their codes are listed there. */
+export { AHP_HOST_FILE_CODES, AHP_JOIN_CODES }
+export const AHP_HOST_CODES = [
+  ...AHP_WIRE_CODES,
+  ...AHP_LINK_CODES,
+  ...AHP_SEAT_CODES,
+  ...AHP_HOST_FILE_CODES,
+  ...AHP_JOIN_CODES,
 ] as const
-export const AHP_HOST_CODES = [...AHP_WIRE_CODES, ...AHP_LINK_CODES, ...AHP_HOST_FILE_CODES, ...AHP_JOIN_CODES] as const
 export type AhpHostCode = (typeof AHP_HOST_CODES)[number]
 export type AhpLinkCode = (typeof AHP_LINK_CODES)[number]
-export type AhpHostFileCode = (typeof AHP_HOST_FILE_CODES)[number]
-export type AhpJoinErrorCode = (typeof AHP_JOIN_CODES)[number]
+export type { AhpHostFileCode, AhpJoinErrorCode }
 
 /** The two tables. Each lane registers its rows at module start; a duplicate method or capability throws by name. */
 export interface HostTables {

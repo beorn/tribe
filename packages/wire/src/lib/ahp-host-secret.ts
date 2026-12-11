@@ -5,7 +5,8 @@
  *
  * - `host-secret`: the host's own secret, minted here once (32 random bytes, base64url). The Gateway stores only its
  *   digest. It is never printed, logged or journaled; a file another user could read is refused by name.
- * - `host-join.json`: what the join answered (`origin`, `workspaceId`, `hostId`, `state`), no secret in it.
+ * - `host-join.json`: what the join answered (`origin`, `workspaceId`, `hostId`, `state`, and `agentMemberId` when
+ *   the join created one), no secret in it.
  *
  * Both are 0600 in a 0700 folder.
  */
@@ -23,7 +24,6 @@ import {
 } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
-import type { AhpHostFileCode } from "./contract.ts"
 
 export interface AhpHostPaths {
   readonly dir: string
@@ -43,7 +43,17 @@ export function ahpHostPaths(dir: string = ahpHostStateDir()): AhpHostPaths {
   return { dir, secret: join(dir, "host-secret"), join: join(dir, "host-join.json") }
 }
 
-export type { AhpHostFileCode }
+/** Every code a host file refusal carries (the daemon's AHP_HOST_CODES includes these). */
+export const AHP_HOST_FILE_CODES = [
+  "AHP_HOST_SECRET_MISSING",
+  "AHP_HOST_SECRET_EXPOSED",
+  "AHP_HOST_SECRET_INVALID",
+  "AHP_HOST_JOIN_MISSING",
+  "AHP_HOST_JOIN_EXPOSED",
+  "AHP_HOST_JOIN_INVALID",
+  "AHP_HOST_FILE_UNREADABLE",
+] as const
+export type AhpHostFileCode = (typeof AHP_HOST_FILE_CODES)[number]
 
 /** A host file that cannot be used. The message names the file and the cure, never the secret. */
 export class AhpHostFileError extends Error {
@@ -99,7 +109,7 @@ function readPrivate(
 }
 
 const JOIN_CURE =
-  "this Tribe has not joined a Hightea team; run the ahp-host join once (join-cli.ts --origin <url> --team <slug> --code <code>)"
+  "this Tribe has not joined a Hightea team; run `tribe ahp join <code> --origin <url> --team <slug>` once"
 
 /** The host secret. Throws by name when it is missing, wider than 0600, or not one this host minted. */
 export function readHostSecret(paths: AhpHostPaths): string {
@@ -160,6 +170,8 @@ export interface AhpHostJoinRecord {
   readonly workspaceId: string
   readonly hostId: string
   readonly state: "pending" | "registered"
+  /** The agent the join created for this host, when the receipt named one (the seat file maps seats to members). */
+  readonly agentMemberId?: string
 }
 
 const WORKSPACE_ID = /^ws_[A-Za-z0-9_-]{1,64}$/u
@@ -175,7 +187,9 @@ export function isJoinRecord(value: unknown): value is AhpHostJoinRecord {
     WORKSPACE_ID.test(record.workspaceId) &&
     typeof record.hostId === "string" &&
     HOST_ID.test(record.hostId) &&
-    (record.state === "pending" || record.state === "registered")
+    (record.state === "pending" || record.state === "registered") &&
+    (record.agentMemberId === undefined ||
+      (typeof record.agentMemberId === "string" && HOST_ID.test(record.agentMemberId)))
   )
 }
 
@@ -191,17 +205,24 @@ export function readJoinRecord(paths: AhpHostPaths): AhpHostJoinRecord {
     throw new AhpHostFileError(
       "AHP_HOST_JOIN_INVALID",
       paths.join,
-      "does not hold {origin, workspaceId, hostId, state}; remove the folder and join again",
+      "does not hold {origin, workspaceId, hostId, state, agentMemberId?}; remove the folder and join again",
     )
   }
-  return { origin: parsed.origin, workspaceId: parsed.workspaceId, hostId: parsed.hostId, state: parsed.state }
+  return pickJoinRecord(parsed)
+}
+
+/** Only the record's own fields, so nothing else a caller holds can reach the file. */
+export function pickJoinRecord(record: AhpHostJoinRecord): AhpHostJoinRecord {
+  return {
+    origin: record.origin,
+    workspaceId: record.workspaceId,
+    hostId: record.hostId,
+    state: record.state,
+    ...(record.agentMemberId === undefined ? {} : { agentMemberId: record.agentMemberId }),
+  }
 }
 
 export function writeJoinRecord(paths: AhpHostPaths, record: AhpHostJoinRecord): void {
   privateDir(paths.dir)
-  writePrivate(
-    paths.join,
-    `${JSON.stringify({ origin: record.origin, workspaceId: record.workspaceId, hostId: record.hostId, state: record.state }, null, 2)}\n`,
-    false,
-  )
+  writePrivate(paths.join, `${JSON.stringify(pickJoinRecord(record), null, 2)}\n`, false)
 }

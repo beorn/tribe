@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import type { TribeClientApi } from "../plugin-api.ts"
 import { HOST_PONG, HOST_PING } from "./frames.ts"
 import { AHP_HOST_ALERT_EMITTER, createAhpHostPlugin } from "./index.ts"
-import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "./secret.ts"
+import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
