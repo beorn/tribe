@@ -91,6 +91,9 @@ export const AHP_SESSION_CODES = [
   "AHP_TOKEN_REVOKED",
   // A member-removal read of a session or chat this host forgot (link loss or restart ended every turn on it).
   "AHP_SESSION_FORGOTTEN",
+  // A running turn the host ends itself: its seat left Tribe, or it reached its ceiling (sessions.ts armClocks).
+  "AHP_SEAT_GONE",
+  "AHP_TURN_CEILING",
   "AHP_TURN_FAILED",
   "AHP_TURN_UNKNOWN",
   "AHP_TURN_NOT_YOURS",

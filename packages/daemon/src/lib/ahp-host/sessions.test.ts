@@ -32,6 +32,7 @@ import {
   type SessionHost,
   TOKEN_RENEW_EVERY_MS,
   TRIBE_TOOLS_CUSTOMIZATION_ID,
+  TURN_CEILING_MS,
   TURN_QUIET_DEADLINE_MS,
   tribeSeatWaker,
   type TribeSend,
@@ -149,6 +150,15 @@ function manualTimers() {
     advance(ms: number) {
       for (const [id, entry] of Array.from(pending)) {
         if (entry.ms <= ms) {
+          pending.delete(id)
+          entry.fn()
+        }
+      }
+    },
+    /** Fire only the timers set for exactly `ms` (a long clock, without the shorter ones that would fire on the way). */
+    fireOnly(ms: number) {
+      for (const [id, entry] of Array.from(pending)) {
+        if (entry.ms === ms) {
           pending.delete(id)
           entry.fn()
         }
@@ -589,11 +599,12 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
 
   it("asks a fresh token every TOKEN_RENEW_EVERY_MS only while the turn runs, and stops at turnComplete", async () => {
     const h = harness()
-    // A running turn has exactly two clocks: the renewal ask and the turn deadline.
+    // A running turn has exactly three clocks: the renewal ask, the turn deadline and the ceiling from its start.
     await h.openTurn({ authenticate: false })
     expect([...h.clock.pending.values()].map((entry) => entry.ms).sort((a, b) => a - b)).toEqual([
       TOKEN_RENEW_EVERY_MS,
       TURN_QUIET_DEADLINE_MS,
+      TURN_CEILING_MS,
     ])
     await h.request(authenticateFrame(TOKEN))
     h.clock.advance(TOKEN_RENEW_EVERY_MS)
@@ -601,7 +612,7 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
       method: "auth/required",
       params: { channel: SESSION, resource: DOOR, reason: "expired" },
     })
-    expect(h.clock.pending.size).toBe(2)
+    expect(h.clock.pending.size).toBe(3)
     await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "done")
     expect(h.clock.pending.size).toBe(0)
   })
@@ -617,7 +628,7 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expect(refused.clock.pending.size).toBe(0)
   })
 
-  it("an answered renewal moves the turn deadline and the ball's due with it", async () => {
+  it("an answered renewal of a present seat's turn moves the turn deadline and the ball's due, never the ceiling", async () => {
     const h = harness()
     await h.openTurn()
     const ball = h.tribe[0]!.requestId
@@ -625,12 +636,79 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     h.nowMs.value = 1_000 + TOKEN_RENEW_EVERY_MS
     await h.request(authenticateFrame("tok-2-renewed"))
     expect(h.redues).toEqual([{ requestId: ball, owner: "dev/30", dueAtMs: h.nowMs.value + TURN_QUIET_DEADLINE_MS }])
-    // Both clocks re-armed from the renewal; the turn is still open.
+    // The renewal ask and the deadline re-armed from the renewal; the ceiling, set at the start, still the first one.
     expect([...h.clock.pending.values()].map((entry) => entry.ms).sort((a, b) => a - b)).toEqual([
       TOKEN_RENEW_EVERY_MS,
       TURN_QUIET_DEADLINE_MS,
+      TURN_CEILING_MS,
     ])
     expect(h.host.stats().turns).toBe(1)
+  })
+
+  // @cto pmr-1211-D HIGH: the host renewed every turn's token whatever became of its seat, so a seat that crashed or
+  // stopped mid-turn left a Hightea turn running with no bound. It now renews only while the seat shows life.
+  const errorFrame = (chat: string, errorType: string, message: string) => ({
+    method: "action",
+    params: {
+      channel: chat,
+      action: {
+        type: "chat/error",
+        turnId: TURN,
+        duration: expect.any(Number),
+        part: { kind: "error", error: { errorType, message } },
+      },
+    },
+  })
+
+  it("a seat that leaves Tribe mid-turn ends the turn AHP_SEAT_GONE at the next renewal ask, with no token asked", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    h.connected.delete(SEAT.seat)
+    const sentBefore = h.sent.length
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    expect(h.sent.slice(sentBefore)).toEqual([errorFrame(chat, "SEAT_UNREACHABLE", "AHP_SEAT_GONE")])
+    expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+    expect(h.clock.pending.size).toBe(0)
+    expect(h.settles.map((settle) => settle.content)).toEqual([ballSettleText("AHP_SEAT_GONE")])
+    expect(h.errors.filter((line) => line.startsWith("ahp-host: AHP_SEAT_GONE: delivery d1"))).toHaveLength(1)
+  })
+
+  it("a seat out of presence that called hightea.turn.end for the delivery since the last ask still counts as alive", async () => {
+    const h = harness()
+    await h.openTurn({ authenticate: false })
+    // Its reply came before the token: refused, but it is a sign of life for this delivery.
+    expect(
+      (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "soon" }, "done"))).code,
+    ).toBe("AHP_REPLY_TOKEN_MISSING")
+    h.connected.delete(SEAT.seat)
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    expect(h.sent.at(-1)?.method).toBe("auth/required")
+    expect(h.host.stats().turns).toBe(1)
+    // Another seat's call is no sign of this one's life; with no call since the ask, the next ask ends the turn.
+    await refusal(h.host.finishTurn({ caller: "dev/31", deliveryId: "d1" }, "done"))
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    expect(h.host.stats().turns).toBe(0)
+    expect(h.settles.map((settle) => settle.content)).toEqual([ballSettleText("AHP_SEAT_GONE")])
+  })
+
+  it("a busy seat that stays present runs past the 17-minute deadline, until the ceiling ends it AHP_TURN_CEILING", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    for (let renewal = 1; renewal <= 3; renewal += 1) {
+      h.clock.advance(TOKEN_RENEW_EVERY_MS)
+      h.nowMs.value = 1_000 + renewal * TOKEN_RENEW_EVERY_MS
+      await h.request(authenticateFrame(`tok-${String(renewal)}-renewed`))
+    }
+    expect(h.nowMs.value - 1_000).toBeGreaterThan(TURN_QUIET_DEADLINE_MS)
+    expect(h.host.stats().turns).toBe(1)
+    expect(TURN_CEILING_MS).toBeGreaterThan(TURN_QUIET_DEADLINE_MS)
+    const sentBefore = h.sent.length
+    h.clock.fireOnly(TURN_CEILING_MS)
+    expect(h.sent.slice(sentBefore)).toEqual([errorFrame(chat, "SEAT_DID_NOT_ANSWER", "AHP_TURN_CEILING")])
+    expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+    expect(h.clock.pending.size).toBe(0)
+    expect(h.settles.map((settle) => settle.content)).toEqual([ballSettleText("AHP_TURN_CEILING")])
+    expect(h.errors.filter((line) => line.startsWith("ahp-host: AHP_TURN_CEILING: delivery d1"))).toHaveLength(1)
   })
 
   // @cto/hightea 13b036d2 (gap 2): the Gateway sends an empty authenticate only once the attempt is over on its side

@@ -18,6 +18,8 @@
  * can run longer, so while a turn is open this host sends AHP's `auth/required` every {@link TOKEN_RENEW_EVERY_MS}: the
  * Gateway renews the token (which the reply post needs anyway) and counts it as the turn's heartbeat (gateway.ts
  * #onAuthRequired). `x-hh/turnProgress` is the Gateway's report to the workspace, not a host frame, so it is not sent.
+ * It asks only while the seat shows life (in Tribe, or a hightea.turn.end call since the last ask); a seat that left
+ * ends the turn AHP_SEAT_GONE, and no turn outlives {@link TURN_CEILING_MS} from its start (@cto pmr-1211-D HIGH).
  */
 import { createHash, randomUUID } from "node:crypto"
 import type {
@@ -57,6 +59,12 @@ export const TOKEN_RENEW_EVERY_MS = 10 * 60_000
  * due then, and a turn still open then (its renewal unanswered) ends TOKEN_RENEWAL_REFUSED.
  */
 export const TURN_QUIET_DEADLINE_MS = 17 * 60_000
+/**
+ * @cto pmr-1211-D (HIGH): the longest one Hightea turn may run on this host, counted from its start and never moved by a
+ * renewal. The backstop for a seat that stays in Tribe but never ends its turn (compacted, or lost the wake): the turn
+ * then ends AHP_TURN_CEILING. A seat that leaves Tribe ends sooner, at the next renewal ask (AHP_SEAT_GONE).
+ */
+export const TURN_CEILING_MS = 2 * 60 * 60_000
 /** Finished deliveries remembered, so a repeat finishTurn answers "already posted" instead of "unknown". */
 const FINISHED_REMEMBERED = 512
 /** The customization id this host names for its one Hightea server; the Gateway echoes it on `authenticate`. */
@@ -116,6 +124,10 @@ interface OpenTurn {
   renew?: unknown
   /** The turn deadline's timer (TURN_QUIET_DEADLINE_MS from the start or the last answered renewal). */
   deadline?: unknown
+  /** The turn's ceiling timer (TURN_CEILING_MS from its start; never re-armed). */
+  ceiling?: unknown
+  /** The seat called hightea.turn.end for this delivery since the last renewal ask: a sign of life beside presence. */
+  touched?: boolean
   /** The wake ball's id, once Tribe has stored it. */
   ballId?: string
   /** Set when the turn ended while its wake was still being stored: the ball settles with it once it exists. */
@@ -238,11 +250,19 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
   }
 
-  const clearTimers = (turn: OpenTurn) => {
+  /** The two clocks a renewal re-arms: the renewal ask and the deadline. */
+  const clearClocks = (turn: OpenTurn) => {
     if (turn.renew !== undefined) timers.clear(turn.renew)
     if (turn.deadline !== undefined) timers.clear(turn.deadline)
     turn.renew = undefined
     turn.deadline = undefined
+  }
+
+  /** Every clock a turn has, its ceiling too: only an end clears this one. */
+  const clearTimers = (turn: OpenTurn) => {
+    clearClocks(turn)
+    if (turn.ceiling !== undefined) timers.clear(turn.ceiling)
+    turn.ceiling = undefined
   }
 
   /**
@@ -276,6 +296,32 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   }
 
   /**
+   * A running turn the host ends itself, with an alarm line and AHP's chat/error back: `code` names the end for the
+   * seat's ball and the log, `errorType` is the bounded class the Gateway keeps (hi-ahp-ext BOUNDED_ERROR_CODES).
+   */
+  const endWithError = (turn: OpenTurn, code: AhpHostCode, errorType: string, why: string) => {
+    endTracking(turn, code)
+    say("error", code, `delivery ${turn.deliveryId}: ${why}; the turn ends and its token is gone`)
+    turn.notify(
+      "action",
+      turnErrorAction({ chat: turn.chat, turnId: turn.turnId }, Math.max(0, now() - turn.startedAtMs), errorType, code),
+    )
+  }
+
+  /** The turn's ceiling, armed once when it starts running; a renewal never moves it. */
+  const armCeiling = (turn: OpenTurn) => {
+    turn.ceiling = timers.set(() => {
+      if (turns.get(turn.deliveryId) !== turn) return
+      endWithError(
+        turn,
+        "AHP_TURN_CEILING",
+        "SEAT_DID_NOT_ANSWER",
+        `${turn.seat.seat} did not end the turn within ${String(TURN_CEILING_MS / 60_000)} min of its start`,
+      )
+    }, TURN_CEILING_MS)
+  }
+
+  /**
    * The Gateway revoked the turn's token (an empty authenticate). It sends one only once the attempt is already over on
    * its side (gateway.ts #revokeHostToken): a turn it ended, a member removal (before its chat/turnCancelled), or a
    * renewal it refused. So the turn ends here by that name, at info: no chat/error back (the attempt is over), no alarm.
@@ -299,9 +345,21 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
    * live token anyway. `x-hh/turnProgress` is the Gateway's own report to the workspace, not a host frame.
    */
   const armClocks = (turn: OpenTurn) => {
-    clearTimers(turn)
+    clearClocks(turn)
     const renew = () => {
       if (turns.get(turn.deliveryId) !== turn) return
+      // @cto pmr-1211-D (HIGH): a token is asked only for a seat that shows life, or the Gateway would keep a dead seat's
+      // turn running for ever. Life is presence in Tribe, or a hightea.turn.end call for this delivery since the last ask.
+      if (!turn.touched && roster.wakeOf(turn.seat, true) === "unwakable") {
+        endWithError(
+          turn,
+          "AHP_SEAT_GONE",
+          "SEAT_UNREACHABLE",
+          `${turn.seat.seat} left Tribe and has not ended the turn`,
+        )
+        return
+      }
+      turn.touched = false
       say(
         "info",
         "AHP_TOKEN_RENEW_ASKED",
@@ -528,6 +586,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     turn.state = "running"
     armClocks(turn)
+    armCeiling(turn)
     say("info", "AHP_TURN_STARTED", `delivery ${deliveryId} turn ${turnId}: woke ${seat.seat}`)
     turn.notify("action", turnStartedAction(ids, clientSeq, startedAtMs))
   }
@@ -626,6 +685,8 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         `delivery ${request.deliveryId} was given to ${turn.seat.seat}, not ${request.caller}`,
       )
     }
+    // The seat is alive and at work on this delivery, whatever its presence reads at the next renewal ask.
+    turn.touched = true
     if (turn.state === "finishing") {
       throw new HostRefusal("AHP_REPLY_ALREADY_POSTED", `delivery ${request.deliveryId} is already ending`)
     }
