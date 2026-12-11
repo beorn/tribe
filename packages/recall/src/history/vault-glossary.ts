@@ -3,7 +3,7 @@
  * salience anchors even when they don't match the regex shapes in
  * prompt-filter.ts.
  *
- * Built lazily from `.km/state.db` on first use. Strict whitelist: only
+ * Built lazily from the bound km2 dataset index on first use. Strict whitelist: only
  * pulls names from positions where being "named" implies project vocab,
  * not arbitrary `name` fields. Specifically:
  *
@@ -22,7 +22,7 @@
  * Past 200 entries is a smell; past 500 means we're indexing noise.
  */
 
-import { isContentWord, isStopword, openVaultDb, promptWords, type PromptWord } from "./vault-fts.ts"
+import { isContentWord, isStopword, openVaultIndex, promptWords, type PromptWord } from "./vault-fts.ts"
 
 /** The vault the glossary below was read from: the caller names it, one glossary per path (@cto 456e6e77). */
 let glossaryPath: string | null = null
@@ -71,27 +71,23 @@ const SHORT_EXPLICIT_ALIASES: ReadonlySet<string> = new Set([
  */
 const PROJECT_DIRS: ReadonlyArray<string> = ["vendor/", "apps/", "packages/", "hub/"]
 
-function buildGlossary(vaultDb: string): Set<string> | null {
+async function buildGlossary(vaultDb: string): Promise<Set<string> | null> {
   if (glossaryPath === vaultDb) return glossarySet
-  // A vault that cannot be opened refuses here on every call. The handle is openVaultDb's kept one, so a failed query
-  // below leaves it open for the next call rather than closing it.
-  const db = openVaultDb(vaultDb)
+  // A vault that cannot be opened refuses here on every call. The handle is openVaultIndex's kept one, so a failed
+  // query below leaves it open for the next call rather than closing it.
+  const idx = await openVaultIndex(vaultDb)
 
   const out = new Set<string>(EXPLICIT_ALIASES.map((s) => s.toLowerCase()))
 
   try {
-    const pathRows = db.prepare(`SELECT DISTINCT fs_path FROM nodes WHERE fs_path IS NOT NULL`).all() as Array<{
-      fs_path: string
-    }>
-
+    const docs = idx.documents()
     const dirs = new Set<string>()
-    for (const { fs_path } of pathRows) {
+    const roots = new Set<string>()
+
+    for (const { id: fs_path } of docs) {
       const firstSlash = fs_path.indexOf("/")
       if (firstSlash > 0 && !fs_path.startsWith("@")) dirs.add(fs_path.slice(0, firstSlash).toLowerCase())
 
-      // Direct file basenames (strict — only when the file looks like a
-      // dotfile-or-readme variant; full lowercase basenames are too noisy
-      // to whitelist wholesale).
       const lastSlash = fs_path.lastIndexOf("/")
       const basename = lastSlash >= 0 ? fs_path.slice(lastSlash + 1) : fs_path
       const lower = basename.toLowerCase()
@@ -102,10 +98,6 @@ function buildGlossary(vaultDb: string): Set<string> | null {
         lower === "package.json" ||
         lower === "tsconfig.json"
       ) {
-        // Add the full filename only — NOT the stem. "claude" / "agents"
-        // / "readme" / "package" / "tsconfig" are too common as bare
-        // English words to use as salience anchors. The dotted form
-        // ("CLAUDE.md") is itself the distinctive marker.
         out.add(lower)
       }
 
@@ -120,42 +112,26 @@ function buildGlossary(vaultDb: string): Set<string> | null {
         }
         break
       }
-    }
 
-    // Bead canonical-form scopes from sigil-prefixed paths.
-    // `@km/<scope>/<slug>` → add only <scope> when the scope is a
-    // distinctive project area (km-tui, km-storage, km-beads, ...). Slugs
-    // are too varied and almost always contain common English words —
-    // including them would let "migration" / "testing" / "performance"
-    // through as anchors.
-    const beadRows = db
-      .prepare(
-        `SELECT DISTINCT fs_path FROM nodes
-         WHERE fs_path LIKE '@%/%'`,
-      )
-      .all() as Array<{ fs_path: string }>
-
-    const roots = new Set<string>()
-    for (const { fs_path } of beadRows) {
-      const parts = fs_path.replace(/\.md$/, "").split("/")
-      const root = parts[0]?.slice(1)
-      if (root && root.length >= 2 && /^[a-z][a-z0-9-]*$/.test(root)) roots.add(root)
-      // parts[0] = "@km", parts[1] = scope. Only the scope.
-      const scope = parts[1]
-      if (scope && scope.length >= 4 && /^[a-z][a-z0-9-]*$/.test(scope)) {
-        out.add(scope)
+      // Bead canonical-form scopes from sigil-prefixed paths (`@km/<scope>/<slug>` -> root + scope).
+      if (fs_path.startsWith("@") && firstSlash > 1) {
+        const parts = fs_path.replace(/\.md$/, "").split("/")
+        const root = parts[0]?.slice(1)
+        if (root && root.length >= 2 && /^[a-z][a-z0-9-]*$/.test(root)) roots.add(root)
+        const scope = parts[1]
+        if (scope && scope.length >= 4 && /^[a-z][a-z0-9-]*$/.test(scope)) {
+          out.add(scope)
+        }
       }
     }
 
-    // Recorded together, and only once both queries answered: a failure is never cached, so the next call tries again.
+    // Recorded together, and only once the index answered: a failure is never cached, so the next call tries again.
     glossaryPath = vaultDb
     glossarySet = out
     rootScopeSet = roots
     vaultDirSet = dirs
     return out
   } catch (error) {
-    // A query that fails on an open vault is a broken store, not an unavailable boost: it says so and names the vault,
-    // which SQLite's own message does not (@cto 159a5acb).
     throw new Error(`vault glossary ${vaultDb}: ${error instanceof Error ? error.message : String(error)}`, {
       cause: error,
     })
@@ -187,8 +163,8 @@ const PROPER = /^[A-Z][a-z]+$/u
  * the verbatim prompt: searchVault tries every term together first. `vaultDb` is the vault whose scopes and glossary
  * count as identifiers, named by the caller; null, only the shapes and proper nouns do.
  */
-export function deriveVaultAnchor(prompt: string, vaultDb: string | null): VaultAnchor | null {
-  const glossary = vaultDb === null ? null : buildGlossary(vaultDb)
+export async function deriveVaultAnchor(prompt: string, vaultDb: string | null): Promise<VaultAnchor | null> {
+  const glossary = vaultDb === null ? null : await buildGlossary(vaultDb)
   const roots = glossary === null ? null : rootScopeSet
   const dirs = glossary === null ? null : vaultDirSet
   const words = promptWords(prompt)

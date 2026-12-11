@@ -10,6 +10,7 @@ import { Database } from "bun:sqlite"
 import { safeRemoveSync } from "removely"
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { unavailableCostMethods } from "../helpers/llm-mock.ts"
+import { makeKmVault } from "../helpers/km-vault.ts"
 
 process.env.RECALL_DB_PATH = ":memory:"
 
@@ -124,48 +125,27 @@ function seedRankedMessage(id: string, content: string, toolName: string | null)
   ).run(`msg-${id}`, `sess-${id}`, "assistant", content, toolName, null, now)
 }
 
-// Minimal km vault db (`.km/state.db` shape) — mirrors
-// vault-fts-fail-closed.test.ts's seedKmVaultDb. A single titled/pathed
-// node is enough to prove rawSearch() reaches the vault at all.
-function seedVaultDb(dbPath: string, content: string, secondContent?: string): void {
-  const db = new Database(dbPath)
-  for (const sql of [
-    `
-    CREATE TABLE nodes (
-      rowid INTEGER PRIMARY KEY,
-      id TEXT,
-      parent_id TEXT,
-      fs_path TEXT,
-      name TEXT,
-      title TEXT,
-      content TEXT
-    );`,
-    `    CREATE VIRTUAL TABLE nodes_fts USING fts5(
-      id, name, title, content,
-      content='nodes',
-      content_rowid='rowid',
-      prefix='2,3,4',
-      tokenize='unicode61 tokenchars ''@#+~'''
-    );`,
-    `    CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
-      INSERT INTO nodes_fts(rowid, id, name, title, content)
-      VALUES (new.rowid, new.id, new.name, new.title, new.content);
-    END;`,
-  ]) {
-    db.exec(assertSingleStatement(sql))
-  }
-  const insert = db.prepare("INSERT INTO nodes (id, fs_path, name, title, content) VALUES (?, ?, ?, ?, ?)")
-  insert.run("@i/vault-raw-fixture", "hub/vault-raw-fixture.md", "vault-raw-fixture", "Vault raw-mode fixture", content)
-  if (secondContent !== undefined) {
-    insert.run(
-      "@i/vault-raw-fixture-2",
-      "hub/vault-raw-fixture-2.md",
-      "vault-raw-fixture-2",
-      "Vault raw-mode fixture two",
-      secondContent,
-    )
-  }
-  db.close()
+// Minimal km2 dataset vault index — built through @ds/core via makeKmVault.
+async function seedVaultDb(dbPath: string, content: string, secondContent?: string): Promise<void> {
+  const nodes = [
+    {
+      id: "@i/vault-raw-fixture",
+      fsPath: "hub/vault-raw-fixture.md",
+      title: "Vault raw-mode fixture",
+      content,
+    },
+    ...(secondContent === undefined
+      ? []
+      : [
+          {
+            id: "@i/vault-raw-fixture-2",
+            fsPath: "hub/vault-raw-fixture-2.md",
+            title: "Vault raw-mode fixture two",
+            content: secondContent,
+          },
+        ]),
+  ]
+  await makeKmVault(dbPath, nodes, true)
 }
 
 function zeroAgentResult(
@@ -688,9 +668,9 @@ describe("recall search output", () => {
   // the operator's repro used: `bun recall "..." --raw --since 120d`.
   test("raw mode includes vault matches (beads/docs), not just transcript hits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-raw-vault-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      seedVaultDb(dbPath, "vaultrawneedle only lives in the km vault, never in a session transcript")
+      await seedVaultDb(dbPath, "vaultrawneedle only lives in the km vault, never in a session transcript")
       bindVaultDb(dbPath)
 
       await cmdSearch("vaultrawneedle", { raw: true, project: "*" })
@@ -710,9 +690,9 @@ describe("recall search output", () => {
   // through bindVaultDb (the CLI half is witnessed in cli-vault-db.test.ts).
   test("an unbound search says the vault is not bound; a bound vault is searched", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-bound-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      seedVaultDb(dbPath, "vaultboundneedle only lives in the km vault")
+      await seedVaultDb(dbPath, "vaultboundneedle only lives in the km vault")
 
       await cmdSearch("vaultboundneedle", { raw: true, project: "*" })
       expect(callsText(errSpy)).toContain("vault: not bound (pass --vault-db)")
@@ -733,7 +713,7 @@ describe("recall search output", () => {
   // degradation, exits 3, and ends the process after printing; raw search makes no receipt and loads no model.
   test("a bound normal search without RECALL_EMBED_MODEL keeps the vault hits, exits 3 and ends the process", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-semantic-unset-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     const savedModel = process.env.RECALL_EMBED_MODEL
     const previousExitCode = process.exitCode
     const previousLlmDir = process.env.TRIBE_LLM_DIR
@@ -746,7 +726,7 @@ describe("recall search output", () => {
     delete process.env.RECALL_EMBED_MODEL
     delete process.env.TRIBE_LLM_DIR
     try {
-      seedVaultDb(dbPath, "vaultsemanticneedle only lives in the km vault")
+      await seedVaultDb(dbPath, "vaultsemanticneedle only lives in the km vault")
       bindVaultDb(dbPath)
       setIndexMeta(getDb(), "last_rebuild", new Date().toISOString())
 
@@ -772,10 +752,10 @@ describe("recall search output", () => {
 
   test("a bound raw search makes no vault semantic receipt and loads no model", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-semantic-raw-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never)
     try {
-      seedVaultDb(dbPath, "vaultsemanticrawneedle only lives in the km vault")
+      await seedVaultDb(dbPath, "vaultsemanticrawneedle only lives in the km vault")
       bindVaultDb(dbPath)
 
       await cmdSearch("vaultsemanticrawneedle", { raw: true, json: true, project: "*" })
@@ -794,9 +774,9 @@ describe("recall search output", () => {
 
   test('raw mode JSON includes vault matches with contentType "vault"', async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-raw-vault-json-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      seedVaultDb(dbPath, "vaultrawjsonneedle only lives in the km vault")
+      await seedVaultDb(dbPath, "vaultrawjsonneedle only lives in the km vault")
       bindVaultDb(dbPath)
 
       await cmdSearch("vaultrawjsonneedle", { raw: true, json: true, project: "*" })
@@ -814,9 +794,9 @@ describe("recall search output", () => {
 
   test("raw mode applies limit to vault results", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-raw-vault-limit-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      seedVaultDb(dbPath, "vaultlimitneedle first", "vaultlimitneedle second")
+      await seedVaultDb(dbPath, "vaultlimitneedle first", "vaultlimitneedle second")
       bindVaultDb(dbPath)
 
       await cmdSearch("vaultlimitneedle", { raw: true, json: true, limit: "1", project: "*" })
@@ -836,9 +816,9 @@ describe("recall search output", () => {
     ["--include messages", { include: "messages" }],
   ])("raw mode excludes unfilterable vault rows with %s", async (_label, filter) => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-raw-vault-filter-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      seedVaultDb(dbPath, "vaultfilterneedle only lives in the km vault")
+      await seedVaultDb(dbPath, "vaultfilterneedle only lives in the km vault")
       bindVaultDb(dbPath)
       if ("session" in filter) seedMessage("vaultfilterneedle selected session")
 
@@ -929,7 +909,7 @@ describe("recall search output", () => {
     // The existing vault-only cases cannot catch research or memory rows
     // leaking into a query labeled "questions only" (23189).
     const dir = mkdtempSync(join(tmpdir(), "tribe-raw-role-filter-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
       seedMessage("rolefilterneedle user question")
       seedRankedMessage("reply", "rolefilterneedle assistant response", null)
@@ -941,7 +921,7 @@ describe("recall search output", () => {
            VALUES (?, ?, ?, ?, ?, ?)`,
         ).run(type, type, "/test/km", type, "rolefilterneedle project knowledge", Date.now())
       }
-      seedVaultDb(dbPath, "rolefilterneedle vault knowledge")
+      await seedVaultDb(dbPath, "rolefilterneedle vault knowledge")
       bindVaultDb(dbPath)
 
       await cmdSearch("rolefilterneedle", { raw: true, json: true, project: "*", ...filter })
@@ -1145,9 +1125,9 @@ describe("recall search output", () => {
       // Stamp the index fresh so the age verdict alone is complete; only the refresh receipt can lower it.
       const seeded = new Database(dbPath)
       try {
-        seeded.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_rebuild', ?)").run(
-          new Date().toISOString(),
-        )
+        seeded
+          .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('last_rebuild', ?)")
+          .run(new Date().toISOString())
       } finally {
         seeded.close()
       }
@@ -1184,7 +1164,6 @@ describe("recall search output", () => {
       safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
     }
   })
-
 
   // @failure Raw JSON omits message UUIDs, making message-level matches unidentifiable.
   // @level l1
@@ -1734,8 +1713,8 @@ describe("recall search output", () => {
       const dir = mkdtempSync(join(tmpdir(), "recall-s1-golden-"))
       try {
         seedGoldenFixture()
-        const vaultPath = join(dir, "state.db")
-        seedVaultDb(vaultPath, "goldenneedle vault body")
+        const vaultPath = join(dir, "index.db")
+        await seedVaultDb(vaultPath, "goldenneedle vault body")
         bindVaultDb(vaultPath)
 
         await cmdSearch("goldenneedle", { raw: true, limit: "5", project: "*" })
@@ -1970,8 +1949,8 @@ describe("recall search output", () => {
             .prepare("UPDATE content SET timestamp = ?")
             .run(NOW - HOUR / 2)
           setIndexMeta(getDb(), "last_rebuild", new Date(NOW).toISOString())
-          const vaultPath = join(dir, "state.db")
-          seedVaultDb(vaultPath, "recent alpha beta gamma delta")
+          const vaultPath = join(dir, "index.db")
+          await seedVaultDb(vaultPath, "recent alpha beta gamma delta")
           bindVaultDb(vaultPath)
 
           await cmdSearch(undefined, { raw: true, json: true, project: "*", ...filter })

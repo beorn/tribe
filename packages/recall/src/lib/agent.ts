@@ -189,7 +189,10 @@ export async function recallAgent(query: string, options: AgentRecallOptions = {
   // ──────────────────────────────────────────────────────────────────────
   // Issue ids the question itself names are required matches (28593): resolved by vault id first, so a five-digit
   // number that names no node stays a number, and deterministic, so no planner round can drop or substitute them.
-  const requiredResolution: RequiredIdResolution = resolveRequiredIssueIds(query, options.vaultDb ?? getVaultDbPath())
+  const requiredResolution: RequiredIdResolution = await resolveRequiredIssueIds(
+    query,
+    options.vaultDb ?? getVaultDbPath(),
+  )
   const requiredIds = requiredResolution.required
 
   const planR1 = await planQuery(query, context, {
@@ -232,7 +235,7 @@ export async function recallAgent(query: string, options: AgentRecallOptions = {
     return fallthrough(query, options, startedAt, rounds, decision, contextChars, plannerCalls, llm)
   }
 
-  const fanoutR1 = fanoutSearch(db, variantsR1, {
+  const fanoutR1 = await fanoutSearch(db, variantsR1, {
     limit,
     sinceTime,
     projectFilter,
@@ -315,7 +318,7 @@ export async function recallAgent(query: string, options: AgentRecallOptions = {
         log(`agent: round 2 plan → ${variantsR2.length} NEW variants (planner=${planR2.model} ${planR2.elapsedMs}ms)`)
 
         if (variantsR2.length > 0) {
-          const fanoutR2 = fanoutSearch(db, variantsR2, {
+          const fanoutR2 = await fanoutSearch(db, variantsR2, {
             limit,
             sinceTime,
             projectFilter,

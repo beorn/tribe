@@ -450,7 +450,7 @@ async function runAgentSearch(query: string, options: SearchOptions, base: Recal
   printAgentTrace(result, !!options.debugPlan)
 
   if (result.results.length === 0) {
-    const rawProbe = probeLiteralRawMatches(query, base)
+    const rawProbe = await probeLiteralRawMatches(query, base)
     if (rawProbe && rawProbe.result.results.length > 0) {
       console.log(
         `${YELLOW}⚠ recall: agent variants missed literal raw matches; showing raw hits for "${rawProbe.token}".${RESET}\n`,
@@ -494,19 +494,22 @@ function literalRawProbeTokens(query: string): string[] {
     .slice(0, 5)
 }
 
-function probeLiteralRawMatches(query: string, base: RecallOptions): { token: string; result: RecallResult } | null {
+async function probeLiteralRawMatches(
+  query: string,
+  base: RecallOptions,
+): Promise<{ token: string; result: RecallResult } | null> {
   const tokens = literalRawProbeTokens(query)
   if (tokens.length === 0) return null
 
   const db = getDb()
-  const sessionTitles = retrieveCandidates({ db, query: "", titles: true }).titles
+  const sessionTitles = (await retrieveCandidates({ db, query: "", titles: true })).titles
   const limit = base.limit ?? 10
   const { sinceTime, untilTime } = resolveSearchWindow(base.since, base.until)
   const projectFilter = base.projectFilter
 
   for (const token of tokens) {
     const start = Date.now()
-    const { messages: messageResults, projectContent: contentResults } = retrieveCandidates({
+    const { messages: messageResults, projectContent: contentResults } = await retrieveCandidates({
       db,
       query: token,
       messages: { limit, sinceTime, untilTime, projectFilter, snippetTokens: 200 },
@@ -1053,7 +1056,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
   }
 
   const candidates = query
-    ? retrieveCandidates({
+    ? await retrieveCandidates({
         db,
         query,
         ...(searchMessages ? { messages: messageOpts } : {}),
@@ -1071,7 +1074,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
         ...(!vaultFilterActive ? { vault: { limit, dbPath: vaultDb } } : {}),
         titles: true,
       })
-    : retrieveCandidates({ db, query: "", titles: true })
+    : await retrieveCandidates({ db, query: "", titles: true })
 
   // Search messages table if needed
   let messageResults: {

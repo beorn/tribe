@@ -31,7 +31,7 @@ describe("the vault rides the recall call, so the deadline Worker searches it", 
     const dir = mkdtempSync(join(realpathSync(tmpdir()), "recall-deadline-vault-"))
     const recall = createDeadlineRecall({ deadlineMs: 10_000, workerUrl: IN_MEMORY })
     try {
-      const vaultDb = makeKmVault(dir, [
+      const vaultDb = await makeKmVault(dir, [
         {
           id: "@i/search/27897-memory-system",
           fsPath: "@i/search/27897-memory-system.md",
@@ -62,7 +62,7 @@ describe("25071 stopgap: recall that outlives its deadline is skipped, loudly", 
     const started = performance.now()
     try {
       const result = await runInjectDelta(SALIENT, createMemorySeenStore(), {
-        vaultDb: "/fixture/vault/.km/state.db",
+        vaultDb: "/fixture/vault/.km2/index.db",
         deps: { recall, ensureProjectSourcesIndexed: () => {}, deriveVaultAnchor: () => null },
       })
       expect(performance.now() - started).toBeLessThan(2500)

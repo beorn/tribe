@@ -10,7 +10,7 @@
  */
 import type { Database } from "bun:sqlite"
 import { existsSync, realpathSync } from "node:fs"
-import { basename, dirname } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { createStore } from "@tobilu/qmd/store"
 import {
   modelIdentity,
@@ -31,17 +31,26 @@ import {
   vaultEmbedGenerationMismatch,
   type VaultEmbedContract,
 } from "./vault-embed-store.ts"
-import { openVaultDb } from "./vault-fts.ts"
+import { openVaultIndex } from "./vault-fts.ts"
 
-/** km keeps a vault's database at `<root>/.km/state.db`; fs_path values resolve against `<root>`. */
-export function vaultRootOf(stateDbPath: string): string {
-  const dir = dirname(stateDbPath)
-  if (basename(dir) !== ".km") {
-    throw new Error(
-      `--vault-db ${stateDbPath} is not <vault root>/.km/state.db, so the vault's file paths have no root to resolve against`,
-    )
+/**
+ * Resolve the vault root directory from a bound vault index path:
+ * - km2 sub-vault: `<repo>/.git/km2/sub-<name>/index.db` -> `<repo>/<name>`
+ * - km2 repo-root: `<root>/.git/km2/index.db` -> `<root>`
+ * - standalone: `<root>/.km2/index.db` -> `<root>`
+ */
+export function vaultRootOf(vaultDbPath: string): string {
+  const dir = dirname(vaultDbPath)
+  const dirName = basename(dir)
+  if (dirName === ".km" || dirName === ".km2") return dirname(dir)
+  const parent = dirname(dir)
+  if (dirName === "km2" && basename(parent) === ".git") return dirname(parent)
+  if (dirName.startsWith("sub-") && basename(parent) === "km2" && basename(dirname(parent)) === ".git") {
+    return join(dirname(dirname(parent)), dirName.slice("sub-".length))
   }
-  return dirname(dir)
+  throw new Error(
+    `--vault-db ${vaultDbPath} is not a recognized vault index path (<repo>/.git/km2[/sub-<name>]/index.db or <root>/.km2/index.db), so the vault's file paths have no root to resolve against`,
+  )
 }
 
 export interface VaultEmbedPassReport extends VaultEmbedRefreshReport {
@@ -127,7 +136,8 @@ export async function runVaultEmbedSeed(
     const report = await seedVaultEmbeddingsFromQmd({
       db: options.db,
       qmdDb: qmd.db as unknown as Database,
-      vaultDb: openVaultDb(vaultId),
+      vaultIndex: await openVaultIndex(vaultId),
+      vaultRoot: vaultRootOf(vaultId),
       vaultId,
       generation,
       contract,
@@ -163,7 +173,7 @@ export async function runVaultEmbedPass(options: VaultEmbedPassOptions): Promise
     (runtime ??= (options.runtime ?? ((c) => createQmdEmbedRuntime(c, env)))(contract))
   const report = await refreshVaultEmbeddings({
     db,
-    vaultDb: openVaultDb(vaultId),
+    vaultIndex: await openVaultIndex(vaultId),
     vaultId,
     vaultRoot,
     generation,

@@ -77,7 +77,7 @@ const PROJECT_CONTENT_TYPES: ContentType[] = [
  * query; content searches remain separate work. Neither a survivor limit nor
  * the planner's latency establishes a bound on the whole fanout.
  */
-export function fanoutSearch(db: Database, variants: string[], opts: FanoutOptions): FanoutResult {
+export async function fanoutSearch(db: Database, variants: string[], opts: FanoutOptions): Promise<FanoutResult> {
   const startedAt = Date.now()
   const {
     limit,
@@ -88,7 +88,7 @@ export function fanoutSearch(db: Database, variants: string[], opts: FanoutOptio
     perVariantLimit = Math.max(5, Math.ceil(limit / 2)),
   } = opts
 
-  const sessionTitles = retrieveCandidates({ db, query: "", titles: true }).titles
+  const sessionTitles = (await retrieveCandidates({ db, query: "", titles: true })).titles
 
   // doc-key → aggregated record. doc-key is `${type}:${sessionId}` to match
   // the existing dedup convention in lib/history/search.ts.
@@ -138,7 +138,7 @@ export function fanoutSearch(db: Database, variants: string[], opts: FanoutOptio
 
     // Messages
     try {
-      const res = retrieveCandidates({ db, query: variant, messages: msgOpts }).messages
+      const res = (await retrieveCandidates({ db, query: variant, messages: msgOpts })).messages
       if (res.hook?.capped) skipped.push(res.hook.capped)
       totalQueries++
       rawHits += res.results.length
@@ -159,7 +159,7 @@ export function fanoutSearch(db: Database, variants: string[], opts: FanoutOptio
 
     // Project knowledge (no time filter)
     try {
-      const res = retrieveCandidates({ db, query: variant, projectContent: projectContentOpts }).projectContent
+      const res = (await retrieveCandidates({ db, query: variant, projectContent: projectContentOpts })).projectContent
       totalQueries++
       rawHits += res.results.length
       for (const r of res.results) {

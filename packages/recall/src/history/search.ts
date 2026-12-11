@@ -32,7 +32,6 @@ import {
   ONE_DAY_MS,
   THIRTY_DAYS_MS,
   SynthesisFailure,
-  rejectedQuerySkip,
 } from "./recall-shared.ts"
 import type {
   IndexProvenanceDetail,
@@ -405,33 +404,33 @@ export interface CandidateRequest {
   vault?: { limit: number; dbPath: string | null }
   titles?: boolean
   /** Retain the caller's phase accounting without a second query path. */
-  measure?: <T>(leg: CandidateLeg, run: () => T) => T
+  measure?: <T>(leg: CandidateLeg, run: () => Promise<T> | T) => Promise<T> | T
 }
 
 /** One read-only query boundary for Recall's normal, raw and planned variants. */
-export function retrieveCandidates(request: CandidateRequest) {
+export async function retrieveCandidates(request: CandidateRequest) {
   const legs: CandidateLeg[] = []
-  const run = <T>(leg: CandidateLeg, query: () => T): T => {
+  const run = async <T>(leg: CandidateLeg, query: () => Promise<T> | T): Promise<T> => {
     legs.push(leg)
-    return request.measure ? request.measure(leg, query) : query()
+    return request.measure ? await request.measure(leg, query) : await query()
   }
   const messageOptions = request.messages
   const contentOptions = request.projectContent
   const vaultOptions = request.vault
   const messages = messageOptions
-    ? run("messages", () => ftsSearchWithSnippet(request.db, request.query, messageOptions))
+    ? await run("messages", () => ftsSearchWithSnippet(request.db, request.query, messageOptions))
     : { results: [], total: null }
   const projectContent = contentOptions
-    ? run("project_content", () => searchAll(request.db, request.query, contentOptions))
+    ? await run("project_content", () => searchAll(request.db, request.query, contentOptions))
     : { results: [], total: null }
   const vault = vaultOptions
-    ? run("vault", () => searchVault(request.query, vaultOptions.limit, vaultOptions.dbPath))
+    ? await run("vault", () => searchVault(request.query, vaultOptions.limit, vaultOptions.dbPath))
     : null
-  const titles = request.titles ? run("titles", getAllSessionTitles) : new Map<string, string>()
+  const titles = request.titles ? await run("titles", getAllSessionTitles) : new Map<string, string>()
   return { messages, projectContent, vault, titles, legs }
 }
 
-export type CandidateSet = ReturnType<typeof retrieveCandidates>
+export type CandidateSet = Awaited<ReturnType<typeof retrieveCandidates>>
 
 /** One event-loop turn: timers, I/O and a started native call's completion all get to run. */
 const nextTurn = () =>
@@ -449,12 +448,12 @@ export async function retrieveCandidatesYielding(
 ): Promise<CandidateSet> {
   const { messages, projectContent, vault, titles, ...shared } = request
   await turn()
-  const m = retrieveCandidates({ ...shared, ...(messages ? { messages } : {}) })
+  const m = await retrieveCandidates({ ...shared, ...(messages ? { messages } : {}) })
   await turn()
-  const p = retrieveCandidates({ ...shared, ...(projectContent ? { projectContent } : {}) })
+  const p = await retrieveCandidates({ ...shared, ...(projectContent ? { projectContent } : {}) })
   await turn()
-  const v = retrieveCandidates({ ...shared, ...(vault ? { vault } : {}) })
-  const t = titles ? retrieveCandidates({ ...shared, titles }) : null
+  const v = await retrieveCandidates({ ...shared, ...(vault ? { vault } : {}) })
+  const t = titles ? await retrieveCandidates({ ...shared, titles }) : null
   return {
     messages: m.messages,
     projectContent: p.projectContent,
@@ -529,10 +528,10 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
   const runs = (name: RecallPhase): boolean => options.phases === undefined || options.phases.includes(name)
   const skipped: RecallSkip[] = []
   const phases: Record<string, number> = {}
-  const phase = <T>(name: string, run: () => T): T => {
+  const phase = async <T>(name: string, run: () => Promise<T> | T): Promise<T> => {
     const began = performance.now()
     try {
-      return run()
+      return await run()
     } finally {
       phases[name] = (phases[name] ?? 0) + performance.now() - began
     }
@@ -672,7 +671,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     const legStarted = semantic?.ok === true
     const candidates = legStarted
       ? await retrieveCandidatesYielding(candidateRequest)
-      : retrieveCandidates(candidateRequest)
+      : await retrieveCandidates(candidateRequest)
     const messageResults = candidates.messages
     const projectContentResults = candidates.projectContent
     const vault = candidates.vault
@@ -702,7 +701,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       )
     }
 
-    // Vault FTS — opt-in: searches the km tree db (.km/state.db) the call names (options.vaultDb, its only binding:
+    // Vault FTS — opt-in: searches the km2 dataset index (index.db) the call names (options.vaultDb, its only binding:
     // @cto 456e6e77). Beads, design docs, CLAUDE.md, and hub/* docs are higher signal than
     // transcript fragments, so we boost vault hits with a strong negative
     // rank (more negative = better).
@@ -730,10 +729,10 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       let scanMs = 0
       let mergeMs = 0
       let chunksScanned = 0
-      const timed = <T>(run: () => T, took: (ms: number) => void): T => {
+      const timed = async <T>(run: () => Promise<T> | T, took: (ms: number) => void): Promise<T> => {
         const began = clock()
         try {
-          return run()
+          return await run()
         } finally {
           took(clock() - began)
         }
@@ -745,13 +744,18 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
         const vector = await embedding.settle(options.deps?.vaultQueryTimeoutMs).finally(() => {
           settleEnd = clock()
         })
-        const ranked = timed(
+        const ranked = await timed(
           () => leg.rankVaultSemantic(db, vaultDb, vector, limit * 2),
           (ms) => (scanMs = ms),
         )
         chunksScanned = ranked.scanned
-        const fused = timed(
-          () => leg.fuseVaultMatches(vaultMatches, ranked.hits, leg.readVaultPhraseHolds(vaultDb, query, vaultMatches)),
+        const fused = await timed(
+          async () =>
+            leg.fuseVaultMatches(
+              vaultMatches,
+              ranked.hits,
+              await leg.readVaultPhraseHolds(vaultDb, query, vaultMatches),
+            ),
           (ms) => (mergeMs = ms),
         )
         vaultMatches = fused.matches
@@ -807,14 +811,16 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     }
 
     // Title enrichment follows the lexical and synonym reads, as before.
-    const sessionTitles = retrieveCandidates({ db, query: "", titles: runs("titles"), measure: phase }).titles
+    const sessionTitles = (await retrieveCandidates({ db, query: "", titles: runs("titles"), measure: phase })).titles
 
     // Search current (live) session — not yet indexed.
     // Skipped when excludeCurrentSession is set (the inject path uses this to
     // break the autocatalytic loop where current-session transcript fragments
     // get re-emitted as if they were prior memory).
     const liveStart = Date.now()
-    const liveResults = phase("live_session", () => (excludeCurrentSession ? [] : searchLiveSession(query, limit)))
+    const liveResults = await phase("live_session", () =>
+      excludeCurrentSession ? [] : searchLiveSession(query, limit),
+    )
     const liveMs = Date.now() - liveStart
     if (liveResults.length > 0) {
       log(`live session: ${liveResults.length} matches (${liveMs}ms)`)

@@ -15,7 +15,7 @@
  */
 
 import { log } from "../history/recall-shared.ts"
-import { openVaultDb } from "../history/vault-fts.ts"
+import { openVaultIndex } from "../history/vault-fts.ts"
 import type { FanoutResult } from "./fanout.ts"
 import { PLAN_BUCKET_KEYS, type QueryPlan } from "./plan.ts"
 
@@ -53,7 +53,7 @@ export function extractIssueIdCandidates(query: string): string[] {
  * An unbound vault does not switch rule 1 off: the digits stay required and the log says they were taken unverified,
  * because dropping them would re-open 28593 exactly where nobody could see why.
  */
-export function resolveRequiredIssueIds(query: string, vaultDb: string | null): RequiredIdResolution {
+export async function resolveRequiredIssueIds(query: string, vaultDb: string | null): Promise<RequiredIdResolution> {
   const candidates = extractIssueIdCandidates(query)
   if (candidates.length === 0) return { required: [], unconfirmed: [], unverified: false }
 
@@ -64,13 +64,13 @@ export function resolveRequiredIssueIds(query: string, vaultDb: string | null): 
     return { required: candidates, unconfirmed: [], unverified: true }
   }
 
-  const db = openVaultDb(vaultDb)
-  const lookup = db.prepare("SELECT 1 AS hit FROM nodes WHERE name LIKE ?1 OR fs_path LIKE ?2 LIMIT 1")
+  const docs = (await openVaultIndex(vaultDb)).documents()
   const required: string[] = []
   const unconfirmed: string[] = []
   for (const id of candidates) {
-    const hit = lookup.get(`${id}-%`, `%/${id}-%`)
-    if (hit) required.push(id)
+    const prefix = `${id}-`
+    const segment = `/${id}-`
+    if (docs.some((d) => d.id.startsWith(prefix) || d.id.includes(segment))) required.push(id)
     else unconfirmed.push(id)
   }
   log(

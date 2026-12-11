@@ -39,7 +39,7 @@ import { TRIBE_METHODS, RECALL_PROTOCOL_VERSION } from "../../../../plugins/clau
 // activity log catches it (km-tribe.activity-log phase 2).
 import { emitHookJson as envelopeEmitHookJson } from "../../../injection-envelope/src/emit.ts"
 import { flushInjectionFileWriters } from "../../../injection-envelope/src/debug.ts"
-import { getVaultDb, getVaultDbPath, searchVault } from "../history/vault-fts.ts"
+import { getVaultDbPath, getVaultIndex, searchVault } from "../history/vault-fts.ts"
 import { runBoundedProcessCommand, type BoundedProcessBounds } from "./bounded-process.ts"
 
 /** The call-line vault binding (`tribe hook <event> --vault-db`), for the dispatcher that loads this by path (25149 a3). */
@@ -494,19 +494,14 @@ async function preCompactGit(subjectRoot: string, args: readonly string[]): Prom
 }
 
 /** The in-progress beads from the bound vault, or the reason they could not be read — never a silent empty list. */
-function preCompactInProgressBeads(): string[] {
+async function preCompactInProgressBeads(): Promise<string[]> {
   try {
-    const db = getVaultDb()
-    if (!db) return ["(beads unavailable — no --vault-db bound to this hook line)"]
-    const rows = db
-      .prepare(
-        "SELECT fs_path, title FROM nodes WHERE task_status = 'wip' AND fs_path IS NOT NULL ORDER BY parent_idx, item LIMIT 40",
-      )
-      .all() as { fs_path: string; title: string | null }[]
+    const idx = await getVaultIndex()
+    if (!idx) return ["(beads unavailable — no --vault-db bound to this hook line)"]
+    const page = idx.read({ field: "status", op: "=", value: "wip" }, { limit: 40 })
+    const rows = idx.rows(page.ids)
     if (rows.length === 0) return ["(none)"]
-    return rows.map((row) =>
-      row.title === null || row.title.length === 0 ? row.fs_path : `${row.fs_path} — ${row.title}`,
-    )
+    return rows.map((row) => (row.title.length === 0 ? row.id : `${row.id} — ${row.title}`))
   } catch (err) {
     return [`(beads unavailable — ${err instanceof Error ? err.message : String(err)})`]
   }
@@ -571,7 +566,7 @@ export async function cmdPreCompact(): Promise<void> {
     if (shortId.length > 0) {
       try {
         // Reads the bound path at this boundary: one of the two non-recall readers left on the binding (@cto 456e6e77).
-        const match = searchVault(shortId, 5, getVaultDbPath()).matches.find(
+        const match = (await searchVault(shortId, 5, getVaultDbPath())).matches.find(
           (m) => m.fsPath !== null && m.fsPath.endsWith(".md"),
         )
         trackingBead = match?.fsPath ?? null
@@ -594,7 +589,7 @@ export async function cmdPreCompact(): Promise<void> {
     out.push(`# Session State at Compact Time (session: ${shortId.length > 0 ? shortId : "unknown"})`)
     out.push("")
     out.push("## In-Progress Beads")
-    out.push(...preCompactInProgressBeads())
+    out.push(...(await preCompactInProgressBeads()))
     out.push("")
     out.push("## Recent Commits")
     out.push(await preCompactGit(subjectRoot, ["log", "--oneline", "-10"]))
