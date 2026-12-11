@@ -15,8 +15,9 @@
  * the rate monitor. Its env settings are ignored, and the start line says so.
  */
 
+import { atomicWriteFileSync } from "@bearly/durable-file"
 import { createLogger } from "loggily"
-import { dirname } from "node:path"
+import { dirname, join } from "node:path"
 import { resolveGitHubWatchlistPath } from "tribe-wire/lib/github-watchlist"
 import { resolveGitHubWatchlistCursorPath, openGitHubWatchlistCursorStore } from "./github-watchlist-cursor-store.ts"
 import { createWatchlistPoller, type WatchlistFetchResult } from "./github-watchlist-poller.ts"
@@ -392,7 +393,9 @@ export const githubPlugin: TribePluginApi = {
     if (removed !== null) log.warn?.(removed)
 
     const watchlistPath = resolveGitHubWatchlistPath()
-    const cursorStore = openGitHubWatchlistCursorStore({ stateDir: dirname(resolveGitHubWatchlistCursorPath()) })
+    const stateDir = dirname(resolveGitHubWatchlistCursorPath())
+    const cursorStore = openGitHubWatchlistCursorStore({ stateDir })
+    const progressPath = join(stateDir, "github-watchlist-progress")
     const poller = createWatchlistPoller({
       watchlistPath,
       cursorStore,
@@ -414,6 +417,13 @@ export const githubPlugin: TribePluginApi = {
       intervalMs: GITHUB_WATCHLIST_POLL_INTERVAL_MS,
       run: async () => {
         await poller.pollOnce()
+        try {
+          atomicWriteFileSync(progressPath, "", 0o600)
+        } catch (cause) {
+          throw new Error(`could not write GitHub watchlist progress marker ${progressPath}: ${String(cause)}`, {
+            cause,
+          })
+        }
       },
       timers,
       log: { warn: (message) => log.warn?.(message), error: (message) => log.error?.(message) },

@@ -11,12 +11,13 @@
  * @testonly none
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { addWriter, getLogLevel, setLogLevel } from "loggily"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { addGitHubWatchEntry } from "tribe-wire/lib/github-watchlist"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createPollHealth } from "./github-plugin.ts"
+import { createPollHealth, GITHUB_WATCHLIST_POLL_INTERVAL_MS, githubPlugin } from "./github-plugin.ts"
 import { openGitHubWatchlistCursorStore } from "./github-watchlist-cursor-store.ts"
 import { createWatchlistPoller, type WatchlistFetchResult } from "./github-watchlist-poller.ts"
 
@@ -69,6 +70,81 @@ const openIssue = (path: string): Answer =>
   path.endsWith("/comments?per_page=100")
     ? { status: 200, data: [] }
     : { status: 200, data: { number: 287, title: "t", state: "open", html_url: "u", closed_at: null } }
+
+it("records completed and paused GitHub ticks while leaving a hung tick and a refused write observable", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] })
+  vi.setSystemTime(T0)
+  vi.stubEnv("HOME", dir)
+  vi.stubEnv("XDG_DATA_HOME", dir)
+  const stateDir = join(dir, "tribe")
+  const marker = join(stateDir, "github-watchlist-progress")
+  let finishFetch: ((response: Response) => void) | undefined
+  const fetchMock = vi.fn(
+    () =>
+      new Promise<Response>((resolve) => {
+        finishFetch = resolve
+      }),
+  )
+  vi.stubGlobal("fetch", fetchMock)
+  const stop = githubPlugin.start({
+    send() {},
+    broadcast() {},
+    claimDedup: () => true,
+    hasRecentMessage: () => false,
+    getActiveSessions: () => [],
+    getSessionNames: () => [],
+    getUnreadDms: () => ({ count: 0, oldestTs: 0 }),
+  })
+
+  try {
+    expect(existsSync(marker)).toBe(false)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(existsSync(marker)).toBe(true)
+    utimesSync(marker, 1, 1)
+    addGitHubWatchEntry(join(stateDir, "github-watchlist.json"), {
+      target: "test/watch-progress#1",
+      owner: "@dev/15",
+      operatorFollows: false,
+    })
+    await vi.advanceTimersByTimeAsync(2 * GITHUB_WATCHLIST_POLL_INTERVAL_MS)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(statSync(marker).mtimeMs).toBe(1_000)
+    finishFetch?.(
+      new Response('{"message":"API rate limit exceeded"}', {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String((Date.now() + 3_600_000) / 1_000) },
+      }),
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    expect(statSync(marker).mtimeMs).toBeGreaterThan(1_000)
+    utimesSync(marker, 1, 1)
+    await vi.advanceTimersByTimeAsync(GITHUB_WATCHLIST_POLL_INTERVAL_MS)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(statSync(marker).mtimeMs).toBeGreaterThan(1_000)
+    rmSync(marker)
+    mkdirSync(marker)
+    utimesSync(marker, 1, 1)
+    const errors: string[] = []
+    const previousLogLevel = getLogLevel()
+    setLogLevel("error")
+    const unsubscribe = addWriter({ ns: "tribe:github" }, (formatted) => errors.push(formatted))
+    try {
+      await vi.advanceTimersByTimeAsync(GITHUB_WATCHLIST_POLL_INTERVAL_MS)
+      expect(statSync(marker).mtimeMs).toBe(1_000)
+      expect(errors.join("\n")).toContain(
+        `github-watchlist-poll: run failed — could not write GitHub watchlist progress marker ${marker}`,
+      )
+    } finally {
+      unsubscribe()
+      setLogLevel(previousLogLevel)
+    }
+  } finally {
+    stop?.()
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})
 
 describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
   it("raises poll-failed once when an anonymous read is refused, and clears once when it recovers", async () => {
