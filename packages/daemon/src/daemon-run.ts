@@ -17,6 +17,8 @@ import { healthMonitorPlugin } from "./lib/health-monitor-plugin.ts"
 import { accountlyPlugin } from "./lib/accountly-plugin.ts"
 import { hookLatencyPlugin } from "./lib/hook-latency-plugin.ts"
 import { ahpHostPlugins } from "./lib/ahp-host/index.ts"
+import { seatLane } from "./lib/ahp-host/seat-lane.ts"
+import { ahpHostPaths } from "tribe-wire/lib/ahp-host-join"
 import type { TribePluginHandle } from "./lib/plugin-api.ts"
 
 import {
@@ -350,10 +352,15 @@ const withSignalsShape = withSignals<typeof withHotReloadShape>({
   onShutdown: () => refs.shutdown(),
   onReload: () => withHotReloadShape.hotReload.reload(),
 })(withHotReloadShape)
+// #44360 lane 2: the seat file beside the host secret names which Tribe seat each Hightea agent member wakes.
+const seats = seatLane({
+  dir: ahpHostPaths().dir,
+  log: { info: (line) => log.info?.(line), error: (line) => log.error?.(line) },
+})
 const tribe = withRuntime<typeof withSignalsShape>({
   plugins: process.env.TRIBE_NO_PLUGINS
     ? []
-    : [githubPlugin, healthMonitorPlugin, accountlyPlugin, hookLatencyPlugin, ...ahpHostPlugins()],
+    : [githubPlugin, healthMonitorPlugin, accountlyPlugin, hookLatencyPlugin, ...ahpHostPlugins({ roster: seats.roster, registrations: seats.registrations })],
   expectedMemberCount: () => getExpectedMembers()?.byName.size,
   publishActivePluginNames: (n) => {
     refs.activePluginNames = n
