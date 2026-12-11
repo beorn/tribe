@@ -146,8 +146,8 @@ it("records completed GitHub ticks only when enabled and preserves silence on hu
       writeFileSync(marker, "")
       utimesSync(marker, 1, 1)
       const cursor = join(stateDir, "github-watchlist-cursor.json")
-      rmSync(cursor)
-      mkdirSync(cursor)
+      rmSync(cursor, { recursive: true, force: true })
+      mkdirSync(cursor, { recursive: true })
       try {
         fetchMock.mockImplementation(async (input?: RequestInfo | URL) => {
           const data = openIssue(String(input)).data
@@ -158,7 +158,7 @@ it("records completed GitHub ticks only when enabled and preserves silence on hu
         expect(statSync(marker).mtimeMs).toBe(1_000)
         expect(errors.join("\n")).toContain(`github-watchlist-poll: run failed — GitHub watchlist cursor ${cursor}`)
       } finally {
-        rmSync(cursor, { recursive: true })
+        rmSync(cursor, { recursive: true, force: true })
       }
     } finally {
       unsubscribe()

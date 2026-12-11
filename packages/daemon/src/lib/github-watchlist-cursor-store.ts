@@ -124,13 +124,20 @@ function writeCursorAtomic(path: string, state: GitHubWatchlistCursorState): voi
 
 export function openGitHubWatchlistCursorStore(options: { readonly stateDir: string }): GitHubWatchlistCursorStore {
   const path = resolve(options.stateDir, "github-watchlist-cursor.json")
-  mkdirSync(options.stateDir, { recursive: true })
-  using _lock = acquireFlockBlocking(`${path}.lock`)
-  const state = existsSync(path) ? readCursor(path) : { items: {} }
+  let state: GitHubWatchlistCursorState = { items: {} }
+  if (existsSync(path)) {
+    using _lock = acquireFlockBlocking(`${path}.lock`)
+    state = readCursor(path)
+  }
   return {
     path,
     state,
     save(next) {
+      // An empty state with no file behind it is the daemon's normal startup. Writing it would create
+      // machine-local state (and its lock) just to say "nothing watched"; when a test starts a real
+      // daemon, the test-home guard reads that as a leak (#25231). Persist only once a cursor exists.
+      if (Object.keys(next.items).length === 0 && !existsSync(path)) return
+      mkdirSync(options.stateDir, { recursive: true })
       using _saveLock = acquireFlockBlocking(`${path}.lock`)
       writeCursorAtomic(path, next)
     },
