@@ -109,6 +109,20 @@ describe("registerAgentsList", () => {
     })
   })
 
+  test("refuses AHP_SEATS_UNREADABLE while the seat file never read well, and answers from a kept roster (F1)", async () => {
+    const { roster } = fakeRoster([])
+    const reading = { state: "unreadable" as const, detail: "SEAT_FILE_INVALID: bad", keptLast: false }
+    const { tables, methods } = fakeTables()
+    registerAgentsList(tables, { ...roster, reading: () => reading })
+    await expect(async () => methods.get("x-hh/agents/list")!({}, ctx())).rejects.toMatchObject({
+      code: "AHP_SEATS_UNREADABLE",
+      message: "SEAT_FILE_INVALID: bad",
+    })
+    const kept = fakeTables()
+    registerAgentsList(kept.tables, { ...roster, reading: () => ({ ...reading, keptLast: true }) })
+    expect(await kept.methods.get("x-hh/agents/list")!({}, ctx())).toMatchObject({ inventoryCoverage: "all" })
+  })
+
   test("refuses ahpd's method name by name", async () => {
     const { tables, methods } = fakeTables()
     registerAgentsList(tables, fakeRoster([]).roster)

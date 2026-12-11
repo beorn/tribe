@@ -62,6 +62,19 @@ describe("parseSeatFile", () => {
 })
 
 describe("loadSeatRoster", () => {
+  test("a file that never read well in this run serves no seats and says unreadable, not missing", () => {
+    const dir = stateDir()
+    writeFileSync(join(dir, SEAT_FILE_NAME), JSON.stringify({ v: 1, seats: [] }))
+    const roster = loadSeatRoster({ stateDir: dir, presence: () => [], log: () => {} })
+    expect(roster.seats()).toEqual([])
+    expect(roster.reading()).toMatchObject({
+      state: "unreadable",
+      keptLast: false,
+      detail: expect.stringContaining("workspaceId"),
+    })
+    roster.close()
+  })
+
   test("a missing file is no seats, said once by name", () => {
     const log = vi.fn()
     const roster = loadSeatRoster({ stateDir: stateDir(), presence: () => [], log })
@@ -143,11 +156,23 @@ describe("loadSeatRoster", () => {
     expect(roster.seats().map((seat) => seat.seat)).toEqual(["@dev/7", "@dev/8"])
     expect(log).toHaveBeenLastCalledWith("seat-file-read", expect.stringContaining("read 2 seat(s) for ws_hh"))
 
+    // F1: a typo keeps the last good roster from this run, says so, and changes nothing the Gateway sees.
     writeFileSync(path, "{ broken")
+    vi.advanceTimersByTime(100)
+    expect(changed).toHaveBeenCalledTimes(2)
+    expect(roster.seats().map((seat) => seat.seat)).toEqual(["@dev/7", "@dev/8"])
+    expect(roster.reading()).toMatchObject({ state: "unreadable", keptLast: true })
+    expect(log).toHaveBeenLastCalledWith(
+      "seat-file-refused",
+      expect.stringMatching(/^SEAT_FILE_INVALID: .*not JSON.*keeping the last good 2 seat\(s\)$/),
+    )
+
+    // A removed file is no seats, which is a change.
+    rmSync(path)
     vi.advanceTimersByTime(100)
     expect(changed).toHaveBeenCalledTimes(3)
     expect(roster.seats()).toEqual([])
-    expect(log).toHaveBeenLastCalledWith("seat-file-refused", expect.stringMatching(/^SEAT_FILE_INVALID: .*not JSON/))
+    expect(roster.reading()).toMatchObject({ state: "missing", keptLast: false })
     roster.close()
   })
 })

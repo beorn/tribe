@@ -93,7 +93,20 @@ export interface SeatRosterOptions {
   readonly pollMs?: number
 }
 
+/**
+ * How the seat file read last (#44360 F1, @dev/4): an unreadable file keeps the last good roster from this run, so one
+ * typo never un-places every seat; with none kept, the agents read is refused by name. For the daemon's health issue.
+ */
+export interface SeatReading {
+  readonly state: "ok" | "missing" | "unreadable"
+  readonly detail: string
+  /** Unreadable, and the roster still serves the last good read from this run. */
+  readonly keptLast: boolean
+}
+
 export interface LoadedSeatRoster extends SeatRoster {
+  /** How the seat file read last. */
+  reading(): SeatReading
   /** The team the file names, or undefined while there is no readable file. */
   workspaceId(): string | undefined
   /** Stop re-reading. */
@@ -107,6 +120,7 @@ export function loadSeatRoster(options: SeatRosterOptions): LoadedSeatRoster {
   let file: SeatFile | undefined
   let fileStamp: string | undefined
   let lastSaid: string | undefined
+  let reading: SeatReading = { state: "missing", detail: "not read yet", keptLast: false }
   let connected = new Set<string>()
 
   const stampOf = (): string => {
@@ -120,10 +134,16 @@ export function loadSeatRoster(options: SeatRosterOptions): LoadedSeatRoster {
   const readFile = (): void => {
     fileStamp = stampOf()
     const read = readSeatFile(path)
-    file = read.ok ? read.file : undefined
+    if (read.ok) file = read.file
+    else if (read.code === "SEAT_FILE_MISSING") file = undefined
+    // An unreadable file keeps the last good roster from this run (F1): one typo never un-places every seat.
+    const keptLast = !read.ok && read.code === "SEAT_FILE_INVALID" && file !== undefined
     const said = read.ok
       ? `read ${read.file.seats.length} seat(s) for ${read.file.workspaceId} from ${path}`
-      : `${read.code}: ${read.message}`
+      : `${read.code}: ${read.message}${keptLast ? `; keeping the last good ${file?.seats.length ?? 0} seat(s)` : ""}`
+    reading = read.ok
+      ? { state: "ok", detail: said, keptLast: false }
+      : { state: read.code === "SEAT_FILE_MISSING" ? "missing" : "unreadable", detail: said, keptLast }
     if (said !== lastSaid) {
       lastSaid = said
       options.log(read.ok ? "seat-file-read" : "seat-file-refused", said)
@@ -170,6 +190,7 @@ export function loadSeatRoster(options: SeatRosterOptions): LoadedSeatRoster {
       listeners.add(fn)
       return () => listeners.delete(fn)
     },
+    reading: () => reading,
     workspaceId: () => file?.workspaceId,
     close: () => clearInterval(timer),
   }

@@ -8,6 +8,7 @@
  * `wake` is sent only when the read asks for it (`reads: ["wake"]`, agent-wake@1), so an older Gateway never sees it.
  */
 import { HostRefusal, type AhpSeat, type HostTables, type SeatRoster, type SeatWake } from "./contract.ts"
+import type { SeatReading } from "./seats.ts"
 
 export const AGENTS_LIST_METHOD = "x-hh/agents/list"
 /** The ahpd method name Hightea maps to the one above; this host answers only the Hightea name. */
@@ -97,7 +98,7 @@ export interface AgentsListRegistration {
  */
 export function registerAgentsList(
   tables: HostTables,
-  roster: SeatRoster,
+  roster: SeatRoster & { reading?(): SeatReading },
   registration: AgentsListRegistration = {},
 ): {
   readonly notifyChanges: (ctx: { notify(method: string, params: unknown): void; linkUp(): boolean }) => () => void
@@ -107,6 +108,11 @@ export function registerAgentsList(
   tables.capability({ capability: AGENTS_CHANGED_CAPABILITY, enabled: () => changedMethod !== undefined })
   tables.method(AGENTS_LIST_METHOD, (params, ctx) => {
     const reads = agentsListReads(params)
+    // F1: a seat file that never read well in this run is refused by name, never answered as "no seats".
+    const reading = roster.reading?.()
+    if (reading?.state === "unreadable" && !reading.keptLast) {
+      throw new HostRefusal("AHP_SEATS_UNREADABLE", reading.detail)
+    }
     const linkUp = ctx.linkUp()
     return agentsListResult(roster.seats(), { reads, wakeOf: (seat) => roster.wakeOf(seat, linkUp) })
   })
