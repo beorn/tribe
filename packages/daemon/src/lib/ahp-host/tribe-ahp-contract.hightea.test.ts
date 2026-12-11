@@ -14,6 +14,7 @@
  * @level    l1
  * @consumer #44360 Tribe as an AHP host (plan GO condition 7)
  * @testonly none
+ * @reach    fs-walk <fixture-only: lists Hightea's recorded host-frames*.json under HIGHTEA_ROOT, outside this repo>
  */
 import { execFileSync } from "node:child_process"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
@@ -461,8 +462,9 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
           at(`${String(one.params.action.type)} under Hightea's reader`),
         ).not.toThrow()
       }
-      for (const value of [...socket.sent, ...tribe, ...logs])
+      for (const value of [...socket.sent, ...tribe, ...logs]) {
         expect(JSON.stringify(value), "the token leaves only through the reply post").not.toContain(TOKEN)
+      }
       expect(
         Object.keys(recorded.frames).filter(
           (kind) => !answered.has(kind) && !kind.startsWith("dispatchAction") && kind !== "authenticate (revoke)",
