@@ -1,0 +1,232 @@
+/**
+ * #44360 tribe-ahp: the seams between the three lanes of the Tribe AHP host.
+ *
+ * The Tribe daemon answers Hightea's Gateway as an AHP host over one WebSocket (lane 1, link.ts + sessions.ts),
+ * lists its seats from one file (lane 2, seats.ts) and pins its frames against Hightea's validators (lane 3, tests).
+ * Steps 2 and 3 of the operator's roadmap (Hab as waker, terminals) add rows to the two tables below on the same
+ * connection, never a second host. Nothing here imports Hab or a Hightea package.
+ */
+import {
+  AHP_HOST_FILE_CODES,
+  AHP_JOIN_CODES,
+  type AhpHostFileCode,
+  type AhpJoinErrorCode,
+} from "tribe-wire/lib/ahp-host-join"
+
+/** A capability string this host declares in initialize `_meta.capabilities`, e.g. "agent-wake@1". */
+export interface CapabilityRow {
+  readonly capability: string
+  /** Declared only while this returns true, so a row can ship dark (agents-changed@1 until named). */
+  enabled(): boolean
+}
+
+/** What a handler may use: the live link and the request's routing ids. No socket, no secret. */
+export interface HostContext {
+  /** Send a host-originated notification (e.g. the agents-changed notice, a chat action). */
+  notify(method: string, params: unknown): void
+  /** False while the Gateway link is down: every seat then reads unwakable. */
+  linkUp(): boolean
+  /** The Gateway's `_meta` routing ids on this request (meta-routing-ids@1), as received. */
+  readonly meta: Readonly<Record<string, unknown>> | undefined
+}
+
+/** Answers one Gateway request. Throw `HostRefusal` to refuse by name; any other throw is a named internal error. */
+export type MethodHandler = (params: unknown, ctx: HostContext) => Promise<unknown> | unknown
+/** Handles one Gateway notification (no id), e.g. the id-less dispatchAction chat/turnStarted (wake-notification@1). */
+export type NotificationHandler = (params: unknown, ctx: HostContext) => Promise<void> | void
+
+/** A refusal the Gateway reads by code. Never a silent drop. */
+export class HostRefusal extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    /**
+     * The JSON-RPC error code when AHP names one the Gateway classifies (e.g. -32001 NotFound for a resource this host
+     * does not serve); absent, the answer is -32000 with the code as its message, as ahpd-ext-hi refuses.
+     */
+    readonly rpcCode?: number,
+  ) {
+    super(message)
+    this.name = "HostRefusal"
+  }
+}
+
+/**
+ * Every code lane 1 emits, by where it goes, so golden tests import one list. Lane 1 has no other code: a new one is
+ * added here first.
+ */
+/** Codes the Gateway reads in a JSON-RPC error answer (the message, or `data.code` for an AHP-coded refusal). */
+export const AHP_WIRE_CODES = [
+  "HOST_NOT_INITIALIZED",
+  "HOST_INTERNAL_ERROR",
+  "TURN_CANCEL_UNSUPPORTED",
+  "METHOD_NOT_FOUND",
+  "RESOURCE_UNSUPPORTED",
+  // sessions.ts: Hightea's own bounded codes (hi-ahp-ext BOUNDED_ERROR_CODES), so the Gateway keeps them as the
+  // attempt's code instead of reading OPERATION_SHAPE_INVALID.
+  "AGENT_NOT_MAPPED",
+  "FOREIGN_SESSION",
+  "SEAT_UNREACHABLE",
+  "WAKE_NOT_SENT",
+  "OPERATION_SHAPE_INVALID",
+  "OPERATION_NOT_ALLOWLISTED",
+  // sessions.ts: a running turn whose token renewal the Gateway refused (an empty authenticate) or left unanswered to
+  // the turn deadline ends with this error class.
+  "TOKEN_RENEWAL_REFUSED",
+] as const
+/** The session host's own codes (sessions.ts): log lines, refusals to the seat, and a turn error's class. */
+export const AHP_SESSION_CODES = [
+  "AHP_SEAT_UNKNOWN",
+  "AHP_SEAT_UNREACHABLE",
+  "AHP_SEAT_WAKE_FAILED",
+  "AHP_SESSION_UNKNOWN",
+  "AHP_TURN_SHAPE_INVALID",
+  "AHP_TURN_BUSY",
+  "AHP_TURN_STARTED",
+  "AHP_TURN_ENDED",
+  "AHP_TURN_REMOVED",
+  "AHP_TURN_FAILED",
+  "AHP_TURN_UNKNOWN",
+  "AHP_TURN_NOT_YOURS",
+  "AHP_TOKEN_RENEW_ASKED",
+  "AHP_SESSIONS_DROPPED",
+  "AHP_REPLY_POST_UNWIRED",
+  "AHP_REPLY_ALREADY_POSTED",
+  "AHP_REPLY_EMPTY",
+  "AHP_REPLY_TOO_LARGE",
+  "AHP_REPLY_TOKEN_MISSING",
+  "AHP_REPLY_POSTED",
+  "AHP_REPLY_POST_FAILED",
+  "AHP_REPLY_POST_UNREACHABLE",
+  "AHP_REPLY_POST_TIMEOUT",
+  "AHP_REPLY_POST_UNREADABLE",
+  "AHP_THREAD_REF_INVALID",
+  // The wake ball (@cto 1cc8d6ae): settled on every end of the turn; one a restart left open closes AHP_HOST_RESTARTED.
+  "AHP_TURN_BALL_UNSETTLED",
+  "AHP_HOST_RESTARTED",
+  // The seat's hightea.turn.end call (turn-end.ts).
+  "AHP_HOST_NOT_ACTIVE",
+  "AHP_CALLER_NOT_JOINED",
+  "AHP_TURN_END_INVALID",
+] as const
+/** The link's own log lines (`ahp-host: <CODE>: …`); the terminal ones also raise a health alert. */
+export const AHP_LINK_CODES = [
+  "AHP_LINK_UP",
+  "AHP_LINK_DOWN",
+  "AHP_LINK_REVOKED",
+  "AHP_LINK_REFUSED",
+  "AHP_PROTOCOL_UNSUPPORTED",
+  "AHP_METHOD_NOT_FOUND",
+  "AHP_METHOD_REFUSED",
+  "AHP_HOST_INTERNAL",
+  "AHP_NOT_INITIALIZED",
+  "AHP_NOTIFICATION_UNKNOWN",
+  "AHP_NOTIFICATION_FAILED",
+  "AHP_FRAME_INVALID",
+  "AHP_ANSWER_UNEXPECTED",
+  "AHP_ANSWER_DROPPED",
+  "AHP_NOTIFY_DROPPED",
+  "AHP_LINK_OBSERVER_FAILED",
+  "AHP_HOST_NOT_JOINED",
+] as const
+/** Lane 2's codes (seats.ts, agents-list.ts). */
+export const AHP_SEAT_CODES = [
+  "SEAT_FILE_MISSING",
+  "SEAT_FILE_INVALID",
+  "AHP_SEATS_UNREADABLE",
+  "INVALID_PARAMS",
+  "UNKNOWN_READ",
+  "METHOD_RETIRED",
+] as const
+/** The host files and the join live in tribe-wire (the `tribe ahp join` verb); their codes are listed there. */
+export { AHP_HOST_FILE_CODES, AHP_JOIN_CODES }
+export const AHP_HOST_CODES = [
+  ...AHP_WIRE_CODES,
+  ...AHP_LINK_CODES,
+  ...AHP_SESSION_CODES,
+  ...AHP_SEAT_CODES,
+  ...AHP_HOST_FILE_CODES,
+  ...AHP_JOIN_CODES,
+] as const
+export type AhpHostCode = (typeof AHP_HOST_CODES)[number]
+export type AhpLinkCode = (typeof AHP_LINK_CODES)[number]
+export type AhpSessionCode = (typeof AHP_SESSION_CODES)[number]
+export type { AhpHostFileCode, AhpJoinErrorCode }
+
+/** The two tables. Each lane registers its rows at module start; a duplicate method or capability throws by name. */
+export interface HostTables {
+  capability(row: CapabilityRow): void
+  method(name: string, handler: MethodHandler): void
+  notification(name: string, handler: NotificationHandler): void
+}
+
+/** Lane 2's seat list (seats.ts). The seat file is the list; presence only sets wake. */
+export interface AhpSeat {
+  readonly seat: string
+  readonly memberId: string
+  readonly nativeAgentId: string
+}
+export type SeatWake = "awake" | "wakable" | "unwakable"
+export interface SeatRoster {
+  seats(): readonly AhpSeat[]
+  byMember(memberId: string): AhpSeat | undefined
+  bySeat(seat: string): AhpSeat | undefined
+  /** Step 1: connected = awake (idle or in a turn; busy is never unwakable); not connected or link down = unwakable. */
+  wakeOf(seat: AhpSeat, linkUp: boolean): SeatWake
+  /** Seat file edit, or a presence change that flips a wake. Lane 1 sends agents-changed@1 on it. */
+  onChange(fn: () => void): () => void
+}
+
+/** The ids a wake carries: never message text, never a token. `deliveryId` is what the seat names when it finishes. */
+export interface WakeIds {
+  readonly session: string
+  readonly chat: string
+  readonly turnId: string
+  readonly deliveryId: string
+  readonly threadRef: string
+  /** Why the agent was woken (wake-context@1), one key of {@link WAKE_REASONS}; absent when the Gateway named none. */
+  readonly reason?: WakeReason
+}
+
+/**
+ * #44360 (@cto/hightea 570b2d09): the closed set of wake reasons Hightea names in `_meta.reason` toward a host that
+ * declares wake-context@1 (hi-ahp-ext wake-context.ts WAKE_CONTEXT_REASONS). Words only: it never gates a wake.
+ */
+export const WAKE_REASONS = ["mention", "dm", "answer", "conversation", "issue", "reminder", "reply"] as const
+export type WakeReason = (typeof WAKE_REASONS)[number]
+
+/**
+ * Lane 1 → the seat: an id-only wake row (topic hightea:delivery) that opens a request ball the seat owns, sent by the
+ * host identity, never a seat (@cto 1cc8d6ae). The ball lives exactly as long as the turn: its due is the turn's
+ * deadline, and every end of the turn settles it once, on the seat's behalf, with a named outcome.
+ */
+export interface SeatWaker {
+  /** Store the wake and open its ball, due at `dueAtMs`; resolves with the ball's id once Tribe holds both. */
+  wake(seat: AhpSeat, ids: WakeIds, dueAtMs: number): Promise<string>
+  /** The turn's deadline moved (a renewal was answered): the ball's due moves with it. */
+  redue(seat: AhpSeat, ballId: string, dueAtMs: number): void
+  /** Settle the ball as the seat, naming how the turn ended. Throws only when Tribe cannot write. */
+  settle(seat: AhpSeat, ballId: string, outcome: string): void
+  /** At host start: settle every wake ball a previous run left open, with `outcome`; returns how many. */
+  settleLeftover(outcome: string): number
+}
+
+/**
+ * The seat's reply, posted through Hightea's MCP door under the turn's delivery token (F4 route, @cto/hightea
+ * 025a9cf1). Room, thread and delivery come from the host's own record of the turn, never from the seat; the token is
+ * read from memory for this one call and goes only into the request's Authorization header.
+ */
+export interface ReplyPost {
+  readonly roomId: string
+  readonly rootMessageId: string
+  readonly deliveryId: string
+  readonly text: string
+  readonly token: string
+}
+/** A post that failed carries the door's own code when it gave one, or a named AHP_REPLY_POST_* code. */
+export type ReplyPostOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: string; readonly detail: string }
+export interface ReplyPoster {
+  post(reply: ReplyPost): Promise<ReplyPostOutcome>
+}

@@ -1502,6 +1502,42 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     },
     cli: hidden("MCP-only lifecycle reader; no one-shot CLI projection is defined in this slice."),
   },
+  {
+    // #44360 S2 (@cto 60f93f52): the seat's one call to end a Hightea turn; never takes or returns the delivery token.
+    id: "tribe.hightea.turn.end",
+    title: "Hightea turn end",
+    description:
+      "End your Hightea turn: Tribe checks you are the seat the delivery woke, posts your reply in the thread under the " +
+      "turn's own credential, then tells Hightea the turn is done, or failed.",
+    lifetime: "live-session",
+    mcpList: "listed",
+    effect: "write",
+    mcp: {
+      name: "hightea.turn.end",
+      description:
+        "After a Hightea wake, call this with the wake's delivery id, your reply text, and done; it posts the reply and " +
+        "ends the turn. If you cannot answer, call it with failed and no text.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          deliveryId: { type: "string", description: "The delivery id your Hightea wake named." },
+          outcome: { type: "string", enum: ["done", "failed"], description: "done, or failed if you cannot answer." },
+          text: { type: "string", description: "Your reply, posted in the Hightea thread. Omit with failed." },
+        },
+        required: ["deliveryId", "outcome"],
+      },
+      outputSchema: OBJ(
+        {
+          ended: { type: "string", enum: ["complete", "error"], description: "How the turn ended." },
+          posted: { type: "boolean", description: "Whether your reply is in the thread." },
+          code: { type: "string", description: "Why, when the turn did not end complete, or the refusal's code." },
+          ...ERROR_SHAPE,
+        },
+        "{ ended, posted, code? } once the turn ended; { error, code } when it was refused and the turn is unchanged.",
+      ),
+    },
+    cli: hidden("MCP-only: a seat ends its own Hightea turn on its live Tribe connection."),
+  },
 ] satisfies readonly TribeCommandDescriptor[]
 
 export function commandDescriptorByMcpName(name: string): TribeCommandDescriptor | undefined {

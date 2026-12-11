@@ -4001,7 +4001,8 @@ export function withDispatcher<
           case TRIBE_COORD_METHODS.lifecyclePublish:
           case TRIBE_COORD_METHODS.healthPublish:
           case TRIBE_COORD_METHODS.lifecycle:
-          case TRIBE_COORD_METHODS.pending: {
+          case TRIBE_COORD_METHODS.pending:
+          case TRIBE_COORD_METHODS.highteaTurnEnd: {
             const client = clients.get(connId)
             let ctx = client?.ctx ?? daemonCtx
             const sessionlessAuth = Object.hasOwn(p, "idToken")
