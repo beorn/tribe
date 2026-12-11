@@ -74,7 +74,9 @@ async function joinedHost(seatFile: string | undefined) {
   const logs: string[] = []
   const log = { info: (line: string) => logs.push(line), error: (line: string) => logs.push(line) }
   const lane = seatLane({ dir: paths.dir, log, pollMs: 20 })
-  const api = { getActiveSessions: () => [{ name: "@dev/4", pid: 1, role: "member" }] } as unknown as TribeClientApi
+  const api = {
+    getActiveSessions: () => [{ name: "@dev/4", pid: 1, role: "member" }],
+  } satisfies Partial<TribeClientApi> as TribeClientApi
   const changes: boolean[] = []
   const plugin = createAhpHostPlugin({
     paths,
