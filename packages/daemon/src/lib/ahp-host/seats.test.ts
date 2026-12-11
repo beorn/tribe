@@ -19,6 +19,8 @@ function stateDir(): string {
   return dir
 }
 afterEach(() => {
+  // A test that fails mid-way leaves its roster's interval behind; clear it before the real timers come back.
+  vi.clearAllTimers()
   vi.useRealTimers()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -178,6 +180,53 @@ describe("loadSeatRoster", () => {
     expect(changed).toHaveBeenCalledTimes(3)
     expect(roster.seats()).toEqual([])
     expect(roster.reading()).toMatchObject({ state: "missing", keptLast: false })
+    roster.close()
+  })
+
+  // #44360 P1 (@cto): the poll runs from a timer outside any caught chain, and the daemon has no uncaughtException
+  // handler, so one throw there would end the message bus for every seat.
+  test("a listener or presence that throws inside the poll is said AHP_SEATS_POLL_FAILED, and the poll goes on", () => {
+    vi.useFakeTimers()
+    const dir = stateDir()
+    writeFileSync(join(dir, SEAT_FILE_NAME), file([{ seat: "@dev/7", memberId: "mem_7" }]))
+    let present: string[] = []
+    let presenceFails = false
+    const log = vi.fn()
+    const roster = loadSeatRoster({
+      stateDir: dir,
+      presence: () => {
+        if (presenceFails) throw new Error("presence store closed")
+        return present
+      },
+      log,
+      pollMs: 100,
+    })
+    roster.onChange(() => {
+      throw new Error("listener on fire")
+    })
+    const good = vi.fn()
+    roster.onChange(good)
+
+    present = ["@dev/7"]
+    vi.advanceTimersByTime(100)
+    expect(good).toHaveBeenCalledTimes(1)
+    expect(log).toHaveBeenLastCalledWith(
+      "seat-poll-failed",
+      "AHP_SEATS_POLL_FAILED: a roster listener threw: listener on fire",
+    )
+
+    presenceFails = true
+    vi.advanceTimersByTime(100)
+    expect(log).toHaveBeenLastCalledWith(
+      "seat-poll-failed",
+      "AHP_SEATS_POLL_FAILED: the seat poll failed: presence store closed",
+    )
+
+    // The poll is still running: the next change reaches the good listener.
+    presenceFails = false
+    present = []
+    vi.advanceTimersByTime(100)
+    expect(good).toHaveBeenCalledTimes(2)
     roster.close()
   })
 })
