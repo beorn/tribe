@@ -395,7 +395,8 @@ export const githubPlugin: TribePluginApi = {
     const watchlistPath = resolveGitHubWatchlistPath()
     const stateDir = dirname(resolveGitHubWatchlistCursorPath())
     const cursorStore = openGitHubWatchlistCursorStore({ stateDir })
-    const progressPath = join(stateDir, "github-watchlist-progress")
+    const progressPath =
+      process.env.TRIBE_GITHUB_WATCHLIST_PROGRESS === "1" ? join(stateDir, "github-watchlist-progress") : undefined
     const poller = createWatchlistPoller({
       watchlistPath,
       cursorStore,
@@ -417,6 +418,7 @@ export const githubPlugin: TribePluginApi = {
       intervalMs: GITHUB_WATCHLIST_POLL_INTERVAL_MS,
       run: async () => {
         await poller.pollOnce()
+        if (progressPath === undefined) return
         try {
           atomicWriteFileSync(progressPath, "", 0o600)
         } catch (cause) {

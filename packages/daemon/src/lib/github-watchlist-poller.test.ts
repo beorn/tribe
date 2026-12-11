@@ -71,11 +71,12 @@ const openIssue = (path: string): Answer =>
     ? { status: 200, data: [] }
     : { status: 200, data: { number: 287, title: "t", state: "open", html_url: "u", closed_at: null } }
 
-it("records completed and paused GitHub ticks while leaving a hung tick and a refused write observable", async () => {
+it("records completed GitHub ticks only when enabled and preserves silence on hung ticks or failed writes", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] })
   vi.setSystemTime(T0)
   vi.stubEnv("HOME", dir)
   vi.stubEnv("XDG_DATA_HOME", dir)
+  vi.stubEnv("TRIBE_GITHUB_WATCHLIST_PROGRESS", undefined)
   const stateDir = join(dir, "tribe")
   const marker = join(stateDir, "github-watchlist-progress")
   let finishFetch: ((response: Response) => void) | undefined
@@ -86,7 +87,7 @@ it("records completed and paused GitHub ticks while leaving a hung tick and a re
       }),
   )
   vi.stubGlobal("fetch", fetchMock)
-  const stop = githubPlugin.start({
+  const api = {
     send() {},
     broadcast() {},
     claimDedup: () => true,
@@ -94,10 +95,16 @@ it("records completed and paused GitHub ticks while leaving a hung tick and a re
     getActiveSessions: () => [],
     getSessionNames: () => [],
     getUnreadDms: () => ({ count: 0, oldestTs: 0 }),
-  })
+  }
+  let stop = githubPlugin.start(api)
 
   try {
     expect(existsSync(marker)).toBe(false)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(existsSync(marker)).toBe(false)
+    stop?.()
+    vi.stubEnv("TRIBE_GITHUB_WATCHLIST_PROGRESS", "1")
+    stop = githubPlugin.start(api)
     await vi.advanceTimersByTimeAsync(2_000)
     expect(existsSync(marker)).toBe(true)
     utimesSync(marker, 1, 1)
@@ -134,6 +141,25 @@ it("records completed and paused GitHub ticks while leaving a hung tick and a re
       expect(errors.join("\n")).toContain(
         `github-watchlist-poll: run failed — could not write GitHub watchlist progress marker ${marker}`,
       )
+
+      rmSync(marker, { recursive: true })
+      writeFileSync(marker, "")
+      utimesSync(marker, 1, 1)
+      const cursor = join(stateDir, "github-watchlist-cursor.json")
+      rmSync(cursor)
+      mkdirSync(cursor)
+      try {
+        fetchMock.mockImplementation(async (input?: RequestInfo | URL) => {
+          const data = openIssue(String(input)).data
+          return Response.json(data, { headers: { "x-ratelimit-remaining": "50", "x-ratelimit-limit": "60" } })
+        })
+        vi.setSystemTime(T0 + 2 * 3_600_000)
+        await vi.advanceTimersByTimeAsync(GITHUB_WATCHLIST_POLL_INTERVAL_MS)
+        expect(statSync(marker).mtimeMs).toBe(1_000)
+        expect(errors.join("\n")).toContain(`github-watchlist-poll: run failed — GitHub watchlist cursor ${cursor}`)
+      } finally {
+        rmSync(cursor, { recursive: true })
+      }
     } finally {
       unsubscribe()
       setLogLevel(previousLogLevel)
