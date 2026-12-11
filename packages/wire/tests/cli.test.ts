@@ -1446,7 +1446,11 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       expect(existsSync(socketPath)).toBe(false)
 
       // Keep tribe.sock missing past the 6s CONNECT_RETRY_WINDOW_MS but well under the 25s readiness budget.
-      await new Promise<void>((resolveGap) => setTimeout(resolveGap, 8_000))
+      // 12s, not 8s: the notice below proves the child's ONE connect call spanned the outage (elapsed >= 7s), and
+      // under full-suite load the child's post-destroy backoff timer can fire seconds late — with 8s a starved
+      // child could make its first attempt only after re-attach (attempts == 1, no notice) though the product
+      // behaved (#44350, fixer 5bfc1318).
+      await new Promise<void>((resolveGap) => setTimeout(resolveGap, 12_000))
       phase = "after-restart"
       server = await attachServer()
 
