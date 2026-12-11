@@ -28,6 +28,8 @@ export interface HostContext {
   linkUp(): boolean
   /** The Gateway's `_meta` routing ids on this request (meta-routing-ids@1), as received. */
   readonly meta: Readonly<Record<string, unknown>> | undefined
+  /** The request's JSON-RPC id as received (e.g. `member-removal:<uuid>`); absent for a notification. */
+  readonly requestId?: string | number
 }
 
 /** Answers one Gateway request. Throw `HostRefusal` to refuse by name; any other throw is a named internal error. */
@@ -87,6 +89,8 @@ export const AHP_SESSION_CODES = [
   "AHP_TURN_REMOVED",
   // The Gateway revoked a turn's token (an empty authenticate): it does so only once the attempt is over on its side.
   "AHP_TOKEN_REVOKED",
+  // A member-removal read of a session or chat this host forgot (link loss or restart ended every turn on it).
+  "AHP_SESSION_FORGOTTEN",
   "AHP_TURN_FAILED",
   "AHP_TURN_UNKNOWN",
   "AHP_TURN_NOT_YOURS",

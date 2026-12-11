@@ -26,7 +26,9 @@ import { createMcpReplyPoster, mcpDoorUrl, REPLY_MAX_BYTES, type ReplyFetch } fr
 import {
   ballSettleText,
   createSessionHost,
+  chatOfSession,
   HIGHTEA_TURN_END_TOOL,
+  MEMBER_REMOVAL,
   type SessionHost,
   TOKEN_RENEW_EVERY_MS,
   TRIBE_TOOLS_CUSTOMIZATION_ID,
@@ -70,6 +72,13 @@ const createSessionFrame = (session = SESSION, meta: Record<string, unknown> = R
 const subscribeFrame = (channel: string) => ({
   jsonrpc: "2.0",
   id: `session-subscribe:${JSON.stringify(["d1", TURN])}`,
+  method: "subscribe",
+  params: { channel, _meta: ROUTING },
+})
+// gateway.ts #readRemovalSnapshot: the reconnect's member-removal read of a session, then of the chat it names.
+const removalReadFrame = (channel: string) => ({
+  jsonrpc: "2.0",
+  id: "member-removal:s1",
   method: "subscribe",
   params: { channel, _meta: ROUTING },
 })
@@ -165,7 +174,7 @@ interface Harness {
   connected: Set<string>
   linkUp: { value: boolean }
   nowMs: { value: number }
-  request(frame: { method: string; params?: unknown; _meta?: unknown }): Promise<unknown>
+  request(frame: { id?: unknown; method: string; params?: unknown; _meta?: unknown }): Promise<unknown>
   notification(frame: { method: string; params?: unknown }): Promise<void>
   /** createSession → subscribe → listSessions → authenticate → turnStarted, as the Gateway drives one turn. */
   openTurn(opts?: { authenticate?: boolean }): Promise<{ chat: string }>
@@ -232,10 +241,16 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean; settl
   })
   const tables = createHostTables()
   host.register(tables)
-  const ctxFor = (frame: { params?: unknown; _meta?: unknown }): HostContext => {
+  const ctxFor = (frame: { id?: unknown; params?: unknown; _meta?: unknown }): HostContext => {
     const params = frame.params as { _meta?: unknown } | undefined
     const meta = (frame._meta ?? params?._meta) as Record<string, unknown> | undefined
-    return { notify: (method, value) => void sent.push({ method, params: value }), linkUp: () => linkUp.value, meta }
+    const requestId = typeof frame.id === "string" || typeof frame.id === "number" ? frame.id : undefined
+    return {
+      notify: (method, value) => void sent.push({ method, params: value }),
+      linkUp: () => linkUp.value,
+      meta,
+      ...(requestId === undefined ? {} : { requestId }),
+    }
   }
   const h: Harness = {
     host,
@@ -303,6 +318,8 @@ describe("ahp-host sessions: the Gateway's session path", () => {
     expect(session.snapshot.resource).toBe(SESSION)
     const chat = session.snapshot.state.defaultChat
     expect(chat).toMatch(/^ahp-chat:\/[0-9a-f-]{36}$/u)
+    // Named from the session alone (option B), so a forgotten session's chat can still be named.
+    expect(chat).toBe(chatOfSession(SESSION))
     // No running turn, empty queue.
     expect(await h.request(subscribeFrame(chat))).toEqual({
       snapshot: { resource: chat, state: { queuedMessages: [] } },
@@ -813,6 +830,87 @@ describe("ahp-host sessions: removal and link loss", () => {
     await h.notification(turnStartedFrame(chat))
     expect((h.sent.at(-1)?.params as { rejectionReason?: string }).rejectionReason).toBe("FOREIGN_SESSION")
     expectTokenNowhere(h)
+  })
+})
+
+/**
+ * @cto/hightea 13b036d2 (gap 1, option B): the Gateway reads a removed member's session and chat before it lets a
+ * reconnected host take wakes (gateway.ts #reconcileMemberRemovals), and any refusal holds the host unready. A session
+ * this host forgot on a lost link or a restart is answered as holding nothing, which is true only because every turn
+ * ends with its connection.
+ */
+describe("ahp-host sessions: member removal reads of a forgotten session (option B)", () => {
+  const removalRead = async (h: Harness, channel: string) =>
+    (await h.request(removalReadFrame(channel))) as {
+      snapshot: { resource: string; state: { defaultChat?: string; activeTurn?: { id: string }; queuedMessages?: [] } }
+    }
+
+  it("declares member-removal@1", () => {
+    const h = harness()
+    expect(MEMBER_REMOVAL).toBe("member-removal@1")
+    expect(h.tables.capabilities()).toContain(MEMBER_REMOVAL)
+  })
+
+  // Condition a: the empty answer holds only while no turn survives the link; it is given only once none can.
+  it("after a link drop no turn survives (each ended, its ball settled), and only then is a removal read answered empty", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    // While the turn lives, the same read names its real chat and the running turn: never the empty answer.
+    expect((await removalRead(h, SESSION)).snapshot.state).toEqual({ defaultChat: chat })
+    expect((await removalRead(h, chat)).snapshot.state).toEqual({ activeTurn: { id: TURN }, queuedMessages: [] })
+    expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_SESSION_FORGOTTEN"))).toBe(false)
+
+    h.host.linkChanged(false)
+    expect(h.host.stats()).toEqual({ sessions: 0, turns: 0, tokens: 0 })
+    expect(h.clock.pending.size).toBe(0)
+    expect(h.settles).toEqual([
+      { requestId: h.tribe[0]!.requestId, owner: "dev/30", content: ballSettleText("AHP_SESSIONS_DROPPED") },
+    ])
+
+    const session = await removalRead(h, SESSION)
+    expect(session).toEqual({ snapshot: { resource: SESSION, state: { defaultChat: chat } } })
+    expect(await removalRead(h, chat)).toEqual({ snapshot: { resource: chat, state: { queuedMessages: [] } } })
+    expect(h.logs.filter((line) => line.startsWith("ahp-host: AHP_SESSION_FORGOTTEN: "))).toHaveLength(2)
+    expect(h.errors).toEqual([])
+  })
+
+  // A restart is a new host with nothing in memory; turn-end.test.ts proves the new run settles every ball left open.
+  it("a restarted host answers the same reads empty, naming the same chat", async () => {
+    const before = harness()
+    const { chat } = await before.openTurn()
+    const restarted = harness()
+    expect(await removalRead(restarted, SESSION)).toEqual({
+      snapshot: { resource: SESSION, state: { defaultChat: chat } },
+    })
+    expect(await removalRead(restarted, chat)).toEqual({ snapshot: { resource: chat, state: { queuedMessages: [] } } })
+  })
+
+  // Condition b: the derived name creates no state.
+  it("answering a forgotten session opens no session and no chat in the host's tables", async () => {
+    const h = harness()
+    const chat = chatOfSession(SESSION)
+    await removalRead(h, SESSION)
+    await removalRead(h, chat)
+    expect(h.host.stats()).toEqual({ sessions: 0, turns: 0, tokens: 0 })
+    expect(await h.request(listSessionsFrame)).toEqual({ items: [] })
+    // Neither name was taken into the tables: a plain read is still refused, and a wake on the chat too.
+    expect((await refusal(h.request(subscribeFrame(SESSION)))).code).toBe("FOREIGN_SESSION")
+    expect((await refusal(h.request(subscribeFrame(chat)))).code).toBe("FOREIGN_SESSION")
+    await h.notification(turnStartedFrame(chat))
+    expect((h.sent.at(-1)?.params as { rejectionReason?: string }).rejectionReason).toBe("FOREIGN_SESSION")
+    expect(h.tribe).toEqual([])
+  })
+
+  // Condition c: only member-removal ids get this answer.
+  it("any other read of an unknown session or chat is still FOREIGN_SESSION", async () => {
+    const h = harness()
+    for (const id of ["session-subscribe:x", "host-request:x", "member-removal", 7, undefined]) {
+      for (const channel of [SESSION, chatOfSession(SESSION)]) {
+        const frame = { ...removalReadFrame(channel), id }
+        expect((await refusal(h.request(frame))).code).toBe("FOREIGN_SESSION")
+      }
+    }
+    expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_SESSION_FORGOTTEN"))).toBe(false)
   })
 })
 

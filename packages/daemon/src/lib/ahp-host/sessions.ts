@@ -19,7 +19,7 @@
  * Gateway renews the token (which the reply post needs anyway) and counts it as the turn's heartbeat (gateway.ts
  * #onAuthRequired). `x-hh/turnProgress` is the Gateway's report to the workspace, not a host frame, so it is not sent.
  */
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type {
   AhpHostCode,
   AhpSeat,
@@ -150,6 +150,28 @@ export function threadOfRef(ref: string): { roomId: string; rootMessageId: strin
 
 /** Hightea sends `_meta.reason` only toward a host that declares this (hi-ahp-ext WAKE_CONTEXT_CAPABILITY). */
 export const WAKE_CONTEXT = "wake-context@1"
+
+/**
+ * hh #44360 (hi-ahp-ext MEMBER_REMOVAL_CAPABILITY): this host takes scoped member removal (a removed member's turn ends
+ * here and its wake ball settles) and answers the Gateway's removal reads with chat snapshots. A host that is not
+ * Hightea's plugin is refused at connect (4004) unless it declares this.
+ */
+export const MEMBER_REMOVAL = "member-removal@1"
+/** The id prefix of every frame the Gateway sends because of a member removal (gateway.ts MEMBER_REMOVAL_REQUEST_PREFIX). */
+export const MEMBER_REMOVAL_REQUEST_PREFIX = "member-removal:"
+
+/** A chat name this host gives: `ahp-chat:/` and a UUID-shaped id. */
+const CHAT_NAME = /^ahp-chat:\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u
+
+/**
+ * A session's one chat, named from the session alone (@cto/hightea 13b036d2, option B). The name holds no state: after
+ * a lost link or a restart this host can still name the chat of a session it forgot, so a member-removal read of it is
+ * answered (with nothing running or waiting) instead of refused, which would hold the reconnect unready.
+ */
+export function chatOfSession(session: string): string {
+  const hex = createHash("sha256").update(`tribe-ahp-chat\0${session}`).digest("hex")
+  return `ahp-chat:/${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
 
 /**
  * Why the seat was woken, in Hightea's words (ahpd-ext-hi pipe.ts WAKE_REASON_WORDS, @cpo/hightea; "reply" is #44138
@@ -315,7 +337,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       throw new HostRefusal("FOREIGN_SESSION", `session ${session} belongs to another member on this host`)
     }
     if (known === undefined) {
-      const chat = `ahp-chat:/${randomUUID()}`
+      const chat = chatOfSession(session)
       sessions.set(session, { session, chat, memberId })
       chats.set(chat, session)
     }
@@ -324,7 +346,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     return null
   }
 
-  const subscribe = (params: unknown) => {
+  const subscribe = (params: unknown, ctx: HostContext) => {
     const channel = isRecord(params) ? str(params.channel) : undefined
     if (channel === undefined) throw new HostRefusal("OPERATION_SHAPE_INVALID", "subscribe needs a channel")
     const record = sessions.get(channel)
@@ -334,6 +356,20 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       let running: string | undefined
       for (const turn of turns.values()) if (turn.chat === channel && turn.state !== "waking") running = turn.turnId
       return chatSnapshot(channel, running)
+    }
+    // The Gateway's member-removal read on reconnect (gateway.ts #reconcileMemberRemovals) of a session this host forgot.
+    // Every turn is this connection's: a lost link or a restart ends each one and forgets its session, so nothing runs
+    // or waits on a forgotten one, and the true answer is its chat (named from the session alone) holding nothing. The
+    // answer records nothing. Any other read of an unknown channel is still FOREIGN_SESSION.
+    if (typeof ctx.requestId === "string" && ctx.requestId.startsWith(MEMBER_REMOVAL_REQUEST_PREFIX)) {
+      say(
+        "info",
+        "AHP_SESSION_FORGOTTEN",
+        `a member-removal read of ${channel}, which this host no longer holds: nothing runs or waits on it`,
+      )
+      return CHAT_NAME.test(channel)
+        ? chatSnapshot(channel, undefined)
+        : sessionSnapshot(channel, chatOfSession(channel))
     }
     throw new HostRefusal("FOREIGN_SESSION", `${channel} is no session or chat this host holds now`)
   }
@@ -675,6 +711,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   return {
     register(tables) {
       tables.capability({ capability: WAKE_CONTEXT, enabled: () => true })
+      tables.capability({ capability: MEMBER_REMOVAL, enabled: () => true })
       tables.method("createSession", createSession)
       tables.method("subscribe", subscribe)
       tables.method("authenticate", authenticate)

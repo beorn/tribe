@@ -248,6 +248,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
   const contextFor = (connection: Connection, frame: Record<string, unknown>): HostContext => {
     const params = isRecord(frame.params) ? frame.params : undefined
     const meta = isRecord(frame._meta) ? frame._meta : isRecord(params?._meta) ? params._meta : undefined
+    const requestId = typeof frame.id === "string" || typeof frame.id === "number" ? frame.id : undefined
     return {
       notify: (method, value) => {
         if (!sendOn(connection, { jsonrpc: "2.0", method, params: value })) {
@@ -256,6 +257,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
       },
       linkUp: () => up && connection === current && connection.live,
       meta,
+      ...(requestId === undefined ? {} : { requestId }),
     }
   }
 

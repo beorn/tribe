@@ -24,7 +24,7 @@ import { HostRefusal, type ReplyPost, type SeatRoster, type SeatWaker } from "./
 import { registerAgentsList } from "./agents-list.ts"
 import { registerLinkRows } from "./index.ts"
 import { type LinkSocket, startHostLink } from "./link.ts"
-import { createSessionHost, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
+import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
 import { createHostTables } from "./tables.ts"
 import {
   AHP_PROTOCOL_VERSION,
@@ -79,7 +79,10 @@ type Hightea = {
     action: { type: string; turnId?: string; part?: { error: { errorType: string } } }
   }
   HOST_ACTION_TYPES: readonly string[]
-  hostCan: (host: { version?: string | null; capabilities?: readonly string[] }, feature: string) => boolean
+  hostCan: (
+    host: { version?: string | null; capabilities?: readonly string[]; name?: string | null },
+    feature: string,
+  ) => boolean
   HOST_FEATURES: Readonly<Record<string, unknown>>
   HELLO_CAPABILITIES_MAX: number
   META_ROUTING_IDS_CAPABILITY: string
@@ -148,6 +151,38 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
     const facts = { version: answer.serverInfo.version, capabilities: answer._meta.capabilities }
     expect(hi.hostCan(facts, "metaRoutingIds"), at("meta-routing-ids@1 read")).toBe(true)
     expect(hi.hostCan(facts, "wakeNotification"), at("wake-notification@1 read")).toBe(true)
+  })
+
+  // hh #44360 (@cto/hightea 64a528f8): a host that is not Hightea's plugin passes the Gateway's member-removal check at
+  // connect only by declaring it; without it the Gateway closes 4004 HOST_PLUGIN_TOO_OLD_FOR_MEMBER_REMOVAL.
+  test("Tribe's own initialize declares member removal, which is what lets a non-plugin host connect", () => {
+    const tables = createHostTables()
+    registerLinkRows(tables)
+    createSessionHost({
+      roster: {
+        seats: () => [],
+        byMember: () => undefined,
+        bySeat: () => undefined,
+        wakeOf: () => "unwakable",
+        onChange: () => () => {},
+      },
+      waker: { wake: async () => "", redue: () => {}, settle: () => {}, settleLeftover: () => 0 },
+      toolsResource: "https://hightea.example/api/mcp/hf-44360",
+      log: { info: () => {}, error: () => {} },
+    }).register(tables)
+    const answer = initializeResult({ ...TRIBE_HOST_SERVER_INFO, capabilities: tables.capabilities() })
+    const facts = {
+      version: answer.serverInfo.version,
+      capabilities: answer._meta.capabilities,
+      name: answer.serverInfo.name,
+    }
+    expect(answer._meta.capabilities).toContain(MEMBER_REMOVAL)
+    expect(hi.hostCan(facts, "memberRemoval"), at("member-removal@1 as the Gateway reads it")).toBe(true)
+    const without = facts.capabilities.filter((one) => one !== MEMBER_REMOVAL)
+    expect(
+      hi.hostCan({ ...facts, capabilities: without }, "memberRemoval"),
+      at("Tribe's version alone never passes"),
+    ).toBe(false)
   })
 
   test("a seat's done is a chat/turnComplete the Gateway accepts, for the turn it names", () => {
