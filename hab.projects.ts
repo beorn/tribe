@@ -28,6 +28,10 @@ export function wireMcp(options: { readonly env?: Readonly<Record<string, string
 export default {
   wire: {
     owner: "@chief",
+    // #43729 / #42019: wire is a headless daemon whose edge-alert emitters write canonical #31086 Q1 JSONL lines to
+    // stdout; pty: false runs it under Hab's pipe supervisor so stdout/stderr land in <sessionDir>/stdio.log where the
+    // controller alert tick evaluates them (under pty: "hab" they landed in habcp.log while stdio.log stayed empty).
+    pty: false as const,
     // --idle-quit-after never: this daemon never stops itself. Set 2026-08-11
     // (as `--quit-timeout -1`; flag renamed 2026-08-12, old name still parses).
     //

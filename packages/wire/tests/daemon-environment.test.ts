@@ -41,6 +41,10 @@ describe("Tribe daemon environment ownership", () => {
     expect(tribeProject.wire.owner).toBe("@chief")
   })
 
+  test("the portable Hab declaration disables PTY so stdout edge alerts land in stdio.log", () => {
+    expect(tribeProject.wire.pty).toBe(false)
+  })
+
   test("a Hab-owned daemon deletes ambient seat identity and capability in place", () => {
     const env: NodeJS.ProcessEnv = {
       ...ambientIdentity,
