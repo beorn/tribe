@@ -20,7 +20,13 @@
   "type": "module",
   "exports": {
     ".": "./src/daemon.ts",
-    "./install-diagnostics": "./src/install-diagnostics.ts"
+    "./install-diagnostics": "./src/install-diagnostics.ts",
+    "./lib/membership-declared-roster": "./src/lib/membership-declared-roster.ts",
+    "./lib/database": "./src/lib/database.ts",
+    "./lib/context": "./src/lib/context.ts",
+    "./lib/handlers": "./src/lib/handlers.ts",
+    "./lib/activity-log": "./src/lib/activity-log.ts",
+    "./lib/identity-verifier": "./src/lib/identity-verifier.ts"
   },
   "dependencies": {
     "@bearly/durable-file": "0.2.0",
