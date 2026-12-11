@@ -16,10 +16,11 @@
  */
 
 import { describe, test, expect, beforeEach, afterEach } from "vitest"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { safeRemoveSync } from "removely"
 
 import { INJECTION_TAG_NAMES } from "tribe-injection-envelope"
 import { hasInjectionTrigger, scrubInjectionShape } from "./broadcast-scrubber.ts"
@@ -210,7 +211,7 @@ describe("broadcast-scrubber — regex-only WARN and recovery (#43729)", () => {
       expect(warns[0]?.reason).toBe("no-haiku-model")
       expect(warns[0]?.mode).toBe("regex-only")
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
     }
   })
 
@@ -247,7 +248,7 @@ describe("broadcast-scrubber — regex-only WARN and recovery (#43729)", () => {
       expect(stderr).not.toContain(secretContent)
       expect(stderr).not.toContain(secretErr)
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
     }
   })
 })
