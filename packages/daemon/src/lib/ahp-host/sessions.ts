@@ -230,8 +230,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const turns = new Map<string, OpenTurn>()
   /** session → delivery token. Memory only (plan condition 5). */
   const tokens = new Map<string, string>()
-  /** delivery → how its turn ended, so a late finishTurn is refused with the end it met (oldest forgotten first). */
-  const finished = new Map<string, string>()
+  /**
+   * delivery → how its turn ended and whether it posted a reply, so a late finishTurn is refused with the end it met
+   * (oldest forgotten first).
+   */
+  const finished = new Map<string, { outcome: string; posted: boolean }>()
 
   const say = (level: "info" | "error", code: AhpHostCode, text: string) => log[level](`ahp-host: ${code}: ${text}`)
 
@@ -280,11 +283,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
    * Every end of a turn comes through here: its tracking, timers and token go together, the delivery is remembered as
    * finished, and the wake ball is settled with `outcome` (or, while the wake is still being stored, once it exists).
    */
-  const endTracking = (turn: OpenTurn, outcome: string, remember = true) => {
+  const endTracking = (turn: OpenTurn, outcome: string, remember = true, posted = false) => {
     clearTimers(turn)
     if (turns.get(turn.deliveryId) === turn) turns.delete(turn.deliveryId)
     tokens.delete(turn.session)
-    if (remember) finished.set(turn.deliveryId, outcome)
+    if (remember) finished.set(turn.deliveryId, { outcome, posted })
     const oldest = finished.size > FINISHED_REMEMBERED ? finished.keys().next().value : undefined
     if (oldest !== undefined) finished.delete(oldest)
     turn.endedAs = outcome
@@ -648,8 +651,8 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     // A running turn's removal comes after the Gateway revoked its token (gateway.ts revokeAgent), which already ended
     // it here, once. The removal only names why, so the seat's late finish hears it; nothing is settled a second time.
     const deliveryId = str(meta.deliveryId)
-    if (deliveryId !== undefined && finished.get(deliveryId) === "AHP_TOKEN_REVOKED") {
-      finished.set(deliveryId, "AHP_TURN_REMOVED")
+    if (deliveryId !== undefined && finished.get(deliveryId)?.outcome === "AHP_TOKEN_REVOKED") {
+      finished.set(deliveryId, { outcome: "AHP_TURN_REMOVED", posted: false })
       say("info", "AHP_TURN_REMOVED", `delivery ${deliveryId}: the Gateway removed the turn (${type}) it had ended`)
     }
     return null
@@ -677,7 +680,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const finishTurn = async (request: FinishTurnRequest, outcome: TurnOutcome): Promise<FinishTurnResult> => {
     const turn = turns.get(request.deliveryId)
     if (turn === undefined || turn.state === "waking") {
-      const ended = finished.get(request.deliveryId)
+      const ended = finished.get(request.deliveryId)?.outcome
       if (ended === "AHP_TURN_REMOVED") {
         throw new HostRefusal(
           "AHP_TURN_REMOVED",
@@ -690,8 +693,15 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
           `Hightea revoked delivery ${request.deliveryId}'s token, which ended its turn; nothing is posted`,
         )
       }
+      // @cto pmr-1211-D MED 2: "already posted" only for a turn that did post; every other end is named as it was.
+      if (finished.get(request.deliveryId)?.posted === true) {
+        throw new HostRefusal("AHP_REPLY_ALREADY_POSTED", `delivery ${request.deliveryId} already posted its reply`)
+      }
       if (ended !== undefined) {
-        throw new HostRefusal("AHP_REPLY_ALREADY_POSTED", `delivery ${request.deliveryId} already ended on this host`)
+        throw new HostRefusal(
+          "AHP_TURN_ENDED_UNPOSTED",
+          `delivery ${request.deliveryId} ended ${ended}; nothing was posted for it, and its turn is over on this host`,
+        )
       }
       throw new HostRefusal(
         "AHP_TURN_UNKNOWN",
@@ -760,7 +770,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       }
     }
     turn.state = "finishing"
-    endTracking(turn, posted ? `${outcome}, posted` : outcome)
+    endTracking(turn, posted ? `${outcome}, posted` : outcome, true, posted)
     const duration = Math.max(0, now() - turn.startedAtMs)
     if (outcome === "done") turn.notify("action", turnCompleteAction(ids, duration))
     else turn.notify("action", turnErrorAction(ids, duration, "AHP_TURN_FAILED", "AHP_TURN_FAILED"))

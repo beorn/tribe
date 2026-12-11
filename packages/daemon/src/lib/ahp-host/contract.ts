@@ -101,6 +101,8 @@ export const AHP_SESSION_CODES = [
   "AHP_SESSIONS_DROPPED",
   "AHP_REPLY_POST_UNWIRED",
   "AHP_REPLY_ALREADY_POSTED",
+  // @cto pmr-1211-D MED 2: a finish after a turn that ended without a post; the message names how it ended.
+  "AHP_TURN_ENDED_UNPOSTED",
   "AHP_REPLY_EMPTY",
   "AHP_REPLY_TOO_LARGE",
   "AHP_REPLY_TOKEN_MISSING",

@@ -595,6 +595,39 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_REPLY_POST_FAILED: delivery d1: RATE_LIMITED"))).toBe(
       true,
     )
+    // @cto pmr-1211-D MED 2: a repeat hears that the turn ended unposted, and how, never "already posted".
+    const again = await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "hi" }, "done"))
+    expect(again.code).toBe("AHP_TURN_ENDED_UNPOSTED")
+    expect(again.message).toContain("AHP_REPLY_POST_FAILED RATE_LIMITED")
+    expect(calls).toBe(1)
+  })
+
+  // @cto pmr-1211-D MED 2: every end that posted nothing answers a later finish AHP_TURN_ENDED_UNPOSTED with its reason.
+  it("a finish after a turn ended without a post names how it ended (no reply text, deadline, seat gone, ceiling)", async () => {
+    const lateFinish = async (h: Harness) =>
+      refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "late" }, "done"))
+    const silent = harness()
+    await silent.openTurn()
+    await silent.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "done")
+    const deadline = harness()
+    await deadline.openTurn()
+    deadline.clock.fireOnly(TURN_QUIET_DEADLINE_MS)
+    const gone = harness()
+    await gone.openTurn()
+    gone.connected.delete(SEAT.seat)
+    gone.clock.fireOnly(TOKEN_RENEW_EVERY_MS)
+    const ceiling = harness()
+    await ceiling.openTurn()
+    ceiling.clock.fireOnly(TURN_CEILING_MS)
+    const answers = await Promise.all([silent, deadline, gone, ceiling].map(lateFinish))
+    expect(answers.map((answer) => answer.code)).toEqual(Array(4).fill("AHP_TURN_ENDED_UNPOSTED"))
+    expect(answers.map((answer) => /ended (\S+?)[;,]/u.exec(answer.message)?.[1])).toEqual([
+      "done",
+      "TOKEN_RENEWAL_REFUSED",
+      "AHP_SEAT_GONE",
+      "AHP_TURN_CEILING",
+    ])
+    for (const h of [silent, deadline, gone, ceiling]) expect(h.posts).toEqual([])
   })
 
   it("asks a fresh token every TOKEN_RENEW_EVERY_MS only while the turn runs, and stops at turnComplete", async () => {
