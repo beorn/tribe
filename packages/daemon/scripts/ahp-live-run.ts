@@ -122,6 +122,32 @@ export function assertTurnSeen(lines: string[], filter: string, logPath: string,
   }
 }
 
+/**
+ * `tribe status` prints one line per plugin the daemon considered (#43728):
+ * `    ahp-host: active`, `    name: inactive — reason`, `    name: DOWN — cause`.
+ * A missing line is a loud failure that names every plugin line that was printed.
+ */
+export function parsePluginStatus(text: string): Record<string, unknown> {
+  const line = text.split("\n").find((l) => new RegExp(`^\\s*${PLUGIN_NAME}: `).test(l))
+  if (!line) {
+    const seen = text
+      .split("\n")
+      .map((l) => l.match(/^\s{4}([A-Za-z0-9_/-]+): (active|inactive|DOWN)/))
+      .filter((m): m is RegExpMatchArray => m !== null)
+      .map((m) => m[1])
+    throw new LiveRunError(
+      `tribe status printed no plugin line for ${PLUGIN_NAME}; plugin lines seen: [${seen.join(", ")}] ` +
+        `(the wire may not have the ahp-host plugin registered yet)`,
+    )
+  }
+  const match = line.trim().match(new RegExp(`^${PLUGIN_NAME}: (active|inactive|DOWN)(?: — (.*))?$`))
+  if (!match) throw new LiveRunError(`cannot parse the ${PLUGIN_NAME} plugin line: ${JSON.stringify(line)}`)
+  const [, state, detail] = match
+  return state === "active"
+    ? { name: PLUGIN_NAME, active: true }
+    : { name: PLUGIN_NAME, active: false, [state === "DOWN" ? "error" : "reason"]: detail ?? "no reason recorded" }
+}
+
 // ---------------------------------------------------------------------------
 // Step plumbing
 // ---------------------------------------------------------------------------
@@ -262,22 +288,14 @@ function assertGateEnv(options: Options): void {
 }
 
 async function pluginStatus(options: Options): Promise<Record<string, unknown>> {
-  const status = Bun.spawnSync(["bun", "packages/wire/src/cli.ts", "status", "--json"], {
+  const status = Bun.spawnSync(["bun", "packages/wire/src/cli.ts", "status"], {
     stdout: "pipe",
     stderr: "pipe",
   })
   if (status.exitCode !== 0) {
-    throw new LiveRunError(`tribe status --json exited ${status.exitCode}: ${status.stderr.toString().trim()}`)
+    throw new LiveRunError(`tribe status exited ${status.exitCode}: ${status.stderr.toString().trim()}`)
   }
-  const doc = JSON.parse(status.stdout.toString()) as { plugins?: unknown }
-  const plugins = Array.isArray(doc.plugins) ? (doc.plugins as Array<Record<string, unknown>>) : []
-  const plugin = plugins.find((p) => p.name === PLUGIN_NAME)
-  if (!plugin) {
-    throw new LiveRunError(
-      `tribe status --json lists no plugin named ${PLUGIN_NAME}; plugins seen: [${plugins.map((p) => String(p.name)).join(", ")}]`,
-    )
-  }
-  return plugin
+  return parsePluginStatus(status.stdout.toString())
 }
 
 async function join(options: Options): Promise<void> {

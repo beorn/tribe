@@ -4,6 +4,7 @@ import {
   assertTurnSeen,
   LiveRunError,
   parseJoinAnswer,
+  parsePluginStatus,
   upsertSeat,
   type SeatsFile,
 } from "../scripts/ahp-live-run.ts"
@@ -80,5 +81,32 @@ describe("token-absent proof", () => {
     expect(() =>
       assertTurnSeen(['{"msg":"tribe:ahp-host plugin started"}'], "tribe:ahp-host", "/tmp/daemon.log", 5000),
     ).toThrow(/none names a turn/)
+  })
+})
+
+describe("parsePluginStatus", () => {
+  it("reads an active plugin line", () => {
+    const text = "TRIBE STATUS\n\n  Plugins:\n    ahp-host: active\n"
+    expect(parsePluginStatus(text)).toEqual({ name: "ahp-host", active: true })
+  })
+
+  it("reads an inactive plugin and keeps its reason", () => {
+    const text = "  Plugins:\n    ahp-host: inactive — TRIBE_AHP_URL unset\n"
+    expect(parsePluginStatus(text)).toEqual({
+      name: "ahp-host",
+      active: false,
+      reason: "TRIBE_AHP_URL unset",
+    })
+  })
+
+  it("reads a DOWN plugin as an error, not a reason", () => {
+    const text = "  Plugins:\n    ahp-host: DOWN — join refused\n"
+    expect(parsePluginStatus(text)).toEqual({ name: "ahp-host", active: false, error: "join refused" })
+  })
+
+  it("names the plugin lines it did see when ahp-host is absent", () => {
+    const text = "  Plugins:\n    github: active\n    health-monitor: inactive — off\n"
+    expect(() => parsePluginStatus(text)).toThrow(/plugin lines seen: \[github, health-monitor\]/)
+    expect(() => parsePluginStatus("")).toThrow(/printed no plugin line for ahp-host/)
   })
 })
