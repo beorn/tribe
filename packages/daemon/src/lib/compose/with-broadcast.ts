@@ -31,7 +31,12 @@ import { ACTIONABLE_TYPES_SET } from "../database.ts"
 import { createHealthLogAdmission } from "../health-log-admission.ts"
 import { deriveReplyHint, sendMessage, type MessageKind, type ReplyHint } from "../messaging.ts"
 import { makeNotification } from "tribe-wire/lib/socket"
-import { hasInjectionTrigger, rewriteViaHaiku, scrubInjectionShape } from "../broadcast-scrubber.ts"
+import {
+  announceRewriteOffIntent,
+  hasInjectionTrigger,
+  rewriteViaHaiku,
+  scrubInjectionShape,
+} from "../broadcast-scrubber.ts"
 import type { BaseTribe } from "./base.ts"
 import type { WithClientRegistry } from "./with-client-registry.ts"
 import type { WithDaemonContext } from "./with-daemon-context.ts"
@@ -181,6 +186,7 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
   t: T,
 ) => T & WithBroadcast {
   return (t) => {
+    announceRewriteOffIntent()
     const { db, stmts, daemonCtx, registry } = t
     const { clients } = registry
 
