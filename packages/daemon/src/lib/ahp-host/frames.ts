@@ -11,19 +11,11 @@ export const AHP_PROTOCOL_VERSION = "1.1.0"
 export const UNSUPPORTED_PROTOCOL_VERSION = -32005
 
 /** The answer to the Gateway's initialize. `_meta` is always present: the Gateway reads a missing one as unreported. */
-export function initializeResult(opts: {
-  name: string
-  version: string
-  capabilities: readonly string[]
-  hostName?: string
-}) {
+export function initializeResult(opts: { name: string; version: string; capabilities: readonly string[] }) {
   return {
     protocolVersion: AHP_PROTOCOL_VERSION,
     serverInfo: { name: opts.name, version: opts.version },
-    _meta: {
-      capabilities: [...opts.capabilities],
-      ...(opts.hostName === undefined ? {} : { hostName: opts.hostName }),
-    },
+    _meta: { capabilities: [...opts.capabilities] },
   }
 }
 
