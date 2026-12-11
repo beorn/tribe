@@ -9,10 +9,13 @@
  * Recall never reads qmd's store. Running it needs the model loaded for tokenizing, so it waits for the declared
  * model and a grant (CTO 8d4ea4f4 B2).
  */
+import { blobVersion, type ItemIndex } from "@ds/core"
 import type { Database } from "bun:sqlite"
 import { getEmbeddingFingerprint } from "@tobilu/qmd/store"
-import { extname } from "node:path"
-import { UNCOVERED_NO_HASH, type VaultEmbedChunker } from "./vault-embed-refresh.ts"
+import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { extname, join } from "node:path"
+import { UNCOVERED_HASH_MISMATCH, UNCOVERED_NO_HASH, type VaultEmbedChunker } from "./vault-embed-refresh.ts"
 import { contractIdentity, vaultInputKey, type VaultEmbedContract } from "./vault-embed-store.ts"
 
 /** The model URI qmd recorded for the vectors it made with EmbeddingGemma-300M-Q8_0. */
@@ -33,7 +36,8 @@ export interface VaultEmbedSeedOptions {
   readonly db: Database
   /** qmd's store database, opened by qmd's own createStore (sqlite-vec loaded). */
   readonly qmdDb: Database
-  readonly vaultDb: Database
+  readonly vaultIndex: ItemIndex
+  readonly vaultRoot: string
   readonly vaultId: string
   readonly generation: number
   readonly contract: VaultEmbedContract
@@ -42,7 +46,7 @@ export interface VaultEmbedSeedOptions {
 }
 
 export async function seedVaultEmbeddingsFromQmd(options: VaultEmbedSeedOptions): Promise<VaultEmbedSeedReport> {
-  const { db, qmdDb, vaultDb, vaultId, generation, contract, chunker, qmdModel } = options
+  const { db, qmdDb, vaultIndex, vaultRoot, vaultId, generation, contract, chunker, qmdModel } = options
   const fingerprint = getEmbeddingFingerprint(qmdModel)
   const held = qmdDb
     .prepare("SELECT model, embed_fingerprint, COUNT(*) AS n FROM content_vectors GROUP BY model, embed_fingerprint")
@@ -55,11 +59,7 @@ export async function seedVaultEmbeddingsFromQmd(options: VaultEmbedSeedOptions)
   }
 
   const contractJson = contractIdentity(contract)
-  const files = vaultDb
-    .prepare(
-      "SELECT fs_path, fs_content_hash FROM nodes WHERE fstype = 'mdfile' AND fs_path IS NOT NULL ORDER BY fs_path",
-    )
-    .all() as { fs_path: string; fs_content_hash: string | null }[]
+  const files = vaultIndex.documents().map((d) => ({ fs_path: d.id, doc_hash: d.version || null }))
   const covered = new Set(
     (
       db
@@ -85,19 +85,31 @@ export async function seedVaultEmbeddingsFromQmd(options: VaultEmbedSeedOptions)
   let alreadyCovered = 0
 
   for (const file of files) {
-    const hash = file.fs_content_hash
-    if (hash === null) {
+    const docHash = file.doc_hash
+    if (docHash === null) {
       skip(UNCOVERED_NO_HASH)
       continue
     }
-    if (covered.has(`${file.fs_path}\0${hash}`)) {
+    if (covered.has(`${file.fs_path}\0${docHash}`)) {
       alreadyCovered++
       continue
     }
-    const set = qmdChunks.all(hash, qmdModel, fingerprint) as { seq: number; total_chunks: number }[]
+    let qmdHash: string
+    try {
+      const bytes = readFileSync(join(vaultRoot, file.fs_path))
+      if (blobVersion(bytes) !== docHash) {
+        skip(UNCOVERED_HASH_MISMATCH)
+        continue
+      }
+      qmdHash = createHash("sha256").update(bytes).digest("hex")
+    } catch {
+      skip(SEED_SKIP_INCOMPLETE)
+      continue
+    }
+    const set = qmdChunks.all(qmdHash, qmdModel, fingerprint) as { seq: number; total_chunks: number }[]
     const total = set[0]?.total_chunks ?? 0
-    const vectors = set.map((row) => qmdVector.get(`${hash}_${row.seq}`) as { embedding: Uint8Array } | null)
-    const text = qmdText.get(hash) as { doc: string } | null
+    const vectors = set.map((row) => qmdVector.get(`${qmdHash}_${row.seq}`) as { embedding: Uint8Array } | null)
+    const text = qmdText.get(qmdHash) as { doc: string } | null
     const complete =
       total > 0 &&
       set.length === total &&
@@ -127,15 +139,15 @@ export async function seedVaultEmbeddingsFromQmd(options: VaultEmbedSeedOptions)
       const bytes = vec?.embedding
       if (!bytes || bytes.byteLength !== contract.dimensions * 4) {
         throw new Error(
-          `qmd vector ${hash}_${chunk} for ${file.fs_path} is ${bytes?.byteLength ?? 0} bytes; the contract dimension ${contract.dimensions} needs ${contract.dimensions * 4}`,
+          `qmd vector ${qmdHash}_${chunk} for ${file.fs_path} is ${bytes?.byteLength ?? 0} bytes; the contract dimension ${contract.dimensions} needs ${contract.dimensions * 4}`,
         )
       }
       return { key: keys[chunk] ?? "", vec: new Uint8Array(bytes) }
     })
     db.transaction(() => {
-      rows.forEach((row, chunk) => insert.run(generation, vaultId, file.fs_path, hash, chunk, row.key, row.vec))
+      rows.forEach((row, chunk) => insert.run(generation, vaultId, file.fs_path, docHash, chunk, row.key, row.vec))
     })()
-    covered.add(`${file.fs_path}\0${hash}`)
+    covered.add(`${file.fs_path}\0${docHash}`)
     seededDocuments++
     seededChunks += rows.length
   }

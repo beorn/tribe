@@ -454,7 +454,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
       "why does packages/recall/src/history/indexer.ts mention architectural invariants?",
       createMemorySeenStore(),
       // A real, empty vault: the call opens what it names, and this row is about the index writer lock.
-      { minRank: 0, vaultDb: makeKmVault(tempDir, []) },
+      { minRank: 0, vaultDb: await makeKmVault(tempDir, []) },
     )
 
     expect(result.skipped).toBe(false)

@@ -23,7 +23,7 @@ self.onmessage = async (
   const { id } = request
   try {
     if ("prompt" in request) {
-      postMessage({ id, ok: true, anchor: deriveVaultAnchor(request.prompt, request.vaultDb) })
+      postMessage({ id, ok: true, anchor: await deriveVaultAnchor(request.prompt, request.vaultDb) })
     } else {
       postMessage({ id, ok: true, result: await recall(request.query, request.options) })
     }

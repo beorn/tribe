@@ -9,9 +9,9 @@
  * The chunker and embedder are injected: production passes qmd's own chunkDocumentByTokens, extractTitle,
  * formatDocForEmbedding and truncateToContextSize on the one registered LlamaCpp instance.
  */
+import { blobVersion, type ItemIndex } from "@ds/core"
 import type { Database } from "bun:sqlite"
-import { createHash } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { contractIdentity, encodeVaultVector, vaultInputKey, type VaultEmbedContract } from "./vault-embed-store.ts"
 
@@ -67,9 +67,9 @@ export interface VaultEmbedRefreshReport {
 
 export interface VaultEmbedRefreshOptions {
   readonly db: Database
-  /** The bound km state.db, read-only. */
-  readonly vaultDb: Database
-  /** realpath of the bound km state.db (CTO B3). */
+  /** The bound km2 dataset index, opened read-only (`follow: false`). */
+  readonly vaultIndex: ItemIndex
+  /** realpath of the bound vault index file (CTO B3). */
   readonly vaultId: string
   /** The directory km's vault-relative fs_path values resolve against. */
   readonly vaultRoot: string
@@ -90,13 +90,20 @@ interface FileRow {
 }
 
 export async function refreshVaultEmbeddings(options: VaultEmbedRefreshOptions): Promise<VaultEmbedRefreshReport> {
-  const { db, vaultDb, vaultId, vaultRoot, generation, contract, chunker, embedder } = options
+  const { db, vaultIndex, vaultId, vaultRoot, generation, contract, chunker, embedder } = options
   const contractJson = contractIdentity(contract)
-  const files = vaultDb
-    .prepare(
-      "SELECT fs_path, fs_content_hash FROM nodes WHERE fstype = 'mdfile' AND fs_path IS NOT NULL ORDER BY fs_mtime ASC, fs_path ASC",
-    )
-    .all() as FileRow[]
+  const files: FileRow[] = vaultIndex
+    .documents()
+    .map((d) => {
+      let mtimeMs = Number.POSITIVE_INFINITY
+      try {
+        mtimeMs = statSync(join(vaultRoot, d.id)).mtimeMs
+      } catch {
+        // silent-fallback-allow: unreadable files still run through the per-file read error report below.
+      }
+      return { fs_path: d.id, fs_content_hash: d.version || null, mtimeMs }
+    })
+    .sort((a, b) => a.mtimeMs - b.mtimeMs || a.fs_path.localeCompare(b.fs_path))
 
   const covered = new Set(
     (
@@ -186,7 +193,7 @@ export async function refreshVaultEmbeddings(options: VaultEmbedRefreshOptions):
         miss(uncoveredUnreadable((error as NodeJS.ErrnoException).code ?? (error as Error).message))
         continue
       }
-      if (createHash("sha256").update(bytes).digest("hex") !== hash) {
+      if (blobVersion(bytes) !== hash) {
         miss(UNCOVERED_HASH_MISMATCH)
         continue
       }

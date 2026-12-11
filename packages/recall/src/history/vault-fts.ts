@@ -1,69 +1,57 @@
 /**
- * Vault FTS adapter — searches the km tree db (`.km/state.db`).
+ * Vault FTS adapter — searches the km2 dataset index (`index.db`) strictly through `@ds/core`'s exported
+ * `ItemIndex` read-only API (`openIndex({ path, follow: false })`), with zero raw SQL and no vault socket
+ * (@cto 571fcc86).
  *
- * The recall search ground truth has been the Claude Code session
- * transcript index — but the highest-signal targets in this project live in
- * the vault (beads, design docs, CLAUDE.md, README.md, hub/* docs). Those
- * are indexed by km in `nodes_fts` keyed on `(name, title, content)`.
- *
- * Adapter is opt-in and explicit: the vault database is bound on the call
- * line (`--vault-db <path>`, via {@link bindVaultDb}) and nowhere else; no
- * environment variable binds it (25149 row 35). Recall never discovers a
- * vault from the cwd: a walk up could reach a real vault a caller never named,
- * or a stale copy (25149, @cto ruling Q1). With nothing bound, search and the
- * injection say so. Vault matches get a typed pointer (path + title + snippet)
- * so the inject path can render a high-signal hint instead of lexical noise
- * from message FTS.
+ * Adapter is opt-in and explicit: the vault index is bound on the call line (`--vault-db <path>`, via
+ * {@link bindVaultDb}) and nowhere else; no environment variable binds it (25149 row 35). Recall never
+ * discovers a vault from the cwd (25149, @cto ruling Q1). With nothing bound, search and injection say so.
  */
 
-import { Database } from "bun:sqlite"
+import { openIndex, type Filter, type ItemIndex } from "@ds/core"
 import { existsSync } from "node:fs"
-import { ftsPhrase, toFts5Query } from "./db-queries.ts"
+import { posix } from "node:path"
 import { resolveVaultDbFlag } from "../lib/vault-db.ts"
+import { isStopword } from "./recall-shared.ts"
 
-let cachedDb: Database | null = null
+export { isStopword }
+
+let cachedIndex: ItemIndex | null = null
 let cachedPath: string | null = null
 let boundVaultDb: string | null = null
 
 /**
- * Bind the vault database from the call line (`--vault-db`), its only binding.
- * The path passes the one {@link resolveVaultDbFlag} rule: an
- * empty path (what a failed `$(…)` substitution passes) or a missing file
- * refuses, rather than reading as "unbound" and hiding that failure.
+ * Bind the vault index from the call line (`--vault-db`), its only binding.
+ * The path passes the one {@link resolveVaultDbFlag} rule: an empty path or a missing file refuses.
  */
 export function bindVaultDb(path: string): void {
   const bound = resolveVaultDbFlag(path)
   if (bound === boundVaultDb) return
-  resetVaultDbCache()
+  void resetVaultIndexCache()
   boundVaultDb = bound
 }
 
 /**
- * The vault database at `path`, opened read-only and kept while the same path is asked for. recall() and the vault
- * anchor name their vault on each call (RecallOptions.vaultDb, @cto 456e6e77), so a thread the binding never reached
- * still searches it.
+ * The vault index at `path`, opened read-only (`follow: false`) and kept while the same path is asked for.
+ * `recall()` and the vault anchor name their vault on each call (`RecallOptions.vaultDb`, @cto 456e6e77).
  */
-export function openVaultDb(path: string): Database {
-  if (cachedDb && cachedPath === path) return cachedDb
+export async function openVaultIndex(path: string): Promise<ItemIndex> {
+  if (cachedIndex && cachedPath === path) return cachedIndex
   if (!existsSync(path)) throw vaultDbError(path, "does not exist")
-  resetVaultDbCache()
+  await resetVaultIndexCache()
   try {
-    const db = new Database(path, { readonly: true })
-    db.run("PRAGMA query_only = ON")
-    cachedDb = db
+    const index = await openIndex({ path, follow: false })
+    cachedIndex = index
     cachedPath = path
-    return db
+    return index
   } catch (error) {
     throw vaultDbError(path, `could not be opened read-only (${errorMessage(error)})`)
   }
 }
 
-/**
- * The bound vault, for the one reader outside recall() that still reads the binding: the pre-compact hook (its own
- * later change, @ag/recall/three-dark-search-paths).
- */
-export function getVaultDb(): Database | null {
-  return boundVaultDb === null ? null : openVaultDb(boundVaultDb)
+/** The bound vault index, for the pre-compact hook outside recall(). */
+export async function getVaultIndex(): Promise<ItemIndex | null> {
+  return boundVaultDb === null ? null : openVaultIndex(boundVaultDb)
 }
 
 /** The path `--vault-db` bound, or null: what an entry point resolves into RecallOptions.vaultDb at its boundary. */
@@ -71,19 +59,18 @@ export function getVaultDbPath(): string | null {
   return boundVaultDb
 }
 
-/**
- * Close and drop the one kept vault handle: on a rebind, and before {@link openVaultDb} opens another path.
- */
-function resetVaultDbCache(): void {
-  if (cachedDb) {
+/** Close and drop the one kept vault handle: on a rebind, and before {@link openVaultIndex} opens another path. */
+async function resetVaultIndexCache(): Promise<void> {
+  const prev = cachedIndex
+  cachedIndex = null
+  cachedPath = null
+  if (prev) {
     try {
-      cachedDb.close()
+      await prev.close()
     } catch {
       // silent-fallback-allow: closing an already-invalid test handle is a no-op.
     }
   }
-  cachedDb = null
-  cachedPath = null
 }
 
 export interface VaultMatch {
@@ -105,10 +92,10 @@ export interface VaultQuery {
   form: "all" | "any" | "as-written" | "none"
   /** The query's words less the vault's stopwords, in order, each searched as an exact token: no prefix, no stem. */
   terms: string[]
-  /** Terms no vault node holds. */
+  /** Terms no vault item holds. */
   unmatched: string[]
   /**
-   * Nodes the form that ran matched, before the window and before nodes join by source: a count far above the window
+   * Items the form that ran matched, before the window and before items join by source: a count far above the window
    * says a generic term swamps it (silvery matched 11,891 vault nodes, @cto 03d64a82).
    */
   matched: number
@@ -117,26 +104,6 @@ export interface VaultQuery {
 export interface VaultSearch extends VaultQuery {
   matches: VaultMatch[]
 }
-
-interface VaultRow {
-  id: string
-  parent_id: string | null
-  fs_path: string | null
-  name: string | null
-  title: string | null
-  snippet: string | null
-  rank: number
-}
-
-interface VaultAncestor {
-  id: string
-  fs_path: string | null
-  name: string | null
-  title: string | null
-}
-
-import { isStopword } from "./recall-shared.ts"
-export { isStopword }
 
 export interface PromptWord {
   token: string
@@ -186,133 +153,140 @@ export function vaultTerms(query: string): string[] {
   return terms
 }
 
-/** A quoted phrase or a `-term` at a word's start: the caller wrote FTS syntax, routed through {@link toFts5Query} (preserving quotes/negations and stripping unquoted stopwords). */
+/** A quoted phrase or a `-term` at a word's start: the caller wrote FTS syntax, parsed into a `@ds/core` Filter. */
 const FTS_SYNTAX = /"|(?:^|\s)-\S/u
 
+/** Parse FTS syntax (quoted phrases, `-term`/`NOT`, `OR`/`AND`, `prefix*`) into a `@ds/core` `Filter`. */
+function parseAsWrittenFilter(query: string): Filter | null {
+  const positive: Filter[] = []
+  const negative: Filter[] = []
+  let orBranches: Filter[] | null = null
+  let pendingOr = false
+  let pendingNot = false
+
+  const pushTerm = (term: Filter, negated: boolean): void => {
+    if (negated) {
+      negative.push({ not: term })
+      pendingOr = false
+    } else if (pendingOr && positive.length > 0) {
+      if (orBranches === null) orBranches = [positive.pop()!]
+      orBranches.push(term)
+      pendingOr = false
+    } else {
+      if (orBranches !== null) {
+        positive.push({ or: orBranches })
+        orBranches = null
+      }
+      positive.push(term)
+    }
+  }
+
+  for (const m of query.matchAll(/(-?)"([^"]*)"|(-?)(\S+)/gu)) {
+    if (m[2] !== undefined) {
+      const phrase = m[2].trim()
+      const negated = m[1] === "-" || pendingNot
+      pendingNot = false
+      if (!phrase) pendingOr = false
+      else pushTerm({ text: phrase }, negated)
+      continue
+    }
+    const negPrefix = m[3] === "-"
+    const raw = m[4]!
+    if (!negPrefix && (raw === "OR" || raw === "AND" || raw === "NOT")) {
+      if (raw === "OR") pendingOr = true
+      else if (raw === "AND") pendingOr = false
+      else pendingNot = true
+      continue
+    }
+    const negated = negPrefix || pendingNot
+    pendingNot = false
+    const prefix = raw.endsWith("*") && raw.length >= 3
+    const body = (prefix ? raw.slice(0, -1) : raw).replace(/^[./-]+|[./-]+$/gu, "")
+    if (!body || (!negated && !prefix && isStopword(body))) pendingOr = false
+    else pushTerm(prefix ? { text: body, prefix: true } : { text: body }, negated)
+  }
+  if (orBranches !== null) positive.push({ or: orBranches })
+  if (positive.length === 0) return null
+  const all = [...positive, ...negative]
+  return all.length === 1 ? all[0]! : { and: all }
+}
+
 /**
- * FTS search over the vault. Returns matches biased toward titled,
- * file-backed content (beads, docs) over body-only nodes.
- *
- * Rank shape mirrors the existing message FTS — bm25 negative numbers,
- * smaller is better. Body nodes inherit source metadata from their nearest
- * ancestors, then results are boosted, sorted, and deduplicated by source.
- * This keeps nested markdown searchable without emitting opaque node IDs.
- * @i/20-search-and-memory/23189
- *
- * The query is its terms (vaultTerms), each an exact token: all of them together first, and when that matches no
- * row, any of them ranked by bm25, so a question whose words no single paragraph holds still finds the nodes that
- * hold its rare words (@ag/recall/29487, @cto 7c3f702c). The receipt names the form that ran, the terms, and the terms
- * no node holds. A query in FTS syntax routes through {@link toFts5Query} (preserving quotes/negations and stripping unquoted stopwords).
+ * FTS search over the vault through `@ds/core`'s `ItemIndex`. Returns matches biased toward titled,
+ * file-backed content (beads, docs), ranked by BM25 (negative numbers, smaller is better) and deduplicated
+ * by document path.
  *
  * `vaultDb` is the vault this search reads, named by the caller; null searches nothing, and the caller says so.
  */
-export function searchVault(query: string, limit: number, vaultDb: string | null): VaultSearch {
+export async function searchVault(query: string, limit: number, vaultDb: string | null): Promise<VaultSearch> {
   const asWritten = FTS_SYNTAX.test(query)
   const terms = asWritten ? [] : vaultTerms(query)
   const form = asWritten ? "as-written" : terms.length === 0 ? "none" : "all"
   const none: VaultSearch = { form, terms, unmatched: [], matched: 0, matches: [] }
   if (limit <= 0 || vaultDb === null) return none
-  const db = openVaultDb(vaultDb)
+  const idx = await openVaultIndex(vaultDb)
 
   try {
     if (asWritten) {
-      const ftsQuery = toFts5Query(query)
-      return ftsQuery ? { ...none, ...matchVault(db, ftsQuery, limit) } : none
+      const filter = parseAsWrittenFilter(query)
+      return filter ? { ...none, ...matchVault(idx, filter, limit) } : none
     }
     if (terms.length === 0) return none
-    const phrases = terms.map(ftsPhrase)
-    const all = matchVault(db, phrases.join(" "), limit)
+    const allFilter: Filter = terms.length === 1 ? { text: terms[0]! } : { and: terms.map((t) => ({ text: t })) }
+    const all = matchVault(idx, allFilter, limit)
     if (all.matched > 0) return { ...none, ...all }
-    const unmatched = terms.filter((_, i) => !holds(db, phrases[i] ?? ""))
+    const unmatched = terms.filter((t) => idx.read({ text: t }, { limit: 1 }).ids.length === 0)
     if (terms.length === 1) return { ...none, unmatched }
-    return { form: "any", terms, unmatched, ...matchVault(db, phrases.join(" OR "), limit) }
+    return { form: "any", terms, unmatched, ...matchVault(idx, { or: terms.map((t) => ({ text: t })) }, limit) }
   } catch (error) {
     throw vaultDbError(vaultDb, `FTS query failed (${errorMessage(error)})`)
   }
 }
 
-/** Whether any vault node holds this FTS phrase. */
-function holds(db: Database, phrase: string): boolean {
-  return db.prepare("SELECT 1 FROM nodes_fts WHERE nodes_fts MATCH ? LIMIT 1").get(phrase) !== null
+/** Document path of an item id (`a/b.md#heading` -> `a/b.md`). */
+const docOf = (id: string): string => {
+  const hash = id.indexOf("#")
+  return hash < 0 ? id : id.slice(0, hash)
 }
 
+/** File stem of a document path (`a/b/123-foo.md` -> `123-foo`). */
+const stemOf = (doc: string): string => posix.basename(doc).replace(/\.[^.]*$/u, "")
+
 /**
- * One FTS query's matches, attributed to their nearest file-backed source, best rank per source, best first, with the
- * count of rows the query matched before its window. The count is its own statement: FTS5 refuses bm25() and snippet()
- * beside a window function, and the count reads no rank or snippet.
+ * One FTS filter's matches, attributed to their document path, best rank per document, best first, with the
+ * count of items the filter matched before its window.
  */
-function matchVault(db: Database, ftsQuery: string, limit: number): { matches: VaultMatch[]; matched: number } {
-  const rows = db
-    .prepare(
-      `SELECT n.id,
-              n.parent_id,
-              n.fs_path,
-              n.name,
-              n.title,
-              snippet(nodes_fts, 3, '«', '»', '…', 24) AS snippet,
-              bm25(nodes_fts, 8.0, 4.0, 1.0) AS rank
-         FROM nodes_fts
-         JOIN nodes n ON nodes_fts.id = n.id
-        WHERE nodes_fts MATCH ?
-        ORDER BY rank
-        LIMIT ?`,
-    )
-    .all(ftsQuery, limit * 4) as VaultRow[]
+function matchVault(idx: ItemIndex, filter: Filter, limit: number): { matches: VaultMatch[]; matched: number } {
+  const page = idx.read(filter, {
+    limit: limit * 4,
+    snippet: { column: "text", tokens: 24, mark: ["«", "»"], ellipsis: "…" },
+  })
+  if (page.ids.length === 0) return { matches: [], matched: 0 }
 
-  const ancestorsFor = db.prepare(
-    `WITH RECURSIVE ancestors(id, parent_id, fs_path, name, title, depth, path) AS (
-       SELECT id, parent_id, fs_path, name, title, 0, char(31) || id || char(31)
-         FROM nodes
-        WHERE id = ?
-       UNION ALL
-       SELECT parent.id,
-              parent.parent_id,
-              parent.fs_path,
-              parent.name,
-              parent.title,
-              ancestors.depth + 1,
-              ancestors.path || parent.id || char(31)
-         FROM ancestors
-         JOIN nodes parent ON parent.id = ancestors.parent_id
-        WHERE ancestors.depth < 1000
-          AND instr(ancestors.path, char(31) || parent.id || char(31)) = 0
-     )
-     SELECT id, fs_path, name, title
-       FROM ancestors
-      ORDER BY depth`,
-  )
-
+  const rowsById = new Map(idx.rows(page.ids).map((r) => [r.id, r]))
   const bestBySource = new Map<string, VaultMatch>()
-  for (const r of rows) {
-    const ancestors = ancestorsFor.all(r.id) as VaultAncestor[]
-    const pathSource = ancestors.find((ancestor) => ancestor.fs_path !== null)
-    const titleSource = ancestors.find((ancestor) => ancestor.title !== null)
-    const nameSource = ancestors.find((ancestor) => ancestor.name !== null)
-    const fsPath = r.fs_path ?? pathSource?.fs_path ?? null
-    const title = r.title ?? titleSource?.title ?? null
-    const name = r.name ?? nameSource?.name ?? null
-    const sourceKey = fsPath ?? titleSource?.id ?? nameSource?.id ?? r.id
+  for (const id of page.ids) {
+    const row = rowsById.get(id)
+    const fsPath = docOf(id)
+    const docStep = row?.paths[0]?.find((s) => s.id === fsPath)
+    const title = (docStep?.label || row?.title || null) as string | null
+    const name = stemOf(fsPath) || null
+    const rawRank = page.ranks?.[id] ?? 0
     const titleBoost = title ? 1.4 : 1.0
     const pathBoost = fsPath ? 1.2 : 1.0
     const match: VaultMatch = {
-      id: r.id,
+      id,
       fsPath,
       name,
       title,
-      // FTS5 snippet() can return null when the matched column is empty
-      // (e.g. a node titled but with no body). Fall back to title or
-      // path so downstream cleanSnippet/render get a non-null string.
-      snippet: r.snippet ?? title ?? fsPath ?? "",
-      rank: r.rank * titleBoost * pathBoost,
+      snippet: page.snippets?.[id] || title || fsPath || "",
+      rank: rawRank * titleBoost * pathBoost,
     }
-    const current = bestBySource.get(sourceKey)
-    if (!current || match.rank < current.rank) bestBySource.set(sourceKey, match)
+    const current = bestBySource.get(fsPath)
+    if (!current || match.rank < current.rank) bestBySource.set(fsPath, match)
   }
   const matches = [...bestBySource.values()].sort((a, b) => a.rank - b.rank).slice(0, limit)
-  const matched =
-    rows.length === 0
-      ? 0
-      : (db.prepare("SELECT count(*) AS n FROM nodes_fts WHERE nodes_fts MATCH ?").get(ftsQuery) as { n: number }).n
+  const matched = idx.count(filter).count
   return { matches, matched }
 }
 
@@ -323,6 +297,6 @@ function errorMessage(error: unknown): string {
 function vaultDbError(path: string, reason: string): Error {
   return new Error(
     `Vault index ${path} (bound by --vault-db) ${reason}. ` +
-      `Run 'km sync' in the vault root to repair it, or drop the binding to disable vault search.`,
+      `Verify the vault index path, or drop the binding to disable vault search.`,
   )
 }

@@ -8,11 +8,11 @@
  * document i takes lexical slot i's rank, so the merge with other legs is unchanged, and no lexical vault candidates
  * means nothing is added. Any failure keeps the lexical hits and names its cause; the CLI then exits 3.
  */
+import { asItemId } from "@ds/core"
 import type { Database } from "bun:sqlite"
 import { realpathSync } from "node:fs"
 import { formatQueryForEmbedding } from "@tobilu/qmd/llm"
 import { modelFileStat, recallEmbedContract, requireRecallEmbedModel } from "./vault-embed-model.ts"
-import { assertSingleStatement } from "@bearly/sqlite"
 import {
   decodeVaultVectorInto,
   readPublishedVaultEmbedGeneration,
@@ -20,7 +20,7 @@ import {
   type VaultEmbedContract,
 } from "./vault-embed-store.ts"
 import { log } from "./recall-shared.ts"
-import { openVaultDb, type VaultMatch } from "./vault-fts.ts"
+import { openVaultIndex, type VaultMatch } from "./vault-fts.ts"
 
 export const VAULT_RRF_K = 60
 /** The cold added-latency cap (CTO ff83cf0c): a slower query embedding is a named degradation, not a wait. */
@@ -323,12 +323,12 @@ function cosine(a: Float32Array, b: Float32Array): number {
  * Rank the bound vault's documents by their best chunk's cosine with the query, over the published generation's
  * current vectors only. Throws a named cause when no generation is published or it does not match.
  */
-export function rankVaultSemantic(
+export async function rankVaultSemantic(
   db: Database,
   vaultDbPath: string,
   query: VaultQueryVector,
   limit: number,
-): { generation: number; hits: VaultSemanticHit[]; documents: number; embedded: number; scanned: number } {
+): Promise<{ generation: number; hits: VaultSemanticHit[]; documents: number; embedded: number; scanned: number }> {
   const published = readPublishedVaultEmbedGeneration(db)
   if (!published) {
     throw new Error("no vault embedding generation is published; recall index --vault-db builds one")
@@ -336,11 +336,9 @@ export function rankVaultSemantic(
   const mismatch = vaultEmbedGenerationMismatch(published, query.contract, { stat: query.modelStat })
   if (mismatch !== null) throw new Error(mismatch)
 
-  const current = new Map<string, { hash: string | null; title: string | null }>()
-  const files = openVaultDb(vaultDbPath)
-    .prepare("SELECT fs_path, fs_content_hash, title FROM nodes WHERE fstype = 'mdfile' AND fs_path IS NOT NULL")
-    .all() as { fs_path: string; fs_content_hash: string | null; title: string | null }[]
-  for (const file of files) current.set(file.fs_path, { hash: file.fs_content_hash, title: file.title })
+  const current = new Map<string, { hash: string; title: string | null }>()
+  const files = (await openVaultIndex(vaultDbPath)).documents()
+  for (const file of files) current.set(file.id, { hash: file.version, title: file.title || null })
 
   // One primary-key lookup per document reads only the vectors for km's current hash, one row at a time, decoded into
   // one reused buffer, so neither stale rows nor the whole generation are ever held (CTO 0edff0e3 fix 3).
@@ -371,23 +369,19 @@ export function rankVaultSemantic(
  * Fast-Track holds "fast track" and "items" does not hold "item" (rev23 P:72, @cto 32520 arm E ruling). A folder or repo
  * node never holds, and a query of one word holds nothing, so it runs no statement. A failure throws: never an empty set.
  */
-export function readVaultPhraseHolds(
+export async function readVaultPhraseHolds(
   vaultDbPath: string,
   query: string,
   lexical: readonly VaultMatch[],
-): ReadonlySet<string> {
+): Promise<ReadonlySet<string>> {
   const phrase = query.trim()
   if (lexical.length === 0 || phrase.split(/\s+/).length < 2) return new Set()
-  const marks = lexical.map(() => "?").join(",")
-  const rows = openVaultDb(vaultDbPath)
-    .prepare(
-      assertSingleStatement(
-        `SELECT n.id AS id FROM nodes_fts JOIN nodes n ON nodes_fts.id = n.id
-         WHERE nodes_fts MATCH ? AND n.id IN (${marks}) AND COALESCE(n.fstype, '') NOT IN ('folder', 'repo')`,
-      ),
-    )
-    .all(`"${phrase.replaceAll('"', '""')}"`, ...lexical.map((match) => match.id)) as { id: string }[]
-  return new Set(rows.map((row) => row.id))
+  const idx = await openVaultIndex(vaultDbPath)
+  const page = idx.read(
+    { and: [{ text: phrase }, { or: lexical.map((match) => ({ id: asItemId(match.id) })) }] },
+    { limit: lexical.length },
+  )
+  return new Set(page.ids)
 }
 
 /**
@@ -456,14 +450,15 @@ export interface VaultSemanticCensus {
   readonly cause?: string
 }
 
-export function vaultSemanticCensus(
+export async function vaultSemanticCensus(
   db: Database,
   vaultDbPath: string,
   env: NodeJS.ProcessEnv = process.env,
-): VaultSemanticCensus {
-  const files = openVaultDb(vaultDbPath)
-    .prepare("SELECT fs_path, fs_content_hash FROM nodes WHERE fstype = 'mdfile' AND fs_path IS NOT NULL")
-    .all() as { fs_path: string; fs_content_hash: string | null }[]
+): Promise<VaultSemanticCensus> {
+  const files = (await openVaultIndex(vaultDbPath)).documents().map((d) => ({
+    fs_path: d.id as string,
+    fs_content_hash: d.version as string | null,
+  }))
   const published = readPublishedVaultEmbedGeneration(db)
   const held = new Map<string, Set<string>>()
   if (published) {

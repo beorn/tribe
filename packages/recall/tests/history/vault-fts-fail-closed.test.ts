@@ -1,39 +1,16 @@
-import { assertSingleStatement } from "@bearly/sqlite"
 /**
- * Fail-closed guards for the vault FTS adapter (recall → km vault read path).
+ * Fail-closed guards for the vault FTS adapter (recall → km2 vault read path).
  *
  * @failure Recall vault reads can mutate database content or reach km startup through unparsed module edges.
  * @level l2
  * @consumer tribe-recall vault history adapter
  * @reach fs-walk vendor/tribe/packages/daemon/src/** vendor/tribe/packages/recall/src/**
  *
- * The recall/injection pipeline may merge matches from the km vault
- * (`.km/state.db`) into its results. These guards pin that this integration
- * can NEVER autostart km vault parsing or the km server, and never mutates
- * vault data or sidecar topology. Three invariants:
- *
- *  1. READONLY PIN — `getVaultDb()` opens the km state.db strictly read-only:
- *     writes are refused and `PRAGMA query_only` reads back 1. The database
- *     and WAL bytes stay identical and no sidecar is created, removed, or
- *     resized. SQLite may update an existing `-shm` WAL index in any way;
- *     that coordination state is not database content.
- *  2. TYPED DEGRADE — with no vault db bound (no `--vault-db`; recall never
- *     walks the cwd, 25149), resolution is a pure fs probe: `getVaultDb()` returns
- *     null and `searchVault()` returns an empty typed result — no throw, no
- *     process spawn. The reachable-graph guard proves the no-spawn half
- *     structurally: it denies spawn edges in the vault-history module graph by
- *     specifier literal (`child_process`/`node:child_process` appearing
- *     anywhere, including as a `getBuiltinModule` argument; Bun's `$` shell
- *     import under any local name), so indirection cannot hide km startup.
- *  3. IMPORT-EDGE PIN — no source file under `packages/daemon/src` or
- *     `packages/recall/src` imports km-cli server plumbing (`daemon-client`,
- *     `server-routing`) or any `@km/*` runtime package. A future violating
- *     import turns this red, naming the offending file + line.
- *
- * Audit facts pinned (verified true at pin 7fc78ea): `vault-fts.ts` opens
- * `.km/state.db` with `new Database(path, { readonly: true })` + `PRAGMA
- * query_only = ON` and does no walk-up spawn; no module in the injection path
- * invokes km, `ensureServer`, or `km daemon`.
+ * The recall/injection pipeline merges matches from the km2 dataset index
+ * (`index.db`) strictly through `@ds/core`'s read-only `ItemIndex` API
+ * (`openIndex({ path, follow: false })`). These guards pin that this integration
+ * can NEVER autostart km, never mutates vault data or sidecar topology, and
+ * keeps the import fence clean.
  */
 
 import { describe, test, expect, beforeEach, afterEach, vi } from "vitest"
@@ -44,12 +21,14 @@ import { existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os"
 import { join, resolve, dirname, extname, relative } from "node:path"
 import { fileURLToPath } from "node:url"
+import type { ItemIndex } from "@ds/core"
+import { makeKmVault, openLiveTestVault, type VaultNode } from "../helpers/km-vault.ts"
 
 // A fresh module graph per test starts with an unbound vault and no open
 // handle — what the removed resetVaultDbCacheForTests gave. Rebinding these
 // names in beforeEach keeps every call site unchanged.
 let bindVaultDb: (typeof import("../../src/history/vault-fts.ts"))["bindVaultDb"]
-let getVaultDb: (typeof import("../../src/history/vault-fts.ts"))["getVaultDb"]
+let getVaultIndex: (typeof import("../../src/history/vault-fts.ts"))["getVaultIndex"]
 let getVaultDbPath: (typeof import("../../src/history/vault-fts.ts"))["getVaultDbPath"]
 let searchVault: (typeof import("../../src/history/vault-fts.ts"))["searchVault"]
 
@@ -58,75 +37,27 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, "../../../..")
 const VAULT_FTS_SRC = resolve(HERE, "../../src/history/vault-fts.ts")
 
-// Build a minimal db shaped like km's vault (`.km/state.db`): a `nodes` table
-// plus the external-content `nodes_fts` FTS5 index, exactly as km declares it
-// (km/packages/km-storage/src/db/schema.ts). Default (delete) journal mode so
-// the read-only open needs no sidecar -wal/-shm files.
-function seedKmVaultDb(db: Database): void {
-  for (const sql of [
-    `
-    CREATE TABLE nodes (
-      rowid INTEGER PRIMARY KEY,
-      id TEXT,
-      parent_id TEXT,
-      fs_path TEXT,
-      name TEXT,
-      title TEXT,
-      content TEXT
-    );`,
-    `    CREATE VIRTUAL TABLE nodes_fts USING fts5(
-      id,
-      name,
-      title,
-      content,
-      content='nodes',
-      content_rowid='rowid',
-      prefix='2,3,4',
-      tokenize='unicode61 tokenchars ''@#+~'''
-    );`,
-    `    CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
-      INSERT INTO nodes_fts(rowid, id, name, title, content)
-      VALUES (new.rowid, new.id, new.name, new.title, new.content);
-    END;`,
-  ]) {
-    db.exec(assertSingleStatement(sql))
-  }
-  const insert = db.prepare(
-    "INSERT INTO nodes (id, parent_id, fs_path, name, title, content) VALUES (?, ?, ?, ?, ?, ?)",
-  )
-  insert.run(
-    "@km/tribe/12345-termless",
-    null,
-    "hub/@km/tribe/12345-termless.md",
-    "12345-termless",
-    "Termless headless terminal harness",
-    "Termless drives a headless pty for silvery rendering tests.",
-  )
-  insert.run(
-    "@km/docs/architecture",
-    null,
-    "docs/architecture.md",
-    "architecture",
-    "Architecture",
-    "The recall pipeline merges vault matches into its result list.",
-  )
+const BASE_NODES: VaultNode[] = [
+  {
+    id: "@km/tribe/12345-termless",
+    fsPath: "hub/@km/tribe/12345-termless.md",
+    title: "Termless headless terminal harness",
+    content: "Termless drives a headless pty for silvery rendering tests.",
+  },
+  {
+    id: "@km/docs/architecture",
+    fsPath: "docs/architecture.md",
+    title: "Architecture",
+    content: "The recall pipeline merges vault matches into its result list.",
+  },
+]
+
+async function makeKmVaultDb(dbPath: string, extra: VaultNode[] = []): Promise<void> {
+  await makeKmVault(dbPath, [...BASE_NODES, ...extra], true)
 }
 
-function makeKmVaultDb(dbPath: string): void {
-  const db = new Database(dbPath)
-  seedKmVaultDb(db)
-  db.close()
-}
-
-function makeWalKmVaultDb(dbPath: string): Database {
-  const db = new Database(dbPath)
-  const row = db.query("PRAGMA journal_mode = WAL").get() as { journal_mode: string }
-  if (row.journal_mode.toLowerCase() !== "wal") {
-    db.close()
-    throw new Error(`expected WAL journal mode, got ${row.journal_mode}`)
-  }
-  seedKmVaultDb(db)
-  return db
+async function makeWalKmVaultDb(dbPath: string): Promise<ItemIndex> {
+  return openLiveTestVault(dbPath, BASE_NODES)
 }
 
 function snapshotVaultFiles(dir: string): Record<string, { size: number; mtimeMs: number; sha256: string }> {
@@ -348,81 +279,66 @@ function auditModuleGraph(entryPath: string, repoRoot: string): string[] {
 describe("vault-fts fail-closed guards", () => {
   beforeEach(async () => {
     vi.resetModules()
-    ;({ bindVaultDb, getVaultDb, getVaultDbPath, searchVault } = await import("../../src/history/vault-fts.ts"))
+    ;({ bindVaultDb, getVaultIndex, getVaultDbPath, searchVault } = await import("../../src/history/vault-fts.ts"))
   })
 
   afterEach(() => {
     vi.restoreAllMocks()
   })
 
-  test("READONLY PIN: opens read-only, refuses writes, query_only reads 1, still returns hits", () => {
+  test("READONLY PIN: opens read-only (follow: false), refuses rebuild, still returns hits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-guard-ro-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      makeKmVaultDb(dbPath)
+      await makeKmVaultDb(dbPath)
 
       bindVaultDb(dbPath)
 
       // Search over the read-only handle still returns real hits.
-      const hits = searchVault("termless", 5, getVaultDbPath()).matches
+      const hits = (await searchVault("termless", 5, getVaultDbPath())).matches
       expect(hits.length).toBeGreaterThan(0)
       expect(hits[0]!.name).toBe("12345-termless")
       expect(hits[0]!.fsPath).toBe("hub/@km/tribe/12345-termless.md")
 
-      const db = getVaultDb()
-      expect(db).not.toBeNull()
+      const idx = await getVaultIndex()
+      expect(idx).not.toBeNull()
       expect(getVaultDbPath()).toBe(dbPath)
 
-      // The module explicitly ran `PRAGMA query_only = ON`.
-      const pragma = db!.query("PRAGMA query_only").get() as { query_only: number }
-      expect(pragma.query_only).toBe(1)
-
-      // The read-only handle refuses writes.
-      expect(() => db!.exec("INSERT INTO nodes (id, name, title, content) VALUES ('x', 'x', 'x', 'x')")).toThrow()
+      // The read-only ItemIndex refuses rebuild/writes.
+      await expect(idx!.rebuild("not allowed")).rejects.toThrow(/read-only|follow: false/u)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  // Regression for @i/20-search-and-memory/23189: searchVault() used to
-  // require `fs_path IS NOT NULL OR title IS NOT NULL` in its WHERE clause,
-  // which silently discarded every body-only node — the km knode model puts
-  // most real prose there (mdsection/list-item/table-row content), not on
-  // the file/folder node itself. Measured on the live vault, that filter
-  // took a real 4-token query from 71 matches to 0 while `searchVault`
-  // logged the false "0 matches" the caller cannot tell from a true zero.
-  test("projects body-only matches to their file source and dedupes sibling hits", () => {
+  // Regression for @i/20-search-and-memory/23189: nested heading matches project to their file source
+  // and deduplicate sibling hits from the same document.
+  test("projects heading matches to their file source and dedupes sibling hits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-guard-body-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      const db = new Database(dbPath)
-      seedKmVaultDb(db)
-      const insert = db.prepare(
-        "INSERT INTO nodes (id, parent_id, fs_path, name, title, content) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      insert.run(
-        "01VAULTNEEDLEBODYONLYROW0",
-        "@km/tribe/12345-termless",
-        null,
-        null,
-        null,
-        "vaultneedle appears only in this nested body row",
-      )
-      insert.run(
-        "01VAULTNEEDLEBODYONLYROW1",
-        "@km/tribe/12345-termless",
-        null,
-        null,
-        null,
-        "a sibling repeats vaultneedle in the same source file",
-      )
-      db.close()
+      await makeKmVaultDb(dbPath, [
+        {
+          id: "hub/@km/tribe/12345-termless.md#row0",
+          fsPath: "hub/@km/tribe/12345-termless.md",
+          after: "hub/@km/tribe/12345-termless.md",
+          title: "",
+          content: "vaultneedle appears only in this nested body row",
+        },
+        {
+          id: "hub/@km/tribe/12345-termless.md#row1",
+          fsPath: "hub/@km/tribe/12345-termless.md",
+          after: "hub/@km/tribe/12345-termless.md#row0",
+          title: "",
+          content: "a sibling repeats vaultneedle in the same source file",
+        },
+      ])
 
       bindVaultDb(dbPath)
 
-      const hits = searchVault("vaultneedle", 5, getVaultDbPath()).matches
+      const hits = (await searchVault("vaultneedle", 5, getVaultDbPath())).matches
       expect(hits).toHaveLength(1)
-      expect(hits[0]?.id).toMatch(/^01VAULTNEEDLEBODYONLYROW[01]$/)
+      expect(hits[0]?.id).toMatch(/^hub\/@km\/tribe\/12345-termless\.md#row[01]$/)
       expect(hits[0]?.fsPath).toBe("hub/@km/tribe/12345-termless.md")
       expect(hits[0]?.title).toBe("Termless headless terminal harness")
       expect(hits[0]?.snippet).toContain("vaultneedle")
@@ -431,108 +347,102 @@ describe("vault-fts fail-closed guards", () => {
     }
   })
 
-  test("FAIL LOUD: an explicitly configured vault with an invalid schema names repair commands", () => {
+  test("FAIL LOUD: an explicitly configured vault with an invalid schema refuses naming the binding", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-guard-invalid-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
       const db = new Database(dbPath)
-      db.exec("CREATE TABLE unrelated (id TEXT)")
+      db.run("CREATE TABLE unrelated (id TEXT)")
       db.close()
 
       bindVaultDb(dbPath)
 
-      expect(() => searchVault("termless", 5, getVaultDbPath())).toThrowError(
-        /bound by --vault-db\).*Run 'km sync'.*drop the binding/,
+      await expect(searchVault("termless", 5, getVaultDbPath())).rejects.toThrowError(
+        /bound by --vault-db\).*drop the binding/,
       )
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test("FAIL LOUD: a --vault-db file that is missing refuses and does not fall through to discovery", () => {
+  test("FAIL LOUD: a --vault-db file that is missing refuses and does not fall through to discovery", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-guard-missing-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      expect(() => bindVaultDb(dbPath)).toThrowError(/--vault-db .*state\.db does not exist/)
+      expect(() => bindVaultDb(dbPath)).toThrowError(/--vault-db .*index\.db does not exist/)
 
       // A file bound while present and gone by the first read refuses too, naming the binding.
-      makeKmVaultDb(dbPath)
+      await makeKmVaultDb(dbPath)
       bindVaultDb(dbPath)
       rmSync(dbPath)
-      expect(() => getVaultDb()).toThrowError(/bound by --vault-db\).*does not exist.*Run 'km sync'.*drop the binding/)
+      await expect(getVaultIndex()).rejects.toThrowError(/bound by --vault-db\).*does not exist.*drop the binding/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test("READONLY PIN: live WAL data and sidecar topology are unchanged after recall reads", () => {
+  test("READONLY PIN: live WAL data and sidecar topology are unchanged after recall reads", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-guard-wal-"))
-    const dbPath = join(dir, "state.db")
-    let writer: Database | null = null
+    const dbPath = join(dir, "index.db")
+    let writer: ItemIndex | null = null
     try {
-      writer = makeWalKmVaultDb(dbPath)
+      writer = await makeWalKmVaultDb(dbPath)
       const before = snapshotVaultFiles(dir)
-      expect(Object.keys(before)).toEqual(expect.arrayContaining(["state.db", "state.db-wal", "state.db-shm"]))
+      expect(Object.keys(before)).toEqual(expect.arrayContaining(["index.db", "index.db-wal"]))
 
       bindVaultDb(dbPath)
-      expect(searchVault("termless", 5, getVaultDbPath()).matches).toHaveLength(1)
+      expect((await searchVault("termless", 5, getVaultDbPath())).matches).toHaveLength(1)
 
-      // recall's read-only handle is still open here — only a fresh module graph
-      // drops it, there is no public close. That is harmless for the pin: with
-      // `writer` still open, a closing reader is not the last connection and
-      // cannot checkpoint the WAL.
       const after = snapshotVaultFiles(dir)
       expect(Object.keys(after)).toEqual(Object.keys(before))
-      expect(after["state.db"]).toEqual(before["state.db"])
-      expect(after["state.db-wal"]).toEqual(before["state.db-wal"])
+      expect(after["index.db"]).toEqual(before["index.db"])
+      expect(after["index.db-wal"]).toEqual(before["index.db-wal"])
     } finally {
-      writer?.close()
+      await writer?.close()
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test("TYPED DEGRADE: no vault db → null handle + empty typed result, no throw", () => {
-    // A cwd with no `.km/state.db` anywhere up the 8-level walk. The redirected
-    // test TMPDIR (see tests/setup/tmpdir-redirect.ts) has no vault ancestor.
+  test("TYPED DEGRADE: no vault db → null handle + empty typed result, no throw", async () => {
     const isolated = mkdtempSync(join(tmpdir(), "tribe-vault-guard-nowalk-"))
     const deep = join(isolated, "a", "b", "c")
     mkdirSync(deep, { recursive: true })
     vi.spyOn(process, "cwd").mockReturnValue(deep)
     try {
-      expect(getVaultDb()).toBeNull()
+      expect(await getVaultIndex()).toBeNull()
       expect(getVaultDbPath()).toBeNull()
 
-      const result = searchVault("termless", 5, getVaultDbPath())
+      const result = await searchVault("termless", 5, getVaultDbPath())
       expect(result).toEqual({ form: "all", terms: ["termless"], unmatched: [], matched: 0, matches: [] })
     } finally {
       rmSync(isolated, { recursive: true, force: true })
     }
   })
 
-  test("NO DISCOVERY: a vault database up the cwd is never opened when nothing is bound (25149)", () => {
+  test("NO DISCOVERY: a vault database up the cwd is never opened when nothing is bound (25149)", async () => {
     const vaultRoot = mkdtempSync(join(tmpdir(), "tribe-vault-guard-nodiscovery-"))
-    mkdirSync(join(vaultRoot, ".km"))
-    makeKmVaultDb(join(vaultRoot, ".km", "state.db"))
+    mkdirSync(join(vaultRoot, ".km2"))
+    await makeKmVaultDb(join(vaultRoot, ".km2", "index.db"))
     const deep = join(vaultRoot, "a", "b")
     mkdirSync(deep, { recursive: true })
     vi.spyOn(process, "cwd").mockReturnValue(deep)
     try {
       expect(getVaultDbPath()).toBeNull()
-      expect(searchVault("termless", 5, getVaultDbPath()).matches).toEqual([])
+      expect((await searchVault("termless", 5, getVaultDbPath())).matches).toEqual([])
     } finally {
       rmSync(vaultRoot, { recursive: true, force: true })
     }
   })
 
-  test("BINDING: --vault-db binds the vault, and an empty one refuses (25149)", () => {
+  test("BINDING: --vault-db binds the vault, and an empty one refuses (25149)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-vault-guard-bind-"))
-    const dbPath = join(dir, "state.db")
+    const dbPath = join(dir, "index.db")
     try {
-      makeKmVaultDb(dbPath)
+      await makeKmVaultDb(dbPath)
 
       bindVaultDb(dbPath)
       expect(getVaultDbPath()).toBe(dbPath)
-      expect(searchVault("termless", 5, getVaultDbPath()).matches).toHaveLength(1)
+      expect((await searchVault("termless", 5, getVaultDbPath())).matches).toHaveLength(1)
       expect(() => bindVaultDb("")).toThrowError(/--vault-db is empty/)
     } finally {
       rmSync(dir, { recursive: true, force: true })

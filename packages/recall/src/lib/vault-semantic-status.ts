@@ -14,7 +14,7 @@ export type VaultSemanticCensusReading = VaultSemanticCensus | { readonly error:
 export async function readVaultSemanticCensus(db: Database, vaultDbPath: string): Promise<VaultSemanticCensusReading> {
   try {
     const { vaultSemanticCensus } = await import("../history/vault-semantic.ts")
-    return vaultSemanticCensus(db, vaultDbPath)
+    return await vaultSemanticCensus(db, vaultDbPath)
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) }
   }
