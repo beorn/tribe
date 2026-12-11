@@ -45,6 +45,109 @@ export interface AccountlyStatus {
   quotas: AccountlyQuota[]
 }
 
+/** The provider document `ag status --json` publishes; the plugin reads nothing older (@cto post-merge review). */
+export const AG_PROVIDER_SCHEMA = "ag.provider/v3"
+
+/** `ag status` answered a shape this plugin cannot read: named loudly, never a debug row and an empty cycle. */
+export class AccountlySchemaError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "AccountlySchemaError"
+  }
+}
+
+interface AgProviderAccount {
+  identity?: { backend?: unknown; account?: unknown }
+  auth?: { status?: unknown; login?: { required?: unknown; reason?: unknown } }
+  dispatch?: { status?: unknown }
+  quota?: { status?: unknown; rows?: unknown }
+  pools?: unknown
+}
+
+/** The provider's own window names, in the words the threshold matcher reads. */
+const WINDOW_LABELS: Record<string, string> = { five_hour: "5-hour", seven_day: "7-day" }
+
+function windowLabel(name: string): string {
+  return WINDOW_LABELS[name] ?? name
+}
+
+/**
+ * Map one `ag.provider/v3` document onto what this plugin watches (@cto post-merge review 2026-12-11, 504e72bd):
+ * the document has no `quotas` field — it has `accounts[]`, each with a `pools[]` of measured windows and the
+ * provider's own dispatch state, where `"current"` is the account in use. A schema this plugin does not know is a
+ * named error, never a silent skip.
+ */
+export function accountlyStatusFromAgStatus(document: unknown): AccountlyStatus {
+  if (typeof document !== "object" || document === null) {
+    throw new AccountlySchemaError(
+      `ag status answered ${typeof document}, not a provider document; this plugin reads ${AG_PROVIDER_SCHEMA}`,
+    )
+  }
+  const doc = document as { schema?: unknown; accounts?: unknown }
+  if (doc.schema !== AG_PROVIDER_SCHEMA) {
+    throw new AccountlySchemaError(
+      `ag status answered schema ${JSON.stringify(doc.schema)}; this plugin reads ${AG_PROVIDER_SCHEMA}`,
+    )
+  }
+  if (!Array.isArray(doc.accounts)) {
+    throw new AccountlySchemaError(`ag status ${AG_PROVIDER_SCHEMA} has no accounts array`)
+  }
+  const quotas: AccountlyQuota[] = []
+  let active: string | undefined
+  let fallback: string | undefined
+  for (const raw of doc.accounts) {
+    const account = raw as AgProviderAccount
+    if (account.identity?.backend !== "claude-oauth" || typeof account.identity.account !== "string") continue
+    const accountName = account.identity.account
+    const dispatch = typeof account.dispatch?.status === "string" ? account.dispatch.status : undefined
+    if (dispatch === "current" && active === undefined) active = accountName
+    if (dispatch === "default" && fallback === undefined) fallback = accountName
+    const loginRequired = account.auth?.login?.required === true
+    const quotaStatus = typeof account.quota?.status === "string" ? account.quota.status : undefined
+    const error = loginRequired
+      ? `login required${typeof account.auth?.login?.reason === "string" ? `: ${account.auth.login.reason}` : ""}`
+      : quotaStatus === "unreadable"
+        ? "quota unreadable"
+        : undefined
+    quotas.push({
+      accountName,
+      provider: "claude-oauth",
+      available: account.auth?.status === "present" && !loginRequired,
+      windows: accountWindows(account),
+      ...(error === undefined ? {} : { error }),
+    })
+  }
+  return { active: active ?? fallback, quotas }
+}
+
+function accountWindows(account: AgProviderAccount): AccountlyQuota["windows"] {
+  const windows: AccountlyQuota["windows"] = []
+  if (Array.isArray(account.pools)) {
+    for (const pool of account.pools) {
+      const rows = (pool as { windows?: unknown }).windows
+      if (!Array.isArray(rows)) continue
+      for (const raw of rows) {
+        const row = raw as { window?: unknown; usedPct?: unknown; resetsAt?: unknown }
+        if (typeof row.window !== "string" || typeof row.usedPct !== "number") continue
+        windows.push({
+          name: windowLabel(row.window),
+          utilization: row.usedPct,
+          ...(typeof row.resetsAt === "string" ? { resetsAt: row.resetsAt } : {}),
+        })
+      }
+    }
+  }
+  if (windows.length > 0 || !Array.isArray(account.quota?.rows)) return windows
+  // A host that publishes rows but no pools: the same windows, read from the measured percent rows.
+  for (const raw of account.quota.rows) {
+    const row = raw as { window?: unknown; unit?: unknown; used?: unknown; state?: unknown; reset?: unknown }
+    if (row.state !== "measured" || row.unit !== "percent" || typeof row.used !== "number") continue
+    if (typeof row.window !== "string") continue
+    windows.push({ name: windowLabel(row.window), utilization: row.used })
+  }
+  return windows
+}
+
 // ---------------------------------------------------------------------------
 // Pure functions (exported for testing)
 // ---------------------------------------------------------------------------
@@ -207,24 +310,18 @@ export const accountlyPlugin: TribePluginApi = {
           return nextInterval
         }
 
-        let status: AccountlyStatus
+        let parsed: unknown
         try {
-          status = JSON.parse(stdout) as AccountlyStatus
+          parsed = JSON.parse(stdout)
         } catch {
           log.warn?.(`accountly status: invalid JSON output`)
           return nextInterval
         }
 
-        // Defensive null-check: accountly CLI output has been seen with a
-        // missing or non-array `quotas` field (e.g., error envelopes, partial
-        // init). Before this guard every call was crashing with
-        // "TypeError: status.quotas.filter is not a function" and spamming
-        // the daemon warnings channel every HEALTH_POLL_INTERVAL seconds.
-        // See km-tribe.reliability-sweep-0415.
-        if (!Array.isArray(status.quotas)) {
-          log.debug?.(`accountly status missing quotas array — skipping cycle`)
-          return nextInterval
-        }
+        // #43728 follow-up (@cto post-merge review 2026-12-11): the plugin used to read a retired `quotas` shape,
+        // skip every cycle at debug and report itself "active" while observing nothing. A schema this plugin cannot
+        // read is thrown by name and lands in the throttled warn below — never a silent, empty cycle.
+        const status = accountlyStatusFromAgStatus(parsed)
 
         // Broadcast status only on state change (active account, healthy count, or utilization band)
         const oauthAccounts = status.quotas.filter((q) => q.provider === "claude-oauth")
@@ -273,7 +370,7 @@ export const accountlyPlugin: TribePluginApi = {
             if (api.claimDedup(`accountly:unavailable:${name}`)) {
               api.send(
                 "chief",
-                `Account "${name}" needs attention: ${error}. Run: /login then bun accountly import`,
+                `Account "${name}" needs attention: ${error}. Run: \`ag profile claude doctor\` (or \`ag login\`) and retry`,
                 "health:account:unavailable",
                 undefined,
                 { delivery: "push", topic: "health:account:unavailable" },
