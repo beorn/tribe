@@ -93,7 +93,10 @@ const realTimers: LinkTimers = {
 
 function defaultDial(url: string, headers: Readonly<Record<string, string>>): LinkSocket {
   // Bun and undici both take `{headers}` as the second argument; the DOM type does not know it.
-  const Socket = WebSocket as unknown as new (url: string, init: { headers: Record<string, string> }) => LinkSocket
+  const Socket = globalThis.WebSocket as unknown as new (
+    url: string,
+    init: { headers: Record<string, string> },
+  ) => LinkSocket
   return new Socket(url, { headers: { ...headers } })
 }
 
@@ -206,9 +209,8 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     }, delay)
   }
 
-  const final = (connection: Connection, closeCode: number, reason: string) => {
+  const final = (connection: Connection, code: TerminalCode, closeCode: number, reason: string) => {
     if (stopped || connection !== current) return
-    const code = FINAL_CLOSE_CODES[closeCode]!
     connection.live = false
     stopped = true
     stopKeepalive(connection)
@@ -358,12 +360,13 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     const id = typeof frame.id === "string" || typeof frame.id === "number" ? frame.id : undefined
     if (method !== undefined && id !== undefined) void request(connection, frame, id, method)
     else if (method !== undefined) void notification(connection, frame, method)
-    else
+    else {
       say(
         "error",
         "AHP_ANSWER_UNEXPECTED",
         `the Gateway answered id ${JSON.stringify(frame.id ?? null)}, which this host never asked`,
       )
+    }
   }
 
   const connect = () => {
@@ -406,17 +409,19 @@ export function startHostLink(options: HostLinkOptions): HostLink {
       )
       socket.addEventListener("close", (event) => {
         const reason = closeReason(event.reason)
-        if (FINAL_CLOSE_CODES[event.code] !== undefined) final(connection, event.code, reason)
+        const terminal = FINAL_CLOSE_CODES[event.code]
+        if (terminal !== undefined) final(connection, terminal, event.code, reason)
         else if (event.code === 4000) {
           lost(
             connection,
             `the Gateway closed this socket 4000 because a newer one for host ${options.hostId} took over (replaced)`,
           )
-        } else
+        } else {
           lost(
             connection,
             `the Gateway closed the socket with ${String(event.code)}${reason === "" ? " and no reason" : `: ${reason}`}`,
           )
+        }
       })
     } catch {
       // The constructor's exception can carry the URL or headers; it is never logged.

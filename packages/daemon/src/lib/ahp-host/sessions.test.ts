@@ -17,13 +17,20 @@ import {
 import type { LinkTimers } from "./link.ts"
 import { createMcpReplyPoster, mcpDoorUrl, REPLY_MAX_BYTES, type ReplyFetch } from "./reply-poster.ts"
 import {
+  ballSettleText,
   createSessionHost,
+  HIGHTEA_TURN_END_TOOL,
   type SessionHost,
   TOKEN_RENEW_EVERY_MS,
   TRIBE_TOOLS_CUSTOMIZATION_ID,
+  TURN_QUIET_DEADLINE_MS,
   tribeSeatWaker,
+  type TribeSend,
+  WAKE_SENDER,
   WAKE_TOPIC,
+  wakeLine,
 } from "./sessions.ts"
+import type { HostRequestOpen } from "../host-requests.ts"
 import { createHostTables, type HostTablesView } from "./tables.ts"
 
 const TOKEN = "tok-1-AAAABBBBCCCCDDDDEEEEFFFF"
@@ -122,7 +129,7 @@ function manualTimers() {
     pending,
     /** Fire every timer due within `ms`. */
     advance(ms: number) {
-      for (const [id, entry] of [...pending]) {
+      for (const [id, entry] of Array.from(pending)) {
         if (entry.ms <= ms) {
           pending.delete(id)
           entry.fn()
@@ -136,19 +143,24 @@ interface Harness {
   host: SessionHost
   tables: HostTablesView
   sent: Array<{ method: string; params: unknown }>
-  tribe: Array<{ recipient: string; content: string; type: string; classification: unknown }>
+  /** The wake rows opened (each opens its ball). */
+  tribe: HostRequestOpen[]
+  /** Ball dues moved, and balls settled as the seat. */
+  redues: Array<{ requestId: string; owner: string; dueAtMs: number }>
+  settles: Array<{ requestId: string; owner: string; content: string }>
   logs: string[]
   posts: ReplyPost[]
   clock: ReturnType<typeof manualTimers>
   connected: Set<string>
   linkUp: { value: boolean }
+  nowMs: { value: number }
   request(frame: { method: string; params?: unknown; _meta?: unknown }): Promise<unknown>
   notification(frame: { method: string; params?: unknown }): Promise<void>
   /** createSession → subscribe → listSessions → authenticate → turnStarted, as the Gateway drives one turn. */
-  openTurn(): Promise<{ chat: string }>
+  openTurn(opts?: { authenticate?: boolean }): Promise<{ chat: string }>
 }
 
-function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean } = {}): Harness {
+function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean; settleFails?: boolean } = {}): Harness {
   const sent: Harness["sent"] = []
   const tribe: Harness["tribe"] = []
   const logs: string[] = []
@@ -163,10 +175,25 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean } = {}
     wakeOf: (seat, up) => (up && connected.has(seat.seat) ? "awake" : "unwakable"),
     onChange: () => () => {},
   }
-  const api = {
-    send(recipient: string, content: string, type: string, _bead?: string, classification?: unknown) {
-      if (opts.wakeFails === true) throw new Error("SQLITE_FULL: database or disk is full")
-      tribe.push({ recipient, content, type, classification })
+  const redues: Harness["redues"] = []
+  const settles: Harness["settles"] = []
+  const nowMs = { value: 1_000 }
+  const api: TribeSend = {
+    hostRequests: {
+      open(request) {
+        if (opts.wakeFails === true) throw new Error("SQLITE_FULL: database or disk is full")
+        tribe.push(request)
+      },
+      redue(requestId, owner, dueAtMs) {
+        redues.push({ requestId, owner, dueAtMs })
+        return true
+      },
+      settleAs(requestId, owner, content) {
+        if (opts.settleFails === true) throw new Error("SQLITE_BUSY: database is locked")
+        settles.push({ requestId, owner, content })
+        return true
+      },
+      openOf: () => [],
     },
   }
   const fakePoster: ReplyPoster = {
@@ -183,7 +210,7 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean } = {}
     toolsResource: DOOR,
     log: { info: (line) => logs.push(line), error: (line) => logs.push(line) },
     timers: clock.timers,
-    now: () => 1_000,
+    now: () => nowMs.value,
   })
   const tables = createHostTables()
   host.register(tables)
@@ -197,6 +224,9 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean } = {}
     tables,
     sent,
     tribe,
+    redues,
+    settles,
+    nowMs,
     logs,
     posts,
     clock,
@@ -213,12 +243,12 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean } = {}
       if (handler === undefined) throw new Error(`no notification handler for ${frame.method}`)
       await handler(frame.params, ctxFor(frame))
     },
-    async openTurn() {
+    async openTurn(turnOpts = {}) {
       await h.request(createSessionFrame())
       const snapshot = (await h.request(subscribeFrame(SESSION))) as { snapshot: { state: { defaultChat: string } } }
       const chat = snapshot.snapshot.state.defaultChat
       await h.request(listSessionsFrame)
-      await h.request(authenticateFrame(TOKEN))
+      if (turnOpts.authenticate !== false) await h.request(authenticateFrame(TOKEN))
       await h.notification(turnStartedFrame(chat))
       return { chat }
     },
@@ -294,14 +324,23 @@ describe("ahp-host sessions: the Gateway's session path", () => {
   it("wakes the seat with one id-only Tribe row, then acknowledges with chat/turnStarted echoing the clientSeq", async () => {
     const h = harness()
     const { chat } = await h.openTurn()
+    // One request from the host identity, never a seat, whose ball is due at the turn's own deadline.
     expect(h.tribe).toEqual([
       {
-        recipient: "dev/30",
-        type: "request",
-        content: `hightea turn: thread ${THREAD} delivery d1 turn ${TURN} session ${SESSION}`,
-        classification: { delivery: "push", topic: WAKE_TOPIC, summary: `Hightea turn ${TURN} (delivery d1)` },
+        sender: WAKE_SENDER,
+        owner: "dev/30",
+        requestId: expect.stringMatching(/^[0-9a-f-]{36}$/u),
+        content:
+          `hightea turn: thread ${THREAD} delivery d1 turn ${TURN} session ${SESSION}. Answer through the Tribe tool ` +
+          `${HIGHTEA_TURN_END_TOOL} with deliveryId d1, outcome done and text your reply (outcome failed and no text ` +
+          "if you cannot); a Tribe reply posts nothing to Hightea.",
+        topic: WAKE_TOPIC,
+        summary: `Hightea turn ${TURN} (delivery d1)`,
+        dueAtMs: 1_000 + TURN_QUIET_DEADLINE_MS,
       },
     ])
+    expect(WAKE_SENDER).toBe("@tribe-ahp-host")
+    expect(WAKE_TOPIC).toBe("hightea:delivery")
     expect(h.sent.at(-1)).toEqual({
       method: "action",
       params: {
@@ -475,14 +514,14 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expect(
       (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "  " }, "done"))).code,
     ).toBe("AHP_REPLY_EMPTY")
-    // An empty authenticate token revokes it; a reply then waits for a fresh one.
-    expect(await h.request(authenticateFrame(""))).toBeNull()
-    expect(h.host.stats().tokens).toBe(0)
+    // A turn whose token has not come yet: a reply waits for it, and the turn stays open.
+    const early = harness()
+    await early.openTurn({ authenticate: false })
     expect(
-      (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "hi" }, "done"))).code,
+      (await refusal(early.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "hi" }, "done"))).code,
     ).toBe("AHP_REPLY_TOKEN_MISSING")
-    expect(h.posts).toEqual([])
-    expect(h.host.stats().turns).toBe(1)
+    expect(early.posts).toEqual([])
+    expect(early.host.stats().turns).toBe(1)
   })
 
   it("ends the turn with the door's code when the post fails, once, with no retry", async () => {
@@ -512,18 +551,155 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     )
   })
 
-  it("asks a fresh token every TOKEN_RENEW_EVERY_MS while the turn runs, and stops when it ends", async () => {
+  it("asks a fresh token every TOKEN_RENEW_EVERY_MS only while the turn runs, and stops at turnComplete", async () => {
     const h = harness()
-    await h.openTurn()
-    expect([...h.clock.pending.values()].map((entry) => entry.ms)).toEqual([TOKEN_RENEW_EVERY_MS])
+    // A running turn has exactly two clocks: the renewal ask and the turn deadline.
+    await h.openTurn({ authenticate: false })
+    expect([...h.clock.pending.values()].map((entry) => entry.ms).sort((a, b) => a - b)).toEqual([
+      TOKEN_RENEW_EVERY_MS,
+      TURN_QUIET_DEADLINE_MS,
+    ])
+    await h.request(authenticateFrame(TOKEN))
     h.clock.advance(TOKEN_RENEW_EVERY_MS)
     expect(h.sent.at(-1)).toEqual({
       method: "auth/required",
       params: { channel: SESSION, resource: DOOR, reason: "expired" },
     })
-    expect(h.clock.pending.size).toBe(1)
+    expect(h.clock.pending.size).toBe(2)
     await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "done")
     expect(h.clock.pending.size).toBe(0)
+  })
+
+  it("stops renewing at a turn error too (failed, or a failed post)", async () => {
+    const failed = harness()
+    await failed.openTurn()
+    await failed.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "failed")
+    expect(failed.clock.pending.size).toBe(0)
+    const refused = harness({ poster: { post: async () => ({ ok: false, code: "RATE_LIMITED", detail: "no" }) } })
+    await refused.openTurn()
+    await refused.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "hi" }, "done")
+    expect(refused.clock.pending.size).toBe(0)
+  })
+
+  it("an answered renewal moves the turn deadline and the ball's due with it", async () => {
+    const h = harness()
+    await h.openTurn()
+    const ball = h.tribe[0]!.requestId
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    h.nowMs.value = 1_000 + TOKEN_RENEW_EVERY_MS
+    await h.request(authenticateFrame("tok-2-renewed"))
+    expect(h.redues).toEqual([{ requestId: ball, owner: "dev/30", dueAtMs: h.nowMs.value + TURN_QUIET_DEADLINE_MS }])
+    // Both clocks re-armed from the renewal; the turn is still open.
+    expect([...h.clock.pending.values()].map((entry) => entry.ms).sort((a, b) => a - b)).toEqual([
+      TOKEN_RENEW_EVERY_MS,
+      TURN_QUIET_DEADLINE_MS,
+    ])
+    expect(h.host.stats().turns).toBe(1)
+  })
+
+  it("a refused renewal (empty authenticate mid-turn) ends the turn TOKEN_RENEWAL_REFUSED, one alarm line, no post", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    expect(await h.request(authenticateFrame(""))).toBeNull()
+    expect(h.sent.at(-1)).toEqual({
+      method: "action",
+      params: {
+        channel: chat,
+        action: {
+          type: "chat/error",
+          turnId: TURN,
+          duration: 0,
+          part: { kind: "error", error: { errorType: "TOKEN_RENEWAL_REFUSED", message: "TOKEN_RENEWAL_REFUSED" } },
+        },
+      },
+    })
+    expect(h.logs.filter((line) => line.startsWith("ahp-host: TOKEN_RENEWAL_REFUSED: delivery d1"))).toHaveLength(1)
+    expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+    expect(h.clock.pending.size).toBe(0)
+    expect(h.settles).toEqual([
+      { requestId: h.tribe[0]!.requestId, owner: "dev/30", content: ballSettleText("TOKEN_RENEWAL_REFUSED") },
+    ])
+    // The seat's reply now finds the turn over: nothing is ever posted on the old token.
+    expect(
+      (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "late" }, "done"))).code,
+    ).toBe("AHP_REPLY_ALREADY_POSTED")
+    expect(h.posts).toEqual([])
+    expectTokenNowhere(h)
+  })
+
+  it("an unanswered renewal ends the turn TOKEN_RENEWAL_REFUSED at the turn deadline", async () => {
+    const h = harness()
+    await h.openTurn()
+    h.clock.advance(TURN_QUIET_DEADLINE_MS)
+    expect(h.logs.filter((line) => line.startsWith("ahp-host: TOKEN_RENEWAL_REFUSED: delivery d1"))).toHaveLength(1)
+    expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+    expect(h.settles.map((settle) => settle.content)).toEqual([ballSettleText("TOKEN_RENEWAL_REFUSED")])
+    expect(h.clock.pending.size).toBe(0)
+  })
+
+  it("pins the customization id the Gateway echoes on authenticate", () => {
+    expect(TRIBE_TOOLS_CUSTOMIZATION_ID).toBe("tribe-ahp-host:/mcp/hightea")
+  })
+})
+
+describe("ahp-host sessions: the wake ball settles on every end of the turn", () => {
+  const settledWith = (h: Harness) => h.settles.map((settle) => settle.content)
+
+  it("finishTurn: done with a reply settles `done, posted`; failed settles `failed`, as the seat", async () => {
+    const h = harness()
+    await h.openTurn()
+    await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "ok" }, "done")
+    expect(h.settles).toEqual([
+      { requestId: h.tribe[0]!.requestId, owner: "dev/30", content: ballSettleText("done, posted") },
+    ])
+    const f = harness()
+    await f.openTurn()
+    await f.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "failed")
+    expect(settledWith(f)).toEqual([ballSettleText("failed")])
+  })
+
+  it("a refused caller settles nothing; a failed post settles with the door's code", async () => {
+    const h = harness({ poster: { post: async () => ({ ok: false, code: "RATE_LIMITED", detail: "no" }) } })
+    await h.openTurn()
+    await refusal(h.host.finishTurn({ caller: "dev/31", deliveryId: "d1", replyText: "hi" }, "done"))
+    expect(h.settles).toEqual([])
+    await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "hi" }, "done")
+    expect(settledWith(h)).toEqual([ballSettleText("AHP_REPLY_POST_FAILED RATE_LIMITED")])
+  })
+
+  it("a Gateway removal (member removal, timeout cancel) settles AHP_TURN_REMOVED", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    await h.request(removalFrame(chat, "running"))
+    expect(settledWith(h)).toEqual([ballSettleText("AHP_TURN_REMOVED")])
+  })
+
+  it("a lost link settles AHP_SESSIONS_DROPPED", async () => {
+    const h = harness()
+    await h.openTurn()
+    h.host.linkChanged(false)
+    expect(settledWith(h)).toEqual([ballSettleText("AHP_SESSIONS_DROPPED")])
+  })
+
+  it("a settle Tribe cannot write is said by name and never thrown into the link", async () => {
+    const h = harness({ settleFails: true })
+    await h.openTurn()
+    expect(await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "done")).toEqual({
+      ended: "complete",
+      posted: false,
+    })
+    expect(
+      h.logs.some(
+        (line) => line.startsWith("ahp-host: AHP_TURN_BALL_UNSETTLED: delivery d1") && line.includes("SQLITE_BUSY"),
+      ),
+    ).toBe(true)
+  })
+
+  it("the wake line names the one call that ends the turn, and carries ids only", () => {
+    const line = wakeLine({ session: SESSION, chat: "c", turnId: TURN, deliveryId: "d1", threadRef: THREAD })
+    expect(line).toContain(`Tribe tool ${HIGHTEA_TURN_END_TOOL} with deliveryId d1`)
+    expect(HIGHTEA_TURN_END_TOOL).toBe("hightea.turn.end")
   })
 })
 

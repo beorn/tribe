@@ -32,22 +32,22 @@ export async function runAhpJoin(
 ): Promise<number> {
   const paths = options.paths ?? ahpHostPaths()
   try {
-    for (const [name, value] of [
-      ["<code>", args.code],
-      ["--origin", args.origin],
-      ["--team", args.team],
-    ] as const) {
+    const required = (name: string, value: string | undefined): string => {
       if (value === undefined || value.trim() === "") {
         throw new AhpJoinError(
           "AHP_JOIN_INPUT_MISSING",
           `${name} is required; usage: tribe ahp join <code> --origin <https://hightea> --team <slug>`,
         )
       }
+      return value
     }
+    const code = required("<code>", args.code)
+    const origin = required("--origin", args.origin)
+    const team = required("--team", args.team)
     const record = await join({
-      origin: args.origin!,
-      teamSlug: args.team!,
-      code: args.code!,
+      origin,
+      teamSlug: team,
+      code,
       paths,
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     })
@@ -56,7 +56,7 @@ export async function runAhpJoin(
       return 0
     }
     io.out(
-      `Joined ${record.origin} team ${args.team!} as host ${record.hostId} (workspace ${record.workspaceId}, ${record.state}).`,
+      `Joined ${record.origin} team ${team} as host ${record.hostId} (workspace ${record.workspaceId}, ${record.state}).`,
     )
     io.out(
       record.agentMemberId === undefined

@@ -28,6 +28,8 @@
  * dedup primitive, and an optional members roster for targeted alerts.
  */
 
+import type { HostRequests } from "./host-requests.ts"
+
 export interface TribePluginApi {
   /** Stable identifier — also the sender name when broadcasting. */
   readonly name: string
@@ -158,4 +160,10 @@ export interface TribeClientApi {
     connected: Set<string>
     unreachable: Map<string, string>
   }
+
+  /**
+   * Optional (#44360): tracked requests a plugin opens under its own host identity and the daemon settles on the
+   * owner's behalf (host-requests.ts). The ahp-host plugin's wake ball lives exactly as long as its Hightea turn.
+   */
+  readonly hostRequests?: HostRequests
 }

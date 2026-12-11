@@ -100,7 +100,7 @@ describe("ahp-host plugin", () => {
         },
       },
     })
-    cleanups.push(() => server.stop(true))
+    cleanups.push(() => void server.stop(true))
     writeJoinRecord(paths, {
       origin: `http://127.0.0.1:${String(server.port)}`,
       workspaceId: "ws_plugin",

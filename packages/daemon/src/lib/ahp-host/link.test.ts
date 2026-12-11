@@ -42,7 +42,7 @@ function manualTimers() {
     /** Run every pending timer whose delay is `ms`. Returns how many ran. */
     fire(ms: number) {
       let ran = 0
-      for (const [id, timer] of [...pending]) {
+      for (const [id, timer] of Array.from(pending)) {
         if (timer.ms !== ms) continue
         pending.delete(id)
         timer.fn()
@@ -52,13 +52,14 @@ function manualTimers() {
     },
     /** Run the one pending timer whose delay is not a keepalive (a redial). */
     fireRedial() {
-      for (const [id, timer] of [...pending]) {
+      for (const [id, timer] of Array.from(pending)) {
         if (
           timer.ms === HOST_SILENCE_MS ||
           timer.ms === HOST_PING_INTERVAL_MS ||
           timer.ms === HOST_PING_INTERVAL_MS / 2
-        )
+        ) {
           continue
+        }
         pending.delete(id)
         timer.fn()
         return timer.ms
@@ -110,7 +111,7 @@ function fakeGateway(): FakeGateway {
     received,
     upgrades,
     onOpen: (ws, index) => ws.send(initializeFrame(`initialize:c${String(index)}`)),
-    stop: () => server.stop(true),
+    stop: () => void server.stop(true),
   }
   const server = Bun.serve({
     port: 0,

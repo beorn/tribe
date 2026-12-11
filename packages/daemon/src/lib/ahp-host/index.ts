@@ -27,6 +27,7 @@ import {
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createSessionHost, type SessionHost, tribeSeatWaker } from "./sessions.ts"
 import { createHostTables } from "./tables.ts"
+import { publishTurnEnder } from "./turn-end.ts"
 
 /** Requests carry no workspaceId/hostId in `_meta` (hi-ahp-ext META_ROUTING_IDS_CAPABILITY). */
 export const META_ROUTING_IDS = "meta-routing-ids@1"
@@ -137,9 +138,20 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
           "ahp-host: AHP_SEAT_UNKNOWN: no seat roster is wired, so every createSession is refused AGENT_NOT_MAPPED",
         )
       }
+      const waker = options.sessions?.waker ?? tribeSeatWaker(api)
+      // A daemon restart forgot every turn: no ball it left open outlives that (@cto 1cc8d6ae (c)).
+      try {
+        const left = waker.settleLeftover("AHP_HOST_RESTARTED")
+        if (left > 0) {
+          linkLog.info(`ahp-host: AHP_HOST_RESTARTED: settled ${String(left)} wake balls a previous run left open`)
+        }
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error)
+        linkLog.error(`ahp-host: AHP_TURN_BALL_UNSETTLED: the wake balls a previous run left could not be read: ${why}`)
+      }
       const host = createSessionHost({
         roster: options.roster?.(api) ?? NO_SEATS,
-        waker: options.sessions?.waker ?? tribeSeatWaker(api),
+        waker,
         poster:
           options.sessions?.poster ??
           createMcpReplyPoster({
@@ -152,6 +164,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
       })
       sessions = host
+      const withdraw = publishTurnEnder(host)
       host.register(tables)
       for (const register of options.registrations ?? []) register(tables)
       const link = startHostLink({
@@ -183,6 +196,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
       })
       return () => {
+        withdraw()
         link.stop()
         host.linkChanged(false)
         sessions = undefined

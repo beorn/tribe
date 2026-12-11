@@ -50,8 +50,9 @@ export function methodNotFoundError(method: string) {
  * so the Gateway's hostRequestOutcome reads it as `refused`; the handler's sentence rides in `data.detail`.
  */
 export function refusalError(refusal: HostRefusal) {
-  if (refusal.rpcCode !== undefined)
+  if (refusal.rpcCode !== undefined) {
     return { code: refusal.rpcCode, message: refusal.message, data: { code: refusal.code } }
+  }
   return { code: -32000, message: refusal.code, data: { detail: refusal.message } }
 }
 

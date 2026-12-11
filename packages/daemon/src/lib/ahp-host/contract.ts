@@ -70,6 +70,9 @@ export const AHP_WIRE_CODES = [
   "WAKE_NOT_SENT",
   "OPERATION_SHAPE_INVALID",
   "OPERATION_NOT_ALLOWLISTED",
+  // sessions.ts: a running turn whose token renewal the Gateway refused (an empty authenticate) or left unanswered to
+  // the turn deadline ends with this error class.
+  "TOKEN_RENEWAL_REFUSED",
 ] as const
 /** The session host's own codes (sessions.ts): log lines, refusals to the seat, and a turn error's class. */
 export const AHP_SESSION_CODES = [
@@ -98,6 +101,13 @@ export const AHP_SESSION_CODES = [
   "AHP_REPLY_POST_TIMEOUT",
   "AHP_REPLY_POST_UNREADABLE",
   "AHP_THREAD_REF_INVALID",
+  // The wake ball (@cto 1cc8d6ae): settled on every end of the turn; one a restart left open closes AHP_HOST_RESTARTED.
+  "AHP_TURN_BALL_UNSETTLED",
+  "AHP_HOST_RESTARTED",
+  // The seat's hightea.turn.end call (turn-end.ts).
+  "AHP_HOST_NOT_ACTIVE",
+  "AHP_CALLER_NOT_JOINED",
+  "AHP_TURN_END_INVALID",
 ] as const
 /** The link's own log lines (`ahp-host: <CODE>: …`); the terminal ones also raise a health alert. */
 export const AHP_LINK_CODES = [
@@ -176,9 +186,20 @@ export interface WakeIds {
   readonly threadRef: string
 }
 
-/** Lane 1 → the seat: an id-only wake row (topic hightea:delivery), resolved once Tribe has durably stored it. */
+/**
+ * Lane 1 → the seat: an id-only wake row (topic hightea:delivery) that opens a request ball the seat owns, sent by the
+ * host identity, never a seat (@cto 1cc8d6ae). The ball lives exactly as long as the turn: its due is the turn's
+ * deadline, and every end of the turn settles it once, on the seat's behalf, with a named outcome.
+ */
 export interface SeatWaker {
-  wake(seat: AhpSeat, ids: WakeIds): Promise<void>
+  /** Store the wake and open its ball, due at `dueAtMs`; resolves with the ball's id once Tribe holds both. */
+  wake(seat: AhpSeat, ids: WakeIds, dueAtMs: number): Promise<string>
+  /** The turn's deadline moved (a renewal was answered): the ball's due moves with it. */
+  redue(seat: AhpSeat, ballId: string, dueAtMs: number): void
+  /** Settle the ball as the seat, naming how the turn ended. Throws only when Tribe cannot write. */
+  settle(seat: AhpSeat, ballId: string, outcome: string): void
+  /** At host start: settle every wake ball a previous run left open, with `outcome`; returns how many. */
+  settleLeftover(outcome: string): number
 }
 
 /**
