@@ -98,15 +98,19 @@ describe("the file gate", () => {
 
 describe("seat file", () => {
   it("writes one named row", () => {
-    expect(JSON.parse(seatFileText({ seat: "@dev/4", memberId: "m-4", wake: "push" }))).toEqual({
+    expect(JSON.parse(seatFileText({ seat: "@dev/4", memberId: "m-4", nativeAgentId: "agent-4" }))).toEqual({
       seat: "@dev/4",
       memberId: "m-4",
-      wake: "push",
+      nativeAgentId: "agent-4",
     })
   })
 
   it("refuses a seat that is not a @name", () => {
-    expect(() => seatFileText({ seat: "dev/4", memberId: "m", wake: "push" })).toThrow(/not a @name/)
+    expect(() => seatFileText({ seat: "dev/4", memberId: "m", nativeAgentId: "a" })).toThrow(/not a @name/)
+  })
+
+  it("refuses an empty nativeAgentId", () => {
+    expect(() => seatFileText({ seat: "@dev/4", memberId: "m", nativeAgentId: " " })).toThrow(/nativeAgentId is empty/)
   })
 })
 

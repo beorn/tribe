@@ -22,7 +22,7 @@
  * Usage:
  *   bun packages/daemon/scripts/ahp-live-run.ts <step> [flags]
  *   Flags: --origin, --team, --code, --state-dir, --artifacts-dir, --service
- *          (default wire), --seats-file, --seat, --member-id, --wake, --log,
+ *          (default wire), --seats-file, --seat, --member-id, --native-agent-id, --log,
  *          --timeout-ms, --json
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
@@ -149,13 +149,14 @@ export function assertTurnSeen(lines: string[], filter: string, logPath: string,
 export interface SeatRow {
   seat: string
   memberId: string
-  wake: "push" | "pull"
+  nativeAgentId: string
 }
 
 export function seatFileText(row: SeatRow): string {
   if (!row.seat.startsWith("@")) throw new LiveRunError(`seat ${JSON.stringify(row.seat)} is not a @name`)
   if (row.memberId.trim() === "") throw new LiveRunError("memberId is empty; nothing to write")
-  return `${JSON.stringify({ seat: row.seat, memberId: row.memberId, wake: row.wake }, null, 2)}\n`
+  if (row.nativeAgentId.trim() === "") throw new LiveRunError("nativeAgentId is empty; nothing to write")
+  return `${JSON.stringify({ seat: row.seat, memberId: row.memberId, nativeAgentId: row.nativeAgentId }, null, 2)}\n`
 }
 
 /**
@@ -195,7 +196,7 @@ interface Options {
   seat: string
   memberId?: string
   seatsFile?: string
-  wake: "push" | "pull"
+  nativeAgentId?: string
   log?: string
   timeoutMs: number
   origin?: string
@@ -217,7 +218,6 @@ function parseOptions(argv: string[]): { step: string; options: Options } {
     artifactsDir: join(stateDir, "artifacts"),
     service: "wire",
     seat: "@dev/4",
-    wake: "push",
     timeoutMs: 300_000,
     json: false,
   }
@@ -235,12 +235,7 @@ function parseOptions(argv: string[]): { step: string; options: Options } {
       case "--seat": options.seat = value(); break
       case "--member-id": options.memberId = value(); break
       case "--seats-file": options.seatsFile = resolve(value()); break
-      case "--wake": {
-        const wake = value()
-        if (wake !== "push" && wake !== "pull") throw new LiveRunError(`--wake must be push or pull, got ${wake}`)
-        options.wake = wake
-        break
-      }
+      case "--native-agent-id": options.nativeAgentId = value(); break
       case "--log": options.log = resolve(value()); break
       case "--timeout-ms": options.timeoutMs = Number(value()); break
       case "--origin": options.origin = value(); break
@@ -338,11 +333,14 @@ async function seatStep(options: Options): Promise<void> {
     )
   }
   if (!options.memberId) throw new LiveRunError("seat needs --member-id (the Hightea member id for this seat)")
-  writeFileSync(options.seatsFile, seatFileText({ seat: options.seat, memberId: options.memberId, wake: options.wake }), {
-    mode: 0o600,
-  })
-  say(options, `seat: wrote ${options.seatsFile} for ${options.seat} (${options.wake})`)
-  report(options, { step: "seat", path: options.seatsFile, seat: options.seat, wake: options.wake })
+  if (!options.nativeAgentId) throw new LiveRunError("seat needs --native-agent-id (AhpSeat.nativeAgentId)")
+  writeFileSync(
+    options.seatsFile,
+    seatFileText({ seat: options.seat, memberId: options.memberId, nativeAgentId: options.nativeAgentId }),
+    { mode: 0o600 },
+  )
+  say(options, `seat: wrote ${options.seatsFile} for ${options.seat}`)
+  report(options, { step: "seat", path: options.seatsFile, seat: options.seat })
 }
 
 async function restart(options: Options): Promise<void> {
