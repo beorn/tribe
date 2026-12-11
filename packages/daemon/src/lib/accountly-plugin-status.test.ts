@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest"
 import {
   accountlyStatusFromAgStatus,
   AccountlySchemaError,
+  findUnavailable,
   getActiveMaxUtilization,
   getThresholds,
   shouldSwitch,
@@ -71,6 +72,15 @@ describe("accountly reads the ag.provider/v3 document (#43728 follow-up)", () =>
       document([claudeAccount({ auth: { status: "present", login: { required: true, reason: "token expired" } } })]),
     )
     expect(status.quotas[0]).toMatchObject({ available: false, error: "login required: token expired" })
+  })
+
+  it("keeps an expired access token that a refresh token renews available, not an outage (#44415)", () => {
+    const status = accountlyStatusFromAgStatus(
+      document([claudeAccount({ auth: { status: "expired", login: { required: false, reason: "renewable" } } })]),
+    )
+    expect(status.quotas[0]).toMatchObject({ available: true })
+    expect(status.quotas[0]?.error).toBeUndefined()
+    expect(findUnavailable(status)).toEqual([])
   })
 
   it("falls back to measured percent rows when the document carries no pools", () => {

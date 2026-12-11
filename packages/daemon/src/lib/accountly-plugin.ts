@@ -104,6 +104,10 @@ export function accountlyStatusFromAgStatus(document: unknown): AccountlyStatus 
     if (dispatch === "default" && fallback === undefined) fallback = accountName
     const loginRequired = account.auth?.login?.required === true
     const quotaStatus = typeof account.quota?.status === "string" ? account.quota.status : undefined
+    // ag reports an expired access token that carries a refresh token as status "expired" with
+    // login.reason "renewable": the next run renews it, so it is not an outage and must not page
+    // chief as a re-login (post-merge 6bace850, @cto 2026-12-11).
+    const renewable = account.auth?.status === "expired" && !loginRequired
     const error = loginRequired
       ? `login required${typeof account.auth?.login?.reason === "string" ? `: ${account.auth.login.reason}` : ""}`
       : quotaStatus === "unreadable"
@@ -112,7 +116,7 @@ export function accountlyStatusFromAgStatus(document: unknown): AccountlyStatus 
     quotas.push({
       accountName,
       provider: "claude-oauth",
-      available: account.auth?.status === "present" && !loginRequired,
+      available: (account.auth?.status === "present" || renewable) && !loginRequired,
       windows: accountWindows(account),
       ...(error === undefined ? {} : { error }),
     })
