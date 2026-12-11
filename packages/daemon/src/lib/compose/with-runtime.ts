@@ -33,6 +33,7 @@ import { cleanupOldData, continueCleanupDrain, reapStaleTransportRows, activeLau
 import { judgeLaunchParentSafely } from "../session-transport-state.ts"
 import { resolveRetentionConfig, runRetentionSweep, type RetentionConfig } from "../retention.ts"
 import { loadPlugins } from "../plugin-loader.ts"
+import { createHostRequests } from "../host-requests.ts"
 import type { TribeClientApi, TribePluginApi, TribePluginHandle } from "../plugin-api.ts"
 import type { BaseTribe } from "./base.ts"
 import type { WithBroadcast } from "./with-broadcast.ts"
@@ -143,6 +144,7 @@ function defaultBuildPluginApi<T extends RuntimeShape>(t: T, opts: RuntimeOpts<T
     getSeatTransportFacts() {
       return t.dispatcher.seatTransportFacts()
     },
+    hostRequests: createHostRequests(daemonCtx),
   }
 }
 
