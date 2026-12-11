@@ -25,5 +25,7 @@ export default defineConfig({
     // DETACHED daemon that outlives the run. This reaps them at the end. It has
     // to be globalSetup: a top-level afterAll in a setupFiles module never runs.
     globalSetup: ["tests/setup/reap-guard-daemons.ts"],
+    // Shared fleet host cap: an uncapped standalone run spawns 31 workers (#44009); CLI --maxWorkers still wins.
+    maxWorkers: 2,
   },
 })
