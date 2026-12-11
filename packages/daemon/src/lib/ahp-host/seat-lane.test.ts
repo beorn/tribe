@@ -1,4 +1,9 @@
 /**
+ * @failure #44360: the joined host links without the seat lane: agent-wake@1 undeclared, x-hh/agents/list answering no seats, or an unreadable seat file answered as no seats.
+ * @level l2
+ * @consumer the ahp-host plugin wired by daemon-run.ts (seat-lane.ts) and the Hightea Gateway agents read.
+ * @testonly none
+ *
  * #44360 lanes 1+2 together: a joined ahp-host plugin with the seat lane declares agent-wake@1 on the one link and
  * answers the Gateway's x-hh/agents/list with the seat file's seats, connected = awake; the retired ahpd name is
  * refused by name; an unreadable seat file with no good read is refused AHP_SEATS_UNREADABLE, never "no seats".

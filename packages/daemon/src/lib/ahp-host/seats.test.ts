@@ -1,4 +1,9 @@
 /**
+ * @failure #44360: a seat file that is missing or malformed is read as an empty seat list, or presence changes who is a seat instead of only who is awake.
+ * @level l1
+ * @consumer the ahp-host seat roster (seats.ts) behind session mapping and the agents read.
+ * @testonly none
+ *
  * #44360 lane 2: the seat file is the seat list, presence only sets wake, and a missing or bad file is said by name.
  */
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"

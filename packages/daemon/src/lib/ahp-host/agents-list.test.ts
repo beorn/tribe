@@ -1,4 +1,9 @@
 /**
+ * @failure #44360: the Gateway reads the wrong agents shape from a Tribe host, sends wake to a seat that never asked, or a retired or unknown request is answered instead of refused by name.
+ * @level l0
+ * @consumer the ahp-host x-hh/agents/list row (agents-list.ts) and the Gateway agents read.
+ * @testonly none
+ *
  * #44360 lane 2: the agents read answers the shape the Gateway reads (a native row and a binding per seat), sends wake
  * only when asked, refuses the ahpd name and unknown params by name, and the agents-changed notice stays dark until named.
  */
