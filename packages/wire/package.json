@@ -277,6 +277,26 @@
       "./http": {
         "types": "./dist/http-adapter.d.mts",
         "import": "./dist/http-adapter.mjs"
+      },
+      "./cli/read": {
+        "types": "./dist/cli/read.d.mts",
+        "import": "./dist/cli/read.mjs"
+      },
+      "./cli/send": {
+        "types": "./dist/cli/send.d.mts",
+        "import": "./dist/cli/send.mjs"
+      },
+      "./cli/daemon-client": {
+        "types": "./dist/cli/daemon-client.d.mts",
+        "import": "./dist/cli/daemon-client.mjs"
+      },
+      "./cli/mcp-json-content": {
+        "types": "./dist/cli/mcp-json-content.d.mts",
+        "import": "./dist/cli/mcp-json-content.mjs"
+      },
+      "./lib/incident": {
+        "types": "./dist/lib/incident.d.mts",
+        "import": "./dist/lib/incident.mjs"
       }
     }
   },
@@ -353,7 +373,12 @@
       "src/lib/ahp-host-join.ts",
       "src/lib/retry-backoff.ts",
       "src/lib/gather-window.ts",
-      "src/http-adapter.ts"
+      "src/http-adapter.ts",
+      "src/cli/read.ts",
+      "src/cli/send.ts",
+      "src/cli/daemon-client.ts",
+      "src/cli/mcp-json-content.ts",
+      "src/lib/incident.ts"
     ],
     "format": "esm"
   },
