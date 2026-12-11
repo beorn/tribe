@@ -122,6 +122,12 @@ describe("seat file", () => {
     expect(() => upsertSeat({ seat: "@dev/4", memberId: "mem_other" }, "ws_a", first)).toThrow(/another memberId/)
   })
 
+  it("refuses a memberId already bound to another seat, and a padded seat name", () => {
+    const first = upsertSeat({ seat: "@dev/4", memberId: "mem_4" }, "ws_a")
+    expect(() => upsertSeat({ seat: "@dev/5", memberId: "mem_4" }, "ws_a", first)).toThrow(/another seat/)
+    expect(() => upsertSeat({ seat: " @dev/5", memberId: "mem_5" }, "ws_a")).toThrow(/surrounding space/)
+  })
+
   it("reads back a valid file and refuses a bad one by name", () => {
     expect(parseSeatFile({ v: 1, workspaceId: "ws_a", seats: [{ seat: "@dev/4", memberId: "m" }] }).seats).toHaveLength(1)
     expect(() => parseSeatFile({ v: 2, workspaceId: "ws_a", seats: [] })).toThrow(/not version 1/)

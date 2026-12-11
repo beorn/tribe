@@ -176,6 +176,7 @@ export function parseSeatFile(value: unknown): SeatFile {
 
 /** Upsert one seat; a different workspace or member for the same seat is refused, never overwritten. */
 export function upsertSeat(row: { seat: string; memberId: string }, workspaceId: string, file?: SeatFile): SeatFile {
+  if (row.seat !== row.seat.trim()) throw new LiveRunError("the seat name has surrounding space")
   if (!row.seat.startsWith("@")) throw new LiveRunError("the seat name is not a @name")
   if (row.memberId.trim() === "") throw new LiveRunError("memberId is empty; nothing to write")
   if (file && file.workspaceId !== workspaceId) {
@@ -185,6 +186,9 @@ export function upsertSeat(row: { seat: string; memberId: string }, workspaceId:
   const at = seats.findIndex((s) => s.seat === row.seat)
   if (at !== -1 && seats[at]!.memberId !== row.memberId) {
     throw new LiveRunError("that seat already maps to another memberId; refusing to overwrite it")
+  }
+  if (seats.some((s) => s.memberId === row.memberId && s.seat !== row.seat)) {
+    throw new LiveRunError("that memberId is already another seat; lane 2 refuses a duplicate member")
   }
   const next = at === -1 ? [...seats, row] : seats.map((s) => (s.seat === row.seat ? row : s))
   return { v: 1, workspaceId, seats: next }
