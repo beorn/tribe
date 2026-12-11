@@ -168,6 +168,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     try {
       socket.close(code, reason)
     } catch {
+      // silent-fallback-allow: closing a socket that is already gone; the link reports its own loss by name
       // A socket that will not close is already gone for this link; the exception can name the URL, so it stays here.
     }
   }

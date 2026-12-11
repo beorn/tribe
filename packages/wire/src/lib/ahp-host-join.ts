@@ -100,7 +100,7 @@ async function serverCodeOf(response: Response): Promise<string | undefined> {
     const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined
     return typeof code === "string" && SERVER_CODE.test(code) ? code : undefined
   } catch {
-    return undefined
+    return undefined // silent-fallback-allow: the refusal still names the HTTP status; a body with no code adds nothing
   }
 }
 

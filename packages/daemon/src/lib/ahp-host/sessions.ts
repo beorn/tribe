@@ -143,7 +143,7 @@ export function threadOfRef(ref: string): { roomId: string; rootMessageId: strin
     if (roomId === undefined || rootMessageId === undefined) return undefined
     return { roomId: decodeURIComponent(roomId), rootMessageId: decodeURIComponent(rootMessageId) }
   } catch {
-    return undefined
+    return undefined // silent-fallback-allow: the caller refuses an unreadable thread ref as AHP_THREAD_REF_INVALID
   }
 }
 

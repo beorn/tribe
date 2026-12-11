@@ -50,11 +50,11 @@ function readAnswer(text: string): unknown {
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trim())
       .at(-1)
-    if (data === undefined) return undefined
+    if (data === undefined) return undefined // silent-fallback-allow: the caller refuses no answer as AHP_REPLY_POST_UNREADABLE
     try {
       return JSON.parse(data)
     } catch {
-      return undefined
+      return undefined // silent-fallback-allow: the caller refuses no answer as AHP_REPLY_POST_UNREADABLE
     }
   }
 }
