@@ -1,4 +1,9 @@
 /**
+ * @failure #44360: the ahp-host plugin starts unjoined without saying so, or a terminal link state raises no alert / never clears.
+ * @level l2
+ * @consumer the ahp-host daemon plugin (index.ts) and the Hab alert stream.
+ * @testonly none
+ *
  * #44360 lane 1: the "ahp-host" daemon plugin. Unavailable by name until joined; joined, it links to the Gateway;
  * the terminal states (not joined, 4003, 4004) raise an alert observation and clear when the state does.
  */

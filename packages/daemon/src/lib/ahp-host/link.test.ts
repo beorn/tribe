@@ -1,4 +1,10 @@
 /**
+ * @failure #44360: the Tribe AHP host answers initialize wrongly, misses the keepalive, redials after a final close (4003/4004),
+ *          or logs the host secret.
+ * @level l2
+ * @consumer the ahp-host link (link.ts) against Hightea's Gateway host socket.
+ * @testonly none: initializeResult, the error builders and the ping text are what the link sends in production.
+ *
  * #44360 lane 1: the Tribe AHP host's link against an in-process fake Gateway (Bun.serve WebSocket).
  *
  * Bun runtime only (`bunx --bun vitest`), as the daemon runs. Timers are a manual clock, so ping cadence, the 90 s

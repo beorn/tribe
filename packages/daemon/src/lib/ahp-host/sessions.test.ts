@@ -1,4 +1,10 @@
 /**
+ * @failure #44360: a Hightea turn wakes the wrong seat, a wake to an unknown seat is dropped silently, the delivery token
+ *          leaks into a frame, Tribe row or log, or a member removal / cancel is answered wrongly.
+ * @level l2
+ * @consumer the ahp-host session host (sessions.ts) on the Gateway's AHP session path.
+ * @testonly none
+ *
  * #44360 lane 1 step 2: the session host's real handlers, driven through the host tables with a fake HostContext.
  *
  * The Gateway frames below are the ones Hightea recorded for this host (hicloud-cf-gw tests/fixtures/host-frames.json,
