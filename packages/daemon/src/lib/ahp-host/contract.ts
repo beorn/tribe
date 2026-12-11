@@ -34,11 +34,82 @@ export class HostRefusal extends Error {
   constructor(
     readonly code: string,
     message: string,
+    /**
+     * The JSON-RPC error code when AHP names one the Gateway classifies (e.g. -32001 NotFound for a resource this host
+     * does not serve); absent, the answer is -32000 with the code as its message, as ahpd-ext-hi refuses.
+     */
+    readonly rpcCode?: number,
   ) {
     super(message)
     this.name = "HostRefusal"
   }
 }
+
+/**
+ * Every code lane 1 emits, by where it goes, so golden tests import one list. Lane 1 has no other code: a new one is
+ * added here first.
+ */
+/** Codes the Gateway reads in a JSON-RPC error answer (the message, or `data.code` for an AHP-coded refusal). */
+export const AHP_WIRE_CODES = [
+  "HOST_NOT_INITIALIZED",
+  "HOST_INTERNAL_ERROR",
+  "TURN_CANCEL_UNSUPPORTED",
+  "METHOD_NOT_FOUND",
+  "RESOURCE_UNSUPPORTED",
+] as const
+/** The link's own log lines (`ahp-host: <CODE>: …`); the terminal ones also raise a health alert. */
+export const AHP_LINK_CODES = [
+  "AHP_LINK_UP",
+  "AHP_LINK_DOWN",
+  "AHP_LINK_REVOKED",
+  "AHP_LINK_REFUSED",
+  "AHP_PROTOCOL_UNSUPPORTED",
+  "AHP_METHOD_NOT_FOUND",
+  "AHP_METHOD_REFUSED",
+  "AHP_HOST_INTERNAL",
+  "AHP_NOT_INITIALIZED",
+  "AHP_NOTIFICATION_UNKNOWN",
+  "AHP_NOTIFICATION_FAILED",
+  "AHP_FRAME_INVALID",
+  "AHP_ANSWER_UNEXPECTED",
+  "AHP_ANSWER_DROPPED",
+  "AHP_NOTIFY_DROPPED",
+  "AHP_LINK_OBSERVER_FAILED",
+  "AHP_HOST_NOT_JOINED",
+] as const
+/** A host file (secret, join record) that cannot be used. */
+export const AHP_HOST_FILE_CODES = [
+  "AHP_HOST_SECRET_MISSING",
+  "AHP_HOST_SECRET_EXPOSED",
+  "AHP_HOST_SECRET_INVALID",
+  "AHP_HOST_JOIN_MISSING",
+  "AHP_HOST_JOIN_EXPOSED",
+  "AHP_HOST_JOIN_INVALID",
+  "AHP_HOST_FILE_UNREADABLE",
+] as const
+/** A join that did not complete. */
+export const AHP_JOIN_CODES = [
+  "AHP_JOIN_INPUT_MISSING",
+  "AHP_JOIN_INPUT_INVALID",
+  "AHP_JOIN_ALREADY_JOINED",
+  "AHP_JOIN_CODE_UNKNOWN",
+  "AHP_JOIN_CODE_EXPIRED",
+  "AHP_JOIN_CANCELLED",
+  "AHP_JOIN_CONFLICT",
+  "AHP_JOIN_NOT_AUTHORIZED",
+  "AHP_JOIN_TEAM_UNKNOWN",
+  "AHP_JOIN_UNSETTLED",
+  "AHP_JOIN_REFUSED",
+  "AHP_JOIN_REMOTE_UNAVAILABLE",
+  "AHP_JOIN_NETWORK_FAILED",
+  "AHP_JOIN_RECEIPT_INVALID",
+  "AHP_JOIN_FAILED",
+] as const
+export const AHP_HOST_CODES = [...AHP_WIRE_CODES, ...AHP_LINK_CODES, ...AHP_HOST_FILE_CODES, ...AHP_JOIN_CODES] as const
+export type AhpHostCode = (typeof AHP_HOST_CODES)[number]
+export type AhpLinkCode = (typeof AHP_LINK_CODES)[number]
+export type AhpHostFileCode = (typeof AHP_HOST_FILE_CODES)[number]
+export type AhpJoinErrorCode = (typeof AHP_JOIN_CODES)[number]
 
 /** The two tables. Each lane registers its rows at module start; a duplicate method or capability throws by name. */
 export interface HostTables {
