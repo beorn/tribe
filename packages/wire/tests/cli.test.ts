@@ -3512,7 +3512,7 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       } finally {
         for (const s of sockets) s.destroy()
         await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
-        safeRemoveSync(dir, { within: tmpdir(), recursive: true, force: true })
+        safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
       }
     },
     15_000,
