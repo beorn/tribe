@@ -48,6 +48,7 @@ const HIGHTEA_SYMBOLS = [
   "RENAMED_HOST_METHODS",
   "readConfiguredAgents",
   "WakeMetaSchema",
+  "WakeRemovalAnswerSchema",
 ] as const
 
 const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
@@ -88,6 +89,7 @@ type Hightea = {
   RENAMED_HOST_METHODS: Readonly<Record<string, string>>
   readConfiguredAgents: (value: unknown) => { kind: string; reason?: string }
   WakeMetaSchema: { safeParse: (value: unknown) => { success: boolean } }
+  WakeRemovalAnswerSchema: { safeParse: (value: unknown) => { success: boolean; data?: unknown } }
 }
 const hi = loaded as unknown as Hightea
 
@@ -411,6 +413,30 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
       const revoke = await answerTo(filled("authenticate (revoke)", chat))
       expect(revoke.error, at("lane 1's answer to the recorded revoke")).toBeUndefined()
 
+      // Member removal (gateway.ts #requestWakeRemoval, no marker): the Gateway counts it done only on the answer its
+      // WakeRemovalAnswerSchema reads as null. Not in the recording, so the frame is built from the wake's routing ids.
+      const wakeMeta = filled("dispatchAction chat/turnStarted", chat).params.action._meta as Record<string, unknown>
+      const removalMeta = Object.fromEntries(
+        ["workspaceId", "agentMemberId", "threadRef", "deliveryId", "turnId"].map((key) => [key, wakeMeta[key]]),
+      )
+      for (const action of [
+        { type: "chat/pendingMessageRemoved", kind: "queued", id: TURN },
+        { type: "chat/turnCancelled", turnId: TURN, duration: 0 },
+      ]) {
+        const removed = await answerTo({
+          jsonrpc: "2.0",
+          id: `member-removal:${action.type}`,
+          method: "dispatchAction",
+          params: { channel: chat, clientSeq: 1, action, _meta: removalMeta },
+        })
+        expect(removed.error, at(`lane 1's answer to a member removal's ${action.type}`)).toBeUndefined()
+        const read = hi.WakeRemovalAnswerSchema.safeParse(removed.result)
+        expect(
+          read.success && read.data === null,
+          at(`${action.type} answered null under WakeRemovalAnswerSchema`),
+        ).toBe(true)
+      }
+
       const actions = socket.sent.filter((sent) => sent.method === "action")
       expect(
         actions.map((one) => one.params.action.type),
@@ -425,8 +451,9 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
           at(`${String(one.params.action.type)} under Hightea's reader`),
         ).not.toThrow()
       }
-      for (const value of [...socket.sent, ...tribe, ...logs])
+      for (const value of [...socket.sent, ...tribe, ...logs]) {
         expect(JSON.stringify(value), "the token leaves only through the reply post").not.toContain(TOKEN)
+      }
       expect(
         Object.keys(recorded.frames).filter(
           (kind) => !answered.has(kind) && !kind.startsWith("dispatchAction") && kind !== "authenticate (revoke)",

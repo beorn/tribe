@@ -158,6 +158,8 @@ interface Harness {
   redues: Array<{ requestId: string; owner: string; dueAtMs: number }>
   settles: Array<{ requestId: string; owner: string; content: string }>
   logs: string[]
+  /** The lines said at error level (alarms) only. */
+  errors: string[]
   posts: ReplyPost[]
   clock: ReturnType<typeof manualTimers>
   connected: Set<string>
@@ -173,6 +175,7 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean; settl
   const sent: Harness["sent"] = []
   const tribe: Harness["tribe"] = []
   const logs: string[] = []
+  const errors: string[] = []
   const posts: ReplyPost[] = []
   const clock = manualTimers()
   const connected = new Set([SEAT.seat])
@@ -217,7 +220,13 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean; settl
     waker: tribeSeatWaker(api),
     ...(poster === undefined ? {} : { poster }),
     toolsResource: DOOR,
-    log: { info: (line) => logs.push(line), error: (line) => logs.push(line) },
+    log: {
+      info: (line) => logs.push(line),
+      error: (line) => {
+        logs.push(line)
+        errors.push(line)
+      },
+    },
     timers: clock.timers,
     now: () => nowMs.value,
   })
@@ -237,6 +246,7 @@ function harness(opts: { poster?: ReplyPoster | null; wakeFails?: boolean; settl
     settles,
     nowMs,
     logs,
+    errors,
     posts,
     clock,
     connected,
@@ -606,33 +616,26 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expect(h.host.stats().turns).toBe(1)
   })
 
-  it("a refused renewal (empty authenticate mid-turn) ends the turn TOKEN_RENEWAL_REFUSED, one alarm line, no post", async () => {
+  // @cto/hightea 13b036d2 (gap 2): the Gateway sends an empty authenticate only once the attempt is over on its side
+  // (a refused renewal, a member removal, a finished turn), so it is no alarm and needs no chat/error back.
+  it("a revoked token (empty authenticate mid-turn) ends the turn AHP_TOKEN_REVOKED at info: no chat/error, no alarm, no post", async () => {
     const h = harness()
-    const { chat } = await h.openTurn()
+    await h.openTurn()
     h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    const sentBefore = h.sent.length
     expect(await h.request(authenticateFrame(""))).toBeNull()
-    expect(h.sent.at(-1)).toEqual({
-      method: "action",
-      params: {
-        channel: chat,
-        action: {
-          type: "chat/error",
-          turnId: TURN,
-          duration: 0,
-          part: { kind: "error", error: { errorType: "TOKEN_RENEWAL_REFUSED", message: "TOKEN_RENEWAL_REFUSED" } },
-        },
-      },
-    })
-    expect(h.logs.filter((line) => line.startsWith("ahp-host: TOKEN_RENEWAL_REFUSED: delivery d1"))).toHaveLength(1)
+    expect(h.sent.slice(sentBefore).filter((one) => one.method === "action")).toEqual([])
+    expect(h.logs.filter((line) => line.startsWith("ahp-host: AHP_TOKEN_REVOKED: delivery d1"))).toHaveLength(1)
+    expect(h.errors).toEqual([])
     expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
     expect(h.clock.pending.size).toBe(0)
     expect(h.settles).toEqual([
-      { requestId: h.tribe[0]!.requestId, owner: "dev/30", content: ballSettleText("TOKEN_RENEWAL_REFUSED") },
+      { requestId: h.tribe[0]!.requestId, owner: "dev/30", content: ballSettleText("AHP_TOKEN_REVOKED") },
     ])
-    // The seat's reply now finds the turn over: nothing is ever posted on the old token.
+    // The seat's reply now finds the turn over, by the end it met: nothing is ever posted on the old token.
     expect(
       (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "late" }, "done"))).code,
-    ).toBe("AHP_REPLY_ALREADY_POSTED")
+    ).toBe("AHP_TOKEN_REVOKED")
     expect(h.posts).toEqual([])
     expectTokenNowhere(h)
   })
@@ -753,12 +756,34 @@ describe("ahp-host sessions: removal and link loss", () => {
       expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
       expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_TURN_REMOVED: delivery d1"))).toBe(true)
       expect(h.clock.pending.size).toBe(0)
-      // The seat's later finish finds the turn ended, by name.
+      // @cto/hightea 13b036d2 (gap 3): the seat's later finish hears that its turn was removed, by that name.
       expect(
         (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "late" }, "done"))).code,
-      ).toBe("AHP_REPLY_ALREADY_POSTED")
+      ).toBe("AHP_TURN_REMOVED")
       expect(h.posts).toEqual([])
     }
+  })
+
+  // gateway.ts revokeAgent: a running turn's token is revoked (an empty authenticate) before its chat/turnCancelled.
+  it("a removal of a running turn, revoke then cancel, ends it once (AHP_TOKEN_REVOKED): no error line, no second settle", async () => {
+    const h = harness()
+    const { chat } = await h.openTurn()
+    const sentBefore = h.sent.length
+    expect(await h.request(authenticateFrame(""))).toBeNull()
+    expect(await h.request(removalFrame(chat, "running"))).toBeNull()
+    expect(h.settles).toEqual([
+      { requestId: h.tribe[0]!.requestId, owner: "dev/30", content: ballSettleText("AHP_TOKEN_REVOKED") },
+    ])
+    expect(h.errors).toEqual([])
+    expect(h.sent.slice(sentBefore)).toEqual([])
+    expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+    expect(h.clock.pending.size).toBe(0)
+    // The removal names why the turn ended, so the seat's late finish hears it was removed.
+    expect(
+      (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "late" }, "done"))).code,
+    ).toBe("AHP_TURN_REMOVED")
+    expect(h.posts).toEqual([])
+    expectTokenNowhere(h)
   })
 
   it("answers a waiting cancel (cancelIfQueued) null, as an older host does", async () => {

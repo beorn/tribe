@@ -196,7 +196,8 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const turns = new Map<string, OpenTurn>()
   /** session → delivery token. Memory only (plan condition 5). */
   const tokens = new Map<string, string>()
-  const finished = new Set<string>()
+  /** delivery → how its turn ended, so a late finishTurn is refused with the end it met (oldest forgotten first). */
+  const finished = new Map<string, string>()
 
   const say = (level: "info" | "error", code: AhpHostCode, text: string) => log[level](`ahp-host: ${code}: ${text}`)
 
@@ -230,14 +231,14 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     clearTimers(turn)
     if (turns.get(turn.deliveryId) === turn) turns.delete(turn.deliveryId)
     tokens.delete(turn.session)
-    if (remember) finished.add(turn.deliveryId)
-    const oldest = finished.size > FINISHED_REMEMBERED ? finished.values().next().value : undefined
+    if (remember) finished.set(turn.deliveryId, outcome)
+    const oldest = finished.size > FINISHED_REMEMBERED ? finished.keys().next().value : undefined
     if (oldest !== undefined) finished.delete(oldest)
     turn.endedAs = outcome
     if (turn.ballId !== undefined) settleBall(turn, turn.ballId, outcome)
   }
 
-  /** A running turn whose renewal the Gateway refused or never answered: an error by name, one alarm line. */
+  /** A running turn whose renewal the Gateway never answered by its deadline: an error by name, one alarm line. */
   const renewalRefused = (turn: OpenTurn, why: string) => {
     endTracking(turn, "TOKEN_RENEWAL_REFUSED")
     say("error", "TOKEN_RENEWAL_REFUSED", `delivery ${turn.deliveryId}: ${why}; the turn ends and its token is gone`)
@@ -249,6 +250,20 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         "TOKEN_RENEWAL_REFUSED",
         "TOKEN_RENEWAL_REFUSED",
       ),
+    )
+  }
+
+  /**
+   * The Gateway revoked the turn's token (an empty authenticate). It sends one only once the attempt is already over on
+   * its side (gateway.ts #revokeHostToken): a turn it ended, a member removal (before its chat/turnCancelled), or a
+   * renewal it refused. So the turn ends here by that name, at info: no chat/error back (the attempt is over), no alarm.
+   */
+  const tokenRevoked = (turn: OpenTurn) => {
+    endTracking(turn, "AHP_TOKEN_REVOKED")
+    say(
+      "info",
+      "AHP_TOKEN_REVOKED",
+      `delivery ${turn.deliveryId}: the Gateway revoked the turn's token (an empty authenticate); the turn ends and nothing more is posted`,
     )
   }
 
@@ -342,9 +357,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     const open = [...turns.values()].find((turn) => turn.session === session)
     if (token === "") {
       tokens.delete(session)
-      // The Gateway revokes a running turn's token only when its renewal was refused or the attempt is over
-      // (gateway.ts #onAuthRequired → #revokeHostToken): the turn ends here, and nothing is posted on the old token.
-      if (open !== undefined) renewalRefused(open, "the Gateway revoked the turn's token (an empty authenticate)")
+      if (open !== undefined) tokenRevoked(open)
       return null
     }
     if (!sessions.has(session)) {
@@ -516,6 +529,14 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         "AHP_TURN_REMOVED",
         `delivery ${turn.deliveryId}: the Gateway removed the turn (${type}); its token is gone`,
       )
+      return null
+    }
+    // A running turn's removal comes after the Gateway revoked its token (gateway.ts revokeAgent), which already ended
+    // it here, once. The removal only names why, so the seat's late finish hears it; nothing is settled a second time.
+    const deliveryId = str(meta.deliveryId)
+    if (deliveryId !== undefined && finished.get(deliveryId) === "AHP_TOKEN_REVOKED") {
+      finished.set(deliveryId, "AHP_TURN_REMOVED")
+      say("info", "AHP_TURN_REMOVED", `delivery ${deliveryId}: the Gateway removed the turn (${type}) it had ended`)
     }
     return null
   }
@@ -542,7 +563,20 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const finishTurn = async (request: FinishTurnRequest, outcome: TurnOutcome): Promise<FinishTurnResult> => {
     const turn = turns.get(request.deliveryId)
     if (turn === undefined || turn.state === "waking") {
-      if (finished.has(request.deliveryId)) {
+      const ended = finished.get(request.deliveryId)
+      if (ended === "AHP_TURN_REMOVED") {
+        throw new HostRefusal(
+          "AHP_TURN_REMOVED",
+          `delivery ${request.deliveryId} was removed by Hightea (its member was removed); nothing is posted`,
+        )
+      }
+      if (ended === "AHP_TOKEN_REVOKED") {
+        throw new HostRefusal(
+          "AHP_TOKEN_REVOKED",
+          `Hightea revoked delivery ${request.deliveryId}'s token, which ended its turn; nothing is posted`,
+        )
+      }
+      if (ended !== undefined) {
         throw new HostRefusal("AHP_REPLY_ALREADY_POSTED", `delivery ${request.deliveryId} already ended on this host`)
       }
       throw new HostRefusal(

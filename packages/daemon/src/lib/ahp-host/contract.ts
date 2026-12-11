@@ -85,6 +85,8 @@ export const AHP_SESSION_CODES = [
   "AHP_TURN_STARTED",
   "AHP_TURN_ENDED",
   "AHP_TURN_REMOVED",
+  // The Gateway revoked a turn's token (an empty authenticate): it does so only once the attempt is over on its side.
+  "AHP_TOKEN_REVOKED",
   "AHP_TURN_FAILED",
   "AHP_TURN_UNKNOWN",
   "AHP_TURN_NOT_YOURS",
