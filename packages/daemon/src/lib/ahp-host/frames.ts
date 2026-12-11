@@ -50,8 +50,9 @@ export function methodNotFoundError(method: string) {
  * so the Gateway's hostRequestOutcome reads it as `refused`; the handler's sentence rides in `data.detail`.
  */
 export function refusalError(refusal: HostRefusal) {
-  if (refusal.rpcCode !== undefined)
+  if (refusal.rpcCode !== undefined) {
     return { code: refusal.rpcCode, message: refusal.message, data: { code: refusal.code } }
+  }
   return { code: -32000, message: refusal.code, data: { detail: refusal.message } }
 }
 
@@ -66,11 +67,6 @@ export function resourceNotServed(uri: string): HostRefusal {
     `Resource not found: ${uri} (a Tribe host serves no resources)`,
     AHP_NOT_FOUND,
   )
-}
-
-/** listSessions on the root channel with no session open (ahpd answers `{items}`); sessions.ts lists its own. */
-export function emptySessionList() {
-  return { items: [] as unknown[] }
 }
 
 /** A handler that threw something other than a HostRefusal: a bounded code, never the exception text. */

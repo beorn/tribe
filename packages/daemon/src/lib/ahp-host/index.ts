@@ -10,6 +10,7 @@
  * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
  * alarm; each clears when the state does.
  */
+import { existsSync } from "node:fs"
 import { createLogger } from "loggily"
 import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
@@ -27,6 +28,7 @@ import {
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createSessionHost, type SessionHost, tribeSeatWaker } from "./sessions.ts"
 import { createHostTables } from "./tables.ts"
+import { publishTurnEnder } from "./turn-end.ts"
 
 /** Requests carry no workspaceId/hostId in `_meta` (hi-ahp-ext META_ROUTING_IDS_CAPABILITY). */
 export const META_ROUTING_IDS = "meta-routing-ids@1"
@@ -95,6 +97,22 @@ const daemonLog = {
   error: (line: string) => log.error?.(line),
 }
 
+/**
+ * The daemon's plugin list entry. A Tribe that was never joined (no join record) is off on purpose: no plugin, so the
+ * loader's "not available" warning never pages for it, and one info line says how to turn it on. A joined Tribe gets
+ * the plugin, whose own NOT_JOINED alarm then names a secret or record that went bad.
+ */
+export function ahpHostPlugins(options: AhpHostPluginOptions = {}): TribePluginApi[] {
+  const paths = options.paths ?? ahpHostPaths()
+  if (!existsSync(paths.join)) {
+    log.info?.(
+      `ahp-host: off, this Tribe has not joined a Hightea team (no ${paths.join}); run \`tribe ahp join\` to join`,
+    )
+    return []
+  }
+  return [createAhpHostPlugin({ ...options, paths })]
+}
+
 export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHostPlugin {
   let sessions: SessionHost | undefined
   const paths = options.paths ?? ahpHostPaths()
@@ -137,9 +155,20 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
           "ahp-host: AHP_SEAT_UNKNOWN: no seat roster is wired, so every createSession is refused AGENT_NOT_MAPPED",
         )
       }
+      const waker = options.sessions?.waker ?? tribeSeatWaker(api)
+      // A daemon restart forgot every turn: no ball it left open outlives that (@cto 1cc8d6ae (c)).
+      try {
+        const left = waker.settleLeftover("AHP_HOST_RESTARTED")
+        if (left > 0) {
+          linkLog.info(`ahp-host: AHP_HOST_RESTARTED: settled ${String(left)} wake balls a previous run left open`)
+        }
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error)
+        linkLog.error(`ahp-host: AHP_TURN_BALL_UNSETTLED: the wake balls a previous run left could not be read: ${why}`)
+      }
       const host = createSessionHost({
         roster: options.roster?.(api) ?? NO_SEATS,
-        waker: options.sessions?.waker ?? tribeSeatWaker(api),
+        waker,
         poster:
           options.sessions?.poster ??
           createMcpReplyPoster({
@@ -152,6 +181,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
       })
       sessions = host
+      const withdraw = publishTurnEnder(host)
       host.register(tables)
       for (const register of options.registrations ?? []) register(tables)
       const link = startHostLink({
@@ -183,6 +213,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
       })
       return () => {
+        withdraw()
         link.stop()
         host.linkChanged(false)
         sessions = undefined

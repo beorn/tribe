@@ -50,11 +50,11 @@ function readAnswer(text: string): unknown {
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trim())
       .at(-1)
-    if (data === undefined) return undefined
+    if (data === undefined) return undefined // silent-fallback-allow: the caller refuses no answer as AHP_REPLY_POST_UNREADABLE
     try {
       return JSON.parse(data)
     } catch {
-      return undefined
+      return undefined // silent-fallback-allow: the caller refuses no answer as AHP_REPLY_POST_UNREADABLE
     }
   }
 }
@@ -67,7 +67,7 @@ function doorCode(answer: unknown): string | undefined {
   if (typeof answer.code === "string" || typeof answer.code === "number") return String(answer.code)
   const result = answer.result
   if (isRecord(result) && result.isError === true && Array.isArray(result.content)) {
-    const first = result.content[0]
+    const first: unknown = (result.content as unknown[])[0]
     const text = isRecord(first) && typeof first.text === "string" ? first.text : ""
     return /^([A-Z][A-Z0-9_]{1,63}):/u.exec(text)?.[1]
   }
@@ -144,8 +144,9 @@ export function createMcpReplyPoster(options: McpReplyPosterOptions): ReplyPoste
       if (!isRecord(answer) || !isRecord(answer.result)) {
         return { ok: false, code: "AHP_REPLY_POST_UNREADABLE", detail: "the door's answer carried no tool result" }
       }
-      if (answer.result.isError === true)
+      if (answer.result.isError === true) {
         return { ok: false, code: "AHP_REPLY_POST_FAILED", detail: "the door answered a tool error with no code" }
+      }
       return { ok: true }
     },
   }

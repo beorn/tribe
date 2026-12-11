@@ -1,4 +1,10 @@
 /**
+ * @failure #44360: the Tribe AHP host answers initialize wrongly, misses the keepalive, redials after a final close (4003/4004),
+ *          or logs the host secret.
+ * @level l2
+ * @consumer the ahp-host link (link.ts) against Hightea's Gateway host socket.
+ * @testonly none: initializeResult, the error builders and the ping text are what the link sends in production.
+ *
  * #44360 lane 1: the Tribe AHP host's link against an in-process fake Gateway (Bun.serve WebSocket).
  *
  * Bun runtime only (`bunx --bun vitest`), as the daemon runs. Timers are a manual clock, so ping cadence, the 90 s
@@ -7,7 +13,7 @@
 import { afterEach, describe, expect, it } from "vitest"
 import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
 import { HostRefusal } from "./contract.ts"
-import { emptySessionList, HOST_PING, HOST_PONG } from "./frames.ts"
+import { HOST_PING, HOST_PONG } from "./frames.ts"
 import { registerLinkRows } from "./index.ts"
 import {
   HOST_PING_INTERVAL_MS,
@@ -42,7 +48,7 @@ function manualTimers() {
     /** Run every pending timer whose delay is `ms`. Returns how many ran. */
     fire(ms: number) {
       let ran = 0
-      for (const [id, timer] of [...pending]) {
+      for (const [id, timer] of Array.from(pending)) {
         if (timer.ms !== ms) continue
         pending.delete(id)
         timer.fn()
@@ -52,13 +58,14 @@ function manualTimers() {
     },
     /** Run the one pending timer whose delay is not a keepalive (a redial). */
     fireRedial() {
-      for (const [id, timer] of [...pending]) {
+      for (const [id, timer] of Array.from(pending)) {
         if (
           timer.ms === HOST_SILENCE_MS ||
           timer.ms === HOST_PING_INTERVAL_MS ||
           timer.ms === HOST_PING_INTERVAL_MS / 2
-        )
+        ) {
           continue
+        }
         pending.delete(id)
         timer.fn()
         return timer.ms
@@ -110,7 +117,7 @@ function fakeGateway(): FakeGateway {
     received,
     upgrades,
     onOpen: (ws, index) => ws.send(initializeFrame(`initialize:c${String(index)}`)),
-    stop: () => server.stop(true),
+    stop: () => void server.stop(true),
   }
   const server = Bun.serve({
     port: 0,
@@ -242,7 +249,7 @@ describe("ahp-host link: requests", () => {
   it("names an unknown method, answers listSessions empty, refuses resourceRead and a handler's HostRefusal by name", async () => {
     const { gateway } = start({
       register: (tables) => {
-        tables.method("listSessions", () => emptySessionList())
+        tables.method("listSessions", () => ({ items: [] }))
         tables.method("x-test/refuse", () => {
           throw new HostRefusal("SEAT_UNKNOWN", "no seat @dev/99 in the seat file")
         })

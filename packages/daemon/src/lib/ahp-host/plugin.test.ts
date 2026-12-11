@@ -1,4 +1,9 @@
 /**
+ * @failure #44360: the ahp-host plugin starts unjoined without saying so, or a terminal link state raises no alert / never clears.
+ * @level l2
+ * @consumer the ahp-host daemon plugin (index.ts) and the Hab alert stream.
+ * @testonly none
+ *
  * #44360 lane 1: the "ahp-host" daemon plugin. Unavailable by name until joined; joined, it links to the Gateway;
  * the terminal states (not joined, 4003, 4004) raise an alert observation and clear when the state does.
  */
@@ -8,7 +13,7 @@ import { join as joinPath } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import type { TribeClientApi } from "../plugin-api.ts"
 import { HOST_PONG, HOST_PING } from "./frames.ts"
-import { AHP_HOST_ALERT_EMITTER, createAhpHostPlugin } from "./index.ts"
+import { AHP_HOST_ALERT_EMITTER, ahpHostPlugins, createAhpHostPlugin } from "./index.ts"
 import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
 
 const cleanups: Array<() => void> = []
@@ -61,6 +66,16 @@ describe("ahp-host plugin", () => {
     expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_JOIN_MISSING: /u)
   })
 
+  it("the daemon list holds no plugin for a Tribe that never joined, and the plugin once it has", () => {
+    const paths = freshPaths()
+    expect(ahpHostPlugins({ paths, writeAlert: () => {} })).toEqual([])
+    ensureHostSecret(paths)
+    writeJoinRecord(paths, { origin: "https://h.example", workspaceId: "ws_a", hostId: "host_a", state: "registered" })
+    const plugins = ahpHostPlugins({ paths, writeAlert: () => {} })
+    expect(plugins.map((plugin) => plugin.name)).toEqual(["ahp-host"])
+    expect(plugins[0]?.available()).toBe(true)
+  })
+
   it("names a secret file wider than 0600", () => {
     const paths = freshPaths()
     ensureHostSecret(paths)
@@ -100,7 +115,7 @@ describe("ahp-host plugin", () => {
         },
       },
     })
-    cleanups.push(() => server.stop(true))
+    cleanups.push(() => void server.stop(true))
     writeJoinRecord(paths, {
       origin: `http://127.0.0.1:${String(server.port)}`,
       workspaceId: "ws_plugin",

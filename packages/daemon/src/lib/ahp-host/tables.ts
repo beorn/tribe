@@ -14,8 +14,9 @@ export function createHostTables(): HostTablesView {
   const notifications = new Map<string, NotificationHandler>()
   return {
     capability(row) {
-      if (rows.some((one) => one.capability === row.capability))
+      if (rows.some((one) => one.capability === row.capability)) {
         throw new Error(`ahp-host: capability ${row.capability} is registered twice`)
+      }
       rows.push(row)
     },
     method(name, handler) {

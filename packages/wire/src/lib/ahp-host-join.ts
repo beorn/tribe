@@ -100,81 +100,91 @@ async function serverCodeOf(response: Response): Promise<string | undefined> {
     const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined
     return typeof code === "string" && SERVER_CODE.test(code) ? code : undefined
   } catch {
-    return undefined
+    return undefined // silent-fallback-allow: the refusal still names the HTTP status; a body with no code adds nothing
   }
 }
 
 function refusal(status: number, serverCode: string | undefined): AhpJoinError {
   const named = serverCode === undefined ? `HTTP ${String(status)}` : `HTTP ${String(status)} ${serverCode}`
-  if (serverCode === "HOST_REGISTRATION_CANCELLED")
+  if (serverCode === "HOST_REGISTRATION_CANCELLED") {
     return new AhpJoinError(
       "AHP_JOIN_CANCELLED",
       `${named}: the owner cancelled this registration; mint a new code`,
       status,
       serverCode,
     )
-  if (status === 410)
+  }
+  if (status === 410) {
     return new AhpJoinError(
       "AHP_JOIN_CODE_EXPIRED",
       `${named}: the code is spent or expired (codes live 10 minutes, one use); mint a new code`,
       status,
       serverCode,
     )
-  if (serverCode === "JOIN_LINK_NOT_FOUND")
+  }
+  if (serverCode === "JOIN_LINK_NOT_FOUND") {
     return new AhpJoinError(
       "AHP_JOIN_CODE_UNKNOWN",
       `${named}: this team has no such code; check it, or mint a new one`,
       status,
       serverCode,
     )
-  if (serverCode === "WORKSPACE_NOT_FOUND")
+  }
+  if (serverCode === "WORKSPACE_NOT_FOUND") {
     return new AhpJoinError(
       "AHP_JOIN_TEAM_UNKNOWN",
       `${named}: no team has this slug at this origin; check --team and --origin`,
       status,
       serverCode,
     )
-  if (serverCode === "HOST_REGISTRATION_UNSETTLED")
+  }
+  if (serverCode === "HOST_REGISTRATION_UNSETTLED") {
     return new AhpJoinError(
       "AHP_JOIN_UNSETTLED",
       `${named}: Hightea did not settle the registration in time; the code is unspent, run the same command again in a minute`,
       status,
       serverCode,
     )
-  if (status === 409)
+  }
+  if (status === 409) {
     return new AhpJoinError(
       "AHP_JOIN_CONFLICT",
       `${named}: this code or an agent in it is bound to another host; revoke that host, then mint a new code`,
       status,
       serverCode,
     )
-  if (status === 401 || status === 403)
+  }
+  if (status === 401 || status === 403) {
     return new AhpJoinError(
       "AHP_JOIN_NOT_AUTHORIZED",
       `${named}: the team refused this host; mint a new code as a member who owns the agents`,
       status,
       serverCode,
     )
-  if (status === 404)
+  }
+  if (status === 404) {
     return new AhpJoinError(
       "AHP_JOIN_CODE_UNKNOWN",
       `${named}: nothing answers this team and code; check --team, --code and --origin`,
       status,
       serverCode,
     )
-  if (status >= 500)
+  }
+  if (status >= 500) {
     return new AhpJoinError(
       "AHP_JOIN_REMOTE_UNAVAILABLE",
       `${named}: Hightea is unavailable; try again later`,
       status,
       serverCode,
     )
+  }
   return new AhpJoinError("AHP_JOIN_REFUSED", `${named}: the team refused this join`, status, serverCode)
 }
 
 function required(name: string, value: string | undefined): string {
-  if (value === undefined || value.trim() === "")
+  if (value === undefined || value.trim() === "") {
     throw new AhpJoinError("AHP_JOIN_INPUT_MISSING", `${name} is required`)
+  }
   return value.trim()
 }
 

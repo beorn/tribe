@@ -1,4 +1,9 @@
 /**
+ * @failure #44360: the AHP host secret is written wider than 0600, printed, or the join fails without a named code.
+ * @level l2
+ * @consumer `tribe ahp join` (wire cli/ahp.ts) and the ahp-host secret and join record.
+ * @testonly none
+ *
  * #44360 lane 1: the AHP host's secret, the join, and `tribe ahp join`. The secret is 0600, refused by name when wider,
  * and never appears in an error, a record, stdout or stderr.
  */

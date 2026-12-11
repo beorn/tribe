@@ -91,6 +91,8 @@ import { nearestLiveName, type DirectDeliveryResolution, type DirectDeliveryReso
 import { bothDeclaredUnrun, type DeclaredRoster } from "./membership-declared-roster.ts"
 import { isUnidentifiedSessionName } from "./resolve-name.ts"
 import { readActedAfterBind } from "./acted-after.ts"
+import { WAKE_TOPIC as HIGHTEA_WAKE_TOPIC } from "./ahp-host/sessions.ts"
+import { endHighteaTurn } from "./ahp-host/turn-end.ts"
 
 // ---------------------------------------------------------------------------
 // Canonical tribe-coordination daemon RPC method names.
@@ -114,6 +116,8 @@ export const TRIBE_COORD_METHODS = {
   lifecycle: "tribe.lifecycle",
   healthPublish: "tribe.health.publish",
   pending: "tribe.pending",
+  /** #44360 S2: the seat ends its own Hightea turn (ahp-host/turn-end.ts). */
+  highteaTurnEnd: "tribe.hightea.turn.end",
 } as const
 
 /**
@@ -792,6 +796,8 @@ export function handleToolCall(
       return handleLifecycle(a, opts)
     case TRIBE_COORD_METHODS.pending:
       return handlePending(ctx, a, opts)
+    case TRIBE_COORD_METHODS.highteaTurnEnd:
+      return handleHighteaTurnEnd(ctx, a)
     default:
       if (REMOVED_TRIBE_METHODS.has(name)) {
         throw new Error(removedTribeMethodMessage(name))
@@ -906,6 +912,44 @@ const F12_MISSING_FANOUT_ERROR =
  * owners are not exactly that service, open or settled, including a ball it shares with a seat. Its own ball already
  * settled by another path is allowed and closes 0, as a seat's late reply does. Null for every non-service sender.
  */
+/**
+ * #44360 (@cto 1cc8d6ae (b)): a Hightea wake ball (topic hightea:delivery) settles only through hightea.turn.end, which
+ * posts the reply to Hightea and ends the turn; a Tribe reply naming it would close the ball and post nothing. The id
+ * is matched as sendMessage resolves it: the exact message id, or a prefix of one of the sender's own open balls.
+ */
+const HIGHTEA_REPLY_REFUSAL = "answer through finishTurn; a Tribe reply posts nothing to Hightea"
+function highteaWakeReplyRefusal(ctx: TribeContext, sender: string, replyId: string): string | null {
+  const exact = ctx.db
+    .prepare(assertSingleStatement("SELECT 1 AS hit FROM messages WHERE id = ? AND topic = ?"))
+    .get(replyId, HIGHTEA_WAKE_TOPIC) as { hit: number } | null
+  const prefix =
+    exact === null && replyId.length >= 8
+      ? (ctx.db
+          .prepare(
+            assertSingleStatement(`
+      SELECT 1 AS hit FROM pending_request p JOIN messages m ON m.id = p.message_id
+      WHERE p.recipient = ? AND substr(p.request_id, 1, ?) = ? AND m.topic = ?
+      LIMIT 1
+    `),
+          )
+          .get(sender, replyId.length, replyId, HIGHTEA_WAKE_TOPIC) as { hit: number } | null)
+      : null
+  if (exact === null && prefix === null) return null
+  return (
+    `tribe.send: reply refused - ${replyId} is a Hightea wake: ${HIGHTEA_REPLY_REFUSAL}. ` +
+    "Call the Tribe tool hightea.turn.end with the wake's deliveryId, outcome done and text your reply"
+  )
+}
+
+/** #44360 S2: the seat's own Hightea turn end. The caller is this connection's session name, never an argument. */
+async function handleHighteaTurnEnd(ctx: TribeContext, a: ToolArgs): Promise<ToolResult> {
+  const role = ctx.getRole()
+  const caller = role === "daemon" || role === "pending" || role === "watch" ? null : ctx.getName()
+  const answer = await endHighteaTurn(caller, a)
+  if ("error" in answer) log.warn?.(`tribe.hightea.turn.end refused for ${caller ?? "(no seat)"}: ${answer.error}`)
+  return jsonResult(answer, "error" in answer ? { isError: true } : undefined)
+}
+
 function serviceReplyRefusal(ctx: TribeContext, sender: string, replyId: string): string | null {
   const session = ctx.db
     .prepare(assertSingleStatement("SELECT principal_class FROM sessions WHERE id = ?"))
@@ -1142,7 +1186,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   }
   const sender = ctx.getName()
   if (replyId !== null) {
-    const refusal = serviceReplyRefusal(ctx, sender, replyId)
+    const refusal = highteaWakeReplyRefusal(ctx, sender, replyId) ?? serviceReplyRefusal(ctx, sender, replyId)
     if (refusal !== null) return jsonResult({ error: refusal })
   }
   if (replyId !== null && (msgType === "response" || msgType === "verdict")) {
