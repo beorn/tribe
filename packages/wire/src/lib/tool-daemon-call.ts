@@ -4,10 +4,12 @@ import {
   DAEMON_CALL_TIMEOUT_ADVICE,
   isClosedConnectionError,
   isDaemonCallTimeoutError,
+  isUnwrittenClosedConnectionError,
   type DaemonClient,
 } from "../client.ts"
 import { oversizedMessageError } from "./send-validation.ts"
 import {
+  DEFAULT_INBOX_WAIT_READINESS_MS,
   DEFAULT_MCP_INBOX_WAIT_TIMEOUT_MS,
   deriveInboxWaitCallTimeoutMs,
   inboxWaitHostCutResult,
@@ -23,7 +25,20 @@ export interface CallTribeToolOpts {
   readonly sendRetryDelayMs?: number
 }
 
-const SEND_RETRY_DEADLINE_MS = 8_000
+/**
+ * #44350: the time a restart spends before the new daemon's readiness clock starts: the old daemon's stop, the
+ * controller's respawn, and the client's own reconnect backoff (capped at 10 s, REGISTRATION_RETRY_CAP_MS).
+ */
+export const SEND_RETRY_RESTART_MARGIN_MS = 30_000
+/**
+ * #44350: a send keeps retrying a restarting daemon for wire's declared readiness window
+ * (DEFAULT_INBOX_WAIT_READINESS_MS, the value wire's service declaration in hab.projects.ts gives Hab as
+ * readyWithinMs) plus the restart margin: 25 s + 30 s = 55 s (@cto 2026-12-11). Derived, never restated, so the two
+ * cannot drift. The former 8 s outlived a reconnect but not a restart: the 2026-12-11 19:17Z promotion restart left
+ * the socket gone 57 s, and sends failed. A daemon still gone past this bound is not restarting, and the send fails
+ * loud by name.
+ */
+export const SEND_RETRY_DEADLINE_MS = DEFAULT_INBOX_WAIT_READINESS_MS + SEND_RETRY_RESTART_MARGIN_MS
 const SEND_RETRY_DELAY_MS = 250
 
 /**
@@ -61,17 +76,23 @@ function sendTimeoutMayHaveLanded(err: unknown, messageId: string | undefined): 
  * ends the window). Past the bound the truth is UNKNOWN acceptance — the
  * first write may have committed — so the thrown error says so and carries
  * the message_id for the caller's own deduping retry; both adapters surface
- * it as isError. Recipient lists never carry a message_id daemon-side, so
- * they keep the single-attempt path. The closed-connection predicate lives
- * in client.ts beside its throw sites (M2).
+ * it as isError. The closed-connection predicates live in client.ts beside
+ * their throw sites (M2).
+ *
+ * #44350: a recipient list carries no message_id (the daemon refuses one), so
+ * nothing could dedupe a resend that followed a committed write. A list send
+ * therefore retries ONLY the reconnecting proxy's refusal, which is raised
+ * before the write while the daemon is gone; any rejection that may follow a
+ * write keeps the single attempt and propagates untouched.
  */
 async function callSendWithClosedConnectionRetry(
   client: DaemonClient,
   method: string,
   args: Record<string, unknown>,
-  messageId: string,
+  messageId: string | undefined,
   opts: CallTribeToolOpts,
 ): Promise<unknown> {
+  const retryable = messageId === undefined ? isUnwrittenClosedConnectionError : isClosedConnectionError
   const deadlineMs = opts.sendRetryDeadlineMs ?? SEND_RETRY_DEADLINE_MS
   const delayMs = opts.sendRetryDelayMs ?? SEND_RETRY_DELAY_MS
   let firstClosedAt: number | undefined
@@ -89,7 +110,7 @@ async function callSendWithClosedConnectionRetry(
         lastError = err
         break
       }
-      if (!isClosedConnectionError(err)) throw sendTimeoutMayHaveLanded(err, messageId)
+      if (!retryable(err)) throw sendTimeoutMayHaveLanded(err, messageId)
       lastError = err
       firstClosedAt ??= Date.now()
       const leftMs = deadlineMs - (Date.now() - firstClosedAt)
@@ -100,6 +121,16 @@ async function callSendWithClosedConnectionRetry(
     }
   }
   const reason = lastError instanceof Error ? lastError.message : String(lastError)
+  if (messageId === undefined) {
+    // Every closed rejection a list retries was raised before its write; only the bound's own timeout follows one.
+    throw new Error(
+      `tribe.send not durably accepted within ${deadlineMs}ms of the closed connection: stop_reason=${reason}; ` +
+        (isDaemonCallTimeoutError(lastError)
+          ? "it may have been written: a recipient list carries no message_id, so read your sent history " +
+            "(tribe fetch --from <your seat>) before resending"
+          : "the daemon stayed unreachable and refused every attempt before it was written"),
+    )
+  }
   throw new Error(
     `tribe.send not durably accepted within ${deadlineMs}ms of the closed connection: stop_reason=${reason}; ` +
       `it may have been written; retry under message_id ${messageId}`,
@@ -132,11 +163,7 @@ export async function callTribeTool(
     const withId = args.message_id === undefined ? { ...args, message_id: messageId } : args
     return callSendWithClosedConnectionRetry(client, method, withId, messageId, opts)
   }
-  if (name === "send") {
-    return client.call(method, args).catch((err: unknown) => {
-      throw sendTimeoutMayHaveLanded(err, undefined)
-    })
-  }
+  if (name === "send") return callSendWithClosedConnectionRetry(client, method, args, undefined, opts)
   if (name !== "inbox.wait") return client.call(method, args)
 
   const requestedMs = parseInboxWaitTimeoutMs(args.timeout_ms ?? args.timeoutMs, DEFAULT_MCP_INBOX_WAIT_TIMEOUT_MS)
