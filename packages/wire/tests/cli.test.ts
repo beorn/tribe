@@ -1323,6 +1323,7 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
         )
         expect(result.stderr).toContain(`socket=${socketPath}`)
         expect(result.stderr).toContain("budget=25000ms")
+        expect(result.stderr).toContain("Wire did not come back")
         expect(result.stderr).toMatch(/elapsed=\d+ms/)
         // A delayed connect retries an absent socket, and the client logs that once when it connects
         // (client.ts). Whether it does depends on whether the child started before the socket appeared,
@@ -1344,6 +1345,246 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
     },
     60_000,
   )
+
+  /** @failure An idle inbox-wait whose socket file is missing >6s (CONNECT_RETRY_WINDOW_MS) and <25s bails out of
+   * connectToDaemon at 6s and re-enters exponential backoff instead of polling within the 25s readiness window (#44112).
+   * @level l1
+   * @consumer CLI inbox-wait across a Wire restart outage between 6s and 25s.
+   */
+  it("reconnects in one connect window when tribe.sock is missing >6s and <25s, keeping deadline and baseline (#44112)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-wire-44112-gap-"))
+    const socketPath = join(dir, "tribe.sock")
+    const sockets = new Set<Socket>()
+    const recorded: Array<{ method: string; params: Record<string, unknown> }> = []
+    let server: ReturnType<typeof createServer> | undefined
+    let phase: "before-restart" | "after-restart" = "before-restart"
+    let restarted!: () => void
+    const restartStarted = new Promise<void>((resolveRestart) => {
+      restarted = resolveRestart
+    })
+
+    const attachServer = (): Promise<ReturnType<typeof createServer>> =>
+      new Promise((resolveListen, rejectListen) => {
+        const next = createServer((socket) => {
+          sockets.add(socket)
+          socket.on("close", () => sockets.delete(socket))
+          let buffer = ""
+          socket.on("data", (chunk) => {
+            buffer += chunk.toString("utf8")
+            let newline = buffer.indexOf("\n")
+            while (newline >= 0) {
+              const line = buffer.slice(0, newline).trim()
+              buffer = buffer.slice(newline + 1)
+              newline = buffer.indexOf("\n")
+              if (line === "") continue
+              const req = JSON.parse(line) as { id: number; method: string; params?: Record<string, unknown> }
+              recorded.push({ method: req.method, params: req.params ?? {} })
+              if (req.method === "cli_protocol") {
+                socket.write(
+                  `${JSON.stringify({ id: req.id, result: { protocol_version: TRIBE_PROTOCOL_VERSION } })}\n`,
+                )
+                continue
+              }
+              if (req.method === "cli_inbox_wait") {
+                const waitMs = Number(req.params?.timeout_ms ?? 0)
+                if (phase === "before-restart" && waitMs > 0) {
+                  socket.destroy()
+                  restarted()
+                  continue
+                }
+                const woken = phase === "after-restart" && waitMs > 0
+                socket.write(
+                  `${JSON.stringify({
+                    id: req.id,
+                    result: {
+                      status: woken ? "woken" : "timeout",
+                      session: "@chief",
+                      unread_count: woken ? 1 : 0,
+                      oldest_unread_age_min: 0,
+                      oldest_unread_ts: 0,
+                      waited_ms: 0,
+                      effective_timeout_ms: waitMs,
+                      timed_out: !woken,
+                      aborted: false,
+                      baseline_seq: 37,
+                      attention: {
+                        actionable_unread: [],
+                        pending_balls: [],
+                        pending_balls_summary: { total: 0, oldest_age_ms: 0, truncated: false },
+                      },
+                    },
+                  })}\n`,
+                )
+              }
+            }
+          })
+        })
+        next.once("error", rejectListen)
+        next.listen(socketPath, () => {
+          next.off("error", rejectListen)
+          resolveListen(next)
+        })
+      })
+
+    try {
+      server = await attachServer()
+      const childRun = runCliAsync(
+        ["inbox-wait", "--session", "@chief", "--timeout", "40s", "--json"],
+        {
+          ...process.env,
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(dir, "bun-transpiler-cache"),
+          TRIBE_SOCKET: socketPath,
+          TRIBE_NO_AUTOSTART: "1",
+        },
+        { timeoutMs: 45_000 },
+      )
+      await restartStarted
+      for (const s of sockets) s.destroy()
+      await new Promise<void>((resolveClose) => server!.close(() => resolveClose()))
+      server = undefined
+      safeRemoveSync(socketPath, { within: realpathSync(tmpdir()), allowMissing: true })
+      expect(existsSync(socketPath)).toBe(false)
+
+      // Keep tribe.sock missing past the 6s CONNECT_RETRY_WINDOW_MS but well under the 25s readiness budget.
+      await new Promise<void>((resolveGap) => setTimeout(resolveGap, 8_000))
+      phase = "after-restart"
+      server = await attachServer()
+
+      const result = await childRun
+      expect(result.signal).toBeNull()
+      expect(result.code, result.stderr).toBe(0)
+      expect(JSON.parse(result.stdout)).toMatchObject({ status: "woken", timed_out: false, unread_count: 1 })
+
+      // Must recover inside ONE connectToDaemon retry window (>= 7s), not bail at 6s into outer exponential backoff.
+      const match = /connected to .* after (\d+) ms and (\d+) attempts/.exec(result.stderr)
+      expect(match, result.stderr).not.toBeNull()
+      expect(Number(match?.[1])).toBeGreaterThanOrEqual(7_000)
+
+      // Original mailbox baseline (37) and original 40s deadline are preserved after reconnect.
+      const waits = recorded.filter((call) => call.method === "cli_inbox_wait")
+      const reconnectProbe = waits[2]
+      const resumedBusiness = waits[3]
+      expect(reconnectProbe?.params).toMatchObject({ timeout_ms: 0, after_seq: 37 })
+      expect(resumedBusiness?.params).toMatchObject({ after_seq: 37 })
+      expect(Number(resumedBusiness?.params.timeout_ms)).toBeGreaterThan(0)
+      expect(Number(resumedBusiness?.params.timeout_ms)).toBeLessThanOrEqual(33_000)
+    } finally {
+      for (const s of sockets) s.destroy()
+      if (server?.listening) await new Promise<void>((resolveClose) => server!.close(() => resolveClose()))
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  }, 60_000)
+
+  /** @failure When the logical wait deadline expires during a Wire outage after a completed chunk, inbox-wait must
+   * emit one clean readiness failure saying Wire did not come back instead of crashing with a raw ENOENT stack trace
+   * (#44112, @design/builder2 handle 13068).
+   * @level l1
+   * @consumer CLI inbox-wait whose logical deadline passes while tribe.sock is absent.
+   */
+  it("fails loudly without an uncaught ENOENT stack trace when logical deadline expires mid-outage (#44112)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-wire-44112-deadline-"))
+    const socketPath = join(dir, "tribe.sock")
+    const sockets = new Set<Socket>()
+    let server: ReturnType<typeof createServer> | undefined
+    let businessCalls = 0
+    let dropSocket!: () => void
+    const dropped = new Promise<void>((resolveDrop) => {
+      dropSocket = resolveDrop
+    })
+
+    server = await new Promise((resolveListen, rejectListen) => {
+      const next = createServer((socket) => {
+        sockets.add(socket)
+        socket.on("close", () => sockets.delete(socket))
+        let buffer = ""
+        socket.on("data", (chunk) => {
+          buffer += chunk.toString("utf8")
+          let newline = buffer.indexOf("\n")
+          while (newline >= 0) {
+            const line = buffer.slice(0, newline).trim()
+            buffer = buffer.slice(newline + 1)
+            newline = buffer.indexOf("\n")
+            if (line === "") continue
+            const req = JSON.parse(line) as { id: number; method: string; params?: Record<string, unknown> }
+            if (req.method === "cli_protocol") {
+              socket.write(`${JSON.stringify({ id: req.id, result: { protocol_version: TRIBE_PROTOCOL_VERSION } })}\n`)
+              continue
+            }
+            if (req.method === "cli_inbox_wait") {
+              const waitMs = Number(req.params?.timeout_ms ?? 0)
+              if (waitMs > 0) {
+                businessCalls += 1
+                if (businessCalls === 2) {
+                  socket.destroy()
+                  dropSocket()
+                  continue
+                }
+              }
+              socket.write(
+                `${JSON.stringify({
+                  id: req.id,
+                  result: {
+                    status: "timeout",
+                    session: "@chief",
+                    unread_count: 0,
+                    oldest_unread_age_min: 0,
+                    oldest_unread_ts: 0,
+                    waited_ms: waitMs > 0 ? 500 : 0,
+                    effective_timeout_ms: waitMs,
+                    timed_out: true,
+                    aborted: false,
+                    baseline_seq: 37,
+                    attention: {
+                      actionable_unread: [],
+                      pending_balls: [],
+                      pending_balls_summary: { total: 0, oldest_age_ms: 0, truncated: false },
+                    },
+                  },
+                })}\n`,
+              )
+            }
+          }
+        })
+      })
+      next.once("error", rejectListen)
+      next.listen(socketPath, () => {
+        next.off("error", rejectListen)
+        resolveListen(next)
+      })
+    })
+
+    try {
+      const childRun = runCliAsync(
+        ["inbox-wait", "--session", "@chief", "--timeout", "3s", "--json"],
+        {
+          ...process.env,
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(dir, "bun-transpiler-cache"),
+          TRIBE_SOCKET: socketPath,
+          TRIBE_NO_AUTOSTART: "1",
+        },
+        { timeoutMs: 20_000 },
+      )
+      await dropped
+      for (const s of sockets) s.destroy()
+      await new Promise<void>((resolveClose) => server!.close(() => resolveClose()))
+      server = undefined
+      safeRemoveSync(socketPath, { within: realpathSync(tmpdir()), allowMissing: true })
+
+      const result = await childRun
+      expect(result.signal).toBeNull()
+      expect(result.code).toBe(1)
+      expect(result.stdout).toBe("")
+      expect(result.stderr).toContain("inbox wait readiness failed: phase=connect")
+      expect(result.stderr).toContain("ENOENT")
+      expect(result.stderr).toContain("Wire did not come back")
+      expect(result.stderr).not.toContain("at connectToDaemonOnce")
+      expect(result.stderr.trim().split("\n")).toHaveLength(1)
+    } finally {
+      for (const s of sockets) s.destroy()
+      if (server?.listening) await new Promise<void>((resolveClose) => server!.close(() => resolveClose()))
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  }, 30_000)
 
   it("health --json measures an ABSENT socket now, not after the 28674 restart-retry window", () => {
     // 28674 gave connectToDaemon a bounded retry (CONNECT_RETRY_WINDOW_MS, 6000 ms) so a CLIENT call rides out a

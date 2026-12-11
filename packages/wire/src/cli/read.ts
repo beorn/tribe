@@ -15,7 +15,11 @@ import {
   type InboxWaitResult,
 } from "../lib/inbox-wait-options.ts"
 import { InboxWaitGapController } from "../lib/inbox-wait-gap.ts"
-import { INBOX_WAIT_READINESS_TIMEOUT, isRetryableInboxWaitError } from "../lib/inbox-wait-errors.ts"
+import {
+  INBOX_WAIT_READINESS_TIMEOUT,
+  inboxWaitErrorKind,
+  isRetryableInboxWaitError,
+} from "../lib/inbox-wait-errors.ts"
 
 // The retryable transport-error classifier has ONE owner now
 // (../lib/inbox-wait-errors.ts, also exported as tribe-wire/lib/inbox-wait-errors
@@ -2842,6 +2846,14 @@ export async function waitForInboxWithReconnect(opts: {
   while (true) {
     const gate = gap.beforeCall()
     if (!gate.proceed) {
+      if (opts.readinessBudgetMs !== undefined && lastRetryableError !== undefined) {
+        throw formatInboxWaitReadinessFailure(
+          inboxWaitErrorKind(lastRetryableError) === "daemon-unavailable" ? "connect" : "cli_inbox_wait",
+          gap.readiness,
+          resolveSocketPath(),
+          lastRetryableError,
+        )
+      }
       return logicalTimeoutInboxWaitResult(latestResult, lastRetryableError, startedAt, now, controls.timeoutMs)
     }
 
@@ -2892,6 +2904,7 @@ export async function waitForInboxWithReconnect(opts: {
       if (
         (err as { code?: unknown }).code === INBOX_WAIT_READINESS_TIMEOUT &&
         latestResult !== undefined &&
+        lastRetryableError === undefined &&
         now() >= deadline &&
         span !== null &&
         span.elapsedMs < span.budgetMs
@@ -2903,14 +2916,42 @@ export async function waitForInboxWithReconnect(opts: {
       const action = gap.afterError(err)
       lastRetryableError = err
       if (action.action === "terminal") {
-        // The CLI fails loud on the absent-daemon grace and otherwise collapses
-        // the deadline into a logical timeout only when no transport gap remains.
+        // The CLI fails loud on the absent-daemon grace and readiness exhaustion, and otherwise
+        // collapses the deadline into a logical timeout only when no transport gap remains.
         if (action.reason === "unavailable-grace") throw err
+        if (
+          opts.readinessBudgetMs !== undefined &&
+          (action.reason === "readiness-budget" || action.reason === "deadline")
+        ) {
+          throw formatInboxWaitReadinessFailure(
+            action.kind === "daemon-unavailable" ? "connect" : "cli_inbox_wait",
+            gap.readiness,
+            resolveSocketPath(),
+            err,
+          )
+        }
         return logicalTimeoutInboxWaitResult(latestResult, lastRetryableError, startedAt, now, controls.timeoutMs)
       }
       if (action.ms > 0) await sleep(action.ms)
     }
   }
+}
+
+function formatInboxWaitReadinessFailure(
+  phase: string,
+  span: { elapsedMs: number; budgetMs: number } | null | undefined,
+  socketPath: string,
+  cause: unknown,
+): Error {
+  const detail = (cause instanceof Error ? cause.message : String(cause)).replace(/\s+/g, " ")
+  return Object.assign(
+    new Error(
+      `inbox wait readiness failed: phase=${phase}, elapsed=${Math.round(span?.elapsedMs ?? 0)}ms, ` +
+        `socket=${socketPath}, cause=${detail}, budget=${span?.budgetMs ?? 0}ms (Wire did not come back)`,
+      { cause },
+    ),
+    { code: INBOX_WAIT_READINESS_TIMEOUT },
+  )
 }
 
 async function callInboxWaitChunk(
@@ -2927,18 +2968,8 @@ async function callInboxWaitChunk(
   gap?.beginReadiness()
   let phase = "connect"
   let client: DaemonClient | undefined
-  const readinessFailure = (cause: unknown): Error => {
-    const span = gap?.readiness
-    const detail = (cause instanceof Error ? cause.message : String(cause)).replace(/\s+/g, " ")
-    return Object.assign(
-      new Error(
-        `inbox wait readiness failed: phase=${phase}, elapsed=${Math.round(span?.elapsedMs ?? 0)}ms, ` +
-          `socket=${socketPath}, cause=${detail}, budget=${span?.budgetMs ?? 0}ms`,
-        { cause },
-      ),
-      { code: INBOX_WAIT_READINESS_TIMEOUT },
-    )
-  }
+  const readinessFailure = (cause: unknown): Error =>
+    formatInboxWaitReadinessFailure(phase, gap?.readiness, socketPath, cause)
   const remainingReadinessMs = (): number => {
     const span = gap?.readiness
     if (span === null || span === undefined) return callTimeoutMs
@@ -2950,7 +2981,11 @@ async function callInboxWaitChunk(
     return Math.ceil(span.remainingMs)
   }
   try {
-    const connectedClient = await connectToDaemon(socketPath, { callTimeoutMs: remainingReadinessMs() })
+    const connectBudgetMs = remainingReadinessMs()
+    const connectedClient = await connectToDaemon(socketPath, {
+      callTimeoutMs: connectBudgetMs,
+      ...(gap === undefined ? {} : { connectRetryWindowMs: connectBudgetMs }),
+    })
     client = connectedClient
     phase = "cli_protocol"
     await assertInboxWaitProtocol(
