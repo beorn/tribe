@@ -96,6 +96,15 @@ it("records completed GitHub ticks only when enabled and preserves silence on hu
     getSessionNames: () => [],
     getUnreadDms: () => ({ count: 0, oldestTs: 0 }),
   }
+  // The poller says each skipped, rate-limited, overrun or failed tick on the console; this test makes every one of
+  // them happen, so its lines are captured here (the dev-root runner fails a test on stray output, #44438) and each
+  // must be one the scenario causes, never some other warning.
+  const said: string[] = []
+  const capture = (...args: unknown[]) => void said.push(args.map(String).join(" "))
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(capture)
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(capture)
+  const expectedLine =
+    /github-watchlist-poll: (skipped tick|run overran|run failed)|github watchlist: primary rate limit hit|github: watchlist only, anonymous reads|watchlist: \S+github-watchlist\.json, polled every/u
   let stop = githubPlugin.start(api)
 
   try {
@@ -164,8 +173,11 @@ it("records completed GitHub ticks only when enabled and preserves silence on hu
       unsubscribe()
       setLogLevel(previousLogLevel)
     }
+    expect(said.filter((line) => !expectedLine.test(line))).toEqual([])
   } finally {
     stop?.()
+    warnSpy.mockRestore()
+    errorSpy.mockRestore()
     vi.unstubAllEnvs()
     vi.unstubAllGlobals()
     vi.useRealTimers()
