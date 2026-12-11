@@ -22,7 +22,7 @@
  * Usage:
  *   bun packages/daemon/scripts/ahp-live-run.ts <step> [flags]
  *   Flags: --origin, --team, --code, --state-dir, --artifacts-dir, --service
- *          (default wire), --seats-file, --seat, --member-id, --native-agent-id, --log,
+ *          (default wire), --seats-file, --seat, --member-id, --log,
  *          --timeout-ms, --json
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
@@ -145,18 +145,49 @@ export function assertTurnSeen(lines: string[], filter: string, logPath: string,
   }
 }
 
-/** The seat row: only written when the roster lane's file is named. */
-export interface SeatRow {
-  seat: string
-  memberId: string
-  nativeAgentId: string
+/**
+ * Lane 2's seat file (@dev/28, #44360): <ahp-host dir>/ahp-seats.json, re-read on a poll.
+ * A missing or invalid file refuses by name and every createSession is AGENT_NOT_MAPPED.
+ */
+export interface SeatFile {
+  v: 1
+  workspaceId: string
+  seats: Array<{ seat: string; memberId: string }>
 }
 
-export function seatFileText(row: SeatRow): string {
-  if (!row.seat.startsWith("@")) throw new LiveRunError(`seat ${JSON.stringify(row.seat)} is not a @name`)
+export function parseSeatFile(value: unknown): SeatFile {
+  if (!value || typeof value !== "object") throw new LiveRunError("seat file is not a JSON object")
+  const doc = value as Record<string, unknown>
+  if (doc.v !== 1) throw new LiveRunError("seat file is not version 1; this script writes v 1")
+  if (typeof doc.workspaceId !== "string" || doc.workspaceId.trim() === "") {
+    throw new LiveRunError("seat file has no workspaceId")
+  }
+  if (!Array.isArray(doc.seats)) throw new LiveRunError("seat file has no seats array")
+  const seats = doc.seats.map((row: unknown) => {
+    const r = row as Record<string, unknown> | null
+    if (!r || typeof r.seat !== "string" || typeof r.memberId !== "string") {
+      throw new LiveRunError("seat file row is not {seat, memberId}")
+    }
+    if (r.memberId.length > 128) throw new LiveRunError("a seat memberId exceeds 128 characters")
+    return { seat: r.seat, memberId: r.memberId }
+  })
+  return { v: 1, workspaceId: doc.workspaceId, seats }
+}
+
+/** Upsert one seat; a different workspace or member for the same seat is refused, never overwritten. */
+export function upsertSeat(row: { seat: string; memberId: string }, workspaceId: string, file?: SeatFile): SeatFile {
+  if (!row.seat.startsWith("@")) throw new LiveRunError("the seat name is not a @name")
   if (row.memberId.trim() === "") throw new LiveRunError("memberId is empty; nothing to write")
-  if (row.nativeAgentId.trim() === "") throw new LiveRunError("nativeAgentId is empty; nothing to write")
-  return `${JSON.stringify({ seat: row.seat, memberId: row.memberId, nativeAgentId: row.nativeAgentId }, null, 2)}\n`
+  if (file && file.workspaceId !== workspaceId) {
+    throw new LiveRunError("the seat file belongs to another workspace; refusing to mix two teams")
+  }
+  const seats = file?.seats ?? []
+  const at = seats.findIndex((s) => s.seat === row.seat)
+  if (at !== -1 && seats[at]!.memberId !== row.memberId) {
+    throw new LiveRunError("that seat already maps to another memberId; refusing to overwrite it")
+  }
+  const next = at === -1 ? [...seats, row] : seats.map((s) => (s.seat === row.seat ? row : s))
+  return { v: 1, workspaceId, seats: next }
 }
 
 /**
@@ -196,7 +227,6 @@ interface Options {
   seat: string
   memberId?: string
   seatsFile?: string
-  nativeAgentId?: string
   log?: string
   timeoutMs: number
   origin?: string
@@ -235,7 +265,6 @@ function parseOptions(argv: string[]): { step: string; options: Options } {
       case "--seat": options.seat = value(); break
       case "--member-id": options.memberId = value(); break
       case "--seats-file": options.seatsFile = resolve(value()); break
-      case "--native-agent-id": options.nativeAgentId = value(); break
       case "--log": options.log = resolve(value()); break
       case "--timeout-ms": options.timeoutMs = Number(value()); break
       case "--origin": options.origin = value(); break
@@ -327,20 +356,15 @@ async function joinStep(options: Options): Promise<void> {
 }
 
 async function seatStep(options: Options): Promise<void> {
-  if (!options.seatsFile) {
-    throw new LiveRunError(
-      "seat needs --seats-file: the roster lane owns the seat file's path and schema, and this script invents neither",
-    )
-  }
   if (!options.memberId) throw new LiveRunError("seat needs --member-id (the Hightea member id for this seat)")
-  if (!options.nativeAgentId) throw new LiveRunError("seat needs --native-agent-id (AhpSeat.nativeAgentId)")
-  writeFileSync(
-    options.seatsFile,
-    seatFileText({ seat: options.seat, memberId: options.memberId, nativeAgentId: options.nativeAgentId }),
-    { mode: 0o600 },
-  )
-  say(options, `seat: wrote ${options.seatsFile} for ${options.seat}`)
-  report(options, { step: "seat", path: options.seatsFile, seat: options.seat })
+  const files = filesOf(options)
+  const joined = assertHostJoined(files)
+  const path = options.seatsFile ?? join(files.dir, "ahp-seats.json")
+  const current = existsSync(path) ? parseSeatFile(JSON.parse(readFileSync(path, "utf8"))) : undefined
+  const next = upsertSeat({ seat: options.seat, memberId: options.memberId }, joined.workspaceId, current)
+  writeFileSync(path, JSON.stringify(next, null, 2), { mode: 0o600 })
+  say(options, `seat: wrote ${path} with ${next.seats.length} seat(s) for workspace ${joined.workspaceId}`)
+  report(options, { step: "seat", path, seats: next.seats.map((s) => s.seat) })
 }
 
 async function restart(options: Options): Promise<void> {
@@ -393,7 +417,7 @@ async function capture(options: Options): Promise<void> {
 async function rollback(options: Options): Promise<void> {
   const files = filesOf(options)
   const moved: string[] = []
-  for (const path of [files.join, files.secret]) {
+  for (const path of [files.join, files.secret, join(files.dir, "ahp-seats.json")]) {
     if (existsSync(path)) {
       renameSync(path, `${path}.rolled-back-${Date.now()}`)
       moved.push(path)

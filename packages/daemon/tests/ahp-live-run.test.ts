@@ -11,8 +11,9 @@ import {
   LiveRunError,
   parseJoinReceipt,
   parsePluginStatus,
+  parseSeatFile,
   readSecret,
-  seatFileText,
+  upsertSeat,
 } from "../scripts/ahp-live-run.ts"
 
 function tempHost(files: { join: string; secret: string }, record: string, secret = "s-1"): void {
@@ -97,20 +98,35 @@ describe("the file gate", () => {
 })
 
 describe("seat file", () => {
-  it("writes one named row", () => {
-    expect(JSON.parse(seatFileText({ seat: "@dev/4", memberId: "m-4", nativeAgentId: "agent-4" }))).toEqual({
-      seat: "@dev/4",
-      memberId: "m-4",
-      nativeAgentId: "agent-4",
+  it("writes lane 2's v1 shape for the host's workspace", () => {
+    expect(upsertSeat({ seat: "@dev/4", memberId: "mem_4" }, "ws_a")).toEqual({
+      v: 1,
+      workspaceId: "ws_a",
+      seats: [{ seat: "@dev/4", memberId: "mem_4" }],
     })
   })
 
-  it("refuses a seat that is not a @name", () => {
-    expect(() => seatFileText({ seat: "dev/4", memberId: "m", nativeAgentId: "a" })).toThrow(/not a @name/)
+  it("keeps an identical row and appends a second seat", () => {
+    const first = upsertSeat({ seat: "@dev/4", memberId: "mem_4" }, "ws_a")
+    expect(upsertSeat({ seat: "@dev/4", memberId: "mem_4" }, "ws_a", first).seats).toHaveLength(1)
+    expect(upsertSeat({ seat: "@dev/5", memberId: "mem_5" }, "ws_a", first).seats).toHaveLength(2)
   })
 
-  it("refuses an empty nativeAgentId", () => {
-    expect(() => seatFileText({ seat: "@dev/4", memberId: "m", nativeAgentId: " " })).toThrow(/nativeAgentId is empty/)
+  it("refuses a second team's workspace", () => {
+    const first = upsertSeat({ seat: "@dev/4", memberId: "mem_4" }, "ws_a")
+    expect(() => upsertSeat({ seat: "@dev/5", memberId: "mem_5" }, "ws_b", first)).toThrow(/another workspace/)
+  })
+
+  it("refuses to re-point an existing seat at another member", () => {
+    const first = upsertSeat({ seat: "@dev/4", memberId: "mem_4" }, "ws_a")
+    expect(() => upsertSeat({ seat: "@dev/4", memberId: "mem_other" }, "ws_a", first)).toThrow(/another memberId/)
+  })
+
+  it("reads back a valid file and refuses a bad one by name", () => {
+    expect(parseSeatFile({ v: 1, workspaceId: "ws_a", seats: [{ seat: "@dev/4", memberId: "m" }] }).seats).toHaveLength(1)
+    expect(() => parseSeatFile({ v: 2, workspaceId: "ws_a", seats: [] })).toThrow(/not version 1/)
+    expect(() => parseSeatFile({ v: 1, seats: [] })).toThrow(/no workspaceId/)
+    expect(() => parseSeatFile({ v: 1, workspaceId: "ws_a", seats: [{ seat: "@dev/4" }] })).toThrow(/not \{seat, memberId\}/)
   })
 })
 
