@@ -215,7 +215,10 @@ export function agentShareInput(params: unknown): AgentShareInput {
 export interface AgentShareOptions {
   readonly store: BindingStore
   readonly roster: SeatRoster
-  /** The names of the sessions connected to this Tribe now: one the seat file does not list is NOT_LISTED. */
+  /**
+   * The names of the sessions connected to this Tribe now. A bind of one the seat file does not list is answered
+   * LOCAL_AGENT_UNKNOWN like any unknown name, and only this host's log says it is a live session (pmr-1211-J LOW 2).
+   */
   readonly presence: () => readonly string[]
   readonly log: (level: "info" | "error", line: string) => void
 }
@@ -223,8 +226,9 @@ export interface AgentShareOptions {
 /**
  * The agent-share answer (ahpd-ext-hi computer-agent-mappings.ts apply): a bind of a seat to a member is accepted, an
  * exact repeat too; a seat bound to another member, or a member bound to another seat, is AGENT_SHARE_CONFLICT; an
- * agent that is no seat is LOCAL_AGENT_UNKNOWN, or AGENT_SHARE_NOT_LISTED when it is a Tribe session the seat file does
- * not list for this team. An unbind of a binding not held is accepted and changes nothing.
+ * agent that is no seat is LOCAL_AGENT_UNKNOWN. pmr-1211-J LOW 2: that holds for a live Tribe session the seat file does
+ * not list too, so the Gateway cannot learn which local session names are live; the local log alone names it
+ * (AGENT_SHARE_NOT_LISTED). An unbind of a binding not held is accepted and changes nothing.
  */
 export function applyAgentShare(input: AgentShareInput, options: AgentShareOptions): { readonly status: "accepted" } {
   const { store, roster, log } = options
@@ -242,9 +246,9 @@ export function applyAgentShare(input: AgentShareInput, options: AgentShareOptio
   }
   if (roster.bySeat(native) === undefined) {
     if (options.presence().includes(native)) {
-      throw new HostRefusal(
-        "AGENT_SHARE_NOT_LISTED",
-        `${native} is a Tribe session here, but the seat file does not list it for this team`,
+      log(
+        "info",
+        `ahp-host: AGENT_SHARE_NOT_LISTED: Hightea asked to bind member ${input.memberId} to ${native}, a Tribe session here that the seat file does not list for this team; answered LOCAL_AGENT_UNKNOWN`,
       )
     }
     throw new HostRefusal("LOCAL_AGENT_UNKNOWN", `${native} is no seat of this Tribe host`)
@@ -278,8 +282,18 @@ export function registerAgentShare(tables: HostTables, options: () => AgentShare
  * nothing. Only bindings to a seat the seat file lists now are kept (@cto/hightea, as ahpd-ext-hi reconcile drops an
  * unknown target): the rest are said in one line and never stored, so a seat added later under the same name does not
  * inherit that member; its owner shares it again. A local alias binds nothing and is said.
+ *
+ * pmr-1211-J LOW 1: while the seat file does not read (`roster.reading().state` is not "ok"; a daemon that started with
+ * it missing or invalid has no seats at all), the set is kept whole, since filtering it against no seats would persist
+ * [] and unmap every shared seat. `unfiltered` is then true, and the caller filters on the file's next good read
+ * ({@link dropUnlistedBindings}).
  */
-export function reconcileAgentBindings(raw: unknown, options: Omit<AgentShareOptions, "presence">): void {
+export function reconcileAgentBindings(
+  raw: unknown,
+  options: Omit<AgentShareOptions, "presence" | "roster"> & {
+    readonly roster: SeatRoster & { reading?(): { readonly state: string } }
+  },
+): { readonly unfiltered: boolean } {
   const read = parseAgentBindings(raw ?? [])
   if (!read.ok) throw new HostRefusal("COMPUTER_AGENT_RECONCILIATION_INVALID", read.message)
   for (const memberId of read.localAliases) {
@@ -288,14 +302,40 @@ export function reconcileAgentBindings(raw: unknown, options: Omit<AgentShareOpt
       `ahp-host: LOCAL_AGENT_UNKNOWN: Hightea binds member ${memberId} to a local agent alias, and this Tribe host binds by native agent id only; it wakes nothing here`,
     )
   }
-  const kept = read.bindings.filter((binding) => options.roster.bySeat(binding.nativeAgentId) !== undefined)
-  const dropped = read.bindings.filter((binding) => !kept.includes(binding))
+  const seatFile = options.roster.reading?.().state ?? "ok"
+  if (seatFile !== "ok") {
+    options.store.replace(read.bindings)
+    options.log(
+      "info",
+      `ahp-host: Hightea's initialize set ${String(read.bindings.length)} agent binding(s), kept whole while the seat file reads ${seatFile}; they are matched to its seats on its next good read`,
+    )
+    return { unfiltered: true }
+  }
+  const kept = listedBindings(read.bindings, options)
+  options.store.replace(kept)
+  options.log("info", `ahp-host: Hightea's initialize set ${String(kept.length)} agent binding(s)`)
+  return { unfiltered: false }
+}
+
+/** The bindings to a seat the seat file lists now; the rest are said in one line. */
+function listedBindings(
+  bindings: readonly AgentBinding[],
+  options: Pick<AgentShareOptions, "roster" | "log">,
+): readonly AgentBinding[] {
+  const kept = bindings.filter((binding) => options.roster.bySeat(binding.nativeAgentId) !== undefined)
+  const dropped = bindings.filter((binding) => !kept.includes(binding))
   if (dropped.length > 0) {
     options.log(
       "error",
       `ahp-host: LOCAL_AGENT_UNKNOWN: dropped ${String(dropped.length)} binding(s) Hightea sent for seats the seat file does not list: ${dropped.map((binding) => `${binding.memberId}→${binding.nativeAgentId}`).join(", ")}; those members are not ready on this host until shared again`,
     )
   }
-  options.store.replace(kept)
-  options.log("info", `ahp-host: Hightea's initialize set ${String(kept.length)} agent binding(s)`)
+  return kept
+}
+
+/** pmr-1211-J LOW 1: on the seat file's first good read after an unfiltered reconcile, drop what it does not list. */
+export function dropUnlistedBindings(options: Omit<AgentShareOptions, "presence">): void {
+  const held = options.store.all()
+  const kept = listedBindings(held, options)
+  if (kept.length !== held.length) options.store.replace(kept)
 }

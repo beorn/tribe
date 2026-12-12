@@ -896,24 +896,29 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expectTokenNowhere(h)
   })
 
-  // @cto 8782f679 row 9 (pmr-1211-G LOW 9): a Gateway that refuses renewals must not end every long turn quietly.
-  it("an empty authenticate answering this host's pending renewal ask is a refused renewal, said at error", async () => {
+  // pmr-1211-J LOW 3: an empty authenticate while this host's renewal ask is pending is a refused renewal OR a member
+  // removal (its chat/turnCancelled follows), and the host cannot tell which. One code for the log and the ball, and no
+  // error-level alarm line, since a removal is no fault. An unanswered renewal still ends TOKEN_RENEWAL_REFUSED at error.
+  it("an empty authenticate while a renewal is pending (a refusal or a removal) ends AHP_TOKEN_REVOKED in log and ball alike, no alarm", async () => {
     const h = harness()
-    await h.openTurn()
+    const { chat } = await h.openTurn()
     h.clock.advance(TOKEN_RENEW_EVERY_MS)
     expect(h.sent.at(-1)?.method).toBe("auth/required")
     const sentBefore = h.sent.length
     expect(await h.request(authenticateFrame(""))).toBeNull()
+    // The removal's cancel that follows ends nothing more.
+    expect(await h.request(removalFrame(chat, "running"))).toBeNull()
     expect(h.sent.slice(sentBefore).filter((one) => one.method === "action")).toEqual([])
-    expect(h.errors).toEqual([
-      "ahp-host: TOKEN_RENEWAL_REFUSED: delivery d1: the Gateway answered this host's renewal ask with an empty authenticate (a refused renewal); the turn ends and nothing more is posted",
+    expect(h.errors).toEqual([])
+    expect(h.logs.filter((line) => line.includes("TOKEN_RENEWAL_REFUSED"))).toEqual([])
+    expect(h.logs.filter((line) => line.startsWith("ahp-host: AHP_TOKEN_REVOKED: delivery d1"))).toEqual([
+      "ahp-host: AHP_TOKEN_REVOKED: delivery d1: the Gateway answered this host's pending renewal ask with an empty authenticate (a refused renewal, or a member removal whose turnCancelled follows); the turn ends and nothing more is posted",
     ])
     expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
-    // The turn's end keeps its name: the ball and a late finish say AHP_TOKEN_REVOKED, as for any revoke.
     expect(h.settles.map((settle) => settle.content)).toEqual([ballSettleText("AHP_TOKEN_REVOKED")])
     expect(
       (await refusal(h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "late" }, "done"))).code,
-    ).toBe("AHP_TOKEN_REVOKED")
+    ).toBe("AHP_TURN_REMOVED")
   })
 
   it("an unanswered renewal ends the turn TOKEN_RENEWAL_REFUSED at the turn deadline", async () => {

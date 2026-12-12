@@ -407,18 +407,20 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   /**
    * The Gateway revoked the turn's token (an empty authenticate). It sends one only once the attempt is already over on
    * its side (gateway.ts #revokeHostToken): a turn it ended, a member removal (before its chat/turnCancelled), or a
-   * renewal it refused. So the turn ends here by that name, with no chat/error back (the attempt is over). @cto 8782f679
-   * row 9: one that answers this host's own pending renewal ask is a refused renewal, said at error (an alarm line; the
-   * host log has no warn level); with nothing asked it is said at info.
+   * renewal it refused. So the turn ends here by that name, with no chat/error back (the attempt is over).
+   * pmr-1211-J LOW 3: one that lands while this host's renewal ask is pending may be a refused renewal or a member
+   * removal (whose turnCancelled follows), and nothing here tells them apart, so it is said by the same code the ball
+   * settles with, at info: a removal is no fault. A renewal the Gateway leaves unanswered still ends
+   * TOKEN_RENEWAL_REFUSED at error at the turn deadline (renewalRefused).
    */
   const tokenRevoked = (turn: OpenTurn) => {
-    const refusedRenewal = turn.renewalAsked === true
+    const renewalPending = turn.renewalAsked === true
     endTracking(turn, "AHP_TOKEN_REVOKED")
-    if (refusedRenewal) {
+    if (renewalPending) {
       say(
-        "error",
-        "TOKEN_RENEWAL_REFUSED",
-        `delivery ${turn.deliveryId}: the Gateway answered this host's renewal ask with an empty authenticate (a refused renewal); the turn ends and nothing more is posted`,
+        "info",
+        "AHP_TOKEN_REVOKED",
+        `delivery ${turn.deliveryId}: the Gateway answered this host's pending renewal ask with an empty authenticate (a refused renewal, or a member removal whose turnCancelled follows); the turn ends and nothing more is posted`,
       )
       return
     }

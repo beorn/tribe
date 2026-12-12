@@ -73,8 +73,8 @@ export const AHP_WIRE_CODES = [
   "WAKE_NOT_SENT",
   "OPERATION_SHAPE_INVALID",
   "OPERATION_NOT_ALLOWLISTED",
-  // sessions.ts: a running turn whose token renewal the Gateway refused (an empty authenticate) or left unanswered to
-  // the turn deadline ends with this error class.
+  // sessions.ts: a running turn whose token renewal the Gateway left unanswered to the turn deadline ends with this
+  // error class (an empty authenticate while a renewal is pending ends AHP_TOKEN_REVOKED: pmr-1211-J LOW 3).
   "TOKEN_RENEWAL_REFUSED",
   // link.ts: an initialize installation challenge this host will not sign (the Gateway closes 4004 naming it).
   "COMPUTER_INSTALLATION_CHALLENGE_INVALID",
@@ -84,6 +84,7 @@ export const AHP_WIRE_CODES = [
   // whose agentBindings this host cannot read (ahpd-ext-hi runtime.ts).
   "LOCAL_AGENT_UNKNOWN",
   "AGENT_SHARE_CONFLICT",
+  // pmr-1211-J LOW 2: said in this host's log only; the Gateway is answered LOCAL_AGENT_UNKNOWN.
   "AGENT_SHARE_NOT_LISTED",
   "COMPUTER_AGENT_RECONCILIATION_INVALID",
   // #44621 host-lists.ts: Hightea's own refusals of a relayed list ask (ahpd-ext-hi host-lists.ts), for a list this host
@@ -178,14 +179,18 @@ export const AHP_LINK_CODES = [
   "AHP_HOST_TEMP_REMOVED",
   "AHP_HOST_TEMP_KEPT",
   "AHP_HOST_TEMP_UNREMOVED",
+  // pmr-1211-J MED 1: the periodic alert sync row (index.ts) could not be written; the next interval tries again.
+  "AHP_ALERT_SYNC_FAILED",
   // #44360: the installation proof an initialize asked for could not be given (link.ts proveInstallation).
   "AHP_INSTALLATION_CHALLENGE_INVALID",
   "AHP_INSTALLATION_MISMATCH",
   "AHP_INSTALLATION_KEY_UNREADABLE",
   // #40107: an initialize's agentBindings this host could not read (link.ts), refused COMPUTER_AGENT_RECONCILIATION_INVALID.
   "AHP_BINDINGS_INVALID",
-  // #40107: the members the proof aliased differ from the ones the seats serve now; proven again on the next connect.
+  // #40107: the members the proof aliased differ from the ones the seats serve now. pmr-1211-J MED 4: the link redials
+  // once per changed set (AHP_LINK_REDIAL) so the next initialize proves it; one the redial does not cure is an alert.
   "AHP_ALIASES_STALE",
+  "AHP_LINK_REDIAL",
 ] as const
 /** Lane 2's codes (seats.ts, agents-list.ts). */
 export const AHP_SEAT_CODES = [
