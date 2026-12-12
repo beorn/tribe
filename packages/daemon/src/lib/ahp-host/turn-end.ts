@@ -6,28 +6,74 @@
  * reply under the turn's in-memory token, then sends turnComplete, or the error. The token never enters the call's
  * arguments or its result.
  *
- * The running ahp-host plugin publishes its session host here at start and withdraws it at stop; with none published,
- * the call refuses AHP_HOST_NOT_ACTIVE by name.
+ * The running ahp-host plugin publishes each team's session host here when that team starts and withdraws it when the
+ * team stops; with none published, the call refuses AHP_HOST_NOT_ACTIVE by name.
+ *
+ * #44572: one Tribe serves several teams, one session host each. A turn end goes to the one host that holds its
+ * delivery, by deliveryId alone (never a default team): a delivery no host holds is AHP_TURN_UNKNOWN, and one two hosts
+ * hold is AHP_TURN_AMBIGUOUS. That host posts through its own team's reply poster and ends the turn on its own link.
  */
 import { HostRefusal } from "./contract.ts"
 import type { SessionHost, TurnOutcome } from "./sessions.ts"
 
 export type TurnEnder = Pick<SessionHost, "finishTurn">
-/** The running host as the daemon sees it: the seat's turn end, and whether a wake ball is one of its open turns'. */
-export type ActiveHost = Pick<SessionHost, "finishTurn" | "ownsBall">
+/** One team's running host as the daemon sees it: its turn end, its wake balls, and which deliveries it holds. */
+export type ActiveHost = Pick<SessionHost, "finishTurn" | "ownsBall" | "holds">
 
-let active: ActiveHost | undefined
+/** Every team's published host, in the order they started. */
+const active: ActiveHost[] = []
 
-/** The ahp-host plugin's start publishes its session host; its stop withdraws exactly that one. */
+/** A team's start publishes its session host; its stop withdraws exactly that one. */
 export function publishTurnEnder(host: ActiveHost): () => void {
-  active = host
+  active.push(host)
   return () => {
-    if (active === host) active = undefined
+    const at = active.indexOf(host)
+    if (at >= 0) active.splice(at, 1)
   }
 }
 
+/** The hosts that hold `deliveryId`: those running its turn, else those that ended it. */
+function holders(hosts: readonly ActiveHost[], deliveryId: string): readonly ActiveHost[] {
+  const open = hosts.filter((host) => host.holds(deliveryId) === "open")
+  return open.length > 0 ? open : hosts.filter((host) => host.holds(deliveryId) === "ended")
+}
+
+/**
+ * Every published host as one: finishTurn routed by deliveryId (see the module note), ownsBall asked of every host.
+ * Undefined while no team's host runs.
+ */
 export function activeTurnEnder(): ActiveHost | undefined {
-  return active
+  if (active.length === 0) return undefined
+  const hosts = [...active]
+  return {
+    finishTurn(request, outcome) {
+      const found = holders(hosts, request.deliveryId)
+      if (found.length > 1) {
+        return Promise.reject(
+          new HostRefusal(
+            "AHP_TURN_AMBIGUOUS",
+            `delivery ${request.deliveryId} is held by ${String(found.length)} teams' hosts on this Tribe; it is ended on none`,
+          ),
+        )
+      }
+      // One team: its own host names an unknown delivery as it always has.
+      const host = found[0] ?? (hosts.length === 1 ? hosts[0] : undefined)
+      if (host === undefined) {
+        return Promise.reject(
+          new HostRefusal(
+            "AHP_TURN_UNKNOWN",
+            `no open turn for delivery ${request.deliveryId} on any of this Tribe's ${String(hosts.length)} teams (never started, or forgotten when that team's Gateway link dropped)`,
+          ),
+        )
+      }
+      return host.finishTurn(request, outcome)
+    },
+    ownsBall: (ballId) => hosts.some((host) => host.ownsBall(ballId)),
+    holds: (deliveryId) => {
+      const found = holders(hosts, deliveryId)
+      return found[0]?.holds(deliveryId)
+    },
+  }
 }
 
 /** The tool's whole answer: how the turn ended, whether a reply was posted, and a code when it was not complete. */

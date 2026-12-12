@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto"
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { HostRefusal, type HostTables, type SeatRoster } from "./contract.ts"
+import { COMPUTER_PAIRING_CHANNEL, INVOKE_OPERATION_METHOD, registerOperation } from "./operations.ts"
 
 /** The store's one path inside a state folder. Every reader and writer takes it from here. */
 export function bindingsPath(stateDir: string): string {
@@ -164,10 +165,9 @@ export function loadBindingStore(options: BindingStoreOptions): BindingStore {
   }
 }
 
-/** The pairing channel and the share operation (hi-ahp-ext COMPUTER_PAIRING_CHANNEL, COMPUTER_AGENT_SHARE_OPERATION). */
-export const COMPUTER_PAIRING_CHANNEL = "x-hh-pairing://"
+/** The share operation (hi-ahp-ext COMPUTER_AGENT_SHARE_OPERATION); the channel and method live in operations.ts. */
+export { COMPUTER_PAIRING_CHANNEL, INVOKE_OPERATION_METHOD }
 export const AGENT_SHARE_OPERATION = "agent-share"
-export const INVOKE_OPERATION_METHOD = "x-ahpd/invokeOperation"
 
 export interface AgentShareInput {
   readonly action: "bind" | "unbind"
@@ -221,6 +221,21 @@ export interface AgentShareOptions {
    */
   readonly presence: () => readonly string[]
   readonly log: (level: "info" | "error", line: string) => void
+  /**
+   * #44572 (@cto/hightea condition 4): this team's local agents by alias: localAgentId(key, memberId) recomputed for
+   * each of this team's seats that names a memberId, to that seat. A share naming {localAgentId} binds only on an exact
+   * match here; absent, or no match, it is LOCAL_AGENT_UNKNOWN and binds nothing.
+   */
+  readonly localAgents?: () => ReadonlyMap<string, string>
+}
+
+/** The seat a share's local alias names in this team (exact match), or a refusal by name; never a guess. */
+function resolveLocalAgent(localAgentId: string, options: Pick<AgentShareOptions, "localAgents">): string {
+  const seat = options.localAgents?.().get(localAgentId)
+  if (seat === undefined) {
+    throw new HostRefusal("LOCAL_AGENT_UNKNOWN", `this Tribe host has no local agent ${localAgentId} in this team`)
+  }
+  return seat
 }
 
 /**
@@ -233,7 +248,15 @@ export interface AgentShareOptions {
 export function applyAgentShare(input: AgentShareInput, options: AgentShareOptions): { readonly status: "accepted" } {
   const { store, roster, log } = options
   const accepted = { status: "accepted" } as const
-  const native = input.nativeAgentId
+  if (input.localAgentId !== undefined && input.action === "unbind") {
+    // An unbind by alias that names no seat here holds no binding: accepted, nothing changes.
+    const seat = options.localAgents?.().get(input.localAgentId)
+    return seat === undefined
+      ? accepted
+      : applyAgentShare({ action: "unbind", memberId: input.memberId, nativeAgentId: seat }, options)
+  }
+  // #44572 condition 4: a local alias resolves to this team's seat by exact recomputation, or is refused by name.
+  const native = input.localAgentId === undefined ? input.nativeAgentId : resolveLocalAgent(input.localAgentId, options)
   if (input.action === "unbind") {
     if (native !== undefined && store.remove({ memberId: input.memberId, nativeAgentId: native })) {
       log("info", `ahp-host: Hightea unbound member ${input.memberId} from seat ${native}`)
@@ -241,8 +264,7 @@ export function applyAgentShare(input: AgentShareInput, options: AgentShareOptio
     return accepted
   }
   if (native === undefined) {
-    // This host binds by native id only: its aliases prove its seat-file members, never a seat to share (#40107).
-    throw new HostRefusal("LOCAL_AGENT_UNKNOWN", `this Tribe host has no local agent ${String(input.localAgentId)}`)
+    throw new HostRefusal("LOCAL_AGENT_UNKNOWN", "the share names no local agent")
   }
   if (roster.bySeat(native) === undefined) {
     if (options.presence().includes(native)) {
@@ -271,9 +293,9 @@ export function applyAgentShare(input: AgentShareInput, options: AgentShareOptio
   return accepted
 }
 
-/** The agent-share method on the host tables. Only the Gateway link reaches it: no local command binds. */
+/** The agent-share operation on the host tables (operations.ts). Only the Gateway link reaches it: no local command binds. */
 export function registerAgentShare(tables: HostTables, options: () => AgentShareOptions): void {
-  tables.method(INVOKE_OPERATION_METHOD, (params) => applyAgentShare(agentShareInput(params), options()))
+  registerOperation(tables, AGENT_SHARE_OPERATION, (params) => applyAgentShare(agentShareInput(params), options()))
 }
 
 /**

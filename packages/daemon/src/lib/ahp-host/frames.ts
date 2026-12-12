@@ -107,6 +107,30 @@ export function installationProof(
 }
 
 /**
+ * #44572: the installation key as a signer, for S3's pairing (computer-pairing@1): the key stays inside; a caller gets
+ * its id and signatures only. `keyId` is Hightea's computerId for this key: base64url SHA-256 of the raw 32 public-key
+ * bytes (hicloud-cf-team member-ask-token.ts memberAskKeyId, ahpd-ext-hi trusted-keys.ts trustedKeyId).
+ */
+export interface InstallationSigner {
+  readonly keyId: string
+  /** The raw 32-byte Ed25519 public key, base64url. */
+  readonly publicKey: string
+  /** Ed25519 over `bytes`. */
+  sign(bytes: Uint8Array): Uint8Array
+}
+
+export function installationSigner(key: KeyObject): InstallationSigner {
+  const jwk = createPublicKey(key).export({ format: "jwk" })
+  if (typeof jwk.x !== "string") throw new Error("the installation key has no Ed25519 public half")
+  const publicKey = jwk.x
+  return {
+    keyId: createHash("sha256").update(Buffer.from(publicKey, "base64url")).digest("base64url"),
+    publicKey,
+    sign: (bytes) => new Uint8Array(sign(null, bytes, key)),
+  }
+}
+
+/**
  * #44360: the name this host gives itself in initialize `_meta.hostName` (hicloud-cf-gw gateway.ts #recordHostName), so
  * Hightea's screens name the computer instead of "This agent host". Both fields must pass Hightea's HostNameSchema
  * (hicloud-cf-team host-join-types.ts: trimmed, 1 to 64 characters, no control characters); the Gateway sets the name only

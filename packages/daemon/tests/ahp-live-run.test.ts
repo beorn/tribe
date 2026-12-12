@@ -1,10 +1,10 @@
-import { mkdtempSync, writeFileSync, chmodSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, chmodSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
+import { ahpHostPaths, ahpHostStateDir } from "tribe-wire/lib/ahp-host-join"
 import {
-  ahpFiles,
-  ahpStateDir,
   assertHostJoined,
   assertNoTokenMaterial,
   assertTurnSeen,
@@ -65,13 +65,13 @@ describe("parseJoinReceipt", () => {
 describe("the file gate", () => {
   it("names both files when the host is not joined", () => {
     const dir = mkdtempSync(join(tmpdir(), "ahp-live-"))
-    const files = ahpFiles(dir)
+    const files = ahpHostPaths(dir)
     expect(() => assertHostJoined(files)).toThrow(/missing .*host-secret, .*host-join\.json/)
   })
 
   it("reads a joined host and its secret", () => {
     const dir = mkdtempSync(join(tmpdir(), "ahp-live-"))
-    const files = ahpFiles(dir)
+    const files = ahpHostPaths(dir)
     tempHost(files, JSON.stringify({ origin: "https://x.example", workspaceId: "ws_a", hostId: "h", state: "pending" }))
     expect(assertHostJoined(files)).toMatchObject({ hostId: "h", state: "pending" })
     expect(readSecret(files)).toBe("s-1")
@@ -79,25 +79,67 @@ describe("the file gate", () => {
 
   it("refuses a join record that is not Tribe's shape", () => {
     const dir = mkdtempSync(join(tmpdir(), "ahp-live-"))
-    const files = ahpFiles(dir)
+    const files = ahpHostPaths(dir)
     tempHost(files, JSON.stringify({ hello: "world" }))
     expect(() => assertHostJoined(files)).toThrow(/lacks origin\/workspaceId\/hostId/)
   })
 
   it("refuses an empty secret for the proof", () => {
     const dir = mkdtempSync(join(tmpdir(), "ahp-live-"))
-    const files = ahpFiles(dir)
-    tempHost(files, JSON.stringify({ origin: "https://x.example", workspaceId: "ws_a", hostId: "h", state: "pending" }), "")
+    const files = ahpHostPaths(dir)
+    tempHost(
+      files,
+      JSON.stringify({ origin: "https://x.example", workspaceId: "ws_a", hostId: "h", state: "pending" }),
+      "",
+    )
     expect(() => readSecret(files)).toThrow(/secret is empty/)
   })
 
   it("puts the folder under XDG_DATA_HOME/tribe/ahp-host", () => {
-    expect(ahpStateDir({ XDG_DATA_HOME: "/data", HOME: "/home/x" })).toBe("/data/tribe/ahp-host")
-    expect(ahpStateDir({ HOME: "/home/x" })).toBe("/home/x/.local/share/tribe/ahp-host")
+    expect(ahpHostStateDir({ XDG_DATA_HOME: "/data", HOME: "/home/x" })).toBe("/data/tribe/ahp-host")
+    expect(ahpHostStateDir({ HOME: "/home/x" })).toBe("/home/x/.local/share/tribe/ahp-host")
   })
 })
 
 describe("seat file", () => {
+  it("selects only the named origin when two workspaces share a slug", () => {
+    const root = mkdtempSync(join(tmpdir(), "ahp-live-"))
+    for (const name of ["prod", "stage"]) {
+      const dir = join(root, "teams", `ws_${name}`)
+      mkdirSync(dir, { recursive: true })
+      tempHost(
+        ahpHostPaths(dir),
+        JSON.stringify({
+          origin: `https://${name}.example`,
+          workspaceId: `ws_${name}`,
+          slug: "hh",
+          hostId: "h",
+          state: "registered",
+        }),
+      )
+    }
+    const args = [
+      join(import.meta.dirname, "../scripts/ahp-live-run.ts"),
+      "seat",
+      "--state-dir",
+      root,
+      "--team",
+      "hh",
+      "--member-id",
+      "mem_4",
+    ]
+    expect(() => execFileSync("bun", args, { stdio: "pipe" })).toThrow(/ambiguous/)
+    execFileSync("bun", [...args, "--origin", "https://stage.example"])
+    expect(
+      parseSeatFile(JSON.parse(readFileSync(join(root, "teams/ws_stage/ahp-seats.json"), "utf8"))).workspaceId,
+    ).toBe("ws_stage")
+    expect(existsSync(join(root, "teams/ws_prod/ahp-seats.json"))).toBe(false)
+    expect(existsSync(join(root, "ahp-seats.json"))).toBe(false)
+    execFileSync("bun", [args[0]!, "rollback", "--state-dir", root, "--team", "ws_stage"])
+    expect(existsSync(join(root, "teams/ws_stage"))).toBe(false)
+    expect(existsSync(join(root, "teams/ws_prod/host-join.json"))).toBe(true)
+  })
+
   it("writes lane 2's v1 shape for the host's workspace", () => {
     expect(upsertSeat({ seat: "@dev/4", memberId: "mem_4" }, "ws_a")).toEqual({
       v: 1,
@@ -129,10 +171,14 @@ describe("seat file", () => {
   })
 
   it("reads back a valid file and refuses a bad one by name", () => {
-    expect(parseSeatFile({ v: 1, workspaceId: "ws_a", seats: [{ seat: "@dev/4", memberId: "m" }] }).seats).toHaveLength(1)
+    expect(parseSeatFile({ v: 1, workspaceId: "ws_a", seats: [{ seat: "@dev/4", memberId: "m" }] }).seats).toHaveLength(
+      1,
+    )
     expect(() => parseSeatFile({ v: 2, workspaceId: "ws_a", seats: [] })).toThrow(/not version 1/)
     expect(() => parseSeatFile({ v: 1, seats: [] })).toThrow(/no workspaceId/)
-    expect(() => parseSeatFile({ v: 1, workspaceId: "ws_a", seats: [{ seat: "@dev/4" }] })).toThrow(/not \{seat, memberId\}/)
+    expect(() => parseSeatFile({ v: 1, workspaceId: "ws_a", seats: [{ seat: "@dev/4" }] })).toThrow(
+      /not \{seat, memberId\}/,
+    )
   })
 })
 
