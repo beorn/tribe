@@ -4,6 +4,7 @@
  * (ahpd-ext-hi runtime.ts ~300-330 turn actions).
  */
 import { createHash, createPublicKey, type KeyObject, sign } from "node:crypto"
+import { hostname } from "node:os"
 import { HostRefusal } from "./contract.ts"
 
 /** The only AHP version this host speaks; the Gateway closes 4004 on anything else. */
@@ -106,18 +107,39 @@ export function installationProof(
   }
 }
 
+/**
+ * #44360: the name this host gives itself in initialize `_meta.hostName` (hicloud-cf-gw gateway.ts #recordHostName), so
+ * Hightea's screens name the computer instead of "This agent host". Both fields must pass Hightea's HostNameSchema
+ * (hicloud-cf-team host-join-types.ts: trimmed, 1 to 64 characters, no control characters); the Gateway sets the name only
+ * while the host's row has none or still reads `machine`, so a name a person chose stays. `machine` is the short host
+ * name (`hab1` of `hab1.example.lan`); a machine with no usable name sends none.
+ */
+export const HOST_NAME_SUFFIX = " · Tribe"
+export function tribeHostName(machineName: string = hostname()): { name: string; machine: string } | undefined {
+  const machine = (machineName.split(".")[0] ?? "")
+    .replace(/[\u0000-\u001f\u007f]/gu, "")
+    .trim()
+    .slice(0, 64 - HOST_NAME_SUFFIX.length)
+    .trim()
+  return machine === "" ? undefined : { name: `${machine}${HOST_NAME_SUFFIX}`, machine }
+}
+
 /** The answer to the Gateway's initialize. `_meta` is always present: the Gateway reads a missing one as unreported. */
 export function initializeResult(opts: {
   name: string
   version: string
   capabilities: readonly string[]
   installation?: InstallationProof
+  hostName?: { readonly name: string; readonly machine: string }
 }) {
   return {
     protocolVersion: AHP_PROTOCOL_VERSION,
     serverInfo: { name: opts.name, version: opts.version },
     _meta: {
       capabilities: [...opts.capabilities],
+      ...(opts.hostName === undefined
+        ? {}
+        : { hostName: { name: opts.hostName.name, machine: opts.hostName.machine } }),
       ...(opts.installation === undefined
         ? {}
         : {
