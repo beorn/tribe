@@ -51,7 +51,7 @@ import {
 import type { TribeClientApi } from "../plugin-api.ts"
 import { bindingsPath } from "./bindings.ts"
 import type { SeatWaker } from "./contract.ts"
-import { HOST_PING, HOST_PONG, localAgentId } from "./frames.ts"
+import { HOST_PING, HOST_PONG, localAgentId, tribeHostName } from "./frames.ts"
 import { registerOperation } from "./operations.ts"
 import { createHostTables } from "./tables.ts"
 import {
@@ -1019,6 +1019,7 @@ describe("#44572 S3: pairing a second team from the first team's link", () => {
     const registerBody = hightea.calls.filter((call) => call.path === "/api/computer-approvals/register").at(-1)!.body
     const credential = (registerBody.registration as { credentialSecret: string }).credentialSecret
     expect(credential).toBe(`Bearer ${readHostSecret(b)}`)
+    expect((registerBody.registration as { name?: string }).name).toBe(tribeHostName()?.name ?? "This host")
     expect(`sha256:${createHash("sha256").update(readHostSecret(b)).digest("hex")}`).toBe(share.credentialDigest)
     expect(readJoinRecord(b)).toMatchObject({ workspaceId: "ws_team_b", hostId: "host_b", slug: "team-b", home: false })
     expect(existsSync(joinPath(b.dir, "pairing.json"))).toBe(false)

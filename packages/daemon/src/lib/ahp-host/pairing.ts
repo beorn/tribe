@@ -525,6 +525,9 @@ export class Pairings {
         credentialSecret: `Bearer ${pending.credential}`,
         pluginVersion: this.#deps.pluginVersion,
         ahpdVersion: this.#deps.ahpdVersion,
+        // A host always has a name: the one the device request showed, as Hightea's own host passes its name to the
+        // redemption (ahpd-ext-hi computer-pairings.ts; HostJoinRedemptionSchema name).
+        name: this.#hostLabel(),
       },
     }).catch((error: unknown) => {
       // Hightea's own host (join.ts redeemHostClaim) reads an unreachable register as unsettled and polls on.
@@ -625,13 +628,18 @@ export class Pairings {
     }
   }
 
-  async #requestDevice(): Promise<DeviceStarted> {
-    const label =
+  /** The host's name, as Hightea's own host cleans it: no control characters, trimmed, at most 64 characters. */
+  #hostLabel(): string {
+    return (
       this.#deps.hostName
         .replace(/\p{Cc}/gu, "")
         .trim()
         .slice(0, 64) || "This host"
-    const response = await this.#post("", { machineLabel: label, detectedAgents: [] })
+    )
+  }
+
+  async #requestDevice(): Promise<DeviceStarted> {
+    const response = await this.#post("", { machineLabel: this.#hostLabel(), detectedAgents: [] })
     if (!response.ok) {
       throw new PairingRefusal(
         "COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED",

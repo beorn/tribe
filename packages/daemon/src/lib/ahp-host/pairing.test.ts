@@ -149,6 +149,10 @@ describe("pairing a second team", () => {
     const register = fake.calls.find((call) => call.path === "/api/computer-approvals/register")
     const registration = register?.body.registration as Record<string, unknown>
     expect(registration.credentialSecret).toBe(`Bearer ${secret}`)
+    // A host always has a name: the register carries the same name the device request showed.
+    expect(registration.name).toBe("Dev box")
+    const device = fake.calls.find((call) => call.path === "/api/computer-approvals")
+    expect(device?.body.machineLabel).toBe("Dev box")
     const share = fake.calls.find((call) => call.path === "/api/computer-approvals/share")
     expect(share?.body.credentialDigest).toBe(credentialDigest(secret))
     expect(String(share?.body.deviceSecret)).toBe("D".repeat(43))
