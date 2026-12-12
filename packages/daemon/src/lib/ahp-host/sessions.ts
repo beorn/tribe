@@ -258,7 +258,9 @@ export function wakeLine(ids: WakeIds): string {
     `hightea turn: thread ${ids.threadRef} delivery ${ids.deliveryId} turn ${ids.turnId} session ${ids.session}. ` +
     (ids.reason === undefined ? "" : `${WAKE_REASON_WORDS[ids.reason]} `) +
     `Answer through the Tribe tool ${HIGHTEA_TURN_END_TOOL} with deliveryId ${ids.deliveryId}, outcome done and ` +
-    `text your reply (outcome failed and no text if you cannot); a Tribe reply posts nothing to Hightea.` +
+    `text your reply (outcome failed and no text if you cannot). A Tribe reply posts nothing to Hightea. ` +
+    `If that tool is missing, use tribe ahp turn-end DELIVERY_ID --text-file - ` +
+    `with the delivery ID above and your reply on stdin.` +
     (ids.room === undefined ? "" : `\n\n${roomBlock(ids.room)}`)
   )
 }
