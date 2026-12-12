@@ -111,6 +111,8 @@ export interface PairingDeps {
 /** What a pending pair keeps 0600 in teams/<workspaceId>/pairing.json until the team registers. */
 interface PendingPairing {
   readonly v: 1
+  /** The Hightea origin the pair runs against: restore() resumes only its own origin's (S1 review, #44572). */
+  readonly origin: string
   readonly approvalRef: string
   readonly accountId: string
   readonly computerId: string
@@ -224,7 +226,9 @@ function parsePending(value: unknown): PendingPairing | undefined {
   const deviceSecret = text("deviceSecret")
   const expiresAt = text("expiresAt")
   const credential = text("credential")
+  const origin = text("origin")
   if (
+    origin === undefined ||
     approvalRef === undefined ||
     accountId === undefined ||
     computerId === undefined ||
@@ -248,7 +252,7 @@ function parsePending(value: unknown): PendingPairing | undefined {
   ) {
     return undefined
   }
-  return { v: 1, approvalRef, accountId, computerId, workspaceId, workspaceSlug, requestId, deviceSecret, expiresAt, credential }
+  return { v: 1, origin, approvalRef, accountId, computerId, workspaceId, workspaceSlug, requestId, deviceSecret, expiresAt, credential }
 }
 
 function privateDir(dir: string): void {
@@ -308,7 +312,7 @@ export class Pairings {
     }
     const saved = this.#readPending(input.workspaceId)
     if (saved !== undefined) {
-      if (!sameScope(saved, input)) {
+      if (!sameScope(saved, input) || saved.origin !== this.#deps.origin) {
         throw new PairingRefusal(
           "COMPUTER_PAIRING_SCOPE_MISMATCH",
           `another pair for team ${input.workspaceId} is pending (${saved.approvalRef}); a second pair must not change its scope`,
@@ -324,6 +328,7 @@ export class Pairings {
     }
     const pending: PendingPairing = {
       v: 1,
+      origin: this.#deps.origin,
       approvalRef: input.approvalRef,
       accountId: input.accountId,
       computerId: input.computerId,
@@ -358,6 +363,8 @@ export class Pairings {
         continue
       }
       const pending = this.#readPending(name)
+      // Another origin's pair (a host serving staging and production): that origin's Pairings resumes it.
+      if (pending !== undefined && pending.origin !== this.#deps.origin) continue
       if (pending === undefined) {
         this.#deps.log.error(`ahp-host: COMPUTER_PAIRING_DEVICE_PROOF_LOST: ${pairingPath(teamDir)} is not a usable pending pair; pair the team again`)
         continue
@@ -409,7 +416,9 @@ export class Pairings {
       .catch((error: unknown) => {
         if (this.#closed) return
         const code = error instanceof PairingRefusal ? error.code : "COMPUTER_PAIRING_REGISTRATION_FAILED"
-        this.#deps.log.error(`ahp-host: ${code}: ${error instanceof Error ? error.message : String(error)}`)
+        this.#deps.log.error(
+          `ahp-host: ${error instanceof PairingRefusal ? error.message : `${code}: ${error instanceof Error ? error.message : String(error)}`}`,
+        )
       })
       .finally(() => {
         this.#running.delete(pending.approvalRef)
@@ -484,7 +493,12 @@ export class Pairings {
         pluginVersion: this.#deps.pluginVersion,
         ahpdVersion: this.#deps.ahpdVersion,
       },
+    }).catch((error: unknown) => {
+      // Hightea's own host (join.ts redeemHostClaim) reads an unreachable register as unsettled and polls on.
+      if (error instanceof PairingRefusal && error.code === "COMPUTER_PAIRING_REGISTRATION_FAILED") return undefined
+      throw error
     })
+    if (response === undefined) return undefined
     if (response.status === 410) {
       this.#remove(pairingPath(this.#teamDir(pending.workspaceId)))
       throw new PairingRefusal("COMPUTER_PAIRING_EXPIRED", "the approval was cancelled or is spent; pair the team again")

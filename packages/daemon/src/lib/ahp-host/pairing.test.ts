@@ -214,6 +214,7 @@ describe("pairing a second team", () => {
     rmSync(join(teamsDir, WORKSPACE), { recursive: true, force: true })
     const pending = {
       v: 1,
+      origin: ORIGIN,
       approvalRef: APPROVAL,
       accountId: ACCOUNT,
       computerId: keyId,
@@ -233,6 +234,33 @@ describe("pairing a second team", () => {
     expect(restarted.registered[0]?.workspaceId).toBe(WORKSPACE)
     expect(readFileSync(join(teamsDir, WORKSPACE, "host-secret"), "utf8")).toBe("C".repeat(43))
     again.close()
+  })
+
+  it("restore resumes only its own origin's pending pair (S1 review: a host serving two origins)", async () => {
+    const teamsDir = freshTeamsDir()
+    const fake = fakeHightea()
+    const pending = {
+      v: 1,
+      origin: "https://staging.example",
+      approvalRef: APPROVAL,
+      accountId: ACCOUNT,
+      computerId: keyId,
+      workspaceId: WORKSPACE,
+      workspaceSlug: SLUG,
+      requestId: "car_AAAAAAAAAAAAAAAAAAAAAAAA",
+      deviceSecret: "D".repeat(43),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      credential: "C".repeat(43),
+    }
+    mkdirSync(join(teamsDir, WORKSPACE), { recursive: true, mode: 0o700 })
+    writeFileSync(join(teamsDir, WORKSPACE, "pairing.json"), JSON.stringify(pending), { mode: 0o600 })
+    const made = deps(teamsDir, fake.fetch)
+    const pairings = new Pairings(made.deps)
+    await pairings.restore()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(fake.calls).toEqual([])
+    expect(existsSync(join(teamsDir, WORKSPACE, "pairing.json"))).toBe(true)
+    pairings.close()
   })
 
   it("deletes a leftover pairing.json beside a registered team on restore", async () => {
