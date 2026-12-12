@@ -375,6 +375,20 @@ export function openDatabase(path: string): Database {
   // live). The handler now pushes `topic = ?`, `topic IN (...)` and glob literal-prefix GLOB seeks into SQL; this
   // partial index (kind != 'event', the same predicate the handler repeats) serves them newest-first, no temp sort.
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_topic_rowid_nonevent ON messages(topic, rowid) WHERE kind != 'event'")
+  // 44818: history reads (`tribe fetch --topics/--from/--to/--with/--since/--before`) queried `messages` only, so a
+  // topic whose rows retention had archived (2,255 `github:workflow:*` rows vs 0 live) answered [] with no word. The
+  // read now unions `messages_archive`, whose `seq` is the original live `rowid` (archive-move copies `rowid AS seq`),
+  // so one rowid order and one cursor span both tiers. These partial indexes keep every filter a seek on the archive
+  // too; without them the union would scan the 2.5M-row archive on the single event loop.
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_messages_archive_topic_seq ON messages_archive(topic, seq) WHERE kind != 'event'",
+  )
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_messages_archive_sender_seq ON messages_archive(sender, seq) WHERE kind != 'event'",
+  )
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_messages_archive_recipient_seq ON messages_archive(recipient, seq) WHERE kind != 'event'",
+  )
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_room_ts ON messages(room_id, ts)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_archive_ts ON messages_archive(ts)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_archive_seq ON messages_archive(seq)")
