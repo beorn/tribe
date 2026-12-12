@@ -182,8 +182,10 @@ export const AHP_LINK_CODES = [
   "AHP_INSTALLATION_KEY_UNREADABLE",
   // #40107: an initialize's agentBindings this host could not read (link.ts), refused COMPUTER_AGENT_RECONCILIATION_INVALID.
   "AHP_BINDINGS_INVALID",
-  // #40107: the members the proof aliased differ from the ones the seats serve now; proven again on the next connect.
+  // #40107: the members the proof aliased differ from the ones the seats serve now. pmr-1211-J MED 4: the link redials
+  // once per changed set (AHP_LINK_REDIAL) so the next initialize proves it; one the redial does not cure is an alert.
   "AHP_ALIASES_STALE",
+  "AHP_LINK_REDIAL",
 ] as const
 /** Lane 2's codes (seats.ts, agents-list.ts). */
 export const AHP_SEAT_CODES = [

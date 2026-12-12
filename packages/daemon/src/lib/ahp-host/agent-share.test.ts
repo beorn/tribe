@@ -109,6 +109,7 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
     ],
   } satisfies Partial<TribeClientApi> as TribeClientApi
   const changes: boolean[] = []
+  const alerts: Array<{ condition?: string; state: string; owner?: string; summary?: string }> = []
   let dispose: ReturnType<ReturnType<typeof createAhpHostPlugin>["start"]> | undefined
   let asked = 0
   const start = async () => {
@@ -116,7 +117,7 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
     const ups = changes.filter(Boolean).length
     const plugin = createAhpHostPlugin({
       paths,
-      writeAlert: () => {},
+      writeAlert: (line) => void alerts.push(JSON.parse(line) as (typeof alerts)[number]),
       roster: lane.roster,
       registrations: lane.registrations,
       reconcileBindings: lane.reconcileBindings,
@@ -167,6 +168,7 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
     root,
     frames,
     logs,
+    alerts,
     ask,
     share,
     createSession,
@@ -363,15 +365,43 @@ it("#40107: a mid-connection bind needs no new proof (Hightea proves a share by 
   expect(host.logs.some((line) => line.includes("AHP_ALIASES_STALE"))).toBe(false)
 })
 
-it("#40107: an unbind that hands a seat back its seat-file member says once, by name, that the alias waits for the next connect", async () => {
+const initializes = (host: { frames: readonly Frame[] }) => host.frames.filter((frame) => frame.id === "initialize:1")
+
+// pmr-1211-J MED 4: a stale alias set left the computer AGENT_IDENTITY_UNREAD until someone restarted the daemon.
+it("#40107: an unbind that hands a seat back its seat-file member redials once, and the next proof aliases it", async () => {
   const host = await sharedHost([{ seat: "@dev/7", memberId: "mem_file7" }])
   host.setInstallation({ agentBindings: [{ memberId: "mem_bound", nativeAgentId: "@dev/7" }] })
   await host.start()
   expect((await host.proof()).agentAliases).toEqual([])
+  // The Gateway's next initialize re-sends the active set, which no longer holds the share.
+  host.setInstallation({ agentBindings: [] })
   expect((await host.share("unbind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
-  await until(() => host.logs.some((line) => line.includes("AHP_ALIASES_STALE")), "the stale-alias line")
-  await host.list()
+  await until(() => initializes(host).length === 2, "the redial's initialize answer")
+  expect((await host.proof()).agentAliases?.map((alias) => alias.memberId)).toEqual(["mem_file7"])
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(initializes(host), "one redial per change of the alias set").toHaveLength(2)
   const stale = host.logs.filter((line) => line.includes("AHP_ALIASES_STALE"))
   expect(stale).toHaveLength(1)
   expect(stale[0]).toContain("mem_file7")
+  expect(host.alerts.filter((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "firing")).toEqual([])
+})
+
+it("#40107: a redial that does not cure the stale aliases raises AHP_ALIASES_STALE on the alert emitter and redials no more", async () => {
+  const host = await sharedHost([{ seat: "@dev/7", memberId: "mem_file7" }])
+  host.setInstallation({ agentBindings: [{ memberId: "mem_bound", nativeAgentId: "@dev/7" }] })
+  await host.start()
+  // The redial's initialize asks no proof, so Hightea still holds the old set.
+  host.setInstallation(undefined)
+  expect((await host.share("unbind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
+  await until(
+    () => host.alerts.some((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "firing"),
+    "the stale-alias alert",
+  )
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(initializes(host)).toHaveLength(2)
+  // The first link up clears any stale-alias alarm a previous run left (an edge from absent to resolved).
+  const raised = host.alerts.filter((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "firing")
+  expect(raised).toHaveLength(1)
+  expect(raised[0]).toMatchObject({ state: "firing", owner: "@chief" })
+  expect(raised[0]!.summary).toContain("mem_file7")
 })

@@ -122,6 +122,12 @@ export interface HostLinkOptions {
 
 export interface HostLink {
   linkUp(): boolean
+  /**
+   * pmr-1211-J MED 4: drop the live connection and dial again at once, so the next initialize proves what the host
+   * serves now. Deferred to the next timer turn, so an answer the caller's own frame owes still goes out first. False,
+   * and nothing done, when the link is not up (a link that is down proves afresh on its own next connect).
+   */
+  redial(why: string): boolean
   stop(): void
 }
 
@@ -600,6 +606,26 @@ export function startHostLink(options: HostLinkOptions): HostLink {
   connect()
   return {
     linkUp: () => up,
+    redial: (why) => {
+      const connection = current
+      if (stopped || !up || connection === undefined || !connection.live) return false
+      if (retry !== undefined) return true
+      say("info", "AHP_LINK_REDIAL", `${why}; redialing now`)
+      retry = timers.set(
+        () =>
+          guarded("AHP_LINK_REDIAL_FAILED", "the asked redial", () => {
+            if (connection === current && connection.live) {
+              connection.live = false
+              stopKeepalive(connection)
+              setUp(false)
+              closeSocket(connection.socket, 1000, "tribe host redials")
+            }
+            redial()
+          }),
+        0,
+      )
+      return true
+    },
     stop: () => {
       const connection = current
       stopped = true
