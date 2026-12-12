@@ -14,15 +14,26 @@
  * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
  * alarm; each clears when the state does. A turn that runs TURN_LONG_MS raises one more on the same emitter, one per
  * turn (AHP_TURN_LONG), cleared when that turn ends (@cto 8782f679 row 5).
+ *
+ * pmr-1211-J MED 1: an edge alone is lost with the process that held it (a daemon that dies mid-turn never writes its
+ * long turn's resolve), so the plugin also states its whole open set as a `state: "sync"` row (#42973) at each start
+ * and every ALERT_SYNC_INTERVAL_MS while it runs. Hab clears every tribe-ahp-host alarm such a row leaves out.
  */
 import type { KeyObject } from "node:crypto"
 import { existsSync } from "node:fs"
 import { createLogger } from "loggily"
-import { type AlertObservationInput, createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
+import {
+  ALERT_SYNC_INTERVAL_MS,
+  type AlertObservationInput,
+  type AlertSyncOpenEntry,
+  alertObservationKey,
+  createEdgeAlertEmitter,
+  formatAlertSyncLine,
+} from "tribe-wire/lib/alert-observation"
 import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
 import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
 import { resourceNotServed } from "./frames.ts"
-import { type HostLinkOptions, startHostLink, terminalMeaning } from "./link.ts"
+import { type HostLinkOptions, realTimers, startHostLink, terminalMeaning } from "./link.ts"
 import {
   type AhpHostPaths,
   AhpHostFileError,
@@ -158,7 +169,20 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
   let sessions: SessionHost | undefined
   const paths = options.paths ?? ahpHostPaths()
   const linkLog = options.link?.log ?? daemonLog
-  const alerts = createEdgeAlertEmitter(options.writeAlert ?? ((line) => process.stdout.write(line)))
+  const writeAlert = options.writeAlert ?? ((line: string) => void process.stdout.write(line))
+  const edges = createEdgeAlertEmitter(writeAlert)
+  /** What this run holds firing, by edge key: the open set each sync row states. */
+  const firing = new Map<string, AlertSyncOpenEntry>()
+  const alerts = {
+    emit(input: AlertObservationInput) {
+      if (input.state === "firing") {
+        firing.set(alertObservationKey(input), [input.subject, input.condition, input.owner ?? "@chief"])
+      } else firing.delete(alertObservationKey(input))
+      return edges.emit(input)
+    },
+  }
+  const syncAlerts = () =>
+    writeAlert(formatAlertSyncLine({ emitter: AHP_HOST_ALERT_EMITTER, open: [...firing.values()] }))
   const alert = (condition: AlertCondition, state: "firing" | "resolved", summary: string) => {
     alerts.emit({
       emitter: AHP_HOST_ALERT_EMITTER,
@@ -352,7 +376,23 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         `ahp-host: AHP_ALIASES_STALE: this host's proof aliased members ${proven} when it connected, and its seats now serve ${seen} from the seat file; Hightea reads the new set from the next connect's proof (a Tribe daemon restart reconnects now)`,
       )
     })
+    // pmr-1211-J MED 1: at start nothing this run knows of is a long turn, so a page a dead run left is cleared here.
+    const syncTimers = options.link?.timers ?? realTimers
+    let syncTimer: unknown
+    const sync = () => {
+      syncTimer = undefined
+      try {
+        syncAlerts()
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error)
+        linkLog.error(`ahp-host: AHP_ALERT_SYNC_FAILED: the alert sync row could not be written: ${why}`)
+      }
+      syncTimer = syncTimers.set(sync, ALERT_SYNC_INTERVAL_MS)
+    }
+    sync()
     return () => {
+      if (syncTimer !== undefined) syncTimers.clear(syncTimer)
+      syncTimer = undefined
       unwatchAliases?.()
       withdraw()
       link.stop()

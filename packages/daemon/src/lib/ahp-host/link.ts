@@ -125,7 +125,8 @@ export interface HostLink {
   stop(): void
 }
 
-const realTimers: LinkTimers = {
+/** Unref'd timeouts: a timer this host arms never keeps the daemon alive. */
+export const realTimers: LinkTimers = {
   set(fn, ms) {
     const handle = setTimeout(fn, ms)
     ;(handle as { unref?: () => void }).unref?.()

@@ -174,6 +174,8 @@ export const AHP_LINK_CODES = [
   "AHP_HOST_TEMP_REMOVED",
   "AHP_HOST_TEMP_KEPT",
   "AHP_HOST_TEMP_UNREMOVED",
+  // pmr-1211-J MED 1: the periodic alert sync row (index.ts) could not be written; the next interval tries again.
+  "AHP_ALERT_SYNC_FAILED",
   // #44360: the installation proof an initialize asked for could not be given (link.ts proveInstallation).
   "AHP_INSTALLATION_CHALLENGE_INVALID",
   "AHP_INSTALLATION_MISMATCH",
