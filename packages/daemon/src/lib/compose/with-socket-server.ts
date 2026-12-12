@@ -11,6 +11,16 @@
  *      probing a remote socket happens outside the pipe (see
  *      `probeAndCleanSocket()` exported below for the standard probe routine).
  *
+ * #44841: this is deliberately the FIRST pipe stage after `withConfig`, before
+ * `withDatabase` and the rest of boot. `listen()` binds synchronously (the
+ * socket file exists before the call returns), and a bound listener accepts
+ * connections into the kernel backlog even while this process's event loop is
+ * blocked by the DB open, so a restart never leaves the socket path absent:
+ * clients connect and queue, and the dispatcher attaches when the shape is
+ * ready. Binding late left the path missing for the whole boot (19.8 s
+ * measured, 66.1 s on a cold DB build), which exceeded the client's 55 s
+ * restart-retry bound and made clients read a restart as "no daemon".
+ *
  * The server is created but no `connection` handler is attached here — that
  * is `withDispatcher`'s job. Node `Server` accepts post-listen `.on("connection",
  * fn)` listeners; subsequent accepts fire the listener.
@@ -31,7 +41,6 @@ import {
 } from "tribe-wire/lib/spawn-pin-gate"
 import { STARTUP_SHA } from "../code-pin.ts"
 import type { BaseTribe } from "./base.ts"
-import type { WithBroadcast } from "./with-broadcast.ts"
 import type { WithConfig } from "./with-config.ts"
 
 const log = createLogger("tribe:socket")
@@ -56,6 +65,17 @@ export interface SocketServer {
 
 export interface WithSocketServer {
   readonly socket: SocketServer
+}
+
+export interface WithSocketServerOpts {
+  /**
+   * A bind failure that is not a lost election (ENOENT, EACCES, ...). The
+   * broadcast half of the pipe does not exist yet when the listener binds, so
+   * the daemon supplies the sink and persists the health diagnostic from it.
+   * Errors are delivered asynchronously, after the synchronous composition has
+   * produced the full shape.
+   */
+  readonly onBindFailure?: (error: NodeJS.ErrnoException) => void
 }
 
 /**
@@ -89,7 +109,9 @@ export async function probeAndCleanSocket(socketPath: string): Promise<boolean> 
  * assumes the caller has already invoked `probeAndCleanSocket(...)` to handle
  * stale-socket cleanup and another-daemon-running detection.
  */
-export function withSocketServer<T extends BaseTribe & WithBroadcast & WithConfig>(): (t: T) => T & WithSocketServer {
+export function withSocketServer<T extends BaseTribe & WithConfig>(
+  opts?: WithSocketServerOpts,
+): (t: T) => T & WithSocketServer {
   return (t) => {
     const socketPath = t.config.socketPath
     const inheritFd = t.config.inheritFd
@@ -114,7 +136,7 @@ export function withSocketServer<T extends BaseTribe & WithBroadcast & WithConfi
       }
       rejectBinding(error)
       try {
-        t.broadcast.log(`tribe:socket: bind failed (code=${error.code ?? error.name})`, "health:daemon:error")
+        opts?.onBindFailure?.(error)
       } catch (healthError) {
         log.error?.(
           `Could not persist socket bind health diagnostic: ${
@@ -156,11 +178,6 @@ export function withSocketServer<T extends BaseTribe & WithBroadcast & WithConfi
       server.listen(socketPath, () => {
         server.removeListener("error", onBindError)
         bound = true
-        try {
-          chmodSync(socketPath, 0o600)
-        } catch {
-          /* not all platforms support it */
-        }
         // Record the pin that now owns this socket; the sidecar deliberately
         // survives daemon death — "the last pin that ever bound" is the
         // reference future auto-spawns must not downgrade past.
@@ -168,6 +185,14 @@ export function withSocketServer<T extends BaseTribe & WithBroadcast & WithConfi
         resolveBinding("listening")
         log.info?.(`Listening on ${socketPath}`)
       })
+      // #44841: `listen()` creates the socket file synchronously, so tighten it
+      // here rather than in the callback — the file is reachable for the whole
+      // boot now, and must not sit at the umask default while the DB opens.
+      try {
+        chmodSync(socketPath, 0o600)
+      } catch {
+        /* not all platforms support it */
+      }
     }
 
     const socket: SocketServer = {

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer, type Server } from "node:net"
@@ -60,17 +60,61 @@ describe("probeAndCleanSocket (never unlinks a live socket)", () => {
   it("reports a non-election bind failure through the daemon health gate", async () => {
     const scope = createScope("socket-bind-health-test")
     const healthLog = vi.fn()
-    const subject = withSocketServer()({
+    const subject = withSocketServer({
+      onBindFailure: (error) =>
+        healthLog(`tribe:socket: bind failed (code=${error.code ?? error.name})`, "health:daemon:error"),
+    })({
       scope,
       config: {
         inheritFd: null,
         socketPath: join(tmpDir, "missing", "tribe.sock"),
       },
-      broadcast: { log: healthLog },
     } as never)
 
     await expect(subject.socket.binding).rejects.toMatchObject({ code: "ENOENT" })
     expect(healthLog).toHaveBeenCalledWith("tribe:socket: bind failed (code=ENOENT)", "health:daemon:error")
+    await scope[Symbol.asyncDispose]()
+  })
+
+  // #44841: the listener binds as the first pipe stage, before withDatabase, so the socket path is present for the
+  // whole boot. The regression this pins is ordering, and ordering only shows under a blocked loop: a client in
+  // ANOTHER process must complete its connect while this process is still spinning inside a synchronous stage.
+  it("binds synchronously, so a client connects while the boot's loop is blocked", async () => {
+    const scope = createScope("socket-early-bind-test")
+    const socketPath = join(tmpDir, "early.sock")
+    const marker = join(tmpDir, "connected.txt")
+    const subject = withSocketServer()({
+      scope,
+      config: { inheritFd: null, socketPath },
+    } as never)
+
+    // listen() creates the file before it returns; only the callback waits for the loop.
+    expect(existsSync(socketPath)).toBe(true)
+
+    const child = Bun.spawn(
+      [
+        "bun",
+        "-e",
+        [
+          `const net = require("node:net")`,
+          `const fs = require("node:fs")`,
+          `const c = net.createConnection(${JSON.stringify(socketPath)})`,
+          `c.on("connect", () => { fs.writeFileSync(${JSON.stringify(marker)}, "connected"); c.end(); process.exit(0) })`,
+          `c.on("error", (e) => { fs.writeFileSync(${JSON.stringify(marker)}, "error:" + e.code); process.exit(0) })`,
+        ].join("\n"),
+      ],
+      { stdout: "ignore", stderr: "ignore" },
+    )
+
+    // Exactly what withDatabase does to this process during a cold boot: hold the loop, synchronously.
+    const deadline = Date.now() + 15_000
+    while (!existsSync(marker) && Date.now() < deadline) {
+      /* spin */
+    }
+    await child.exited
+
+    expect(readFileSync(marker, "utf8")).toBe("connected")
+    await expect(subject.socket.binding).resolves.toBe("listening")
     await scope[Symbol.asyncDispose]()
   })
 })

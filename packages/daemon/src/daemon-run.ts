@@ -171,16 +171,45 @@ log.info?.(
 )
 
 // ---------------------------------------------------------------------------
-// Sync portion of the pipe — config, db, daemonCtx, recall, tools, registry,
-// broadcast pipeline. Stops here so the alive-probe (async) can run before
-// withSocketServer attempts to bind.
+// Sync portion of the pipe. Config comes first because the alive-probe below
+// needs the socket path; the listener then binds as the FIRST stage of the
+// remaining pipe (#44841), so the socket path exists for the whole boot and
+// clients connect + queue in the kernel backlog while the DB opens. Every
+// later stage only adds capabilities behind that already-bound door.
 // ---------------------------------------------------------------------------
 
 const rootScope = createScope("tribe-daemon")
 
+const configShape = withConfig()(createBaseTribe({ scope: rootScope, daemonVersion: "0.10.0" }))
+
+// ---------------------------------------------------------------------------
+// Async setup outside the pipe (per hub/composition.md § "Async — outside the
+// pipe"). Probe an existing socket: if a live daemon owns it, exit; if it's
+// stale, the function unlinks it so withSocketServer's bind() succeeds.
+// ---------------------------------------------------------------------------
+
+if (configShape.config.inheritFd === null) {
+  const alreadyAlive = await probeAndCleanSocket(configShape.config.socketPath)
+  if (alreadyAlive) {
+    log.info?.(`Another daemon is already listening on ${configShape.config.socketPath}, exiting`)
+    process.exit(0)
+  }
+}
+
+// #44841: a non-election bind failure is reported through the broadcast half,
+// which this synchronous pipe produces further down. The error is delivered on
+// a later loop turn — after the pipe has returned — so the slot is filled by
+// then; a failure that somehow beat it still reaches the log.
+let socketHealthSink: { log(message: string, stream: string): void } | undefined
+
 const partialShape = pipe(
-  createBaseTribe({ scope: rootScope, daemonVersion: "0.10.0" }),
-  withConfig(),
+  configShape,
+  withSocketServer({
+    onBindFailure: (error) => {
+      const detail = `tribe:socket: bind failed (code=${error.code ?? error.name})`
+      socketHealthSink?.log(detail, "health:daemon:error")
+    },
+  }),
   withProjectRoot(),
   withDatabase(),
   withDaemonContext(),
@@ -190,23 +219,12 @@ const partialShape = pipe(
   withClientRegistry(),
   withBroadcast(),
 )
+socketHealthSink = partialShape.broadcast
 
-// ---------------------------------------------------------------------------
-// Async setup outside the pipe (per hub/composition.md § "Async — outside the
-// pipe"). Probe an existing socket: if a live daemon owns it, exit; if it's
-// stale, the function unlinks it so withSocketServer's bind() succeeds.
-// ---------------------------------------------------------------------------
-
-if (partialShape.config.inheritFd === null) {
-  const alreadyAlive = await probeAndCleanSocket(partialShape.config.socketPath)
-  if (alreadyAlive) {
-    log.info?.(`Another daemon is already listening on ${partialShape.config.socketPath}, exiting`)
-    process.exit(0)
-  }
-}
-
-// The composing layer's identity verifier (25074 3b), loaded before the socket binds so a launch line naming a
-// module that breaks the contract refuses startup naming the path, never serves a fleet it cannot verify.
+// The composing layer's identity verifier (25074 3b). #44841 moved the bind ahead of this load, so the listener
+// is already bound here; nothing is served through it until the dispatcher attaches further down, and a launch
+// line naming a module that breaks the contract still refuses startup naming the path — never a fleet it cannot
+// verify. The verifier failure path disposes the scope, which unlinks the socket this process just bound.
 let identityVerifier: LoadedIdentityVerifier | null = null
 if (partialShape.config.identityVerifierPath) {
   try {
@@ -260,17 +278,18 @@ const refs = {
 }
 
 // ---------------------------------------------------------------------------
-// Resume the pipe — socket bind → idle-quit → dispatcher → hot-reload →
-// signals → runtime. Each factory's prerequisites are enforced by the
-// type system; reading top-down IS the boot order.
+// Resume the pipe — idle-quit → dispatcher → hot-reload → signals → runtime.
+// The listener itself was bound in the pipe above, before the DB opened. Each
+// factory's prerequisites are enforced by the type system; reading top-down IS
+// the boot order.
 // ---------------------------------------------------------------------------
 
-const withSocketShape = withSocketServer<typeof partialShape>()(partialShape)
+const withSocketShape = partialShape
 const socketBinding = withSocketShape.socket.binding
-// Do not block composition on the listen callback: clients may connect as soon
-// as the socket is bound, so the dispatcher must attach in this same turn.
-// A losing candidate is notified asynchronously and exits after disposing its
-// partial/full shape; it never reaches for the winner's socket path.
+// The listener is bound and accepting into its backlog from the first pipe stage; the
+// dispatcher attaches at withDispatcher below and serves what queued. A losing candidate
+// is notified asynchronously — after this synchronous composition, when the full shape
+// exists — and exits after disposing it; it never reaches for the winner's socket path.
 void socketBinding
   .then(async (binding) => {
     if (binding !== "occupied") return
