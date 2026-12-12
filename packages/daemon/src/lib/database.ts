@@ -2609,6 +2609,21 @@ export const SELECT_CORRELATED_REQUEST_FOR_RESPONSE_SQL = `
 
 export type TribeStatements = ReturnType<typeof createStatements>
 
+/** The #43526 newest-leave-fact reads, as text so a test can pin each plan.
+ *  Each tier is one descent of (type, ref, ts DESC) with LIMIT 1. */
+export const NEWEST_SESSION_LEFT_FACT_LIVE_SQL = `
+		SELECT ts, content FROM messages INDEXED BY idx_messages_event_type_ref_ts
+		WHERE kind = 'event' AND type = 'event.session.left' AND ref = $member_id
+		ORDER BY ts DESC
+		LIMIT 1
+	`
+export const NEWEST_SESSION_LEFT_FACT_ARCHIVED_SQL = `
+		SELECT ts, content FROM messages_archive INDEXED BY idx_messages_archive_event_type_ref_ts
+		WHERE kind = 'event' AND type = 'event.session.left' AND ref = $member_id
+		ORDER BY ts DESC
+		LIMIT 1
+	`
+
 export function createStatements(db: Database) {
   return {
     // Identity omission is not revocation. A legacy provider-parent transport
@@ -2905,24 +2920,14 @@ export function createStatements(db: Database) {
      *  at or after the row's own `updated_at`; an older fact means the row
      *  kept changing (re-registered) after some earlier departure, which
      *  must stay `missing-transport`, never `finished`. */
-    selectNewestSessionLeftFactLive: db.prepare(`
-		SELECT ts, content FROM messages INDEXED BY idx_messages_event_type_ref_ts
-		WHERE kind = 'event' AND type = 'event.session.left' AND ref = $member_id
-		ORDER BY ts DESC
-		LIMIT 1
-	`),
+    selectNewestSessionLeftFactLive: db.prepare(NEWEST_SESSION_LEFT_FACT_LIVE_SQL),
 
     /** The archived half of the same read. Split from one UNION so each tier is
      *  one index descent with LIMIT 1 and no temp b-tree over both sides;
      *  #43526 measured 17x the time and 7% more bytes for the merged form
      *  across 90,896 per-member calls. `readSessionLeftFact` takes the later of
      *  the two and prefers the live tier on an equal `ts`. */
-    selectNewestSessionLeftFactArchived: db.prepare(`
-		SELECT ts, content FROM messages_archive INDEXED BY idx_messages_archive_event_type_ref_ts
-		WHERE kind = 'event' AND type = 'event.session.left' AND ref = $member_id
-		ORDER BY ts DESC
-		LIMIT 1
-	`),
+    selectNewestSessionLeftFactArchived: db.prepare(NEWEST_SESSION_LEFT_FACT_ARCHIVED_SQL),
 
     /** Answers are already durable message facts. Keep responder identity so
      *  fanout=all closes only that owner's outcome while fanout=first closes
