@@ -307,6 +307,10 @@ const pairingPath = (teamDir: string): string => join(teamDir, "pairing.json")
 const secretPath = (teamDir: string): string => join(teamDir, "host-secret")
 const joinPath = (teamDir: string): string => join(teamDir, "host-join.json")
 
+// Origins have separate Pairings instances but share the same team directory. Reserve its
+// pending file until the device request has either been saved or failed.
+const preparing = new Map<string, { scope: ComputerPairingInput & { origin: string }; ready: Promise<"accepted"> }>()
+
 /**
  * The pairing custody: one pending pair per team, resumed from disk on a restart, finished in the background until the
  * team registers. accept() answers once the device request is made and pairing.json is written, as Hightea's accept does.
@@ -334,19 +338,32 @@ export class Pairings {
         `team ${input.workspaceId} is already served by this host; a pair is for another team`,
       )
     }
-    const saved = this.#readPending(input.workspaceId)
+    const path = pairingPath(this.#teamDir(input.workspaceId))
+    const active = preparing.get(path)
+    const saved = active === undefined ? this.#readPending(input.workspaceId) : undefined
+    const scope = active?.scope ?? saved
+    if (scope !== undefined && (!sameScope(scope, input) || scope.origin !== this.#deps.origin)) {
+      throw new PairingRefusal(
+        "COMPUTER_PAIRING_SCOPE_MISMATCH",
+        `another pair for team ${input.workspaceId} is pending (${scope.approvalRef}); a second pair must not change its scope`,
+      )
+    }
+    if (active !== undefined) return active.ready
     if (saved !== undefined) {
-      if (!sameScope(saved, input) || saved.origin !== this.#deps.origin) {
-        throw new PairingRefusal(
-          "COMPUTER_PAIRING_SCOPE_MISMATCH",
-          `another pair for team ${input.workspaceId} is pending (${saved.approvalRef}); a second pair must not change its scope`,
-        )
-      }
       this.#resume(saved)
       return "accepted"
     }
     if (existsSync(joinPath(this.#teamDir(input.workspaceId)))) return "accepted"
+    const ready = this.#prepare(input).finally(() => {
+      preparing.delete(path)
+    })
+    preparing.set(path, { scope: { ...input, origin: this.#deps.origin }, ready })
+    return ready
+  }
+
+  async #prepare(input: ComputerPairingInput): Promise<"accepted"> {
     const device = await this.#requestDevice()
+    if (this.#closed) throw new PairingRefusal("COMPUTER_PAIRING_CLOSED", "this host is closing")
     if (device.expiresAt <= this.#now()) {
       throw new PairingRefusal("COMPUTER_PAIRING_EXPIRED", "the device request expired before the pair could use it")
     }
@@ -442,7 +459,7 @@ export class Pairings {
   }
 
   #resume(pending: PendingPairing): void {
-    if (this.#closed || this.#running.has(pending.approvalRef)) return
+    if (this.#closed || this.#running.has(pending.workspaceId)) return
     const running = this.#finish(pending)
       .catch((error: unknown) => {
         if (this.#closed) return
@@ -452,9 +469,9 @@ export class Pairings {
         )
       })
       .finally(() => {
-        this.#running.delete(pending.approvalRef)
+        this.#running.delete(pending.workspaceId)
       })
-    this.#running.set(pending.approvalRef, running)
+    this.#running.set(pending.workspaceId, running)
   }
 
   async #finish(pending: PendingPairing): Promise<void> {

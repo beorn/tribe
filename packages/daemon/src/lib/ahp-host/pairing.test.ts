@@ -248,6 +248,40 @@ describe("pairing a second team", () => {
     pairings.close()
   })
 
+  it("keeps one share across simultaneous accepts and a restart", async () => {
+    const teamsDir = freshTeamsDir()
+    const fake = fakeHightea({ share: { status: 503 } })
+    const made = deps(teamsDir, fake.fetch)
+    const pairings = new Pairings(made.deps)
+    expect(await Promise.all([pairings.accept(input), pairings.accept(input)])).toEqual(["accepted", "accepted"])
+    await waitFor(() => made.lines.some((line) => line.includes("COMPUTER_PAIRING_SHARE_REFUSED")))
+    pairings.close()
+
+    const resumed = fakeHightea()
+    const restarted = deps(teamsDir, resumed.fetch)
+    const again = new Pairings(restarted.deps)
+    again.restore()
+    await waitFor(() => restarted.registered.length === 1)
+    again.close()
+    expect(fake.calls.map((call) => call.path)).toEqual(["/api/computer-approvals", "/api/computer-approvals/share"])
+    expect(resumed.calls[0]).toEqual(fake.calls[1])
+  })
+
+  it("rejects a scope change during device creation and lets another team start", async () => {
+    const teamsDir = freshTeamsDir()
+    const fake = fakeHightea({ share: { status: 503 } })
+    const made = deps(teamsDir, fake.fetch)
+    const pairings = new Pairings(made.deps)
+    const first = pairings.accept(input)
+    const changed = pairings.accept({ ...input, workspaceSlug: "changed" })
+    const other = pairings.accept({ ...input, workspaceId: "ws_01M9NEXT", approvalRef: `csa_${"B".repeat(32)}` })
+    await expect(changed).rejects.toMatchObject({ code: "COMPUTER_PAIRING_SCOPE_MISMATCH" })
+    expect(await Promise.all([first, other])).toEqual(["accepted", "accepted"])
+    expect(fake.calls.filter((call) => call.path === "/api/computer-approvals")).toHaveLength(2)
+    expect(fake.calls.filter((call) => call.path.endsWith("/share"))).toHaveLength(2)
+    pairings.close()
+  })
+
   it("resumes a pending pair after a restart, from pairing.json", async () => {
     const teamsDir = freshTeamsDir()
     const fake = fakeHightea()
