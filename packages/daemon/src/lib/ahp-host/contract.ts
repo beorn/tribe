@@ -86,6 +86,10 @@ export const AHP_WIRE_CODES = [
   "AGENT_SHARE_CONFLICT",
   "AGENT_SHARE_NOT_LISTED",
   "COMPUTER_AGENT_RECONCILIATION_INVALID",
+  // #44621 host-lists.ts: Hightea's own refusals of a relayed list ask (ahpd-ext-hi host-lists.ts), for a list this host
+  // does not share (a Tribe host shares none) or a relay frame it cannot read.
+  "NOT_A_MEMBER",
+  "REQUEST_INVALID",
 ] as const
 /** The session host's own codes (sessions.ts): log lines, refusals to the seat, and a turn error's class. */
 export const AHP_SESSION_CODES = [
