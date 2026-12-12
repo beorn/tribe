@@ -327,12 +327,17 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const armCeiling = (turn: OpenTurn) => {
     turn.ceiling = timers.set(() => {
       if (turns.get(turn.deliveryId) !== turn) return
-      endWithError(
-        turn,
-        "AHP_TURN_CEILING",
-        "SEAT_DID_NOT_ANSWER",
-        `${turn.seat.seat} did not end the turn within ${String(TURN_CEILING_MS / 60_000)} min of its start`,
-      )
+      // #44360 P1: a timer callback never throws into the daemon; the end is said by name instead.
+      try {
+        endWithError(
+          turn,
+          "AHP_TURN_CEILING",
+          "SEAT_DID_NOT_ANSWER",
+          `${turn.seat.seat} did not end the turn within ${String(TURN_CEILING_MS / 60_000)} min of its start`,
+        )
+      } catch (error) {
+        say("error", "AHP_TURN_CEILING_FAILED", `delivery ${turn.deliveryId}: the turn ceiling threw: ${describe(error)}`)
+      }
     }, TURN_CEILING_MS)
   }
 

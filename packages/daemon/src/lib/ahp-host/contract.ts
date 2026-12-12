@@ -101,6 +101,7 @@ export const AHP_SESSION_CODES = [
   // #44360 P1: a turn clock's callback threw; caught and said by name (the daemon has no uncaughtException handler).
   "AHP_TOKEN_RENEW_FAILED",
   "AHP_TURN_DEADLINE_FAILED",
+  "AHP_TURN_CEILING_FAILED",
   "AHP_SESSIONS_DROPPED",
   "AHP_REPLY_POST_UNWIRED",
   "AHP_REPLY_ALREADY_POSTED",

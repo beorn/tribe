@@ -819,6 +819,19 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expect(h.host.stats().turns).toBe(1)
   })
 
+  it("a turn ceiling whose end throws is said AHP_TURN_CEILING_FAILED, and the turn still ends", async () => {
+    const h = harness()
+    await h.openTurn()
+    h.notifyFails.value = true
+    h.clock.fireOnly(TURN_CEILING_MS)
+    expect(h.logs).toContain(
+      "ahp-host: AHP_TURN_CEILING_FAILED: delivery d1: the turn ceiling threw: socket gone while sending action",
+    )
+    expect(h.host.stats()).toMatchObject({ turns: 0, tokens: 0 })
+    expect(h.settles.map((settle) => settle.content)).toEqual([ballSettleText("AHP_TURN_CEILING")])
+    expect(h.clock.pending.size).toBe(0)
+  })
+
   it("pins the customization id the Gateway echoes on authenticate", () => {
     expect(TRIBE_TOOLS_CUSTOMIZATION_ID).toBe("tribe-ahp-host:/mcp/hightea")
   })
