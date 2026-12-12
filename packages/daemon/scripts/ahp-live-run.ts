@@ -5,12 +5,9 @@
  *
  * The seams are the daemon's own (#44360, @dev/30):
  *   - join is `tribe ahp join <code> --origin <url> --team <slug>`; it mints the host
- *     secret and writes host-secret + host-join.json into Tribe's state folder.
- *   - the plugin is FILE-gated: available() is exactly "those two files read".
- *     So enabling is "join once", and rollback is "move the files aside", with a
- *     restart either way. No hh.hab.tsx edit is involved.
- *   - the roster lane owns the seat file; this script writes it only when the
- *     roster's path is named (--seats-file), never at an invented default.
+ *     secret and writes host-secret + host-join.json under teams/<workspaceId>.
+ *   - use --team with a workspace id or a slug and --origin to distinguish
+ *     staging and production. Rollback leaves only that workspace.
  *
  * Steps are separate because a live run is observed between them:
  *   join | seat | restart | capture | rollback | status | all
@@ -25,7 +22,8 @@
  *          (default wire), --seats-file, --seat, --member-id, --log,
  *          --timeout-ms, --json
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { leaveTeam, readJoinRecord, scanTeams } from "tribe-wire/lib/ahp-host-join"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -146,7 +144,7 @@ export function assertTurnSeen(lines: string[], filter: string, logPath: string,
 }
 
 /**
- * Lane 2's seat file (@dev/28, #44360): <ahp-host dir>/ahp-seats.json, re-read on a poll.
+ * Lane 2's seat file (@dev/28, #44360): teams/<workspaceId>/ahp-seats.json, re-read on a poll.
  * A missing or invalid file refuses by name and every createSession is AGENT_NOT_MAPPED.
  */
 export interface SeatFile {
@@ -184,7 +182,7 @@ export function upsertSeat(row: { seat: string; memberId: string }, workspaceId:
   }
   const seats = file?.seats ?? []
   const at = seats.findIndex((s) => s.seat === row.seat)
-  if (at !== -1 && seats[at]!.memberId !== row.memberId) {
+  if (at !== -1 && seats[at]?.memberId !== row.memberId) {
     throw new LiveRunError("that seat already maps to another memberId; refusing to overwrite it")
   }
   if (seats.some((s) => s.memberId === row.memberId && s.seat !== row.seat)) {
@@ -256,26 +254,51 @@ function parseOptions(argv: string[]): { step: string; options: Options } {
     json: false,
   }
   for (let i = 0; i < rest.length; i++) {
-    const flag = rest[i]!
+    const flag = rest[i]
     const value = () => {
       const v = rest[++i]
       if (v === undefined) throw new LiveRunError(`${flag} needs a value`)
       return v
     }
     switch (flag) {
-      case "--state-dir": options.stateDir = resolve(value()); break
-      case "--artifacts-dir": options.artifactsDir = resolve(value()); break
-      case "--service": options.service = value(); break
-      case "--seat": options.seat = value(); break
-      case "--member-id": options.memberId = value(); break
-      case "--seats-file": options.seatsFile = resolve(value()); break
-      case "--log": options.log = resolve(value()); break
-      case "--timeout-ms": options.timeoutMs = Number(value()); break
-      case "--origin": options.origin = value(); break
-      case "--team": options.team = value(); break
-      case "--code": options.code = value(); break
-      case "--json": options.json = true; break
-      default: throw new LiveRunError(`unknown flag ${flag}`)
+      case "--state-dir":
+        options.stateDir = resolve(value())
+        break
+      case "--artifacts-dir":
+        options.artifactsDir = resolve(value())
+        break
+      case "--service":
+        options.service = value()
+        break
+      case "--seat":
+        options.seat = value()
+        break
+      case "--member-id":
+        options.memberId = value()
+        break
+      case "--seats-file":
+        options.seatsFile = resolve(value())
+        break
+      case "--log":
+        options.log = resolve(value())
+        break
+      case "--timeout-ms":
+        options.timeoutMs = Number(value())
+        break
+      case "--origin":
+        options.origin = value()
+        break
+      case "--team":
+        options.team = value()
+        break
+      case "--code":
+        options.code = value()
+        break
+      case "--json":
+        options.json = true
+        break
+      default:
+        throw new LiveRunError(`unknown flag ${flag}`)
     }
   }
   return { step, options }
@@ -290,7 +313,22 @@ function report(options: Options, value: Record<string, unknown>): void {
 }
 
 function filesOf(options: Options): AhpFiles {
-  return ahpFiles(options.stateDir)
+  const origin = options.origin && new URL(options.origin).origin
+  const matches = scanTeams(options.stateDir).teams.filter(({ paths, workspaceId }) => {
+    const record = readJoinRecord(paths)
+    if (record.workspaceId !== workspaceId) throw new LiveRunError(`workspace mismatch in ${paths.join}`)
+    return (
+      (!origin || record.origin === origin) &&
+      (!options.team || options.team === workspaceId || options.team === record.slug)
+    )
+  })
+  if (!matches[0] || matches.length !== 1) {
+    const why = matches.length ? "ambiguous team" : "no joined team"
+    throw new LiveRunError(
+      `${why} in ${options.stateDir}/teams for ${options.team ?? "*"} at ${origin ?? "*"}; select --team <workspaceId>`,
+    )
+  }
+  return matches[0].paths
 }
 
 async function restartService(options: Options): Promise<void> {
@@ -327,10 +365,12 @@ function pluginStatus(): Record<string, unknown> {
   return parsePluginStatus(status.stdout.toString())
 }
 
-async function joinStep(options: Options): Promise<void> {
+function joinStep(options: Options): void {
   const { origin, team, code } = options
   if (!origin || !team || !code) {
-    throw new LiveRunError("join needs --code, --origin and --team (tribe ahp join <code> --origin <url> --team <slug>)")
+    throw new LiveRunError(
+      "join needs --code, --origin and --team (tribe ahp join <code> --origin <url> --team <slug>)",
+    )
   }
   say(options, `join: tribe ahp join <code> --origin ${origin} --team ${team}`)
   const run = Bun.spawnSync(
@@ -349,8 +389,10 @@ async function joinStep(options: Options): Promise<void> {
   }
   const record = parseJoinReceipt(receipt)
   if (run.exitCode !== 0) throw new LiveRunError(`tribe ahp join exited ${run.exitCode} after printing a receipt`)
-  const files = filesOf(options)
-  assertHostJoined(files)
+  const files = filesOf({ ...options, team: record.workspaceId, origin: record.origin })
+  if (assertHostJoined(files).hostId !== record.hostId) {
+    throw new LiveRunError(`host in ${files.join} does not match the join receipt`)
+  }
   say(
     options,
     `join: host ${record.hostId} (workspace ${record.workspaceId}, ${record.state}) in ${files.dir}` +
@@ -359,7 +401,7 @@ async function joinStep(options: Options): Promise<void> {
   report(options, { step: "join", ...record, stateDir: files.dir })
 }
 
-async function seatStep(options: Options): Promise<void> {
+function seatStep(options: Options): void {
   if (!options.memberId) throw new LiveRunError("seat needs --member-id (the Hightea member id for this seat)")
   const files = filesOf(options)
   const joined = assertHostJoined(files)
@@ -386,12 +428,17 @@ async function restart(options: Options): Promise<void> {
 }
 
 async function capture(options: Options): Promise<void> {
+  const files = filesOf(options)
+  const tag = `[team ${assertHostJoined(files).workspaceId}]`
   const logPath = options.log ?? defaultLogPath()
   if (!existsSync(logPath)) {
     throw new LiveRunError(`daemon log ${logPath} does not exist; nothing was captured (set --log or LOG_FILE)`)
   }
   const startOffset = statSync(logPath).size
-  say(options, `capture: from ${logPath} at byte ${startOffset}, filter ${JSON.stringify(LOG_NAMESPACE)}, ${options.timeoutMs} ms`)
+  say(
+    options,
+    `capture: from ${logPath} at byte ${startOffset}, filter ${LOG_NAMESPACE} ${tag}, ${options.timeoutMs} ms`,
+  )
   const lines: string[] = []
   const deadline = Date.now() + options.timeoutMs
   while (Date.now() < deadline) {
@@ -402,14 +449,14 @@ async function capture(options: Options): Promise<void> {
     if (current > startOffset) {
       const chunk = readFileSync(logPath).subarray(startOffset).toString("utf8")
       for (const line of chunk.split("\n")) {
-        if (line.includes(LOG_NAMESPACE)) lines.push(line)
+        if (line.includes(LOG_NAMESPACE) && line.includes(tag)) lines.push(line)
       }
     }
     if (lines.some((line) => /turn|relay|wake/i.test(line))) break
     await Bun.sleep(2000)
   }
-  const secret = readSecret(filesOf(options))
-  assertTurnSeen(lines, LOG_NAMESPACE, logPath, options.timeoutMs)
+  const secret = readSecret(files)
+  assertTurnSeen(lines, `${LOG_NAMESPACE} ${tag}`, logPath, options.timeoutMs)
   assertNoTokenMaterial(lines, secret, logPath)
   mkdirSync(options.artifactsDir, { recursive: true, mode: 0o700 })
   const artifact = join(options.artifactsDir, `ahp-turn-${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`)
@@ -418,28 +465,14 @@ async function capture(options: Options): Promise<void> {
   report(options, { step: "capture", lines: lines.length, artifact, tokenAbsent: true })
 }
 
-async function rollback(options: Options): Promise<void> {
-  const files = filesOf(options)
-  const moved: string[] = []
-  for (const path of [files.join, files.secret, join(files.dir, "ahp-seats.json")]) {
-    if (existsSync(path)) {
-      renameSync(path, `${path}.rolled-back-${Date.now()}`)
-      moved.push(path)
-    }
-  }
-  say(options, moved.length > 0 ? `rollback: moved aside ${moved.join(", ")}` : `rollback: nothing to move in ${files.dir}`)
-  await restartService(options)
-  const plugin = pluginStatus()
-  if (plugin.active === true) {
-    throw new LiveRunError(
-      `plugin ${PLUGIN_NAME} is still active after rollback (moved: ${moved.join(", ") || "none"}; folder ${files.dir})`,
-    )
-  }
-  say(options, `rollback: plugin ${PLUGIN_NAME} inert (${String(plugin.reason ?? plugin.error ?? "unavailable")})`)
-  report(options, { step: "rollback", plugin, moved })
+function rollback(options: Options): void {
+  const { workspaceId } = assertHostJoined(filesOf(options))
+  const moved = leaveTeam(options.stateDir, workspaceId)
+  say(options, `rollback: moved ${moved.from} to ${moved.to}`)
+  report(options, { step: "rollback", moved })
 }
 
-async function status(options: Options): Promise<void> {
+function status(options: Options): void {
   const plugin = pluginStatus()
   say(options, `status: ${JSON.stringify(plugin)}`)
   report(options, { step: "status", plugin })
@@ -448,19 +481,25 @@ async function status(options: Options): Promise<void> {
 async function main(argv: string[]): Promise<void> {
   const { step, options } = parseOptions(argv)
   switch (step) {
-    case "join": return joinStep(options)
-    case "seat": return seatStep(options)
-    case "restart": return restart(options)
-    case "capture": return capture(options)
-    case "rollback": return rollback(options)
-    case "status": return status(options)
+    case "join":
+      return joinStep(options)
+    case "seat":
+      return seatStep(options)
+    case "restart":
+      return restart(options)
+    case "capture":
+      return capture(options)
+    case "rollback":
+      return rollback(options)
+    case "status":
+      return status(options)
     case "all": {
-      if (existsSync(filesOf(options).join) && !options.code) {
+      if (!options.code) {
         say(options, `all: already joined (${filesOf(options).join}); pass --code to re-join`)
       } else {
-        await joinStep(options)
+        joinStep(options)
       }
-      await seatStep(options)
+      seatStep(options)
       await restart(options)
       await capture(options)
       return

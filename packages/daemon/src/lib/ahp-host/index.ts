@@ -121,7 +121,7 @@ export function teamLabel(record: Pick<AhpHostJoinRecord, "workspaceId" | "slug"
 
 /** #44572: one team's alert subject, so a revoke in one team pages for that team alone. */
 export function teamAlertSubject(record: Pick<AhpHostJoinRecord, "workspaceId" | "slug">): string {
-  return `${AHP_HOST_ALERT_SUBJECT} ${teamLabel(record)}`
+  return `${AHP_HOST_ALERT_SUBJECT} ${record.workspaceId}`
 }
 
 /** The long-turn page for one turn: owned by @chief by default, naming the seat, the turn and its age. */
@@ -577,10 +577,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     teams.delete(workspaceId)
     team.stop()
     if (left) {
-      clearTeamAlerts(
-        [teamAlertSubject(team.info.record), teamAlertSubject({ workspaceId })],
-        "this Tribe left the team",
-      )
+      clearTeamAlerts([teamAlertSubject({ workspaceId })], "this Tribe left the team")
     }
     linkLog.info(
       `ahp-host: AHP_TEAM_STOPPED: team ${teamLabel(team.info.record)} (${workspaceId}) stopped: ${why}; every other team's link is untouched`,
@@ -601,13 +598,10 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     const subject = teamAlertSubject(record)
     // Every line this team says names it: several teams share one daemon log.
     const teamLog = {
-      info: (line: string) => linkLog.info(`${line} [team ${label}]`),
-      error: (line: string) => linkLog.error(`${line} [team ${label}]`),
+      info: (line: string) => linkLog.info(`${line} [team ${record.workspaceId}]`),
+      error: (line: string) => linkLog.error(`${line} [team ${record.workspaceId}]`),
     }
-    // Its folder may have paged under its workspace id before its record could be read (no slug then): clear both.
-    for (const named of new Set([subject, teamAlertSubject({ workspaceId: record.workspaceId })])) {
-      alert(named, "AHP_HOST_NOT_JOINED", "resolved", `team ${label} holds a usable host secret and join record`)
-    }
+    alert(subject, "AHP_HOST_NOT_JOINED", "resolved", `team ${label} holds a usable host secret and join record`)
     const tables = createHostTables()
     registerLinkRows(tables)
     const lane = options.lane?.(info)

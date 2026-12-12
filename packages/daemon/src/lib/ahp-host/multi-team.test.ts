@@ -473,6 +473,12 @@ describe("#44572 one Tribe, two Hightea teams", () => {
     expect(ender?.ownsBall("ball-3")).toBe(false)
   })
 
+  it("keeps revocation alarms separate when staging and production share a slug", () => {
+    expect(teamAlertSubject({ workspaceId: "ws_stage", slug: "hh" })).not.toBe(
+      teamAlertSubject({ workspaceId: "ws_prod", slug: "hh" }),
+    )
+  })
+
   it("T4: A gets 4003; B stays up and keeps serving; only A's alert subject fires, naming A, and A is not redialed", async () => {
     const { a, b, host } = await twoTeams()
     const before = host.alerts.length
@@ -490,7 +496,7 @@ describe("#44572 one Tribe, two Hightea teams", () => {
       subject: teamAlertSubject({ workspaceId: a.workspaceId, slug: "team-a" }),
       condition: "AHP_LINK_REVOKED",
     })
-    expect(fired[0]!.subject).toBe("ahp-host team-a")
+    expect(fired[0]!.subject).toBe("ahp-host ws_team_a")
     expect(String(fired[0]!.summary)).toContain("team team-a")
     expect(String(fired[0]!.summary)).toContain("host_a")
     expect(String(fired[0]!.summary)).not.toContain("team-b")
