@@ -14,6 +14,8 @@ import { NOTIFICATION_ONLY_MARKER } from "../src/lib/notification-only.ts"
 import { deliveryLedgerPath, loadDeliveryLedger } from "../src/lib/delivery-ledger.ts"
 import { buildFleetDeliveryReport } from "../src/lib/delivery-report.ts"
 import { launchEnvironment } from "./launch-token.ts"
+import { tribeLaunchDelivery, tribeToolCatalogDigest, tribeUnjoinedToolList } from "../src/lib/mcp-surface.ts"
+import { toolListForDeliveryCapability } from "../src/lib/tools-list.ts"
 
 /**
  * The environment a spawned fixture runs in: the runner's own, minus every
@@ -574,6 +576,50 @@ describe("stdio adapter delivery modes", () => {
     daemon = undefined
     rmSync(tmpDir, { recursive: true, force: true })
   })
+
+  // @failure 44360: a host keeps its old tools across a supervised adapter replacement.
+  // @level l2 @consumer MCP host with an initialized session and a cached tools/list response
+  it.each(["added", "unchanged", "joined push", "unlisted"])(
+    "refreshes a replaced adapter catalog only on change: %s",
+    async (state) => {
+      const socketPath = join(tmpDir, "tribe.sock")
+      daemon = await spawnFakeDaemon(socketPath, {})
+      const delivery = state === "joined push" ? "push" : "pull"
+      const launch = tribeLaunchDelivery({ TRIBE_DELIVERY: delivery })
+      const tools =
+        state === "joined push" ? toolListForDeliveryCapability(launch.configured) : tribeUnjoinedToolList(launch)
+      const cached = state === "added" ? tools.filter((tool) => tool.name !== "hightea.turn.end") : tools
+      child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+        cwd: tmpDir,
+        env: {
+          ...fixtureEnv(),
+          TRIBE_DELIVERY: delivery,
+          TRIBE_PLUGIN_ADAPTER_CHILD: "1",
+          TRIBE_PLUGIN_PROVIDER_PARENT_PID: String(process.pid),
+          TRIBE_PLUGIN_HANDOVER_CATALOG: state === "unlisted" ? undefined : tribeToolCatalogDigest(cached),
+          TRIBE_NO_AUTOSTART: "1",
+          DEBUG_LOG: join(tmpDir, "adapter.log"),
+        },
+        stdio: ["pipe", "pipe", "pipe", "ipc"],
+      }) as ChildProcessWithoutNullStreams // Node's typed pipe overload accepts exactly three descriptors.
+      const messages: unknown[] = []
+      child.on("message", (message) => messages.push(message))
+      const stdout = collectStdoutJson(child)
+      const changes = () => stdout.filter((line) => line.method === "notifications/tools/list_changed")
+      if (state === "added") await waitForStdout(child, stdout, () => changes().length > 0)
+      // The same host can re-list without initializing the replacement.
+      const list = await writeJsonAndWaitForLine(child, toolsListPayload(2), (line) => line.id === 2)
+      const listed = (list.result as { tools: typeof tools }).tools
+      expect(listed.some((tool) => tool.name === "hightea.turn.end")).toBe(true)
+      expect(changes()).toHaveLength(state === "added" ? 1 : 0)
+      await waitForCondition(
+        () => messages.some((message) => !!message && typeof message === "object" && "tribePluginCatalog" in message),
+        "catalog IPC",
+      )
+      expect(messages).toContainEqual({ tribePluginCatalog: tribeToolCatalogDigest(listed) })
+    },
+    20_000,
+  )
 
   // @failure 33127: recipient delivery inside an idle hosted seat must start its existing AHP turn.
   // @level l2 @consumer real stdio adapter, authenticated attention drain and fixed-argv wake child.

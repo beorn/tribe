@@ -1498,9 +1498,11 @@ mcp = new Server(TRIBE_MCP_SERVER_INFO, {
 log.info?.(
   `tools/list omits ${CLI_ONLY_TOOLS.size} CLI-covered verbs: ${[...CLI_ONLY_TOOLS].map(([name, cli]) => `${name} (${cli})`).join("; ")}`,
 )
-mcp.setRequestHandler(ListToolsRequestSchema, () => ({
-  tools: toolListForDeliveryCapability(currentDeliveryCapability()),
-}))
+mcp.setRequestHandler(ListToolsRequestSchema, () => {
+  const tools = toolListForDeliveryCapability(currentDeliveryCapability())
+  if (PLUGIN_ADAPTER_CHILD) process.send?.({ tribePluginCatalog: tribeToolCatalogDigest(tools) })
+  return { tools }
+})
 
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   const { name, arguments: toolArgs } = req.params
@@ -1677,22 +1679,27 @@ process.stdin.once("close", shutdownAfterHarnessExit)
 // Connect MCP to Claude Code
 await mcp.connect(new StdioServerTransport())
 
-// #42077: this adapter took over a session the plugin supervisor answered while the daemon was down. The host's
-// initialize was the supervisor's to answer and stays the session's (@cto 1074102d condition 3), so it is named here,
-// never re-negotiated. The host cached the catalog the supervisor served; it is told to re-list only when this
-// landing's catalog really differs (condition 4).
+// #42077, #44360: the host keeps its initialization and last list across adapter replacements.
+// Only a degraded supervisor answered initialize itself. A previous adapter may have served
+// either delivery description, even before this one's daemon has acknowledged its join.
 const handoverCatalog = process.env[TRIBE_PLUGIN_HANDOVER_CATALOG_ENV]
 if (handoverCatalog !== undefined) {
-  const hostInitialize = process.env[TRIBE_PLUGIN_HOST_INITIALIZE_ENV] ?? "null"
+  const hostInitialize = process.env[TRIBE_PLUGIN_HOST_INITIALIZE_ENV]
   const landingCatalog = tribeToolCatalogDigest(tribeUnjoinedToolList(LAUNCH_DELIVERY))
-  const differs = handoverCatalog !== "" && handoverCatalog !== landingCatalog
+  const differs =
+    handoverCatalog !== "" &&
+    handoverCatalog !== landingCatalog &&
+    (hostInitialize !== undefined ||
+      handoverCatalog !== tribeToolCatalogDigest(toolListForDeliveryCapability(DELIVERY_CAPABILITY)))
   log.info?.(
-    `took over a degraded session from the plugin supervisor; host initialize ${hostInitialize.slice(0, 300)}; ` +
+    (hostInitialize === undefined
+      ? "replaced the previous adapter; "
+      : `took over a degraded session from the plugin supervisor; host initialize ${hostInitialize.slice(0, 300)}; `) +
       (handoverCatalog === ""
         ? "the host had not listed tools"
         : differs
           ? `served catalog ${handoverCatalog} differs from this landing's ${landingCatalog}: sending tools/list_changed`
-          : `catalog ${landingCatalog} unchanged`),
+          : `catalog ${handoverCatalog} unchanged`),
   )
   if (differs) {
     void mcp.sendToolListChanged().catch((error: unknown) => {

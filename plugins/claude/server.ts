@@ -187,6 +187,8 @@ async function superviseAdapter(): Promise<void> {
   // reports the signature after it writes the banner; every later spawn is seeded
   // with it and announces only when the acknowledged mode differs.
   let announcedDelivery: string | undefined
+  // The host keeps its last tools/list response across child replacements until it lists again.
+  let servedCatalog: string | undefined
   let claimWatch: SupervisorClaimWatch | null = null
   // #42077: set once a cold start answered the host itself; the stdin proxy exists once a landing adapter took over.
   let degraded: DegradedServer | null = null
@@ -297,14 +299,12 @@ async function superviseAdapter(): Promise<void> {
     // #42077 handover: the first spawn after a degraded start takes the session over as a respawn. The host's
     // stdin has been read by the supervisor, so from here on it reaches every adapter through a pipe the supervisor
     // feeds: first the bytes read but not yet parsed, then everything after (@cto 1074102d condition 2).
-    let handoverEnv: Record<string, string> = {}
+    let hostInitialize: string | undefined
     if (degraded !== null && stdinProxy === null) {
       const handover = degraded.handover()
       stdinProxy = startStdinProxy(process.stdin, handover.remainder)
-      handoverEnv = {
-        [TRIBE_PLUGIN_HANDOVER_CATALOG_ENV]: handover.servedCatalogDigest ?? "",
-        [TRIBE_PLUGIN_HOST_INITIALIZE_ENV]: JSON.stringify(handover.hostInitialize),
-      }
+      servedCatalog = handover.servedCatalogDigest ?? ""
+      hostInitialize = JSON.stringify(handover.hostInitialize)
     }
     const stdio: Array<"inherit" | "pipe" | "ignore" | "ipc" | number> = [
       stdinProxy === null ? "inherit" : "pipe",
@@ -322,11 +322,12 @@ async function superviseAdapter(): Promise<void> {
           exitRecord.path,
           announcedDelivery,
         ),
-        ...handoverEnv,
+        [TRIBE_PLUGIN_HANDOVER_CATALOG_ENV]: servedCatalog,
+        [TRIBE_PLUGIN_HOST_INITIALIZE_ENV]: hostInitialize,
       },
     })
     if (stdinProxy !== null && active.stdin !== null) stdinProxy.attach(active.stdin)
-    const handedOver = Object.keys(handoverEnv).length > 0
+    const handedOver = hostInitialize !== undefined
     if (handedOver) {
       process.stderr.write(
         `tribe plugin supervisor: degraded session handed to the landing adapter (pid ${active.pid ?? "unknown"}, root ${codeRoot})\n`,
@@ -334,7 +335,19 @@ async function superviseAdapter(): Promise<void> {
     }
     firstSpawn = false
     let registrationLogged = !handedOver
-    active.on("message", (message) => {
+    const child = active
+    child.on("message", (message) => {
+      if (active !== child) return
+      if (
+        typeof message === "object" &&
+        message !== null &&
+        "tribePluginCatalog" in message &&
+        typeof message.tribePluginCatalog === "string" &&
+        /^[0-9a-f]{32}$/u.test(message.tribePluginCatalog)
+      ) {
+        servedCatalog = message.tribePluginCatalog
+        return
+      }
       const identity = supervisedIdentity(message)
       if (identity !== undefined) {
         resumeName = identity.name
