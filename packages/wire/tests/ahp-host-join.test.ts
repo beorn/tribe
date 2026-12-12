@@ -12,7 +12,7 @@ import { tmpdir } from "node:os"
 import { join as joinPath } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import wirePackage from "../package.json" with { type: "json" }
-import { runAhpJoin } from "../src/cli/ahp.ts"
+import { runAhpJoin, runAhpLeave, runAhpMigrate } from "../src/cli/ahp.ts"
 import {
   AHP_JOIN_CODES,
   AhpHostFileError,
@@ -20,9 +20,13 @@ import {
   ahpHostPaths,
   ahpHostStateDir,
   ensureHostSecret,
+  ensureInstallationKey,
   join,
+  joiningPaths,
   readHostSecret,
   readJoinRecord,
+  teamPaths,
+  writeJoinRecord,
 } from "../src/lib/ahp-host-join.ts"
 
 const dirs: string[] = []
@@ -114,6 +118,8 @@ function fakeFetch(answer: Answer | (() => never)) {
 }
 
 const RECEIPT = { workspaceId: "ws_abc123", hostId: "host_req_1", state: "registered" }
+/** #44572: a join writes the team's own folder, teams/<workspaceId>/, under the host root `paths.dir`. */
+const teamOf = (paths: { dir: string }) => teamPaths(paths.dir, RECEIPT.workspaceId)
 
 describe("ahp-host join", () => {
   it("posts the minted secret as Bearer credentialSecret with Tribe's version, and stores {workspaceId, hostId} 0600", async () => {
@@ -126,7 +132,8 @@ describe("ahp-host join", () => {
       paths,
       fetch: fetcher,
     })
-    const secret = readHostSecret(paths)
+    const team = teamOf(paths)
+    const secret = readHostSecret(team)
     expect(calls).toHaveLength(1)
     expect(calls[0]!.url).toBe("https://hightea.example/api/ws/hab%20one/join/ABCD-1234")
     expect(calls[0]!.init.method).toBe("POST")
@@ -135,10 +142,12 @@ describe("ahp-host join", () => {
       pluginVersion: wirePackage.version,
       ahpdVersion: wirePackage.version,
     })
-    expect(record).toEqual({ origin: "https://hightea.example", ...RECEIPT })
-    expect(readJoinRecord(paths)).toEqual(record)
-    expect(mode(paths.join)).toBe(0o600)
-    expect(readFileSync(paths.join, "utf8")).not.toContain(secret)
+    expect(record).toEqual({ origin: "https://hightea.example", ...RECEIPT, slug: "hab one", home: true, dir: team.dir })
+    const { dir: _dir, ...stored } = record
+    expect(readJoinRecord(team)).toEqual(stored)
+    expect(mode(team.join)).toBe(0o600)
+    expect(mode(team.dir)).toBe(0o700)
+    expect(readFileSync(team.join, "utf8")).not.toContain(secret)
   })
 
   it.each([
@@ -180,8 +189,10 @@ describe("ahp-host join", () => {
       expect((error as AhpJoinError).code).toBe(code)
       expect(AHP_JOIN_CODES).toContain(code)
       expect((error as Error).message).not.toContain("server prose")
-      expect((error as Error).message).not.toContain(readHostSecret(paths))
+      // The secret waits in joining/ for a retry; no team folder is written.
+      expect((error as Error).message).not.toContain(readHostSecret(joiningPaths(paths.dir, "https://hightea.example", "t")))
       expect(codeOf(() => readJoinRecord(paths))).toBe("AHP_HOST_JOIN_MISSING")
+      expect(codeOf(() => readJoinRecord(teamOf(paths)))).toBe("AHP_HOST_JOIN_MISSING")
     },
   )
 
@@ -246,8 +257,14 @@ describe("ahp-host join keeps the agent member", () => {
     const { fetcher } = fakeFetch({ status: 200, body: { ...RECEIPT, agentMemberId: "mem_agent_7" } })
     const record = await join({ origin: "https://h.example", teamSlug: "t", code: "c", paths, fetch: fetcher })
     expect(record.agentMemberId).toBe("mem_agent_7")
-    expect(readJoinRecord(paths)).toEqual({ origin: "https://h.example", ...RECEIPT, agentMemberId: "mem_agent_7" })
-    expect(mode(paths.join)).toBe(0o600)
+    expect(readJoinRecord(teamOf(paths))).toEqual({
+      origin: "https://h.example",
+      ...RECEIPT,
+      agentMemberId: "mem_agent_7",
+      slug: "t",
+      home: true,
+    })
+    expect(mode(teamOf(paths).join)).toBe(0o600)
   })
 
   it("refuses a receipt whose agentMemberId is not an id", async () => {
@@ -286,7 +303,12 @@ describe("tribe ahp join", () => {
     ).toBe(0)
     expect(run.out[0]).toBe("Joined https://h.example team hab1 as host host_req_1 (workspace ws_abc123, registered).")
     expect(run.out[1]).toBe("agentMemberId: mem_agent_7")
-    const secret = readHostSecret(paths)
+    // #44572: no restart line; a running host starts the team from its rescan.
+    expect(run.out[2]).toBe(
+      `Saved in ${teamOf(paths).dir} (home team: its link asserts this computer's origin). A running Tribe daemon that serves a team already starts this one's link within 5 s; one that served none starts it at its next start.`,
+    )
+    expect(run.out.join("\n")).not.toContain("Restart Wire")
+    const secret = readHostSecret(teamOf(paths))
     expect([...run.out, ...run.err].join("\n")).not.toContain(secret)
     expect(run.err).toEqual([])
   })
@@ -313,9 +335,17 @@ describe("tribe ahp join", () => {
     ).toBe(0)
     expect(run.out).toEqual([])
     expect(run.json).toEqual([
-      { ok: true, origin: "https://h.example", ...RECEIPT, agentMemberId: "mem_agent_7", stateDir: paths.dir },
+      {
+        ok: true,
+        origin: "https://h.example",
+        ...RECEIPT,
+        agentMemberId: "mem_agent_7",
+        slug: "hab1",
+        home: true,
+        stateDir: teamOf(paths).dir,
+      },
     ])
-    expect(JSON.stringify(run.json)).not.toContain(readHostSecret(paths))
+    expect(JSON.stringify(run.json)).not.toContain(readHostSecret(teamOf(paths)))
   })
 
   it.each([
@@ -357,6 +387,68 @@ describe("tribe ahp join", () => {
     const program = new Command("tribe")
     registerAhpCommands(program)
     const ahp = program.commands.find((command) => command.name() === "ahp")
-    expect(ahp?.commands.map((command) => command.name())).toEqual(["join", "turn-end"])
+    expect(ahp?.commands.map((command) => command.name())).toEqual(["join", "leave", "migrate", "turn-end"])
+  })
+})
+
+describe("#44572 tribe ahp leave and migrate", () => {
+  function io() {
+    const out: string[] = []
+    const err: string[] = []
+    const json: unknown[] = []
+    return {
+      out,
+      err,
+      json,
+      io: {
+        out: (line: string) => void out.push(line),
+        err: (line: string) => void err.push(line),
+        json: async (value: unknown) => void json.push(value),
+      },
+    }
+  }
+
+  it("leave moves one team's folder to left/ by slug, and refuses an unknown team by name", async () => {
+    const paths = freshPaths()
+    const { fetcher } = fakeFetch({ status: 200, body: RECEIPT })
+    await join({ origin: "https://h.example", teamSlug: "hab1", code: "c", paths, fetch: fetcher })
+    const run = io()
+    const now = new Date("2026-12-12T09:30:00Z")
+    expect(await runAhpLeave({ team: "hab1" }, run.io, { paths, now })).toBe(0)
+    const kept = joinPath(paths.dir, "left", "ws_abc123-2026-12-12T09-30-00Z")
+    expect(run.out).toEqual([
+      `Left team hab1 (ws_abc123): its folder is kept in ${kept}.`,
+      "A running Tribe daemon stops this team's link within 5 s; every other team's link stays up.",
+    ])
+    expect(readJoinRecord({ dir: kept, join: joinPath(kept, "host-join.json"), secret: "" }).workspaceId).toBe("ws_abc123")
+    expect(codeOf(() => readJoinRecord(teamOf(paths)))).toBe("AHP_HOST_JOIN_MISSING")
+    const again = io()
+    expect(await runAhpLeave({ team: "hab1" }, again.io, { paths })).toBe(1)
+    expect(again.err[0]).toMatch(/^tribe ahp leave: AHP_LEAVE_UNKNOWN: no joined team is "hab1"/u)
+    expect(await runAhpLeave({}, again.io, { paths })).toBe(2)
+  })
+
+  it("migrate --dry-run prints the moves of a one-team folder and changes nothing; without --dry-run it refuses", async () => {
+    const paths = freshPaths()
+    ensureHostSecret(paths)
+    writeJoinRecord(paths, { origin: "https://h.example", ...RECEIPT, state: "registered" })
+    ensureInstallationKey(paths)
+    const before = readFileSync(paths.join, "utf8")
+    const run = io()
+    expect(await runAhpMigrate({ dryRun: true }, run.io, { paths })).toBe(0)
+    expect(run.out[0]).toBe(
+      `would migrate team ws_abc123 into ${teamOf(paths).dir} (the daemon does this at its next start, holding the host lock):`,
+    )
+    expect(run.out).toContain(
+      `  link   ${paths.secret} -> ${teamOf(paths).secret}  (hard link: the same file under its team folder, nothing rewritten)`,
+    )
+    expect(run.out).toContain(
+      `  keep   ${joinPath(paths.dir, "installation-key")}  (stays at the root: one key and one lock for every team)`,
+    )
+    expect(readFileSync(paths.join, "utf8")).toBe(before)
+    expect(codeOf(() => readJoinRecord(teamOf(paths)))).toBe("AHP_HOST_JOIN_MISSING")
+    const refused = io()
+    expect(await runAhpMigrate({}, refused.io, { paths })).toBe(2)
+    expect(refused.err[0]).toMatch(/AHP_MIGRATE_DAEMON_ONLY/u)
   })
 })

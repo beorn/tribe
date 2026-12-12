@@ -6,9 +6,22 @@
  * stdout carries only the result (the host, and the agent member the join created when it named one); a refusal goes to
  * stderr (or `{ok:false}` with --json) with its code, and the exit is nonzero: 2 for bad input, 1 for a refused join.
  * Origin and team are flags: Tribe has no Hightea config to read them from.
+ *
+ * #44572: a Tribe joins several teams, one folder each (`teams/<workspaceId>/`); the running daemon's host starts a new
+ * team's link from its 5 s rescan. `tribe ahp leave --team <slug|ws>` moves one team's folder to `left/` and the
+ * rescan stops that link alone. `tribe ahp migrate --dry-run` prints how the daemon will move a one-team folder.
  */
 import type { Command } from "@silvery/commander"
-import { AhpHostFileError, AhpJoinError, ahpHostPaths, type AhpHostPaths, join } from "../lib/ahp-host-join.ts"
+import {
+  AhpHostFileError,
+  AhpJoinError,
+  AhpLeaveError,
+  ahpHostPaths,
+  formatMigrationPlan,
+  join,
+  leaveTeam,
+  planMigration,
+} from "../lib/ahp-host-join.ts"
 import { readFileSync } from "node:fs"
 import { oneShotRegisterParams, readLaunchInboxTargetFromEnvironment, resolveLaunchSeat } from "../launch-seat.ts"
 import { readUnverifiedTokenClaims } from "../lib/identity-token.ts"
@@ -36,7 +49,7 @@ export interface AhpJoinArgs {
 export async function runAhpJoin(
   args: AhpJoinArgs,
   io: AhpJoinIo,
-  options: { readonly fetch?: typeof fetch; readonly paths?: AhpHostPaths } = {},
+  options: { readonly fetch?: typeof fetch; readonly paths?: { readonly dir: string } } = {},
 ): Promise<number> {
   const paths = options.paths ?? ahpHostPaths()
   try {
@@ -59,8 +72,9 @@ export async function runAhpJoin(
       paths,
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     })
+    const { dir, ...stored } = record
     if (args.json) {
-      await io.json({ ok: true, ...record, stateDir: paths.dir })
+      await io.json({ ok: true, ...stored, stateDir: dir })
       return 0
     }
     io.out(
@@ -71,7 +85,9 @@ export async function runAhpJoin(
         ? "agentMemberId: none (the team's answer named no agent member for this host)"
         : `agentMemberId: ${record.agentMemberId}`,
     )
-    io.out(`Saved in ${paths.dir}. Restart Wire to start the link.`)
+    io.out(
+      `Saved in ${dir}${record.home === true ? " (home team: its link asserts this computer's origin)" : ""}. A running Tribe daemon that serves a team already starts this one's link within 5 s; one that served none starts it at its next start.`,
+    )
     return 0
   } catch (error) {
     const named = error instanceof AhpJoinError || error instanceof AhpHostFileError
@@ -210,11 +226,75 @@ export async function runAhpTurnEnd(
   }
   return 0
 }
+/** #44572: `tribe ahp leave --team <slug|ws> [--json]`. Returns the exit code. */
+export async function runAhpLeave(
+  args: { readonly team?: string; readonly json?: boolean },
+  io: AhpJoinIo,
+  options: { readonly paths?: { readonly dir: string }; readonly now?: Date } = {},
+): Promise<number> {
+  const root = (options.paths ?? ahpHostPaths()).dir
+  const team = args.team?.trim() ?? ""
+  try {
+    if (team === "") {
+      throw new AhpLeaveError("AHP_LEAVE_UNKNOWN", "--team <slug|workspaceId> is required; usage: tribe ahp leave --team <slug|ws>")
+    }
+    const left = leaveTeam(root, team, options.now)
+    if (args.json) await io.json({ ok: true, ...left })
+    else {
+      io.out(`Left team ${left.slug ?? left.workspaceId} (${left.workspaceId}): its folder is kept in ${left.to}.`)
+      io.out("A running Tribe daemon stops this team's link within 5 s; every other team's link stays up.")
+    }
+    return 0
+  } catch (error) {
+    const named = error instanceof AhpLeaveError || error instanceof AhpHostFileError
+    const code = named ? error.code : "AHP_LEAVE_FAILED"
+    const message = named ? error.message : `AHP_LEAVE_FAILED: ${error instanceof Error ? error.message : String(error)}`
+    if (args.json) await io.json({ ok: false, code, error: message })
+    else io.err(`tribe ahp leave: ${message}`)
+    return team === "" ? 2 : 1
+  }
+}
+
+/** #44572: `tribe ahp migrate --dry-run [--json]`: what the daemon's next start moves; changes nothing. */
+export async function runAhpMigrate(
+  args: { readonly dryRun?: boolean; readonly json?: boolean },
+  io: AhpJoinIo,
+  options: { readonly paths?: { readonly dir: string } } = {},
+): Promise<number> {
+  const root = (options.paths ?? ahpHostPaths()).dir
+  if (!args.dryRun) {
+    const message =
+      "AHP_MIGRATE_DAEMON_ONLY: the Tribe daemon migrates at its next start, holding the host lock; pass --dry-run to see the moves"
+    if (args.json) await io.json({ ok: false, code: "AHP_MIGRATE_DAEMON_ONLY", error: message })
+    else io.err(`tribe ahp migrate: ${message}`)
+    return 2
+  }
+  try {
+    const plan = planMigration(root)
+    if (args.json) await io.json({ ok: true, root, ...plan })
+    else for (const line of formatMigrationPlan(root, plan)) io.out(line)
+    return 0
+  } catch (error) {
+    const named = error instanceof AhpHostFileError
+    const code = named ? error.code : "AHP_MIGRATE_FAILED"
+    const message = named ? error.message : `AHP_MIGRATE_FAILED: ${error instanceof Error ? error.message : String(error)}`
+    if (args.json) await io.json({ ok: false, code, error: message })
+    else io.err(`tribe ahp migrate: ${message}`)
+    return 1
+  }
+}
+
+const stdio: AhpJoinIo = {
+  out: (line) => process.stdout.write(`${line}\n`),
+  err: (line) => process.stderr.write(`${line}\n`),
+  json: (value) => writeJsonStdout(value),
+}
+
 export function registerAhpCommands(program: Command): void {
-  const ahp = program.command("ahp").description("This Tribe as an AHP host for a Hightea team")
+  const ahp = program.command("ahp").description("This Tribe as an AHP host for one or more Hightea teams")
   ahp
     .command("join")
-    .description("Join a Hightea team as its AHP host, once, with a host code from the team's Add a computer dialog")
+    .description("Join one more Hightea team as its AHP host, with a host code from the team's Add a computer dialog")
     .argument("[code]", "the one-use host code (lives 10 minutes)")
     .option("--origin <url>", "the team's Hightea address, e.g. https://hightea.example")
     .option("--team <slug>", "the team's slug")
@@ -228,6 +308,22 @@ export function registerAhpCommands(program: Command): void {
           json: (value) => writeJsonStdout(value),
         },
       )
+    })
+  ahp
+    .command("leave")
+    .description("Leave one Hightea team: its folder moves to left/ and the running host stops that team's link only")
+    .option("--team <slug|ws>", "the team's slug (as joined) or workspace id")
+    .option("--json", "Emit machine-readable JSON", false)
+    .action(async (opts: { team?: string; json?: boolean }) => {
+      process.exitCode = await runAhpLeave({ team: opts.team, json: Boolean(opts.json) }, stdio)
+    })
+  ahp
+    .command("migrate")
+    .description("Show how the daemon moves a one-team ahp-host folder into teams/<workspaceId>/ (changes nothing)")
+    .option("--dry-run", "print the moves; required (the daemon itself migrates at its next start)", false)
+    .option("--json", "Emit machine-readable JSON", false)
+    .action(async (opts: { dryRun?: boolean; json?: boolean }) => {
+      process.exitCode = await runAhpMigrate({ dryRun: Boolean(opts.dryRun), json: Boolean(opts.json) }, stdio)
     })
   ahp
     .command("turn-end")

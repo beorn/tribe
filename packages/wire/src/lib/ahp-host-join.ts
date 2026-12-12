@@ -3,20 +3,32 @@
  * (ahp-host-secret.ts), presents it as `credentialSecret` on the team's join route (the body ahpd-ext-hi join.ts sends),
  * and keeps the answer's `{workspaceId, hostId, state, agentMemberId?}` beside the secret. The Gateway stores only the
  * secret's digest; nothing returns it. The daemon's ahp-host plugin reads both files through this module.
+ *
+ * #44572: one Tribe joins several teams. Each join writes its own `teams/<workspaceId>/` folder (ahp-host-layout.ts):
+ * the secret is minted in `joining/` first (Hightea names the workspace only in its answer), and the folder is renamed
+ * into `teams/` complete, so the running host's rescan starts that team's link with no restart. Only a second join of
+ * the same team is refused.
  */
+import { existsSync, renameSync } from "node:fs"
+import { join as joinPath } from "node:path"
 import wirePackage from "../../package.json" with { type: "json" }
 import {
   type AhpHostJoinRecord,
-  type AhpHostPaths,
   ahpHostPaths,
   ensureHostSecret,
   isJoinRecord,
+  leftDir,
+  privateDir,
   readJoinRecord,
   AhpHostFileError,
+  teamPaths,
+  teamsDir,
   writeJoinRecord,
 } from "./ahp-host-secret.ts"
+import { folderStamp, homeFor, joiningPaths, scanTeams } from "./ahp-host-layout.ts"
 
 export * from "./ahp-host-secret.ts"
+export * from "./ahp-host-layout.ts"
 
 /**
  * Who joins and answers the Gateway: Tribe's published package and its real version (@cto 12:10 ruling 3: never a faked
@@ -33,6 +45,7 @@ export const AHP_JOIN_CODES = [
   "AHP_JOIN_INPUT_INVALID",
   "AHP_JOIN_ORIGIN_CLEARTEXT",
   "AHP_JOIN_ALREADY_JOINED",
+  "AHP_JOIN_MIGRATION_PENDING",
   "AHP_JOIN_CODE_UNKNOWN",
   "AHP_JOIN_CODE_EXPIRED",
   "AHP_JOIN_CANCELLED",
@@ -67,8 +80,14 @@ export interface JoinOptions {
   readonly teamSlug: string
   /** The one-use host code the team's Add a computer dialog mints (10 minutes). */
   readonly code: string
-  readonly paths?: AhpHostPaths
+  /** The host's root folder (`dir`, default {@link ahpHostPaths}); the team's own folder is `teams/<workspaceId>/` in it. */
+  readonly paths?: { readonly dir: string }
   readonly fetch?: typeof fetch
+}
+
+/** What a join stored, and the team folder it stored it in. */
+export interface JoinResult extends AhpHostJoinRecord {
+  readonly dir: string
 }
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"])
@@ -196,24 +215,47 @@ function required(name: string, value: string | undefined): string {
   return value.trim()
 }
 
+/** Every joined team's record, each said with its folder (an unreadable one is skipped: the daemon names it). */
+function joinedRecords(root: string): Array<{ readonly record: AhpHostJoinRecord; readonly dir: string }> {
+  const out: Array<{ record: AhpHostJoinRecord; dir: string }> = []
+  for (const team of scanTeams(root).teams) {
+    try {
+      out.push({ record: readJoinRecord(team.paths), dir: team.paths.dir })
+    } catch (error) {
+      if (!(error instanceof AhpHostFileError)) throw error
+    }
+  }
+  return out
+}
+
 /**
- * Redeem a host code. Mints the secret first when absent, so a retried join presents the same one. Refuses by name when
- * this Tribe already holds a join: one Tribe is one host.
+ * Redeem a host code for one more team. The secret is minted in this origin and slug's `joining/` folder when absent, so
+ * a retried join presents the same one. Refuses by name a team this Tribe has joined already (same slug at the same
+ * origin before the code is spent; same workspace after), and a one-team folder the daemon has not migrated yet.
  */
-export async function join(opts: JoinOptions): Promise<AhpHostJoinRecord> {
+export async function join(opts: JoinOptions): Promise<JoinResult> {
   const origin = normalizeOrigin(required("origin", opts.origin))
   const teamSlug = required("team", opts.teamSlug)
   const code = required("code", opts.code)
-  const paths = opts.paths ?? ahpHostPaths()
-  try {
-    const existing = readJoinRecord(paths)
+  const root = (opts.paths ?? ahpHostPaths()).dir
+  if (existsSync(ahpHostPaths(root).join)) {
+    const legacy = readJoinRecord(ahpHostPaths(root))
+    if (!existsSync(teamPaths(root, legacy.workspaceId).join)) {
+      throw new AhpJoinError(
+        "AHP_JOIN_MIGRATION_PENDING",
+        `${root} still holds one team (${legacy.workspaceId}) in the old one-team layout; restart the Tribe daemon once so it moves that team into teams/ (\`tribe ahp migrate --dry-run\` shows the moves), then join again`,
+      )
+    }
+  }
+  const joined = joinedRecords(root)
+  const same = joined.find(({ record }) => record.origin === origin && record.slug === teamSlug)
+  if (same !== undefined) {
     throw new AhpJoinError(
       "AHP_JOIN_ALREADY_JOINED",
-      `this Tribe is already host ${existing.hostId} of ${existing.origin} (${paths.join}); remove the folder ${paths.dir} to join afresh`,
+      `this Tribe is already host ${same.record.hostId} of team ${teamSlug} (${same.record.workspaceId}) at ${origin} (${same.dir}); \`tribe ahp leave --team ${teamSlug}\` first to join it afresh`,
     )
-  } catch (error) {
-    if (!(error instanceof AhpHostFileError && error.code === "AHP_HOST_JOIN_MISSING")) throw error
   }
+  const paths = joiningPaths(root, origin, teamSlug)
   const secret = ensureHostSecret(paths)
   const body = {
     // The members route reads `Bearer <secret>` and hashes only the secret (hi-ahp-ext host-credential.ts).
@@ -250,20 +292,37 @@ export async function join(opts: JoinOptions): Promise<AhpHostJoinRecord> {
     )
   }
   const fields = typeof receipt === "object" && receipt !== null ? (receipt as Record<string, unknown>) : {}
-  const record = {
+  const received = {
     origin,
     workspaceId: fields.workspaceId,
     hostId: fields.hostId,
     state: fields.state,
     ...(fields.agentMemberId === undefined ? {} : { agentMemberId: fields.agentMemberId }),
+    slug: teamSlug,
   }
-  if (!isJoinRecord(record)) {
+  if (!isJoinRecord(received)) {
     throw new AhpJoinError(
       "AHP_JOIN_RECEIPT_INVALID",
       `${origin} answered a receipt without a valid workspaceId, hostId and state (or with an invalid agentMemberId)`,
       response.status,
     )
   }
+  const target = teamPaths(root, received.workspaceId)
+  if (existsSync(target.dir)) {
+    // Hightea registered a new host for a team this Tribe already serves (a migrated folder has no slug to match
+    // first). The new host's secret is kept in left/, never in the joined team's folder.
+    const kept = joinPath(leftDir(root), `${received.workspaceId}-duplicate-${folderStamp(new Date())}`)
+    privateDir(leftDir(root))
+    renameSync(paths.dir, kept)
+    throw new AhpJoinError(
+      "AHP_JOIN_ALREADY_JOINED",
+      `this Tribe already serves workspace ${received.workspaceId} (${target.dir}); Hightea registered a second host ${received.hostId} for it, which this Tribe will not dial: revoke host ${received.hostId} in the team's settings (its secret is kept in ${kept})`,
+    )
+  }
+  const record: AhpHostJoinRecord = { ...received, home: homeFor(root, origin) }
   writeJoinRecord(paths, record)
-  return record
+  privateDir(teamsDir(root))
+  // One rename publishes the complete folder: the running host's rescan never sees a team without its record.
+  renameSync(paths.dir, target.dir)
+  return { ...record, dir: target.dir }
 }
