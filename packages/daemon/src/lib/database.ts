@@ -454,6 +454,14 @@ export function openDatabase(path: string): Database {
   // `IN`-list on the last column iterates per value, which reintroduces the
   // sort this exists to remove.
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_recipient_kind ON messages(recipient, kind)")
+  // #43526 (@cto 72857997): the fleet unread read walks one entry per direct row
+  // of every listener (59 MB on a 2.8 GB copy). This partial index holds only the
+  // rows the unread predicates can count — an actionable/attention direct message —
+  // keyed (recipient, rowid) so the mailbox cursor is an index range. Enumerating
+  // recipients from it is exact for the unread list: a count above zero implies
+  // this predicate, and tracked-ball recipients come from pending_request below.
+  db.run(`CREATE INDEX IF NOT EXISTS idx_messages_unread_candidates ON messages(recipient, rowid)
+    WHERE kind = 'direct' AND (${ATTENTION_PREDICATE_SQL})`)
   // The archive half of the same retirement lookup. A reply that has already
   // been archived still retires its request, so the journal-sourced predicate
   // probes both tables; without this the archived half stayed a full scan and
@@ -1980,16 +1988,18 @@ export function convergeLaunchRenames(db: Database): string[] {
   for (const rename of saved) {
     const tuple = `launch ${rename.launch_id} parent ${rename.launch_parent_pid}`
     const row = db
-      .prepare("SELECT id, name FROM sessions WHERE launch_id = ? AND launch_parent_pid = ? ORDER BY updated_at DESC LIMIT 1")
+      .prepare(
+        "SELECT id, name FROM sessions WHERE launch_id = ? AND launch_parent_pid = ? ORDER BY updated_at DESC LIMIT 1",
+      )
       .get(rename.launch_id, rename.launch_parent_pid) as { id: string; name: string } | null
     if (row === null) {
       lines.push(`launch_renames converge: dropped "${rename.name}" for ${tuple}: no session row holds that launch`)
       continue
     }
     if (row.name === rename.name) continue
-    const holder = db.prepare("SELECT id FROM sessions WHERE name = ? AND id != ?").get(rename.name, row.id) as
-      | { id: string }
-      | null
+    const holder = db.prepare("SELECT id FROM sessions WHERE name = ? AND id != ?").get(rename.name, row.id) as {
+      id: string
+    } | null
     if (holder !== null) {
       lines.push(
         `launch_renames converge: kept "${row.name}" for ${tuple}, dropped saved "${rename.name}": session ${holder.id} holds that name`,
@@ -2002,7 +2012,8 @@ export function convergeLaunchRenames(db: Database): string[] {
   db.run("DROP TABLE launch_renames")
   // @cto 42d1b1cc (#43676): a fresh store creates the table empty (migration 21), so folding nothing has
   // nothing to say; only a non-empty fold reports its count. Row-level lines above are unaffected.
-  if (saved.length > 0) lines.push(`launch_renames converge: folded ${saved.length} saved renames and dropped the table`)
+  if (saved.length > 0)
+    lines.push(`launch_renames converge: folded ${saved.length} saved renames and dropped the table`)
   return lines
 }
 
@@ -2395,7 +2406,7 @@ function trackedResponseCursorGateSql(ownerParameter: string): string {
 function unreadAttentionSql(recipient: string): string {
   return `
     SELECT m.id, m.ts
-    FROM messages AS m
+    FROM messages AS m INDEXED BY idx_messages_unread_candidates
     WHERE m.recipient = ${recipient}
       AND m.kind = 'direct'
       AND m.sender != ${recipient}
@@ -2623,6 +2634,29 @@ export const NEWEST_SESSION_LEFT_FACT_ARCHIVED_SQL = `
 		ORDER BY ts DESC
 		LIMIT 1
 	`
+
+/** The #43526 fleet-wide unread read, as text so a test can pin its plan.
+ *  Recipients come from the partial candidate index plus pending_request (the
+ *  tracked-ball arm), and each count walks the same index by (recipient, rowid). */
+export const GET_ALL_UNREAD_DMS_SQL = `
+      WITH recipients AS (
+        SELECT DISTINCT recipient
+        -- #29521 ruling 0ce10d30 still forbids an uncovered enumeration, and #43526
+        -- (@cto 72857997) narrowed it to the partial candidate index: a count
+        -- above zero implies this predicate, and pending_request covers the
+        -- tracked-ball recipients, so the list below is unchanged (43 rows,
+        -- 3,379 unread, measured against the 59 MB form).
+        FROM messages INDEXED BY idx_messages_unread_candidates
+        WHERE recipient != '*' AND kind = 'direct' AND ${ATTENTION_PREDICATE_SQL}
+        UNION
+        SELECT recipient FROM pending_request
+      ), unread AS MATERIALIZED (
+        SELECT n.recipient,
+          (SELECT COUNT(*) FROM (${unreadAttentionSql("n.recipient")})) AS count
+        FROM recipients AS n
+      )
+      SELECT recipient, count FROM unread WHERE count > 0
+    `
 
 export function createStatements(db: Database) {
   return {
@@ -3558,24 +3592,7 @@ export function createStatements(db: Database) {
     /** Fleet-wide form of getUnreadDms for health. Keep this beside the
      * per-mailbox query so health cannot drift into counting pending-only
      * incidents or hiding tracked actionables behind an advanced cursor. */
-    getAllUnreadDms: db.prepare(
-      assertSingleStatement(`
-      WITH recipients AS (
-        SELECT DISTINCT recipient
-        -- #29521, CTO ruling 2026-10-15 (0ce10d30): covering enumeration reads
-        -- 13 MB instead of 147 MB. Lock that plan and fail loudly if the index disappears.
-        FROM messages INDEXED BY idx_messages_recipient_kind
-        WHERE recipient != '*' AND kind = 'direct'
-        UNION
-        SELECT recipient FROM pending_request
-      ), unread AS MATERIALIZED (
-        SELECT n.recipient,
-          (SELECT COUNT(*) FROM (${unreadAttentionSql("n.recipient")})) AS count
-        FROM recipients AS n
-      )
-      SELECT recipient, count FROM unread WHERE count > 0
-    `),
-    ),
+    getAllUnreadDms: db.prepare(assertSingleStatement(GET_ALL_UNREAD_DMS_SQL)),
 
     /** Structural tail of the same actionable-mailbox projection. Await
      * supervisors use this cursor/id/type tuple to plan delivery without
