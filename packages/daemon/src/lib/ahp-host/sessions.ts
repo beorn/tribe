@@ -430,7 +430,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       )
     }
     if (roster.byMember(memberId) === undefined) {
-      say("error", "AHP_SEAT_UNKNOWN", `createSession for member ${memberId}, which no seat in the seat file names`)
+      say(
+        "error",
+        "AHP_SEAT_UNKNOWN",
+        `createSession for member ${memberId}, which no seat holds (no Hightea binding, no seat-file memberId); refused, never routed to another seat`,
+      )
       throw new HostRefusal("AGENT_NOT_MAPPED", `member ${memberId} is not a seat of this Tribe host`)
     }
     const known = sessions.get(session)
@@ -585,7 +589,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     const startedAtMs = now()
     const seat = roster.byMember(memberId)
     if (seat === undefined) {
-      say("error", "AHP_SEAT_UNKNOWN", `delivery ${deliveryId}: member ${memberId} is no seat in the seat file`)
+      say(
+        "error",
+        "AHP_SEAT_UNKNOWN",
+        `delivery ${deliveryId}: member ${memberId} is no seat (no Hightea binding, no seat-file memberId)`,
+      )
       ctx.notify("action", turnErrorAction(ids, 0, "AGENT_NOT_MAPPED", "AHP_SEAT_UNKNOWN"))
       return
     }

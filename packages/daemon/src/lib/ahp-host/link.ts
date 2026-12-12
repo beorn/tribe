@@ -14,6 +14,9 @@
  * An initialize that carries Hightea's installation challenge (`_meta["x-hh/computer-installation"]`) is answered with
  * this host's proof beside its capabilities; a challenge for another workspace or host, or one this host cannot sign
  * because its key file is unusable, is refused by name instead (the Gateway then closes 4004 naming the code).
+ *
+ * #40107: a proved challenge's `agentBindings` (absent: none) are handed to `reconcileBindings` before the answer, so
+ * the whole active set Hightea holds is this host's before the Gateway sends its first createSession.
  */
 import type { KeyObject } from "node:crypto"
 import type { AhpLinkCode, HostContext } from "./contract.ts"
@@ -91,6 +94,11 @@ export interface HostLinkOptions {
    */
   readonly installationKey?: () => KeyObject
   readonly serverInfo: { readonly name: string; readonly version: string }
+  /**
+   * #40107: called with a proved installation challenge's `agentBindings` (undefined when the Gateway sent none), to
+   * replace this host's bindings whole. A HostRefusal refuses the initialize by its code.
+   */
+  readonly reconcileBindings?: (agentBindings: unknown) => void
   /** Fires on every up/down: up once initialize is answered, down on any loss. Seats read unwakable while down. */
   readonly onLinkChange?: (up: boolean) => void
   /** Fires once when the Gateway closes this host for good (4003/4004); the link stays down after it. */
@@ -379,6 +387,18 @@ export function startHostLink(options: HostLinkOptions): HostLink {
         return
       }
       installation = proved
+      try {
+        options.reconcileBindings?.((challenge as Record<string, unknown>).agentBindings)
+      } catch (error) {
+        if (error instanceof HostRefusal) {
+          say("error", "AHP_BINDINGS_INVALID", `initialize refused ${error.code}: ${error.message}`)
+          answer(connection, id, { error: refusalError(error) }, "initialize")
+        } else {
+          say("error", "AHP_HOST_INTERNAL", `initialize's agent bindings failed: ${describe(error)}`)
+          answer(connection, id, { error: internalError() }, "initialize")
+        }
+        return
+      }
     }
     const result = initializeResult({
       name: options.serverInfo.name,

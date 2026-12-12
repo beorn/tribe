@@ -52,7 +52,7 @@ const THREAD = "hightea://thread/room-1/msg-1"
 const ORIGIN = "https://hightea.example"
 const WORKSPACE = "hf-44360"
 const DOOR = mcpDoorUrl(ORIGIN, WORKSPACE)
-const SEAT: AhpSeat = { seat: "dev/30", memberId: "agent-seat", nativeAgentId: "tribe:dev/30" }
+const SEAT = { seat: "dev/30", memberId: "agent-seat", nativeAgentId: "tribe:dev/30" } satisfies AhpSeat
 const ROUTING = {
   workspaceId: WORKSPACE,
   deliveryId: "d1",

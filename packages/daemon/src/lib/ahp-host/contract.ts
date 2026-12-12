@@ -79,6 +79,12 @@ export const AHP_WIRE_CODES = [
   "COMPUTER_INSTALLATION_CHALLENGE_INVALID",
   "COMPUTER_INSTALLATION_MISMATCH",
   "COMPUTER_INSTALLATION_KEY_UNREADABLE",
+  // #40107 bindings.ts: Hightea's own agent-share refusals (ahpd-ext-hi computer-agent-mappings.ts), and an initialize
+  // whose agentBindings this host cannot read (ahpd-ext-hi runtime.ts).
+  "LOCAL_AGENT_UNKNOWN",
+  "AGENT_SHARE_CONFLICT",
+  "AGENT_SHARE_NOT_LISTED",
+  "COMPUTER_AGENT_RECONCILIATION_INVALID",
 ] as const
 /** The session host's own codes (sessions.ts): log lines, refusals to the seat, and a turn error's class. */
 export const AHP_SESSION_CODES = [
@@ -160,6 +166,8 @@ export const AHP_LINK_CODES = [
   "AHP_INSTALLATION_CHALLENGE_INVALID",
   "AHP_INSTALLATION_MISMATCH",
   "AHP_INSTALLATION_KEY_UNREADABLE",
+  // #40107: an initialize's agentBindings this host could not read (link.ts), refused COMPUTER_AGENT_RECONCILIATION_INVALID.
+  "AHP_BINDINGS_INVALID",
 ] as const
 /** Lane 2's codes (seats.ts, agents-list.ts). */
 export const AHP_SEAT_CODES = [
@@ -171,6 +179,10 @@ export const AHP_SEAT_CODES = [
   "INVALID_PARAMS",
   "UNKNOWN_READ",
   "METHOD_RETIRED",
+  // #40107 (bindings.ts, seats.ts): the bindings store would not read or write; a seat file memberId a binding overrides.
+  "AHP_BINDINGS_UNREADABLE",
+  "AHP_BINDINGS_WRITE_FAILED",
+  "SEAT_MEMBER_CONFLICT",
 ] as const
 /** The host files and the join live in tribe-wire (the `tribe ahp join` verb); their codes are listed there. */
 export { AHP_HOST_FILE_CODES, AHP_JOIN_CODES }
@@ -194,11 +206,16 @@ export interface HostTables {
   notification(name: string, handler: NotificationHandler): void
 }
 
-/** Lane 2's seat list (seats.ts). The seat file is the list; presence only sets wake. */
+/**
+ * Lane 2's seat list (seats.ts). The seat file is the list; presence only sets wake. #40107: a seat has a member once
+ * Hightea bound one (or the seat file names one Hightea did not override); until then it is listed with none.
+ */
 export interface AhpSeat {
   readonly seat: string
-  readonly memberId: string
+  readonly memberId?: string
   readonly nativeAgentId: string
+  /** The display label Hightea shows; absent, the seat name. A label only: nothing keys on it. */
+  readonly name?: string
 }
 export type SeatWake = "awake" | "wakable" | "unwakable"
 export interface SeatRoster {

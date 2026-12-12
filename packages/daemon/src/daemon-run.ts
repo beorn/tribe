@@ -368,6 +368,7 @@ const tribe = withRuntime<typeof withSignalsShape>({
         ...ahpHostPlugins({
           roster: seats.roster,
           registrations: seats.registrations,
+          reconcileBindings: seats.reconcileBindings,
           socket: partialShape.config.socketPath,
         }),
       ],

@@ -70,6 +70,8 @@ export interface AhpHostPluginOptions {
   readonly socket?: string
   /** Rows to register after lane 1's, in order. */
   readonly registrations?: readonly HostRegistration[]
+  /** #40107: an initialize's agentBindings, handed on by the link (seat-lane.ts reconcileBindings). */
+  readonly reconcileBindings?: (agentBindings: unknown) => void
   readonly onLinkChange?: (up: boolean) => void
   /** Who owns the terminal-state alarms (default @chief, as the GitHub watchlist's incidents). */
   readonly alertOwner?: string
@@ -254,6 +256,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       // cannot be read throws by name each time, so the link refuses that initialize and never mints a second key.
       installationKey: () => (installationKey ??= ensureInstallationKey(paths)),
       serverInfo: TRIBE_HOST_SERVER_INFO,
+      ...(options.reconcileBindings === undefined ? {} : { reconcileBindings: options.reconcileBindings }),
       onLinkChange: (up) => {
         host.linkChanged(up)
         if (up) {
