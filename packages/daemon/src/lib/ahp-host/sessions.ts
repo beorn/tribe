@@ -336,7 +336,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
           `${turn.seat.seat} did not end the turn within ${String(TURN_CEILING_MS / 60_000)} min of its start`,
         )
       } catch (error) {
-        say("error", "AHP_TURN_CEILING_FAILED", `delivery ${turn.deliveryId}: the turn ceiling threw: ${describe(error)}`)
+        say(
+          "error",
+          "AHP_TURN_CEILING_FAILED",
+          `delivery ${turn.deliveryId}: the turn ceiling threw: ${describe(error)}`,
+        )
       }
     }, TURN_CEILING_MS)
   }
@@ -375,7 +379,12 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         // seat's turn running for ever. Life is presence in Tribe, or a hightea.turn.end call for this delivery since
         // the last ask.
         if (!turn.touched && roster.wakeOf(turn.seat, true) === "unwakable") {
-          endWithError(turn, "AHP_SEAT_GONE", "SEAT_UNREACHABLE", `${turn.seat.seat} left Tribe and has not ended the turn`)
+          endWithError(
+            turn,
+            "AHP_SEAT_GONE",
+            "SEAT_UNREACHABLE",
+            `${turn.seat.seat} left Tribe and has not ended the turn`,
+          )
           return
         }
         turn.touched = false
