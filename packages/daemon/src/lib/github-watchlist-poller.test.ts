@@ -11,7 +11,7 @@
  * @testonly none
  */
 
-import { addWriter, getLogLevel, setLogLevel } from "loggily"
+import { addWriter, getLogLevel, setLogLevel, setSuppressConsole } from "loggily"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -103,13 +103,14 @@ it("records completed GitHub ticks only when enabled and preserves silence on hu
     getSessionNames: () => [],
     getUnreadDms: () => ({ count: 0, oldestTs: 0 }),
   }
-  // The poller says each skipped, rate-limited, overrun or failed tick on the console; this test makes every one of
-  // them happen, so its lines are captured here (the dev-root runner fails a test on stray output, #44438) and each
-  // must be one the scenario causes, never some other warning.
+  // The poller logs each skipped, rate-limited, overrun or failed tick; this test makes every one of them happen. The
+  // dev-root runner fails a test on console output (#44438), so loggily's console is switched off and the lines are
+  // read through a writer on tribe:github instead. A console spy is not enough: in a multi-file worker the runner's own
+  // console spy can see the lines first (post-merge 3e05b109, @dev/fixer 6044e676). Each line must be one the scenario
+  // causes, never some other warning.
   const said: string[] = []
-  const capture = (...args: unknown[]) => void said.push(args.map(String).join(" "))
-  const warnSpy = vi.spyOn(console, "warn").mockImplementation(capture)
-  const errorSpy = vi.spyOn(console, "error").mockImplementation(capture)
+  setSuppressConsole(true)
+  const stopSaying = addWriter({ ns: "tribe:github" }, (formatted) => void said.push(formatted))
   const expectedLine =
     /github-watchlist-poll: (skipped tick|run overran|run failed)|github watchlist: (primary rate limit hit|skipped this slot)|github: watchlist only, anonymous reads|watchlist: \S+github-watchlist\.json, polled every/u
   let stop = githubPlugin.start(api)
@@ -183,8 +184,8 @@ it("records completed GitHub ticks only when enabled and preserves silence on hu
     expect(said.filter((line) => !expectedLine.test(line))).toEqual([])
   } finally {
     stop?.()
-    warnSpy.mockRestore()
-    errorSpy.mockRestore()
+    stopSaying()
+    setSuppressConsole(false)
     vi.unstubAllEnvs()
     vi.unstubAllGlobals()
     vi.useRealTimers()
