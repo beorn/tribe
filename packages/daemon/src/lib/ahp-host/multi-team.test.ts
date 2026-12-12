@@ -65,7 +65,7 @@ import { computerShareProofBytes } from "./pairing.ts"
 import { mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { seatLane } from "./seat-lane.ts"
 import { SEAT_FILE_NAME } from "./seats.ts"
-import { TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
+import { TRIBE_TOOLS_CUSTOMIZATION_ID, wakeLine } from "./sessions.ts"
 import { activeTurnEnder, endHighteaTurn } from "./turn-end.ts"
 
 const cleanups: Array<() => void> = []
@@ -241,7 +241,7 @@ function startHost(root: string, options: { rescanMs?: number; pairing?: AhpHost
   const logs: string[] = []
   const alerts: Array<Record<string, unknown>> = []
   const changes: Array<{ up: boolean; workspaceId: string }> = []
-  const wakes: Array<{ seat: string; deliveryId: string; session: string }> = []
+  const wakes: Array<{ seat: string; deliveryId: string; content: string }> = []
   const posts: Array<{ url: string; deliveryId: string; authorization: string }> = []
   /** #40107's room read at wake goes to the same door: each one, so a test can say whose door and whose token. */
   const reads: Array<{ url: string; authorization: string }> = []
@@ -249,7 +249,7 @@ function startHost(root: string, options: { rescanMs?: number; pairing?: AhpHost
   let balls = 0
   const waker: SeatWaker = {
     wake: async (seat, ids) => {
-      wakes.push({ seat: seat.seat, deliveryId: ids.deliveryId, session: ids.session })
+      wakes.push({ seat: seat.seat, deliveryId: ids.deliveryId, content: wakeLine(ids) })
       return `ball-${String(++balls)}`
     },
     redue: () => {},
@@ -261,9 +261,9 @@ function startHost(root: string, options: { rescanMs?: number; pairing?: AhpHost
     if (body.params.name === "thread_read") {
       reads.push({ url, authorization: init.headers.authorization ?? "" })
       const thread = {
-        root: { at: "2026-12-12T09:00:00Z", author: "Ann", text: "hello" },
+        root: { at: "2026-12-12T09:00:00Z", from: { name: "Ann" }, text: `Question from ${url}` },
         replies: [],
-        olderUnread: false,
+        more: false,
       }
       return {
         ok: true,
@@ -314,7 +314,7 @@ function startHost(root: string, options: { rescanMs?: number; pairing?: AhpHost
   return { plugin, logs, alerts, changes, wakes, posts, reads, lanes, stop, upCount }
 }
 
-/** Two teams, A (home) and B (not home), both serving seat @dev/7 under their own member ids; A also serves @dev/4. */
+/** Two origins share a team slug and seat @dev/7, with distinct workspace and member IDs. A also serves @dev/4. */
 async function twoTeams() {
   const root = freshRoot()
   const a = fakeGateway("ws_team_a", "host_a")
@@ -327,7 +327,7 @@ async function twoTeams() {
       { seat: "@dev/4", memberId: "mem_a4" },
     ],
   })
-  joinFolder(root, b, { slug: "team-b", home: false, seats: [{ seat: "@dev/7", memberId: "mem_b7" }] })
+  joinFolder(root, b, { slug: "team-a", home: false, seats: [{ seat: "@dev/7", memberId: "mem_b7" }] })
   const host = startHost(root)
   await until(() => host.upCount(a.workspaceId) === 1 && host.upCount(b.workspaceId) === 1, "both links up")
   return { root, a, b, host }
@@ -356,11 +356,11 @@ describe("#44572 one Tribe, two Hightea teams", () => {
   })
 
   it("condition 1: the installation key is one file at the root, 0600, never in a team folder, a left folder or a log", async () => {
-    const { root, host } = await twoTeams()
+    const { root, b, host } = await twoTeams()
     const keyFile = installationKeyPath({ dir: root })
     expect(statSync(keyFile).mode & 0o777).toBe(0o600)
     const keyText = readFileSync(keyFile, "utf8")
-    expect(leaveTeam(root, "team-b").workspaceId).toBe("ws_team_b")
+    expect(leaveTeam(root, b.workspaceId).workspaceId).toBe(b.workspaceId)
     /** Every file under the root but the key itself. */
     const files = (dir: string): string[] =>
       readdirSync(dir).flatMap((name) => {
@@ -406,7 +406,7 @@ describe("#44572 one Tribe, two Hightea teams", () => {
     expect(foreign.error?.message).toBe("FOREIGN_SESSION")
   })
 
-  it("T3: a turn end posts to A's door and completes on A's link for an A delivery, and B's for B; nothing crosses", async () => {
+  it("T3: teams with the same slug deliver their own questions, post their own replies and complete on their own links", async () => {
     const { a, b, host } = await twoTeams()
     await a.wake("mem_a7", "dA1")
     await b.wake("mem_b7", "dB1")
@@ -415,6 +415,12 @@ describe("#44572 one Tribe, two Hightea teams", () => {
     await until(() => host.reads.length === 2, "both room reads")
     expect(host.reads).toContainEqual({ url: a.door, authorization: "Bearer tok-dA1-AAAABBBBCCCCDDDD" })
     expect(host.reads).toContainEqual({ url: b.door, authorization: "Bearer tok-dB1-AAAABBBBCCCCDDDD" })
+    const wakeA = host.wakes.find((wake) => wake.deliveryId === "dA1")?.content
+    const wakeB = host.wakes.find((wake) => wake.deliveryId === "dB1")?.content
+    expect(wakeA).toContain(`Question from ${a.door}`)
+    expect(wakeA).not.toContain(`Question from ${b.door}`)
+    expect(wakeB).toContain(`Question from ${b.door}`)
+    expect(wakeB).not.toContain(`Question from ${a.door}`)
     const completes = (gateway: Gateway) =>
       gateway.frames.filter(
         (frame) =>
@@ -499,7 +505,7 @@ describe("#44572 one Tribe, two Hightea teams", () => {
     expect(fired[0]!.subject).toBe("ahp-host ws_team_a")
     expect(String(fired[0]!.summary)).toContain("team team-a")
     expect(String(fired[0]!.summary)).toContain("host_a")
-    expect(String(fired[0]!.summary)).not.toContain("team-b")
+    expect(String(fired[0]!.summary)).not.toContain("host_b")
     // B still serves its own seats.
     expect((await b.wake("mem_b7", "dB9")).created.error).toBeUndefined()
     await until(() => host.wakes.some((wake) => wake.deliveryId === "dB9"), "B's wake after A's revoke")
