@@ -196,39 +196,17 @@ if (configShape.config.inheritFd === null) {
   }
 }
 
-// #44841: a non-election bind failure is reported through the broadcast half,
-// which this synchronous pipe produces further down. The error is delivered on
-// a later loop turn — after the pipe has returned — so the slot is filled by
-// then; a failure that somehow beat it still reaches the log.
-let socketHealthSink: { log(message: string, stream: string): void } | undefined
-
-const partialShape = pipe(
-  configShape,
-  withSocketServer({
-    onBindFailure: (error) => {
-      const detail = `tribe:socket: bind failed (code=${error.code ?? error.name})`
-      socketHealthSink?.log(detail, "health:daemon:error")
-    },
-  }),
-  withProjectRoot(),
-  withDatabase(),
-  withDaemonContext(),
-  withRecall(),
-  withTools(),
-  withTool(messagingTools()),
-  withClientRegistry(),
-  withBroadcast(),
-)
-socketHealthSink = partialShape.broadcast
-
-// The composing layer's identity verifier (25074 3b). #44841 moved the bind ahead of this load, so the listener
-// is already bound here; nothing is served through it until the dispatcher attaches further down, and a launch
-// line naming a module that breaks the contract still refuses startup naming the path — never a fleet it cannot
-// verify. The verifier failure path disposes the scope, which unlinks the socket this process just bound.
+// The composing layer's identity verifier (25074 3b), loaded before the listener binds so a launch line naming a
+// module that breaks the contract refuses startup naming the path, never serves a fleet it cannot verify.
+//
+// #44841: it must also finish BEFORE the bind, because it is the last await before the dispatcher attaches its
+// 'connection' handler. A listener bound across an await accepts connections no handler can see: node emits
+// 'connection' with no listener, the socket is orphaned, and the caller only sees its own timeout. On failure
+// nothing is bound yet, so the failure path disposes the scope and exits with no socket to unlink.
 let identityVerifier: LoadedIdentityVerifier | null = null
-if (partialShape.config.identityVerifierPath) {
+if (configShape.config.identityVerifierPath) {
   try {
-    identityVerifier = boundedIdentityVerifier(await loadIdentityVerifier(partialShape.config.identityVerifierPath), {
+    identityVerifier = boundedIdentityVerifier(await loadIdentityVerifier(configShape.config.identityVerifierPath), {
       // 28947 (@cto must): every probe that outlived a caller's wait reports its eventual duration
       // when it lands, so the wait bound is next set from the cold tail actually observed.
       onOutlivedProbe: ({ probeId, elapsedMs, result, reason, actor, launchId, diagnostic }) => {
@@ -247,6 +225,34 @@ if (partialShape.config.identityVerifierPath) {
     process.exit(1)
   }
 }
+
+// #44841: a non-election bind failure is reported through the broadcast half,
+// which this synchronous pipe produces further down. The error is delivered on
+// a later loop turn — after the pipe has returned — so the slot is filled by
+// then; a failure that somehow beat it still reaches the log.
+let socketHealthSink: { log(message: string, stream: string): void } | undefined
+
+// No await may sit between these two lines and the dispatcher's attach below:
+// the listener binds synchronously here, and the accept event that follows must
+// find a 'connection' handler already in place.
+const partialShape = pipe(
+  configShape,
+  withSocketServer({
+    onBindFailure: (error) => {
+      const detail = `tribe:socket: bind failed (code=${error.code ?? error.name})`
+      socketHealthSink?.log(detail, "health:daemon:error")
+    },
+  }),
+  withProjectRoot(),
+  withDatabase(),
+  withDaemonContext(),
+  withRecall(),
+  withTools(),
+  withTool(messagingTools()),
+  withClientRegistry(),
+  withBroadcast(),
+)
+socketHealthSink = partialShape.broadcast
 
 // One-shot retention sweep: remove activity-*.jsonl files older than 30 days.
 // Best-effort; failures never block daemon startup. See @km/tribe/activity-log
