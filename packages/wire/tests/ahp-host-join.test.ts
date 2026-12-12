@@ -8,7 +8,7 @@
  * and never appears in an error, a record, stdout or stderr.
  */
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { hostname, tmpdir } from "node:os"
 import { join as joinPath } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import wirePackage from "../package.json" with { type: "json" }
@@ -19,6 +19,7 @@ import {
   AhpJoinError,
   ahpHostPaths,
   ahpHostStateDir,
+  tribeHostName,
   ensureHostSecret,
   join,
   readHostSecret,
@@ -134,6 +135,8 @@ describe("ahp-host join", () => {
       credentialSecret: `Bearer ${secret}`,
       pluginVersion: wirePackage.version,
       ahpdVersion: wirePackage.version,
+      // #44621: the host's name, so Hightea names the computer (HostJoinRedemptionSchema `name`).
+      name: `${hostname().split(".")[0]} · Tribe`,
     })
     expect(record).toEqual({ origin: "https://hightea.example", ...RECEIPT })
     expect(readJoinRecord(paths)).toEqual(record)
@@ -349,6 +352,48 @@ describe("tribe ahp join", () => {
       }),
     ).toBe(1)
     expect(asJson.json).toEqual([expect.objectContaining({ ok: false, code: "AHP_JOIN_CODE_EXPIRED" })])
+  })
+
+  // #44621: the join names this host (Hightea HostJoinRedemptionSchema `name`, HostNameSchema: trimmed, 1-64, no
+  // control characters): `<short machine name> · Tribe` by default, `--name` instead, a bad name refused before posting.
+  it("--name overrides the default host name in the redemption body, trimmed", async () => {
+    const paths = freshPaths()
+    const { fetcher, calls } = fakeFetch({ status: 200, body: RECEIPT })
+    const run = io()
+    expect(
+      await runAhpJoin({ code: "C0DE", origin: "https://h.example", team: "hab1", name: "  Bjørn's hab1  " }, run.io, {
+        fetch: fetcher,
+        paths,
+      }),
+    ).toBe(0)
+    expect(calls[0]!.body.name).toBe("Bjørn's hab1")
+  })
+
+  it.each([
+    ["   ", "the host name is empty"],
+    ["x".repeat(65), "the host name is 65 characters; Hightea takes at most 64"],
+    ["hab\u00071", "the host name carries a control character"],
+  ])("refuses --name %j by name, exit 2, before any request or secret", async (name, said) => {
+    const paths = freshPaths()
+    const { fetcher, calls } = fakeFetch({ status: 200, body: RECEIPT })
+    const run = io()
+    expect(
+      await runAhpJoin({ code: "C0DE", origin: "https://h.example", team: "hab1", name }, run.io, {
+        fetch: fetcher,
+        paths,
+      }),
+    ).toBe(2)
+    expect(run.err[0]).toBe(
+      `tribe ahp join: AHP_JOIN_INPUT_INVALID: --name: ${said} (trimmed, 1 to 64 characters, no control characters)`,
+    )
+    expect(calls).toHaveLength(0)
+    expect(() => readHostSecret(paths)).toThrow()
+  })
+
+  it("the default join name is the one initialize sends (tribeHostName): the short machine name and · Tribe", () => {
+    expect(tribeHostName()?.name).toBe(`${hostname().split(".")[0]} · Tribe`)
+    expect(tribeHostName("hab1.example.lan")?.name).toBe("hab1 · Tribe")
+    expect(tribeHostName("m".repeat(100))?.name).toHaveLength(64)
   })
 
   it("is registered as a verb of the tribe CLI", async () => {

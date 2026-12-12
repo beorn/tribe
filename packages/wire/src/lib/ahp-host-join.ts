@@ -5,6 +5,7 @@
  * secret's digest; nothing returns it. The daemon's ahp-host plugin reads both files through this module.
  */
 import wirePackage from "../../package.json" with { type: "json" }
+import { hostname } from "node:os"
 import {
   type AhpHostJoinRecord,
   type AhpHostPaths,
@@ -61,12 +62,44 @@ export class AhpJoinError extends Error {
   }
 }
 
+/**
+ * #44360, #44621: the name this host gives itself, at join (the redemption's `name`) and in initialize `_meta.hostName`
+ * (hicloud-cf-gw gateway.ts #recordHostName), so Hightea's screens name the computer instead of "This agent host". Both
+ * fields must pass Hightea's HostNameSchema (hicloud-cf-team host-join-types.ts NameSchema: trimmed, 1 to 64 characters,
+ * no control characters); the Gateway sets the name at initialize only while the host's row has none or still reads
+ * `machine`, so a name a person chose (`tribe ahp join --name`) stays. `machine` is the short host name (`hab1` of
+ * `hab1.example.lan`); a machine with no usable name sends none. One helper, so the join and initialize say the same.
+ */
+export const HOST_NAME_SUFFIX = " · Tribe"
+export const HOST_NAME_MAX = 64
+export function tribeHostName(machineName: string = hostname()): { name: string; machine: string } | undefined {
+  const machine = (machineName.split(".")[0] ?? "")
+    .replace(/[\u0000-\u001f\u007f]/gu, "")
+    .trim()
+    .slice(0, HOST_NAME_MAX - HOST_NAME_SUFFIX.length)
+    .trim()
+  return machine === "" ? undefined : { name: `${machine}${HOST_NAME_SUFFIX}`, machine }
+}
+
+/** Why `name` breaks Hightea's HostNameSchema, or undefined when it is a name (checked after trimming, as Hightea does). */
+export function hostNameRefusal(name: string): string | undefined {
+  const trimmed = name.trim()
+  if (trimmed === "") return "the host name is empty"
+  if (trimmed.length > HOST_NAME_MAX) {
+    return `the host name is ${String(trimmed.length)} characters; Hightea takes at most ${String(HOST_NAME_MAX)}`
+  }
+  if (/[\u0000-\u001f\u007f]/u.test(trimmed)) return "the host name carries a control character"
+  return undefined
+}
+
 export interface JoinOptions {
   /** The team's Hightea origin, e.g. https://hightea.example. http:// only for a loopback host (tests). */
   readonly origin: string
   readonly teamSlug: string
   /** The one-use host code the team's Add a computer dialog mints (10 minutes). */
   readonly code: string
+  /** The host's name in Hightea; absent, {@link tribeHostName}. Refused by name before any request if Hightea would refuse it. */
+  readonly name?: string
   readonly paths?: AhpHostPaths
   readonly fetch?: typeof fetch
 }
@@ -204,6 +237,14 @@ export async function join(opts: JoinOptions): Promise<AhpHostJoinRecord> {
   const origin = normalizeOrigin(required("origin", opts.origin))
   const teamSlug = required("team", opts.teamSlug)
   const code = required("code", opts.code)
+  const name = opts.name === undefined ? tribeHostName()?.name : opts.name.trim()
+  const badName = opts.name === undefined ? undefined : hostNameRefusal(opts.name)
+  if (badName !== undefined) {
+    throw new AhpJoinError(
+      "AHP_JOIN_INPUT_INVALID",
+      `--name: ${badName} (trimmed, 1 to 64 characters, no control characters)`,
+    )
+  }
   const paths = opts.paths ?? ahpHostPaths()
   try {
     const existing = readJoinRecord(paths)
@@ -220,6 +261,7 @@ export async function join(opts: JoinOptions): Promise<AhpHostJoinRecord> {
     credentialSecret: `Bearer ${secret}`,
     pluginVersion: TRIBE_HOST_SERVER_INFO.version,
     ahpdVersion: TRIBE_HOST_SERVER_INFO.version,
+    ...(name === undefined ? {} : { name }),
   }
   const url = `${origin}/api/ws/${encodeURIComponent(teamSlug)}/join/${encodeURIComponent(code)}`
   let response: Response
