@@ -39,8 +39,9 @@ export type BindingsRead =
 
 /**
  * Read a binding list as Hightea sends it (hi-ahp-ext ComputerAgentBindingsSchema): each `{memberId, nativeAgentId}`
- * or `{memberId, localAgentId}`, no other key, every member and every target once. A local-alias binding names a
- * signed alias this host never asserts, so it binds nothing here: its member is returned in `localAliases` to be said.
+ * or `{memberId, localAgentId}`, no other key, every member and every target once. A local-alias binding binds nothing
+ * here: this host binds a member to a seat by native id only, and its aliases (#40107) prove its seat-file members, never
+ * a seat to bind another member to. Its member is returned in `localAliases` to be said.
  */
 export function parseAgentBindings(raw: unknown): BindingsRead {
   if (!Array.isArray(raw)) return { ok: false, message: "agentBindings must be an array" }
@@ -236,7 +237,7 @@ export function applyAgentShare(input: AgentShareInput, options: AgentShareOptio
     return accepted
   }
   if (native === undefined) {
-    // This host asserts no signed local aliases, so no alias names one of its agents.
+    // This host binds by native id only: its aliases prove its seat-file members, never a seat to share (#40107).
     throw new HostRefusal("LOCAL_AGENT_UNKNOWN", `this Tribe host has no local agent ${String(input.localAgentId)}`)
   }
   if (roster.bySeat(native) === undefined) {
@@ -284,7 +285,7 @@ export function reconcileAgentBindings(raw: unknown, options: Omit<AgentShareOpt
   for (const memberId of read.localAliases) {
     options.log(
       "error",
-      `ahp-host: LOCAL_AGENT_UNKNOWN: Hightea binds member ${memberId} to a local agent alias, which this Tribe host never asserts; it wakes nothing here`,
+      `ahp-host: LOCAL_AGENT_UNKNOWN: Hightea binds member ${memberId} to a local agent alias, and this Tribe host binds by native agent id only; it wakes nothing here`,
     )
   }
   const kept = read.bindings.filter((binding) => options.roster.bySeat(binding.nativeAgentId) !== undefined)

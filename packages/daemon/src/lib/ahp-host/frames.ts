@@ -3,7 +3,7 @@
  * Shapes follow Hightea's Gateway (gateway.ts initialize checks ~6001-6062) and its reference host plugin
  * (ahpd-ext-hi runtime.ts ~300-330 turn actions).
  */
-import { createPublicKey, type KeyObject, sign } from "node:crypto"
+import { createHash, createPublicKey, type KeyObject, sign } from "node:crypto"
 import { HostRefusal } from "./contract.ts"
 
 /** The only AHP version this host speaks; the Gateway closes 4004 on anything else. */
@@ -25,30 +25,85 @@ export interface InstallationChallenge {
   readonly hostId: string
 }
 
-/** hi-ahp-ext ComputerInstallationProof without agentAliases/originWorkspaceId, which this host does not assert. */
+/**
+ * #40107: one member this host serves, under its installation-local alias (hi-ahp-ext ComputerAgentAliasesSchema). The
+ * Gateway keeps an inventory binding only for a member it holds an alias or a share for (gateway.ts #hostInventory), so
+ * a seat-file member with no alias reads AGENT_IDENTITY_UNREAD and makes the whole computer incomplete.
+ */
+export interface AgentAlias {
+  readonly memberId: string
+  /** base64url(sha256(Ed25519 signature over the alias tag)), 43 characters: {@link localAgentId}. */
+  readonly localAgentId: string
+}
+
+/** hi-ahp-ext ComputerInstallationProof (strict: exactly these keys). */
 export interface InstallationProof {
   /** The raw 32-byte Ed25519 public key, base64url (43 characters). */
   readonly publicKey: string
   /** Ed25519 over {@link installationProofBytes}, base64url (86 characters). */
   readonly signature: string
+  /** Absent only for a caller that asserts none; the link always sends the list, empty when it serves no member. */
+  readonly agentAliases?: readonly AgentAlias[]
+  /** The team this host joined: its home team (computer_installations.origin_workspace_id). */
+  readonly originWorkspaceId?: string
 }
 
 /**
- * The exact bytes Hightea verifies: UTF-8 of the JSON 4-tuple hi-ahp-ext computerInstallationProofBytes builds when no
- * agent aliases and no origin workspace are asserted. Tribe cannot depend on @hi/ahp-ext (a private workspace package),
- * so tribe-ahp-contract.hightea.test.ts pins these bytes against that function, byte for byte.
+ * The exact bytes Hightea verifies: UTF-8 of hi-ahp-ext computerInstallationProofBytes. The alias pairs are present
+ * exactly when aliases are asserted (an empty list still adds `[]`), in the order sent; the origin pair exactly when the
+ * origin is. Tribe cannot depend on @hi/ahp-ext (a private workspace package), so tribe-ahp-contract.hightea.test.ts
+ * pins these bytes against that function, byte for byte.
  */
-export function installationProofBytes(challenge: InstallationChallenge): Uint8Array<ArrayBuffer> {
+export function installationProofBytes(
+  challenge: InstallationChallenge,
+  agentAliases?: readonly AgentAlias[],
+  originWorkspaceId?: string,
+): Uint8Array<ArrayBuffer> {
   return new TextEncoder().encode(
-    JSON.stringify(["hightea/computer-installation/v1", challenge.challenge, challenge.workspaceId, challenge.hostId]),
+    JSON.stringify([
+      "hightea/computer-installation/v1",
+      challenge.challenge,
+      challenge.workspaceId,
+      challenge.hostId,
+      ...(agentAliases === undefined ? [] : [agentAliases.map((alias) => [alias.memberId, alias.localAgentId])]),
+      ...(originWorkspaceId === undefined ? [] : [["originWorkspaceId", originWorkspaceId]]),
+    ]),
   )
 }
 
-/** Sign a challenge with the host's installation key (ahpd-ext-hi plugin.ts proveInstallation). */
-export function installationProof(key: KeyObject, challenge: InstallationChallenge): InstallationProof {
+/**
+ * A member's installation-local alias (ahpd-ext-hi plugin.ts agentAliases): stable for this key and member, and
+ * unguessable without the key. Ed25519 signatures are deterministic, so every connect proves the same alias.
+ */
+export function localAgentId(key: KeyObject, memberId: string): string {
+  const tag = new TextEncoder().encode(JSON.stringify(["hightea/local-agent/v1", memberId]))
+  return createHash("sha256")
+    .update(sign(null, tag, key))
+    .digest("base64url")
+}
+
+/**
+ * Sign a challenge with the host's installation key (ahpd-ext-hi plugin.ts proveInstallation). `members` (repeats
+ * dropped, order kept) become the asserted aliases; `originWorkspaceId` the asserted home team.
+ */
+export function installationProof(
+  key: KeyObject,
+  challenge: InstallationChallenge,
+  assert: { readonly members?: readonly string[]; readonly originWorkspaceId?: string } = {},
+): InstallationProof {
   const jwk = createPublicKey(key).export({ format: "jwk" })
   if (typeof jwk.x !== "string") throw new Error("the installation key has no Ed25519 public half")
-  return { publicKey: jwk.x, signature: sign(null, installationProofBytes(challenge), key).toString("base64url") }
+  const agentAliases =
+    assert.members === undefined
+      ? undefined
+      : [...new Set(assert.members)].map((memberId) => ({ memberId, localAgentId: localAgentId(key, memberId) }))
+  const bytes = installationProofBytes(challenge, agentAliases, assert.originWorkspaceId)
+  return {
+    publicKey: jwk.x,
+    signature: sign(null, bytes, key).toString("base64url"),
+    ...(agentAliases === undefined ? {} : { agentAliases }),
+    ...(assert.originWorkspaceId === undefined ? {} : { originWorkspaceId: assert.originWorkspaceId }),
+  }
 }
 
 /** The answer to the Gateway's initialize. `_meta` is always present: the Gateway reads a missing one as unreported. */
@@ -69,6 +124,17 @@ export function initializeResult(opts: {
             [COMPUTER_INSTALLATION_META]: {
               publicKey: opts.installation.publicKey,
               signature: opts.installation.signature,
+              ...(opts.installation.agentAliases === undefined
+                ? {}
+                : {
+                    agentAliases: opts.installation.agentAliases.map((alias) => ({
+                      memberId: alias.memberId,
+                      localAgentId: alias.localAgentId,
+                    })),
+                  }),
+              ...(opts.installation.originWorkspaceId === undefined
+                ? {}
+                : { originWorkspaceId: opts.installation.originWorkspaceId }),
             },
           }),
     },

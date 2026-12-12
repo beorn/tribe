@@ -72,6 +72,13 @@ export interface AhpHostPluginOptions {
   readonly registrations?: readonly HostRegistration[]
   /** #40107: an initialize's agentBindings, handed on by the link (seat-lane.ts reconcileBindings). */
   readonly reconcileBindings?: (agentBindings: unknown) => void
+  /**
+   * #40107: the members the installation proof aliases (seat-lane.ts aliasMembers), read by the link after the bindings
+   * on each initialize. Absent: none. A change while linked is said once by name (AHP_ALIASES_STALE): Hightea proves a
+   * share by its own row and reconnects nobody for a bind, so only an unbind or a seat-file edit moves this set, and the
+   * next connect proves it.
+   */
+  readonly aliasMembers?: () => readonly string[]
   readonly onLinkChange?: (up: boolean) => void
   /** Who owns the terminal-state alarms (default @chief, as the GitHub watchlist's incidents). */
   readonly alertOwner?: string
@@ -246,6 +253,10 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     const withdraw = publishTurnEnder(host)
     host.register(tables)
     for (const register of options.registrations ?? []) register(tables)
+    /** The members the last proof aliased, and the differing set already said, so each change is said once. */
+    let proven: string | undefined
+    let saidStale: string | undefined
+    const aliasMembers = () => [...(options.aliasMembers?.() ?? [])]
     const link = startHostLink({
       tables,
       origin: joined.origin,
@@ -257,6 +268,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       installationKey: () => (installationKey ??= ensureInstallationKey(paths)),
       serverInfo: TRIBE_HOST_SERVER_INFO,
       ...(options.reconcileBindings === undefined ? {} : { reconcileBindings: options.reconcileBindings }),
+      agentAliasMembers: () => {
+        const members = aliasMembers()
+        proven = JSON.stringify(members)
+        saidStale = undefined
+        return members
+      },
       onLinkChange: (up) => {
         host.linkChanged(up)
         if (up) {
@@ -278,7 +295,18 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       ...(options.link?.jitter === undefined ? {} : { jitter: options.link.jitter }),
       ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
     })
+    const unwatchAliases = roster?.onChange(() => {
+      if (proven === undefined || !link.linkUp()) return
+      const now = aliasMembers()
+      const seen = JSON.stringify(now)
+      if (seen === proven || seen === saidStale) return
+      saidStale = seen
+      linkLog.error(
+        `ahp-host: AHP_ALIASES_STALE: this host's proof aliased members ${proven} when it connected, and its seats now serve ${seen} from the seat file; Hightea reads the new set from the next connect's proof (a Tribe daemon restart reconnects now)`,
+      )
+    })
     return () => {
+      unwatchAliases?.()
       withdraw()
       link.stop()
       host.linkChanged(false)

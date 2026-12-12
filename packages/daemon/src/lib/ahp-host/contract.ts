@@ -168,6 +168,8 @@ export const AHP_LINK_CODES = [
   "AHP_INSTALLATION_KEY_UNREADABLE",
   // #40107: an initialize's agentBindings this host could not read (link.ts), refused COMPUTER_AGENT_RECONCILIATION_INVALID.
   "AHP_BINDINGS_INVALID",
+  // #40107: the members the proof aliased differ from the ones the seats serve now; proven again on the next connect.
+  "AHP_ALIASES_STALE",
 ] as const
 /** Lane 2's codes (seats.ts, agents-list.ts). */
 export const AHP_SEAT_CODES = [

@@ -7,6 +7,12 @@
  * #40107: Hightea's agent bindings (bindings.ts) are read from `bindingsPath(<ahp-host dir>)` at each start, set by
  * the Gateway's agent-share operation (a second registration) and replaced whole by each initialize
  * (`reconcileBindings`, which the plugin hands its link). The roster takes each seat's member from them.
+ *
+ * #40107: `aliasMembers` is who the installation proof gives a signed local alias: each member a seat serves from the
+ * seat file, never a member Hightea bound (a share). Hightea proves a share by its own share row, and an alias beside a
+ * native share makes its reader see a binding whose localAgentId the share does not carry (computer-agent-access.ts
+ * binding-disagrees), which reads the whole computer AGENT_IDENTITY_UNREAD. ahpd-ext-hi aliases its configured agents
+ * alone, the same split.
  */
 import type { TribeClientApi } from "../plugin-api.ts"
 import { registerAgentsList } from "./agents-list.ts"
@@ -30,6 +36,8 @@ export interface SeatLane {
   readonly current: () => LoadedSeatRoster | undefined
   /** An initialize's agentBindings replace the store whole (the plugin's link calls it); refuses by name. */
   readonly reconcileBindings: (raw: unknown) => void
+  /** The members the proof aliases: seat-file members a seat serves now, minus every bound member; sorted, once each. */
+  readonly aliasMembers: () => readonly string[]
 }
 
 /** One roster per start: the session host and the agents read share it, so both name the same seats. */
@@ -78,5 +86,11 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
     ],
     current: () => roster,
     reconcileBindings: (raw) => reconcileAgentBindings(raw, { ...started(), log: say }),
+    aliasMembers: () => {
+      const { store, roster: seats } = started()
+      const shared = new Set(store.all().map((binding) => binding.memberId))
+      const served = seats.seats().flatMap((seat) => (seat.memberId === undefined ? [] : [seat.memberId]))
+      return [...new Set(served.filter((memberId) => !shared.has(memberId)))].sort()
+    },
   }
 }
