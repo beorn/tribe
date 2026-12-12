@@ -120,6 +120,7 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
       roster: lane.roster,
       registrations: lane.registrations,
       reconcileBindings: lane.reconcileBindings,
+      aliasMembers: lane.aliasMembers,
       onLinkChange: (up) => changes.push(up),
       link: { log, jitter: () => 0.5 },
     })
@@ -151,7 +152,17 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
       _meta: { agentMemberId: memberId, turnId: `turn-${String(sessions)}` },
     })
   const list = async () => (await ask("x-hh/agents/list", {})).result as Listed
+  /** The installation proof the last initialize answer carried. */
+  const proof = async () => {
+    await until(() => frames.some((frame) => frame.id === "initialize:1"), "the initialize answer")
+    const answer = frames.filter((frame) => frame.id === "initialize:1").at(-1)!
+    return (answer.result as { _meta: Record<string, unknown> })._meta["x-hh/computer-installation"] as {
+      agentAliases?: { memberId: string; localAgentId: string }[]
+      originWorkspaceId?: string
+    }
+  }
   return {
+    proof,
     paths,
     root,
     frames,
@@ -317,4 +328,50 @@ it("a bind persists in <stateDir>/bindings.json (0600) and maps again after a pl
   host.setInstallation(undefined)
   await host.start()
   expect((await host.createSession("mem_kept")).error).toBeUndefined()
+})
+
+it("#40107: the proof aliases each seat-file member it serves and names its home team; never a shared member or a seat with no member", async () => {
+  const host = await sharedHost([
+    { seat: "@dev/4", memberId: "mem_dev4" },
+    { seat: "@dev/5", memberId: "mem_dev5" },
+    { seat: "@dev/7", memberId: "mem_file7" },
+    { seat: "@dev/9" },
+  ])
+  // Hightea shares @dev/7 as mem_bound: the binding wins over the seat file's mem_file7, so that seat's member is a
+  // share (proved by the Gateway's share row) and gets no alias. An alias beside a native share makes Hightea's reader
+  // see a binding whose localAgentId its share does not carry (computer-agent-access.ts binding-disagrees).
+  host.setInstallation({ agentBindings: [{ memberId: "mem_bound", nativeAgentId: "@dev/7" }] })
+  await host.start()
+  const proof = await host.proof()
+  expect(proof.originWorkspaceId).toBe(WORKSPACE)
+  expect(proof.agentAliases?.map((alias) => alias.memberId)).toEqual(["mem_dev4", "mem_dev5"])
+  // The configured set is the same effective one: the seat-file members and the share.
+  expect((await host.list()).configuredAgents.entries.map((entry) => entry.memberId).sort()).toEqual([
+    "mem_bound",
+    "mem_dev4",
+    "mem_dev5",
+  ])
+})
+
+it("#40107: a mid-connection bind needs no new proof (Hightea proves a share by its own row), and the link stays up", async () => {
+  const host = await sharedHost([{ seat: "@dev/4", memberId: "mem_dev4" }, { seat: "@dev/7" }])
+  await host.start()
+  expect((await host.proof()).agentAliases?.map((alias) => alias.memberId)).toEqual(["mem_dev4"])
+  expect((await host.share("bind", "@dev/7", "mem_new")).result).toEqual({ status: "accepted" })
+  await host.list()
+  expect(host.frames.filter((frame) => frame.id === "initialize:1")).toHaveLength(1)
+  expect(host.logs.some((line) => line.includes("AHP_ALIASES_STALE"))).toBe(false)
+})
+
+it("#40107: an unbind that hands a seat back its seat-file member says once, by name, that the alias waits for the next connect", async () => {
+  const host = await sharedHost([{ seat: "@dev/7", memberId: "mem_file7" }])
+  host.setInstallation({ agentBindings: [{ memberId: "mem_bound", nativeAgentId: "@dev/7" }] })
+  await host.start()
+  expect((await host.proof()).agentAliases).toEqual([])
+  expect((await host.share("unbind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
+  await until(() => host.logs.some((line) => line.includes("AHP_ALIASES_STALE")), "the stale-alias line")
+  await host.list()
+  const stale = host.logs.filter((line) => line.includes("AHP_ALIASES_STALE"))
+  expect(stale).toHaveLength(1)
+  expect(stale[0]).toContain("mem_file7")
 })

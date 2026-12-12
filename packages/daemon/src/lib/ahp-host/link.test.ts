@@ -10,7 +10,7 @@
  * Bun runtime only (`bunx --bun vitest`), as the daemon runs. Timers are a manual clock, so ping cadence, the 90 s
  * silence and the redial backoff are stepped, never slept.
  */
-import { type KeyObject, createPublicKey, verify } from "node:crypto"
+import { type KeyObject, createHash, createPublicKey, sign, verify } from "node:crypto"
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join as joinPath } from "node:path"
@@ -188,6 +188,8 @@ function start(
     register?: (tables: ReturnType<typeof createHostTables>) => void
     onOpen?: FakeGateway["onOpen"]
     installationKey?: () => KeyObject
+    reconcileBindings?: (agentBindings: unknown) => void
+    agentAliasMembers?: () => readonly string[]
   } = {},
 ) {
   gateway = fakeGateway()
@@ -205,6 +207,8 @@ function start(
     hostId: HOST,
     secret: SECRET,
     ...(extra.installationKey === undefined ? {} : { installationKey: extra.installationKey }),
+    ...(extra.reconcileBindings === undefined ? {} : { reconcileBindings: extra.reconcileBindings }),
+    ...(extra.agentAliasMembers === undefined ? {} : { agentAliasMembers: extra.agentAliasMembers }),
     serverInfo: TRIBE_HOST_SERVER_INFO,
     onLinkChange: (up) => changes.push(up),
     onTerminal: (code) => terminals.push(code),
@@ -561,13 +565,30 @@ describe("ahp-host link: installation proof", () => {
   const challengeFrame = (id: string, challenge: Record<string, unknown>) =>
     initializeFrame(id, ["1.1.0"], { "x-hh/computer-installation": challenge })
 
+  type Alias = { memberId: string; localAgentId: string }
   /**
    * The bytes Hightea verifies, copied literally from hi-ahp-ext computer-pairing.ts computerInstallationProofBytes
-   * (no aliases, no origin) rather than taken from frames.ts, so this test is not the code checking itself.
+   * rather than taken from frames.ts, so this test is not the code checking itself. The link always asserts its aliases
+   * (empty when it serves no member) and its home team, so both trail the 4-tuple.
    * tribe-ahp-contract.hightea.test.ts pins the same bytes against Hightea's own function.
    */
-  const hightea = (challenge: string, workspaceId: string, hostId: string) =>
-    new TextEncoder().encode(JSON.stringify(["hightea/computer-installation/v1", challenge, workspaceId, hostId]))
+  const hightea = (challenge: string, workspaceId: string, hostId: string, aliases: readonly Alias[] = []) =>
+    new TextEncoder().encode(
+      JSON.stringify([
+        "hightea/computer-installation/v1",
+        challenge,
+        workspaceId,
+        hostId,
+        aliases.map((alias) => [alias.memberId, alias.localAgentId]),
+        ["originWorkspaceId", workspaceId],
+      ]),
+    )
+
+  /** ahpd-ext-hi plugin.ts agentAliases, copied literally: base64url(sha256(Ed25519 over the alias tag)). */
+  const aliasOf = (key: KeyObject, memberId: string) =>
+    createHash("sha256")
+      .update(sign(null, new TextEncoder().encode(JSON.stringify(["hightea/local-agent/v1", memberId])), key))
+      .digest("base64url")
 
   /** Hightea's check (member-ask-token.ts verifyMemberAskSignature): WebCrypto Ed25519 over the raw key bytes. */
   async function highteaVerifies(proof: { publicKey: string; signature: string }, bytes: Uint8Array<ArrayBuffer>) {
@@ -583,7 +604,7 @@ describe("ahp-host link: installation proof", () => {
 
   const proofOf = (frame: Record<string, unknown>) =>
     ((frame.result as { _meta: Record<string, unknown> })._meta["x-hh/computer-installation"] ?? undefined) as
-      | { publicKey: string; signature: string }
+      | { publicKey: string; signature: string; agentAliases?: Alias[]; originWorkspaceId?: string }
       | undefined
 
   it("answers the challenge with a proof Hightea's own check verifies, beside the capabilities", async () => {
@@ -606,8 +627,11 @@ describe("ahp-host link: installation proof", () => {
     expect(Object.keys(meta).sort()).toEqual(["capabilities", "x-hh/computer-installation"])
     expect(meta.capabilities).toEqual(["meta-routing-ids@1", "wake-notification@1"])
     const proof = proofOf(frame!)!
-    // hi-ahp-ext ComputerInstallationProofSchema: exactly these two fields, canonical base64url of 32 and 64 bytes.
-    expect(Object.keys(proof).sort()).toEqual(["publicKey", "signature"])
+    // hi-ahp-ext ComputerInstallationProofSchema (strict): canonical base64url of 32 and 64 bytes, the aliases (none
+    // are wired here, so the empty list) and the home team this host joined.
+    expect(Object.keys(proof).sort()).toEqual(["agentAliases", "originWorkspaceId", "publicKey", "signature"])
+    expect(proof.agentAliases).toEqual([])
+    expect(proof.originWorkspaceId).toBe(WORKSPACE)
     expect(proof.publicKey).toMatch(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u)
     expect(proof.signature).toMatch(/^[A-Za-z0-9_-]{86}$/u)
     const bytes = hightea("conn-0", WORKSPACE, HOST)
@@ -649,6 +673,80 @@ describe("ahp-host link: installation proof", () => {
     expect(second.signature).not.toBe(first.signature)
     expect(await highteaVerifies(first, hightea("conn-0", WORKSPACE, HOST))).toBe(true)
     expect(await highteaVerifies(second, hightea("conn-1", WORKSPACE, HOST))).toBe(true)
+  })
+
+  it("#40107: proves a signed local alias for each member it serves, repeats dropped, and its home team", async () => {
+    const paths = freshPaths()
+    const { gateway, link } = start({
+      onOpen: (ws) =>
+        ws.send(challengeFrame("initialize:c0", { challenge: "conn-0", workspaceId: WORKSPACE, hostId: HOST })),
+      installationKey: () => ensureInstallationKey(paths),
+      agentAliasMembers: () => ["mem_b", "mem_a", "mem_b"],
+    })
+    await until(() => link.linkUp() && (gateway.received[0]?.length ?? 0) > 0, "link up and the answer received")
+    const proof = proofOf(answers(gateway.received[0]!)[0]!)!
+    const key = ensureInstallationKey(paths)
+    const expected = ["mem_b", "mem_a"].map((memberId) => ({ memberId, localAgentId: aliasOf(key, memberId) }))
+    expect(proof.agentAliases).toEqual(expected)
+    // hi-ahp-ext BASE64URL_32_BYTES: a sha-256 digest, canonical base64url.
+    for (const alias of proof.agentAliases!) {
+      expect(alias.localAgentId).toMatch(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u)
+    }
+    expect(proof.originWorkspaceId).toBe(WORKSPACE)
+    expect(await highteaVerifies(proof, hightea("conn-0", WORKSPACE, HOST, expected))).toBe(true)
+    // The pairs are signed in the order sent: the same aliases in another order do not verify.
+    expect(await highteaVerifies(proof, hightea("conn-0", WORKSPACE, HOST, [...expected].reverse()))).toBe(false)
+  })
+
+  it("#40107: applies the initialize's agentBindings before it reads the members it aliases, then signs", async () => {
+    const paths = freshPaths()
+    const order: string[] = []
+    let members: readonly string[] = ["mem_before"]
+    const { gateway, link } = start({
+      onOpen: (ws) =>
+        ws.send(
+          challengeFrame("initialize:c0", {
+            challenge: "conn-0",
+            workspaceId: WORKSPACE,
+            hostId: HOST,
+            agentBindings: [{ memberId: "mem_shared", nativeAgentId: "@dev/7" }],
+          }),
+        ),
+      installationKey: () => ensureInstallationKey(paths),
+      reconcileBindings: (agentBindings) => {
+        order.push(`reconcile ${JSON.stringify(agentBindings)}`)
+        members = ["mem_after"]
+      },
+      agentAliasMembers: () => {
+        order.push("aliases")
+        return members
+      },
+    })
+    await until(() => link.linkUp() && (gateway.received[0]?.length ?? 0) > 0, "link up and the answer received")
+    expect(order).toEqual([`reconcile [{"memberId":"mem_shared","nativeAgentId":"@dev/7"}]`, "aliases"])
+    const proof = proofOf(answers(gateway.received[0]!)[0]!)!
+    expect(proof.agentAliases?.map((alias) => alias.memberId)).toEqual(["mem_after"])
+    expect(await highteaVerifies(proof, hightea("conn-0", WORKSPACE, HOST, proof.agentAliases))).toBe(true)
+  })
+
+  it("#40107: a key it cannot read refuses before the bindings are touched", async () => {
+    const touched: string[] = []
+    const { gateway, link } = start({
+      onOpen: (ws) =>
+        ws.send(challengeFrame("initialize:c0", { challenge: "conn-0", workspaceId: WORKSPACE, hostId: HOST })),
+      installationKey: () => {
+        throw new Error("no key here")
+      },
+      reconcileBindings: () => touched.push("reconcile"),
+      agentAliasMembers: () => {
+        touched.push("aliases")
+        return []
+      },
+    })
+    await until(() => (gateway.received[0]?.length ?? 0) > 0, "the refusal")
+    expect(answers(gateway.received[0]!)[0]!.error).toMatchObject({ message: "COMPUTER_INSTALLATION_KEY_UNREADABLE" })
+    expect(touched).toEqual([])
+    expect(link.linkUp()).toBe(false)
   })
 
   for (const [what, challenge] of [

@@ -16,7 +16,9 @@
  * because its key file is unusable, is refused by name instead (the Gateway then closes 4004 naming the code).
  *
  * #40107: a proved challenge's `agentBindings` (absent: none) are handed to `reconcileBindings` before the answer, so
- * the whole active set Hightea holds is this host's before the Gateway sends its first createSession.
+ * the whole active set Hightea holds is this host's before the Gateway sends its first createSession. The proof is
+ * signed after that, over the members `agentAliasMembers` names then (each under its signed local alias) and this
+ * host's home team (the workspace it joined): key read, bindings applied, aliases read, signed, in that order.
  */
 import type { KeyObject } from "node:crypto"
 import type { AhpLinkCode, HostContext } from "./contract.ts"
@@ -27,6 +29,7 @@ import {
   HOST_PING,
   HOST_PONG,
   initializeResult,
+  type InstallationChallenge,
   type InstallationProof,
   installationProof,
   internalError,
@@ -99,6 +102,12 @@ export interface HostLinkOptions {
    * replace this host's bindings whole. A HostRefusal refuses the initialize by its code.
    */
   readonly reconcileBindings?: (agentBindings: unknown) => void
+  /**
+   * #40107: the members this host proves a signed local alias for (seat-lane.ts aliasMembers), read after
+   * `reconcileBindings` and before signing, so the proof names the set the bindings just made. Absent: none, and the
+   * proof still asserts the empty list.
+   */
+  readonly agentAliasMembers?: () => readonly string[]
   /** Fires on every up/down: up once initialize is answered, down on any loss. Seats read unwakable while down. */
   readonly onLinkChange?: (up: boolean) => void
   /** Fires once when the Gateway closes this host for good (4003/4004); the link stays down after it. */
@@ -313,10 +322,14 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     }
   }
 
-  /** The proof for an initialize's installation challenge, or the named refusal that answers it instead. */
-  const proveInstallation = (
+  type ProofRefusal = { readonly code: AhpLinkCode; readonly refusal: HostRefusal; readonly local?: string }
+  /**
+   * An initialize's installation challenge read, and the key that will sign it, or the named refusal that answers it
+   * instead. Nothing is signed here: the bindings are applied first and the aliases read after them (initialize).
+   */
+  const readyToProve = (
     raw: unknown,
-  ): InstallationProof | { readonly code: AhpLinkCode; readonly refusal: HostRefusal; readonly local?: string } => {
+  ): { readonly challenge: InstallationChallenge; readonly key: KeyObject } | ProofRefusal => {
     const field = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 128
     if (!isRecord(raw) || !field(raw.challenge) || !field(raw.workspaceId) || !field(raw.hostId)) {
       return {
@@ -352,7 +365,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     })
     if (options.installationKey === undefined) return unreadable("no installation key is wired")
     try {
-      return installationProof(options.installationKey(), challenge)
+      return { challenge, key: options.installationKey() }
     } catch (error) {
       // The key store's errors name the file and the cure, never its content.
       return unreadable(describe(error))
@@ -376,25 +389,25 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     const challenge = isRecord(params) && isRecord(params._meta) ? params._meta[COMPUTER_INSTALLATION_META] : undefined
     let installation: InstallationProof | undefined
     if (challenge !== undefined) {
-      const proved = proveInstallation(challenge)
-      if ("refusal" in proved) {
-        say(
-          "error",
-          proved.code,
-          `initialize refused ${proved.refusal.code}: ${proved.local ?? proved.refusal.message}`,
-        )
-        answer(connection, id, { error: refusalError(proved.refusal) }, "initialize")
+      const ready = readyToProve(challenge)
+      if ("refusal" in ready) {
+        say("error", ready.code, `initialize refused ${ready.refusal.code}: ${ready.local ?? ready.refusal.message}`)
+        answer(connection, id, { error: refusalError(ready.refusal) }, "initialize")
         return
       }
-      installation = proved
       try {
+        // Bindings first: the members aliased below are the set these bindings leave (a shared member is no alias).
         options.reconcileBindings?.((challenge as Record<string, unknown>).agentBindings)
+        installation = installationProof(ready.key, ready.challenge, {
+          members: options.agentAliasMembers?.() ?? [],
+          originWorkspaceId: options.workspaceId,
+        })
       } catch (error) {
         if (error instanceof HostRefusal) {
           say("error", "AHP_BINDINGS_INVALID", `initialize refused ${error.code}: ${error.message}`)
           answer(connection, id, { error: refusalError(error) }, "initialize")
         } else {
-          say("error", "AHP_HOST_INTERNAL", `initialize's agent bindings failed: ${describe(error)}`)
+          say("error", "AHP_HOST_INTERNAL", `initialize's agent bindings or proof failed: ${describe(error)}`)
           answer(connection, id, { error: internalError() }, "initialize")
         }
         return
@@ -412,10 +425,11 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     }
     connection.initialized = true
     failures = 0
+    const aliased = installation?.agentAliases?.map((alias) => alias.memberId).join(", ") || "none"
     say(
       "info",
       "AHP_LINK_UP",
-      `host ${options.hostId} answered initialize (${result._meta.capabilities.join(", ") || "no capabilities"})${installation === undefined ? "" : " with its installation proof"}`,
+      `host ${options.hostId} answered initialize (${result._meta.capabilities.join(", ") || "no capabilities"})${installation === undefined ? "" : ` with its installation proof (home team ${options.workspaceId}; aliased members: ${aliased})`}`,
     )
     setUp(true)
   }

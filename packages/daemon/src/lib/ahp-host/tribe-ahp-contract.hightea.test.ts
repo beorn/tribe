@@ -17,7 +17,7 @@
  * @reach    fs-walk <fixture-only: lists Hightea's recorded host-frames*.json under HIGHTEA_ROOT, outside this repo>
  */
 import { execFileSync } from "node:child_process"
-import { generateKeyPairSync, randomUUID } from "node:crypto"
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { afterAll, describe, expect, test } from "vitest"
@@ -35,6 +35,7 @@ import {
   initializeResult,
   installationProof,
   installationProofBytes,
+  localAgentId,
   refusalError,
   turnCancelledRefusal,
   turnCompleteAction,
@@ -112,11 +113,11 @@ type Hightea = {
   COMPUTER_INSTALLATION_META: string
   ComputerInstallationChallengeSchema: { safeParse: (value: unknown) => { success: boolean } }
   ComputerInstallationProofSchema: { safeParse: (value: unknown) => { success: boolean } }
-  computerInstallationProofBytes: (fields: {
-    challenge: string
-    workspaceId: string
-    hostId: string
-  }) => Uint8Array<ArrayBuffer>
+  computerInstallationProofBytes: (
+    fields: { challenge: string; workspaceId: string; hostId: string },
+    agents?: readonly { memberId: string; localAgentId: string }[],
+    originWorkspaceId?: string,
+  ) => Uint8Array<ArrayBuffer>
   ComputerAgentShareOperationSchema: { safeParse: (value: unknown) => { success: boolean } }
   COMPUTER_PAIRING_CHANNEL: string
   COMPUTER_AGENT_SHARE_OPERATION: string
@@ -393,6 +394,93 @@ describe("#44360: the installation proof is what Hightea's Gateway attests", () 
       ["verify"],
     )
     const bytes = hi.computerInstallationProofBytes(challenge)
+    expect(
+      await crypto.subtle.verify({ name: "Ed25519" }, key, Buffer.from(proof.signature, "base64url"), bytes),
+      at("signature over Hightea's bytes"),
+    ).toBe(true)
+  })
+})
+
+/**
+ * #40107: Hightea's own alias function, ahpd-ext-hi plugin.ts `agentAliases`. It is module-private (no export to import),
+ * so its body is read from the source and run with node:crypto's createHash and sign, as the plugin runs it. A body
+ * this cannot read fails by name; it never falls back to a copy kept here.
+ */
+const PLUGIN = join(HIGHTEA_ROOT, "packages/ahpd-ext-hi/src/plugin.ts")
+function highteaAgentAliases(): (
+  key: { privateKey: unknown },
+  members: Iterable<string>,
+) => { memberId: string; localAgentId: string }[] {
+  if (!existsSync(PLUGIN)) {
+    throw new Error(`tribe-ahp contract: Hightea's host plugin ${PLUGIN} is missing at Hightea ${HEAD}; ${CURE}`)
+  }
+  const found =
+    /\nfunction agentAliases\(key: HostSigningKey, members: Iterable<string>\)[^{\n]*\{\n([\s\S]*?)\n\}\n/u.exec(
+      readFileSync(PLUGIN, "utf8"),
+    )
+  if (found === null) {
+    throw new Error(
+      `tribe-ahp contract: ${PLUGIN} at Hightea ${HEAD} no longer has \`function agentAliases(key: HostSigningKey, members: Iterable<string>)\`; read how it now derives a local agent id and update frames.ts localAgentId`,
+    )
+  }
+  return new Function("createHash", "sign", `return (key, members) => {\n${found[1]}\n}`)(createHash, sign) as never
+}
+
+describe("#40107: the installation proof's agent aliases and home team are what Hightea's Gateway attests", () => {
+  const challenge = { challenge: "conn-7f3a", workspaceId: "ws_contract", hostId: "host_contract" }
+  const members = ["mem_01M9KK80GMYPR1NM73N46WQ63P", "mem_seat_file_2"]
+
+  test("each localAgentId is what Hightea's own host plugin derives for the same key and member", () => {
+    const { privateKey } = generateKeyPairSync("ed25519")
+    const theirs = highteaAgentAliases()({ privateKey }, members)
+    expect(
+      members.map((memberId) => ({ memberId, localAgentId: localAgentId(privateKey, memberId) })),
+      at("aliases"),
+    ).toEqual(theirs)
+    for (const alias of theirs) expect(alias.localAgentId, at("43-char alias")).toHaveLength(43)
+  })
+
+  test("Tribe's signed bytes with aliases and origin are Hightea's computerInstallationProofBytes, byte for byte", () => {
+    const { privateKey } = generateKeyPairSync("ed25519")
+    const aliases = members.map((memberId) => ({ memberId, localAgentId: localAgentId(privateKey, memberId) }))
+    for (const [what, agents, origin] of [
+      ["aliases and origin", aliases, challenge.workspaceId],
+      ["an empty alias list and origin", [], challenge.workspaceId],
+      ["aliases alone", aliases, undefined],
+    ] as const) {
+      expect(Buffer.from(installationProofBytes(challenge, agents, origin)).toString("hex"), at(what)).toBe(
+        Buffer.from(hi.computerInstallationProofBytes(challenge, agents, origin)).toString("hex"),
+      )
+    }
+  })
+
+  test("the proof with aliases and origin parses under Hightea's strict schema and verifies over Hightea's own bytes", async () => {
+    const { privateKey } = generateKeyPairSync("ed25519")
+    const answer = initializeResult({
+      name: "tribe",
+      version: "0.1.0",
+      capabilities: [],
+      installation: installationProof(privateKey, challenge, { members, originWorkspaceId: challenge.workspaceId }),
+    })
+    const proof = (answer._meta as Record<string, unknown>)[hi.COMPUTER_INSTALLATION_META] as {
+      publicKey: string
+      signature: string
+      agentAliases: { memberId: string; localAgentId: string }[]
+      originWorkspaceId: string
+    }
+    expect(hi.ComputerInstallationProofSchema.safeParse(proof).success, at("proof shape")).toBe(true)
+    expect(proof.agentAliases, at("the aliases")).toEqual(highteaAgentAliases()({ privateKey }, members))
+    expect(proof.originWorkspaceId, at("the home team")).toBe(challenge.workspaceId)
+    // computer-approvals.ts attestInstallation: verifyMemberAskSignature over computerInstallationProofBytes(registration,
+    // agentAliases, originWorkspaceId), the registration being the challenge as the Gateway holds it.
+    const key = await crypto.subtle.importKey(
+      "raw",
+      Buffer.from(proof.publicKey, "base64url"),
+      { name: "Ed25519" },
+      false,
+      ["verify"],
+    )
+    const bytes = hi.computerInstallationProofBytes(challenge, proof.agentAliases, proof.originWorkspaceId)
     expect(
       await crypto.subtle.verify({ name: "Ed25519" }, key, Buffer.from(proof.signature, "base64url"), bytes),
       at("signature over Hightea's bytes"),

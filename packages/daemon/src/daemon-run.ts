@@ -369,6 +369,7 @@ const tribe = withRuntime<typeof withSignalsShape>({
           roster: seats.roster,
           registrations: seats.registrations,
           reconcileBindings: seats.reconcileBindings,
+          aliasMembers: seats.aliasMembers,
           socket: partialShape.config.socketPath,
         }),
       ],
