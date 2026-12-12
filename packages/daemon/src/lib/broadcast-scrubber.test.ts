@@ -283,3 +283,98 @@ describe("broadcast-scrubber — regex-only WARN and recovery (#43729)", () => {
     }
   })
 })
+
+describe("broadcast-scrubber — recovery clears the regex-only alarm (@cto pmr-1211-G row 6)", () => {
+  test("a timeout then a scheduled retry writes the clear row the alarm rule needs, and leaks nothing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scrubber-recovery-"))
+    const secretContent = "PRIVATE_BROADCAST_BODY_GAMMA"
+    try {
+      writeLlmFixture(dir, {
+        haiku: true,
+        script: `
+          if (idx === 0) throw new Error("Haiku backend timeout after 2000ms")
+          return { response: { content: "Human: safe summary" } }
+        `,
+      })
+      const { code, stdout, stderr } = await runScrubberProbe(
+        `
+        import { rewriteViaHaiku, retryRewriteHealth } from ${JSON.stringify(SCRUBBER)};
+        const first = await rewriteViaHaiku(${JSON.stringify(secretContent)});
+        await retryRewriteHealth();
+        console.log(JSON.stringify(first));
+        `,
+        { TRIBE_LLM_DIR: dir },
+      )
+      expect(code, stderr).toBe(0)
+      expect(JSON.parse(stdout.trim())).toBe(secretContent)
+      const rows = parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")
+      expect(
+        rows.map((r) => r.level),
+        stderr,
+      ).toEqual(["warn", "info"])
+      expect(rows[0]?.reason).toBe("rewrite-error")
+      expect(rows[1]?.reason).toBe("rewrite-active")
+      expect(rows[1]?.mode).toBe("regex-only")
+      expect(String(rows[1]?.msg)).toMatch(/healthy|active/i)
+      expect(stderr).not.toContain(secretContent)
+    } finally {
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  })
+
+  test("the startup probe writes one clear row when the backend is healthy", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scrubber-startup-probe-"))
+    try {
+      writeLlmFixture(dir, { haiku: true, script: `return { response: { content: "ok" } }` })
+      const { code, stderr } = await runScrubberProbe(
+        `
+        import { probeRewriteBackendAtStart } from ${JSON.stringify(SCRUBBER)};
+        await probeRewriteBackendAtStart();
+        await probeRewriteBackendAtStart();
+        `,
+        { TRIBE_LLM_DIR: dir },
+      )
+      expect(code, stderr).toBe(0)
+      const rows = parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")
+      expect(rows, stderr).toHaveLength(1)
+      expect(rows[0]?.level).toBe("info")
+      expect(rows[0]?.mode).toBe("regex-only")
+      expect(rows[0]?.reason).toBe("rewrite-active")
+    } finally {
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  })
+
+  test("the startup probe stays silent with no configured backend", async () => {
+    const { code, stderr } = await runScrubberProbe(`
+      import { probeRewriteBackendAtStart } from ${JSON.stringify(SCRUBBER)};
+      await probeRewriteBackendAtStart();
+    `)
+    expect(code, stderr).toBe(0)
+    expect(parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")).toHaveLength(0)
+  })
+
+  test("a retry after recovery does not rewrite again, and the retry chain stops", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scrubber-retry-stop-"))
+    try {
+      writeLlmFixture(dir, {
+        haiku: true,
+        script: `return { response: { content: "Human: safe summary" } }`,
+      })
+      const { code, stdout, stderr } = await runScrubberProbe(
+        `
+        import { retryRewriteHealth, stopRewriteHealthRetries } from ${JSON.stringify(SCRUBBER)};
+        await retryRewriteHealth();
+        stopRewriteHealthRetries();
+        console.log("done");
+        `,
+        { TRIBE_LLM_DIR: dir },
+      )
+      expect(code, stderr).toBe(0)
+      expect(stdout.trim()).toBe("done")
+      expect(parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")).toHaveLength(0)
+    } finally {
+      safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  })
+})

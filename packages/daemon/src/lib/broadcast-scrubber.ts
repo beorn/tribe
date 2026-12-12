@@ -172,13 +172,82 @@ let regexOnlyMode = false
 // can never resolve the alarm it was recommended for.
 let rewriteOffAnnounced = false
 
+// #44053 follow-up (@cto pmr-1211-G row 6): recovery had no clearing edge. The hab rule's `clear`
+// matches any sub-warn row carrying `mode:"regex-only"` (the row that switched the rewrite off on
+// purpose is one), so the first healthy rewrite in a process writes one INFO row on that same key:
+// a recovered backend — or a restart whose Haiku works — resolves the alarm without anyone having
+// to set TRIBE_REWRITE=off, which is the opposite of the cure.
+let rewriteActiveAnnounced = false
+
+/**
+ * While the backend is unhealthy, retry it on a schedule instead of waiting for the next broadcast:
+ * one 2 s timeout used to leave the process regex-only with no path back until traffic happened to
+ * arrive. The last delay repeats, so a long outage costs at most four probes an hour.
+ */
+const REWRITE_RETRY_DELAYS_MS = [60_000, 120_000, 300_000, 900_000] as const
+const REWRITE_PROBE_TEXT = "broadcast scrubber health probe"
+
+let rewriteRetryTimer: ReturnType<typeof setTimeout> | undefined
+let rewriteRetryStep = 0
+
 export function announceRewriteOffIntent(): void {
   if (process.env.TRIBE_REWRITE !== "off" || rewriteOffAnnounced) return
   rewriteOffAnnounced = true
-  log.info?.(
-    "broadcast scrubber rewrite disabled on purpose (TRIBE_REWRITE=off); regex scrub remains active",
-    { component: "broadcast-scrubber", mode: "regex-only", reason: "rewrite-off" },
-  )
+  log.info?.("broadcast scrubber rewrite disabled on purpose (TRIBE_REWRITE=off); regex scrub remains active", {
+    component: "broadcast-scrubber",
+    mode: "regex-only",
+    reason: "rewrite-off",
+  })
+}
+
+/** The recovery edge: one INFO row per process, on the alarm key the hab rule clears from. */
+function announceRewriteActive(): void {
+  if (rewriteActiveAnnounced) return
+  rewriteActiveAnnounced = true
+  log.info?.("broadcast scrubber rewrite backend is healthy; Haiku rewrite is active (regex-only alarm cleared)", {
+    component: "broadcast-scrubber",
+    mode: "regex-only",
+    reason: "rewrite-active",
+  })
+}
+
+/**
+ * Prove the backend once per daemon start. A restart with a working Haiku used to write nothing, so an
+ * alarm raised before the restart could never resolve; the probe's first success is that clear edge.
+ * No configured backend keeps today's quiet start: the first broadcast that needs a rewrite warns then.
+ */
+export async function probeRewriteBackendAtStart(): Promise<void> {
+  if (process.env.TRIBE_REWRITE === "off" || !process.env.TRIBE_LLM_DIR) return
+  await rewriteViaHaiku(REWRITE_PROBE_TEXT)
+}
+
+/** Stop the retry chain (daemon shutdown). */
+export function stopRewriteHealthRetries(): void {
+  if (rewriteRetryTimer !== undefined) clearTimeout(rewriteRetryTimer)
+  rewriteRetryTimer = undefined
+}
+
+function scheduleRewriteRetry(): void {
+  if (rewriteRetryTimer !== undefined || process.env.TRIBE_REWRITE === "off") return
+  const last = REWRITE_RETRY_DELAYS_MS[REWRITE_RETRY_DELAYS_MS.length - 1]
+  const delay = rewriteRetryStep < REWRITE_RETRY_DELAYS_MS.length ? REWRITE_RETRY_DELAYS_MS[rewriteRetryStep] : last
+  rewriteRetryStep += 1
+  const timer = setTimeout(() => {
+    rewriteRetryTimer = undefined
+    void retryRewriteHealth()
+  }, delay)
+  timer.unref?.()
+  rewriteRetryTimer = timer
+}
+
+/**
+ * One scheduled retry. Exported so the recovery test drives the same path the timer does, without
+ * waiting out a minute (@testonly).
+ */
+export async function retryRewriteHealth(): Promise<void> {
+  if (!regexOnlyMode || process.env.TRIBE_REWRITE === "off") return
+  await rewriteViaHaiku(REWRITE_PROBE_TEXT)
+  if (regexOnlyMode) scheduleRewriteRetry()
 }
 
 function enterRegexOnly(
@@ -187,6 +256,9 @@ function enterRegexOnly(
 ): void {
   if (regexOnlyMode) return
   regexOnlyMode = true
+  // A later healthy rewrite is a NEW recovery edge: allow it to announce its clear row.
+  rewriteActiveAnnounced = false
+  rewriteRetryStep = 0
   const errorMessage = error === undefined ? undefined : error instanceof Error ? error.message : String(error)
   log.warn?.(
     `broadcast scrubber entered regex-only mode (${reason}); regex scrub remains active. Check TRIBE_LLM_DIR and Haiku backend health, or set TRIBE_REWRITE=off if intentional.`,
@@ -197,6 +269,7 @@ function enterRegexOnly(
       ...(errorMessage === undefined ? {} : { error: errorMessage }),
     },
   )
+  scheduleRewriteRetry()
 }
 
 export async function rewriteViaHaiku(content: string, signal?: AbortSignal): Promise<string> {
@@ -230,6 +303,8 @@ export async function rewriteViaHaiku(content: string, signal?: AbortSignal): Pr
       return content
     }
     regexOnlyMode = false
+    rewriteRetryStep = 0
+    announceRewriteActive()
     return scrubInjectionShape(rewritten)
   } catch (error) {
     enterRegexOnly("rewrite-error", error)

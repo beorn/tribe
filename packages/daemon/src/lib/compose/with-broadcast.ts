@@ -34,8 +34,10 @@ import { makeNotification } from "tribe-wire/lib/socket"
 import {
   announceRewriteOffIntent,
   hasInjectionTrigger,
+  probeRewriteBackendAtStart,
   rewriteViaHaiku,
   scrubInjectionShape,
+  stopRewriteHealthRetries,
 } from "../broadcast-scrubber.ts"
 import type { BaseTribe } from "./base.ts"
 import type { WithClientRegistry } from "./with-client-registry.ts"
@@ -187,6 +189,12 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
 ) => T & WithBroadcast {
   return (t) => {
     announceRewriteOffIntent()
+    // One backend probe per daemon start: the first healthy rewrite is the regex-only alarm's clear edge,
+    // so a restart with a working Haiku resolves an alarm raised before it (@cto pmr-1211-G row 6).
+    void probeRewriteBackendAtStart().catch((error: unknown) => {
+      log.warn?.(`broadcast scrubber startup probe failed: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    t.scope.defer(stopRewriteHealthRetries)
     const { db, stmts, daemonCtx, registry } = t
     const { clients } = registry
 
