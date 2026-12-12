@@ -2901,18 +2901,28 @@ function offlineOwnerCloseFact(
   const owner = transport.observe(row.recipient)
   if (!ownerCannotAnswer(owner)) return undefined
   const readAge = owner.owner_last_mailbox_read_age_ms
+  // 30621: a live transport that nobody reads; one mailbox read after the
+  // deadline keeps the ball open, so a pull seat between ticks stays safe.
+  const readStalePastDeadline = readAge !== null && readAge > now - deadline
+  const sender =
+    owner.owner_transport_live !== true && owner.owner_transport_offline_since === null
+      ? transport.observe(row.sender)
+      : null
   const allowed =
-    owner.owner_transport_live !== true
-      ? owner.owner_transport_offline_since !== null
-      : // 30621: a live transport that nobody reads; one mailbox read after the
-        // deadline keeps the ball open, so a pull seat between ticks stays safe.
-        readAge !== null && readAge > now - deadline
+    owner.owner_transport_live === true
+      ? readStalePastDeadline
+      : owner.owner_transport_offline_since !== null ||
+        // 44592: a seat stopped so long ago that no departure fact remains.
+        // Close only when its mailbox shows no read at or after the deadline
+        // and the original sender cannot withdraw the ball itself.
+        ((readAge === null || readStalePastDeadline) && sender?.owner_transport_live !== true)
   if (!allowed) return undefined
   return {
     deadline,
     answer_capability: owner.owner_answer_capability,
     transport_reason: owner.owner_transport_reason,
     last_mailbox_read_age_ms: readAge,
+    ...(sender === null ? {} : { sender_transport_live: sender.owner_transport_live }),
   }
 }
 
@@ -2922,6 +2932,8 @@ type OfflineOwnerCloseFact = {
   readonly answer_capability: OwnerTransportObservation["owner_answer_capability"]
   readonly transport_reason: OwnerTransportReason
   readonly last_mailbox_read_age_ms: number | null
+  /** Recorded when the owner had no departure fact: whether its sender could withdraw. */
+  readonly sender_transport_live?: boolean | null
 }
 
 function pendingRequestIdForOwner(ctx: TribeContext, owner: string, attemptedId: string): string {

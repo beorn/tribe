@@ -251,7 +251,25 @@ describe("closing a ball backlog in one call", () => {
     { name: "live owner", actor: "@chief", live: true, departed: true, deadline: -1000, closed: 0 },
     { name: "before deadline", actor: "@chief", live: false, departed: true, deadline: 60_000, closed: 0 },
     { name: "other caller", actor: "@dev/2", live: false, departed: true, deadline: -1000, closed: 0 },
-    { name: "no departure evidence", actor: "@chief", live: false, departed: false, deadline: -1000, closed: 0 },
+    // 44592: a seat stopped so long ago that no departure fact remains, its
+    // mailbox unread past the deadline, and a sender that cannot withdraw.
+    {
+      name: "no departure evidence, sender down",
+      actor: "@chief",
+      live: false,
+      departed: false,
+      deadline: -1000,
+      closed: 1,
+    },
+    {
+      name: "no departure evidence, live sender",
+      actor: "@chief",
+      live: false,
+      departed: false,
+      deadline: -1000,
+      senderLive: true,
+      closed: 0,
+    },
     // 25057: no structured expiry derives opened_at + default TTL (opened_at=1000 here, long past).
     {
       name: "no structured deadline, derived deadline passed",
@@ -261,7 +279,7 @@ describe("closing a ball backlog in one call", () => {
       deadline: null,
       closed: 1,
     },
-  ])("admits dispatcher closure only for $name", ({ actor, live, departed, deadline, closed }) => {
+  ])("admits dispatcher closure only for $name", ({ actor, live, departed, deadline, closed, senderLive = false }) => {
     const owner = "@retired/reviewer"
     const now = Date.now()
     openBall("offline-custody", owner, "@retired/sender")
@@ -281,26 +299,33 @@ describe("closing a ball backlog in one call", () => {
         $at: now - 1500,
       })
     }
+    if (senderLive) {
+      db.prepare(`INSERT INTO sessions (id, name, role, domains, pid, started_at, updated_at)
+        VALUES ('retired-sender', '@retired/sender', 'member', '[]', $pid, $at, $at)`).run({
+        $pid: process.pid,
+        $at: now,
+      })
+    }
+    const ownerEntry = {
+      id: "retired-owner",
+      name: owner,
+      role: "member",
+      pid: process.pid,
+      cwd: tmpDir,
+      claudeSessionId: null,
+      registeredAt: now,
+      launchId: null,
+      launchParentPid: null,
+      transportPids: [process.pid],
+      pushTransportPids: [],
+    }
+    const senderEntry = { ...ownerEntry, id: "retired-sender", name: "@retired/sender" }
     const closeOpts: HandlerOpts = {
       ...opts,
-      getActiveSessionInfo: () =>
-        live
-          ? [
-              {
-                id: "retired-owner",
-                name: owner,
-                role: "member",
-                pid: process.pid,
-                cwd: tmpDir,
-                claudeSessionId: null,
-                registeredAt: now,
-                launchId: null,
-                launchParentPid: null,
-                transportPids: [process.pid],
-                pushTransportPids: [],
-              },
-            ]
-          : [],
+      getActiveSessionInfo: () => [
+        ...(live ? [ownerEntry] : []),
+        ...(senderLive ? [senderEntry] : []),
+      ],
     }
     const close = () =>
       JSON.parse(
