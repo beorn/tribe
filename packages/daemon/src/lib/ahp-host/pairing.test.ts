@@ -4,6 +4,7 @@
  * @level l2
  * @consumer S3's Pairings (ahp-host/pairing.ts), plugged into S1's startTeam
  * @testonly none
+ * @reach fs-walk <fixture-only: restore() lists a temporary teams/ folder under the test tmp base>
  *
  * #44572 S3: the pairing module against fake Hightea routes, mirroring the Hightea host tests for computer-pairings.ts.
  */
