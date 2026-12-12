@@ -323,6 +323,13 @@ type InboxWaitChunkResult = InboxWaitResult & {
   baseline_seq?: number
 }
 
+/** @internal test seam (#44112): inbox-wait's clock. A reconnect scenario drives `sleep` on virtual time, so the
+ *  one-connect-window proof never waits out a real 6-25s outage. */
+export type WireCliClock = Readonly<{
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+}>
+
 const INBOX_WAIT_CHUNK_MS = 30_000
 const INBOX_WAIT_RETRY_DELAY_MS = 250
 const INBOX_WAIT_MAX_RETRY_DELAY_MS = 5_000
@@ -3053,6 +3060,7 @@ async function callInboxWaitChunk(
   wakeOnCorrelatedReply: boolean,
   afterSeq?: number,
   readiness?: Parameters<InboxWaitCall>[0]["readiness"],
+  clock?: WireCliClock,
 ): Promise<InboxWaitChunkResult> {
   const socketPath = resolveSocketPath()
   const callTimeoutMs = deriveInboxWaitCallTimeoutMs(timeoutMs)
@@ -3077,6 +3085,7 @@ async function callInboxWaitChunk(
     const connectedClient = await connectToDaemon(socketPath, {
       callTimeoutMs: connectBudgetMs,
       ...(gap === undefined ? {} : { connectRetryWindowMs: connectBudgetMs }),
+      ...(clock === undefined ? {} : { connectNowMs: clock.now, connectSleepMs: clock.sleep }),
     })
     client = connectedClient
     phase = "cli_protocol"
@@ -3173,6 +3182,7 @@ async function cmdInboxWait(opts: {
   wakeOnCorrelatedReply?: boolean
   json?: boolean
   verb?: string
+  clock?: WireCliClock
 }): Promise<void> {
   const verb = opts.verb ?? "inbox-wait"
   const startedAt = performance.now()
@@ -3222,6 +3232,7 @@ async function cmdInboxWait(opts: {
         timeoutMs: controls.timeoutMs,
         wakeOnCorrelatedReply: controls.wakeOnCorrelatedReply,
         readinessBudgetMs: DEFAULT_INBOX_WAIT_READINESS_MS,
+        ...(opts.clock === undefined ? {} : { now: opts.clock.now, sleep: opts.clock.sleep }),
         call: ({ timeoutMs: chunkTimeoutMs, wakeOnCorrelatedReply, afterSeq, readiness }) =>
           callInboxWaitChunk(
             cliInboxMethod("wait", opts.session),
@@ -3230,6 +3241,7 @@ async function cmdInboxWait(opts: {
             wakeOnCorrelatedReply,
             afterSeq,
             readiness,
+            opts.clock,
           ),
       })
     } catch (err) {
@@ -3420,7 +3432,11 @@ async function cmdStop(opts: { force?: boolean; reason?: string; json?: boolean 
 // ---------------------------------------------------------------------------
 
 /** Register the CLI's read and inspect verbs. */
-export function registerReadCommands(program: Command, doctorSections?: () => Promise<readonly DoctorSection[]>): void {
+export function registerReadCommands(
+  program: Command,
+  doctorSections?: () => Promise<readonly DoctorSection[]>,
+  clock?: WireCliClock,
+): void {
   program
     .command("status")
     .description("Show active sessions with uptime and last-seen")
@@ -3731,6 +3747,7 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
           timeoutMs,
           wakeOnCorrelatedReply: opts.wakeOnCorrelatedReply,
           json: opts.json,
+          clock,
         })
       },
     )
@@ -3774,6 +3791,7 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
           wakeOnCorrelatedReply,
           json,
           verb: "wait",
+          clock,
         })
       },
     )

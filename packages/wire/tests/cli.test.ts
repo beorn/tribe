@@ -8,7 +8,7 @@
  * Bead: @km/bearly/19231-tribe-cli-unify-phase-a2-verbs (round 1).
  */
 
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import {
   chmodSync,
@@ -35,6 +35,7 @@ import { Database } from "bun:sqlite"
 import { connectToDaemon } from "../src/client.ts"
 import { connectTribeLaunch } from "../src/launch-registration.ts"
 import { mcpJsonContent } from "../src/cli/mcp-json-content.ts"
+import { main } from "../src/cli.ts"
 
 const CLI = resolve(dirname(fileURLToPath(import.meta.url)), "../src/cli.ts")
 const DAEMON = resolve(dirname(fileURLToPath(import.meta.url)), "../../daemon/src/daemon.ts")
@@ -1358,10 +1359,8 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
     const recorded: Array<{ method: string; params: Record<string, unknown> }> = []
     let server: ReturnType<typeof createServer> | undefined
     let phase: "before-restart" | "after-restart" = "before-restart"
-    let restarted!: () => void
-    const restartStarted = new Promise<void>((resolveRestart) => {
-      restarted = resolveRestart
-    })
+    let outageBegan = false
+    let serverRestarted = false
 
     const attachServer = (): Promise<ReturnType<typeof createServer>> =>
       new Promise((resolveListen, rejectListen) => {
@@ -1389,7 +1388,13 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
                 const waitMs = Number(req.params?.timeout_ms ?? 0)
                 if (phase === "before-restart" && waitMs > 0) {
                   socket.destroy()
-                  restarted()
+                  // The outage starts with the first long wait dropped. Stop listening and remove the socket now,
+                  // so the retry that follows sees an absent daemon exactly as it would during a Wire restart.
+                  outageBegan = true
+                  for (const s of sockets) s.destroy()
+                  server?.close()
+                  server = undefined
+                  safeRemoveSync(socketPath, { within: realpathSync(tmpdir()), allowMissing: true })
                   continue
                 }
                 const woken = phase === "after-restart" && waitMs > 0
@@ -1428,35 +1433,58 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
 
     try {
       server = await attachServer()
-      const childRun = runCliAsync(
-        ["inbox-wait", "--session", "@chief", "--timeout", "40s", "--json"],
-        {
-          ...process.env,
-          BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(dir, "bun-transpiler-cache"),
-          TRIBE_SOCKET: socketPath,
-          TRIBE_NO_AUTOSTART: "1",
+      // The CLI runs in-process on a virtual clock (#44112): every sleep advances time instantly, and the outage is
+      // shut at 8s of virtual time — past the 6s CONNECT_RETRY_WINDOW_MS and inside the 25s readiness budget. The old
+      // child-process version slept 12s of wall time, so under load it proved only that the child was starved (#44350
+      // recur, fixer cc8ffff3), never that the connect window misbehaved.
+      const clockStartedAt = Date.now()
+      let virtualNow = clockStartedAt
+      let sawAbsence = false
+      const clock = {
+        now: () => virtualNow,
+        sleep: async (ms: number): Promise<void> => {
+          virtualNow += ms
+          if (outageBegan && !sawAbsence) {
+            sawAbsence = true
+            expect(existsSync(socketPath)).toBe(false)
+          }
+          if (outageBegan && !serverRestarted && virtualNow - clockStartedAt >= 8_000) {
+            serverRestarted = true
+            phase = "after-restart"
+            server = await attachServer()
+          }
         },
-        { timeoutMs: 45_000 },
-      )
-      await restartStarted
-      for (const s of sockets) s.destroy()
-      await new Promise<void>((resolveClose) => server!.close(() => resolveClose()))
-      server = undefined
-      safeRemoveSync(socketPath, { within: realpathSync(tmpdir()), allowMissing: true })
-      expect(existsSync(socketPath)).toBe(false)
+      }
 
-      // Keep tribe.sock missing past the 6s CONNECT_RETRY_WINDOW_MS but well under the 25s readiness budget.
-      // The one-connect-window proof (no bail at 6s into outer exponential backoff) lives on a virtual clock in
-      // 44112-connect-window.test.ts: observing it here needed the child's stderr notice, whose absence under
-      // load only proved the child was starved, not that the window misbehaved (#44350 recur, fixer cc8ffff3).
-      await new Promise<void>((resolveGap) => setTimeout(resolveGap, 12_000))
-      phase = "after-restart"
-      server = await attachServer()
+      const originalSocket = process.env.TRIBE_SOCKET
+      const originalNoAutostart = process.env.TRIBE_NO_AUTOSTART
+      const originalExitCode = process.exitCode
+      const logged: string[] = []
+      const logSpy = vi.spyOn(console, "log").mockImplementation((...parts: unknown[]) => {
+        logged.push(parts.map(String).join(" "))
+      })
+      process.env.TRIBE_SOCKET = socketPath
+      process.env.TRIBE_NO_AUTOSTART = "1"
+      process.exitCode = 0
+      let code: number
+      try {
+        code = await main(["bun", CLI, "inbox-wait", "--session", "@chief", "--timeout", "40s"], { clock })
+      } finally {
+        logSpy.mockRestore()
+        if (originalSocket === undefined) delete process.env.TRIBE_SOCKET
+        else process.env.TRIBE_SOCKET = originalSocket
+        if (originalNoAutostart === undefined) delete process.env.TRIBE_NO_AUTOSTART
+        else process.env.TRIBE_NO_AUTOSTART = originalNoAutostart
+        process.exitCode = originalExitCode
+      }
 
-      const result = await childRun
-      expect(result.signal).toBeNull()
-      expect(result.code, result.stderr).toBe(0)
-      expect(JSON.parse(result.stdout)).toMatchObject({ status: "woken", timed_out: false, unread_count: 1 })
+      expect(code).toBe(0)
+      expect(logged.join("\n")).toMatch(/1 unanswered actionable item/)
+      expect(outageBegan).toBe(true)
+      expect(serverRestarted).toBe(true)
+      const virtualElapsed = virtualNow - clockStartedAt
+      expect(virtualElapsed).toBeGreaterThanOrEqual(8_000)
+      expect(virtualElapsed).toBeLessThan(25_000)
 
       // Original mailbox baseline (37) and original 40s deadline are preserved after reconnect.
       const waits = recorded.filter((call) => call.method === "cli_inbox_wait")

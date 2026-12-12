@@ -35,11 +35,13 @@
 
 import { isEntryModule } from "./lib/entry-module.ts"
 import type { Command } from "@silvery/commander"
-import type { DoctorSection } from "./cli/read.ts"
+import type { DoctorSection, WireCliClock } from "./cli/read.ts"
 
-export type { DoctorDiagnosticCheck, DoctorSection } from "./cli/read.ts"
+export type { DoctorDiagnosticCheck, DoctorSection, WireCliClock } from "./cli/read.ts"
 export type WireCliOptions = Readonly<{
   doctorSections?: () => Promise<readonly DoctorSection[]>
+  /** @internal test seam (#44112): virtual time for inbox-wait's reconnect and retry sleeps. */
+  clock?: WireCliClock
 }>
 
 const ARGV_FORWARDED_SUBCOMMANDS = new Set(["mcp"])
@@ -112,7 +114,7 @@ export async function registerWireCommands(program: Command, options: WireCliOpt
   const { registerSendCommands } = await import("./cli/send.ts")
   const { registerWatchCommands } = await import("./cli/watch.ts")
   const { registerAhpCommands } = await import("./cli/ahp.ts")
-  registerReadCommands(program, options.doctorSections)
+  registerReadCommands(program, options.doctorSections, options.clock)
   registerSendCommands(program)
   registerWatchCommands(program)
   registerAhpCommands(program)
