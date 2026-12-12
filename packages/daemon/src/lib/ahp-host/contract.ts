@@ -12,6 +12,7 @@ import {
   type AhpHostFileCode,
   type AhpJoinErrorCode,
 } from "tribe-wire/lib/ahp-host-join"
+import type { RoomReadOutcome } from "./room-read.ts"
 
 /** A capability string this host declares in initialize `_meta.capabilities`, e.g. "agent-wake@1". */
 export interface CapabilityRow {
@@ -129,6 +130,10 @@ export const AHP_SESSION_CODES = [
   "AHP_REPLY_POST_TIMEOUT",
   "AHP_REPLY_POST_UNREADABLE",
   "AHP_THREAD_REF_INVALID",
+  // #40107 (@cto/hightea 2bca537c): the room read at wake (room-read.ts). A failure is said by name and written into the
+  // ball; the wake goes on. ABANDONED: the turn ended while its room was read, so no wake is stored for it.
+  "AHP_ROOM_READ_FAILED",
+  "AHP_ROOM_READ_ABANDONED",
   // The wake ball (@cto 1cc8d6ae): settled on every end of the turn; one a restart left open closes AHP_HOST_RESTARTED.
   "AHP_TURN_BALL_UNSETTLED",
   // @cto pmr-1211-D MED 1: the ball the host moves or settles is no longer open (closed outside hightea.turn.end).
@@ -246,6 +251,11 @@ export interface WakeIds {
   readonly threadRef: string
   /** Why the agent was woken (wake-context@1), one key of {@link WAKE_REASONS}; absent when the Gateway named none. */
   readonly reason?: WakeReason
+  /**
+   * #40107 (@cto/hightea 2bca537c, cac6bd02): the turn's thread as the host read it at wake under the turn's own token,
+   * or the named failure. Rendered below the ball's own line inside a marked block of other people's words (room-read.ts).
+   */
+  readonly room?: RoomReadOutcome
 }
 
 /**

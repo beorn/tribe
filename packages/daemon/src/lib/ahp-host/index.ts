@@ -34,6 +34,7 @@ import {
   TRIBE_HOST_SERVER_INFO,
 } from "tribe-wire/lib/ahp-host-join"
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
+import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
@@ -284,6 +285,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
           workspaceId: joined.workspaceId,
           ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
         }),
+      // #40107: the room read at wake, at the same door with the same fetch seam as the reply post.
+      reader: createMcpRoomReader({
+        origin: joined.origin,
+        workspaceId: joined.workspaceId,
+        ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
+      }),
       toolsResource: mcpDoorUrl(joined.origin, joined.workspaceId),
       log: linkLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),

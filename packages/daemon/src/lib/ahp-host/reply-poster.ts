@@ -41,7 +41,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
 /** The door answers JSON (enableJsonResponse); a streamable-HTTP answer is read from its last `data:` line. */
-function readAnswer(text: string): unknown {
+export function readAnswer(text: string): unknown {
   try {
     return JSON.parse(text)
   } catch {
@@ -50,17 +50,17 @@ function readAnswer(text: string): unknown {
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trim())
       .at(-1)
-    if (data === undefined) return undefined // silent-fallback-allow: the caller refuses no answer as AHP_REPLY_POST_UNREADABLE
+    if (data === undefined) return undefined // silent-fallback-allow: each caller refuses no answer by name (AHP_REPLY_POST_UNREADABLE, AHP_ROOM_READ_UNREADABLE)
     try {
       return JSON.parse(data)
     } catch {
-      return undefined // silent-fallback-allow: the caller refuses no answer as AHP_REPLY_POST_UNREADABLE
+      return undefined // silent-fallback-allow: each caller refuses no answer by name (AHP_REPLY_POST_UNREADABLE, AHP_ROOM_READ_UNREADABLE)
     }
   }
 }
 
 /** A code the door named: a JSON-RPC error's code, a refused bearer's `{error, code}`, or a tool error's `CODE: …`. */
-function doorCode(answer: unknown): string | undefined {
+export function doorCode(answer: unknown): string | undefined {
   if (!isRecord(answer)) return undefined
   const error = answer.error
   if (isRecord(error) && (typeof error.code === "string" || typeof error.code === "number")) return String(error.code)
