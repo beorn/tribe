@@ -569,6 +569,7 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
         dispose?.()
       }
     } finally {
+      // raw-delete-allow: this test's own mkdtemp root.
       rmSync(root, { recursive: true, force: true })
     }
   })
