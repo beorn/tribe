@@ -17,6 +17,7 @@
  * @reach    fs-walk <fixture-only: lists Hightea's recorded host-frames*.json under HIGHTEA_ROOT, outside this repo>
  */
 import { execFileSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { afterAll, describe, expect, test } from "vitest"
@@ -25,7 +26,7 @@ import { HostRefusal, type ReplyPost, type SeatRoster, type SeatWaker } from "./
 import { registerAgentsList } from "./agents-list.ts"
 import { registerLinkRows } from "./index.ts"
 import { type LinkSocket, startHostLink } from "./link.ts"
-import { createSessionHost, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
+import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
 import { createHostTables } from "./tables.ts"
 import {
   AHP_PROTOCOL_VERSION,
@@ -49,6 +50,7 @@ const HIGHTEA_SYMBOLS = [
   "RENAMED_HOST_METHODS",
   "readConfiguredAgents",
   "WakeMetaSchema",
+  "WakeRemovalAnswerSchema",
 ] as const
 
 const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
@@ -80,7 +82,10 @@ type Hightea = {
     action: { type: string; turnId?: string; part?: { error: { errorType: string } } }
   }
   HOST_ACTION_TYPES: readonly string[]
-  hostCan: (host: { version?: string | null; capabilities?: readonly string[] }, feature: string) => boolean
+  hostCan: (
+    host: { version?: string | null; capabilities?: readonly string[]; name?: string | null },
+    feature: string,
+  ) => boolean
   HOST_FEATURES: Readonly<Record<string, unknown>>
   HELLO_CAPABILITIES_MAX: number
   META_ROUTING_IDS_CAPABILITY: string
@@ -90,6 +95,7 @@ type Hightea = {
   RENAMED_HOST_METHODS: Readonly<Record<string, string>>
   readConfiguredAgents: (value: unknown) => { kind: string; reason?: string }
   WakeMetaSchema: { safeParse: (value: unknown) => { success: boolean } }
+  WakeRemovalAnswerSchema: { safeParse: (value: unknown) => { success: boolean; data?: unknown } }
 }
 const hi = loaded as unknown as Hightea
 
@@ -143,7 +149,7 @@ const recorded = chosen.record
  * Every kind of frame the Gateway sends Tribe's host on the session path. A kind the Gateway adds or drops fails here
  * by name, so lane 1 answers it (or refuses it by name) before a live host meets it.
  */
-const GATEWAY_FRAME_KINDS = [
+const SESSION_PATH_KINDS = [
   "authenticate",
   "authenticate (revoke)",
   "createSession",
@@ -153,6 +159,20 @@ const GATEWAY_FRAME_KINDS = [
   "resourceRead",
   "subscribe",
   "x-hh/agents/list",
+]
+/**
+ * What member-removal@1 adds (gateway.ts #requestWakeRemoval, #reconcileMemberRemovals): a removed member's queued wake
+ * removed and running turn cancelled, both as requests, and on a reconnect the reads of its session and chat.
+ */
+const MEMBER_REMOVAL_KINDS = [
+  "dispatchAction chat/pendingMessageRemoved (request)",
+  "dispatchAction chat/turnCancelled (request)",
+  "subscribe (member-removal chat)",
+  "subscribe (member-removal session)",
+]
+const GATEWAY_FRAME_KINDS = [
+  ...SESSION_PATH_KINDS,
+  ...(TRIBE_CAPABILITIES.includes(MEMBER_REMOVAL) ? MEMBER_REMOVAL_KINDS : []),
 ]
 const frame = (kind: string) => {
   const one = recorded.frames[kind]
@@ -181,6 +201,38 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
     const facts = { version: answer.serverInfo.version, capabilities: answer._meta.capabilities }
     expect(hi.hostCan(facts, "metaRoutingIds"), at("meta-routing-ids@1 read")).toBe(true)
     expect(hi.hostCan(facts, "wakeNotification"), at("wake-notification@1 read")).toBe(true)
+  })
+
+  // hh #44360 (@cto/hightea 64a528f8): a host that is not Hightea's plugin passes the Gateway's member-removal check at
+  // connect only by declaring it; without it the Gateway closes 4004 HOST_PLUGIN_TOO_OLD_FOR_MEMBER_REMOVAL.
+  test("Tribe's own initialize declares member removal, which is what lets a non-plugin host connect", () => {
+    const tables = createHostTables()
+    registerLinkRows(tables)
+    createSessionHost({
+      roster: {
+        seats: () => [],
+        byMember: () => undefined,
+        bySeat: () => undefined,
+        wakeOf: () => "unwakable",
+        onChange: () => () => {},
+      },
+      waker: { wake: async () => "", redue: () => {}, settle: () => {}, settleLeftover: () => 0 },
+      toolsResource: "https://hightea.example/api/mcp/hf-44360",
+      log: { info: () => {}, error: () => {} },
+    }).register(tables)
+    const answer = initializeResult({ ...TRIBE_HOST_SERVER_INFO, capabilities: tables.capabilities() })
+    const facts = {
+      version: answer.serverInfo.version,
+      capabilities: answer._meta.capabilities,
+      name: answer.serverInfo.name,
+    }
+    expect(answer._meta.capabilities).toContain(MEMBER_REMOVAL)
+    expect(hi.hostCan(facts, "memberRemoval"), at("member-removal@1 as the Gateway reads it")).toBe(true)
+    const without = facts.capabilities.filter((one) => one !== MEMBER_REMOVAL)
+    expect(
+      hi.hostCan({ ...facts, capabilities: without }, "memberRemoval"),
+      at("Tribe's version alone never passes"),
+    ).toBe(false)
   })
 
   test("a seat's done is a chat/turnComplete the Gateway accepts, for the turn it names", () => {
@@ -314,7 +366,10 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
       .replaceAll("<turnId>", TURN)
       .replaceAll("<token>", TOKEN)
     const one = JSON.parse(raw) as Record<string, any>
-    if (one.id !== undefined) one.id = `contract:${kind}`
+    // A removal frame keeps its id's prefix: it is how the host tells a removal read from any other (option B).
+    if (one.id !== undefined) {
+      one.id = String(one.id).startsWith("member-removal:") ? `member-removal:contract:${kind}` : `contract:${kind}`
+    }
     if (kind === "dispatchAction chat/turnStarted") one.params.channel = chat
     if (one.method === "authenticate") {
       // The Gateway aims the token at the server this host's listSessions reported (gateway.ts host.auth target).
@@ -448,6 +503,50 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
       const revoke = await answerTo(filled("authenticate (revoke)", chat))
       expect(revoke.error, at("lane 1's answer to the recorded revoke")).toBeUndefined()
 
+      // Member removal (gateway.ts #requestWakeRemoval, no marker): the Gateway counts it done only on the answer its
+      // WakeRemovalAnswerSchema reads as null. The recorded frames name another member's delivery, so they are aimed
+      // at this run's turn: the chat, and the wake's routing ids. The action itself is the recorded one.
+      const wakeMeta = filled("dispatchAction chat/turnStarted", chat).params.action._meta as Record<string, unknown>
+      for (const kind of [
+        "dispatchAction chat/pendingMessageRemoved (request)",
+        "dispatchAction chat/turnCancelled (request)",
+      ]) {
+        const removal = filled(kind, chat)
+        removal.params.channel = chat
+        for (const key of ["workspaceId", "agentMemberId", "threadRef", "deliveryId", "turnId"]) {
+          removal.params._meta[key] = wakeMeta[key]
+        }
+        const removed = await answerTo(removal)
+        answered.set(kind, removed)
+        expect(removed.error, at(`lane 1's answer to the recorded ${kind}`)).toBeUndefined()
+        const read = hi.WakeRemovalAnswerSchema.safeParse(removed.result)
+        expect(read.success && read.data === null, at(`${kind} answered null under WakeRemovalAnswerSchema`)).toBe(true)
+      }
+
+      // The reconnect after an offline removal (gateway.ts #reconcileMemberRemovals): the Gateway reads the removed
+      // member's session, then the chat that snapshot names, and holds the host unready on any refusal or a snapshot
+      // that is not of the channel it asked. Tribe forgot that session with the link, so the read is of one it never
+      // held here: a fresh session id.
+      const forgotten = filled("subscribe (member-removal session)", chat)
+      forgotten.params.channel = `ahp-session:/${randomUUID()}`
+      const sessionRead = await answerTo(forgotten)
+      answered.set("subscribe (member-removal session)", sessionRead)
+      expect(sessionRead.error, at("lane 1's answer to the recorded member-removal session read")).toBeUndefined()
+      expect(sessionRead.result?.snapshot?.resource, at("the session snapshot is of the session asked")).toBe(
+        forgotten.params.channel,
+      )
+      const removedChat = sessionRead.result?.snapshot?.state?.defaultChat
+      expect(removedChat, at("the session snapshot names its chat")).toMatch(/^ahp-chat:\//u)
+      const chatRead = filled("subscribe (member-removal chat)", chat)
+      chatRead.params.channel = removedChat
+      const chatAnswer = await answerTo(chatRead)
+      answered.set("subscribe (member-removal chat)", chatAnswer)
+      expect(chatAnswer.error, at("lane 1's answer to the recorded member-removal chat read")).toBeUndefined()
+      expect(chatAnswer.result?.snapshot?.resource, at("the chat snapshot is of the chat asked")).toBe(removedChat)
+      const chatState = chatAnswer.result?.snapshot?.state ?? {}
+      expect(chatState.activeTurn ?? null, at("nothing runs on a forgotten session's chat")).toBeNull()
+      expect(chatState.queuedMessages ?? [], at("nothing waits on a forgotten session's chat")).toEqual([])
+
       const actions = socket.sent.filter((sent) => sent.method === "action")
       expect(
         actions.map((one) => one.params.action.type),
@@ -467,7 +566,8 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
       }
       expect(
         Object.keys(recorded.frames).filter(
-          (kind) => !answered.has(kind) && !kind.startsWith("dispatchAction") && kind !== "authenticate (revoke)",
+          (kind) =>
+            !answered.has(kind) && kind !== "dispatchAction chat/turnStarted" && kind !== "authenticate (revoke)",
         ),
       ).toEqual([])
     } finally {

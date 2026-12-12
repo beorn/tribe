@@ -70,9 +70,10 @@ export interface AhpHostPluginOptions {
   readonly link?: Pick<HostLinkOptions, "timers" | "jitter" | "dial" | "log">
   /**
    * Lane 2's seat list, built from the plugin api at start. Absent: no member is a seat, so every createSession is
-   * refused AGENT_NOT_MAPPED by name (said once at start).
+   * refused AGENT_NOT_MAPPED by name (said once at start). Its `close`, when it has one (the seat file's re-read timer),
+   * runs when the plugin stops.
    */
-  readonly roster?: (api: TribeClientApi) => SeatRoster
+  readonly roster?: (api: TribeClientApi) => SeatRoster & { close?(): void }
   /** Test seams for the session host: the waker (default: an id-only Tribe row), the poster, or its fetch. */
   readonly sessions?: { readonly waker?: SeatWaker; readonly poster?: ReplyPoster; readonly fetch?: ReplyFetch }
 }
@@ -166,8 +167,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         const why = error instanceof Error ? error.message : String(error)
         linkLog.error(`ahp-host: AHP_TURN_BALL_UNSETTLED: the wake balls a previous run left could not be read: ${why}`)
       }
+      const roster = options.roster?.(api)
       const host = createSessionHost({
-        roster: options.roster?.(api) ?? NO_SEATS,
+        roster: roster ?? NO_SEATS,
         waker,
         poster:
           options.sessions?.poster ??
@@ -216,6 +218,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         withdraw()
         link.stop()
         host.linkChanged(false)
+        roster?.close?.()
         sessions = undefined
       }
     },

@@ -323,6 +323,48 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
     expect(openBalls(ballId)).toHaveLength(1)
   })
 
+  // @cto pmr-1211-D MED 1: only `tribe send` refused the wake ball; a manual close or prune settled it and posted nothing.
+  it("a manual tribe pending close (single or batch) or prune of the wake ball is refused by name; the ball stays open", async () => {
+    const { ballId } = await openTurn()
+    const only = "hightea.turn.end is the only way to end a Hightea turn"
+    const single = json(await handleToolCall(dev30, TRIBE_COORD_METHODS.pending, { close: ballId }, makeOpts()))
+    expect(String(single.error)).toContain(`AHP_WAKE_BALL_CLOSE_REFUSED: ${ballId}`)
+    expect(String(single.error)).toContain(only)
+    const batch = json(await handleToolCall(dev30, TRIBE_COORD_METHODS.pending, { close: [ballId] }, makeOpts()))
+    expect(batch).toMatchObject({ closed: 0, results: [{ request_id: ballId, closed: 0 }] })
+    expect(String((batch.results as Array<{ reason?: string }>)[0]!.reason)).toContain(only)
+    db.prepare("UPDATE pending_request SET opened_at = opened_at - 3600000 WHERE request_id = ?").run(ballId)
+    const pruned = json(
+      await handleToolCall(dev30, TRIBE_COORD_METHODS.pending, { prune: true, stale_ms: 60_000 }, makeOpts()),
+    )
+    expect(pruned).toMatchObject({ pruned: 0, kept: [{ request_id: ballId }] })
+    expect(String(pruned.warning)).toContain(only)
+    expect(openBalls(ballId)).toHaveLength(1)
+    expect(host.stats()).toMatchObject({ turns: 1, tokens: 1 })
+  })
+
+  it("the host says AHP_TURN_BALL_GONE by name when the ball it moves or settles is no longer open", async () => {
+    const { ballId } = await openTurn()
+    // Closed behind the host's back (an older daemon, or a write outside these tools).
+    expect(createHostRequests(daemon).settleAs(ballId, "@dev/30", "closed elsewhere")).toBe(true)
+    const tables = createHostTables()
+    host.register(tables)
+    const ctx: HostContext = { notify: () => {}, linkUp: () => true, meta: undefined }
+    await tables.handler("authenticate")!(
+      {
+        target: { kind: "mcpServer", session: SESSION, customizationId: TRIBE_TOOLS_CUSTOMIZATION_ID },
+        resource: DOOR,
+        token: "tok-2-renewed",
+      },
+      ctx,
+    )
+    await handleToolCall(dev30, TRIBE_COORD_METHODS.highteaTurnEnd, { deliveryId: "d1", outcome: "done" }, makeOpts())
+    expect(logs.filter((line) => line.startsWith("ahp-host: AHP_TURN_BALL_GONE: delivery d1"))).toEqual([
+      expect.stringContaining(`ball ${ballId} kept no due`),
+      expect.stringContaining(`ball ${ballId} was not settled (done)`),
+    ])
+  })
+
   it("a Gateway-ended turn (member removal or timeout cancel) closes the ball, on the seat's behalf", async () => {
     const { chat, ballId } = await openTurn()
     const tables = createHostTables()
@@ -361,7 +403,7 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
 })
 
 describe("the ahp-host plugin publishes its turn ender and sweeps a restart's balls", () => {
-  it("start settles leftover wake balls and publishes the host; stop withdraws it", () => {
+  it("start settles leftover wake balls and publishes the host; stop withdraws it and stops the seat-roster poll", () => {
     const root = mkdtempSync(join(tmpdir(), "44360-plugin-"))
     try {
       const paths = ahpHostPaths(join(root, "ahp-host"))
@@ -385,9 +427,19 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
         },
       }
       const socket: LinkSocket = { readyState: 0, send: () => {}, close: () => {}, addEventListener: () => {} }
+      // @cto pmr-1211-D: the seat roster re-reads its file on a timer, which a stopped plugin must not leave running.
+      let closed = 0
       const plugin = createAhpHostPlugin({
         paths,
         writeAlert: () => {},
+        roster: () => ({
+          seats: () => [],
+          byMember: () => undefined,
+          bySeat: () => undefined,
+          wakeOf: () => "unwakable",
+          onChange: () => () => {},
+          close: () => void (closed += 1),
+        }),
         sessions: { waker },
         link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, dial: () => socket },
       })
@@ -395,8 +447,10 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
       expect(swept).toEqual(["AHP_HOST_RESTARTED"])
       expect(logs).toContain("ahp-host: AHP_HOST_RESTARTED: settled 2 wake balls a previous run left open")
       expect(activeTurnEnder()).toBe(plugin.sessions())
+      expect(closed).toBe(0)
       dispose?.()
       expect(activeTurnEnder()).toBeUndefined()
+      expect(closed).toBe(1)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

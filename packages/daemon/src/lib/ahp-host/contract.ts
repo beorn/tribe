@@ -28,6 +28,8 @@ export interface HostContext {
   linkUp(): boolean
   /** The Gateway's `_meta` routing ids on this request (meta-routing-ids@1), as received. */
   readonly meta: Readonly<Record<string, unknown>> | undefined
+  /** The request's JSON-RPC id as received (e.g. `member-removal:<uuid>`); absent for a notification. */
+  readonly requestId?: string | number
 }
 
 /** Answers one Gateway request. Throw `HostRefusal` to refuse by name; any other throw is a named internal error. */
@@ -85,6 +87,13 @@ export const AHP_SESSION_CODES = [
   "AHP_TURN_STARTED",
   "AHP_TURN_ENDED",
   "AHP_TURN_REMOVED",
+  // The Gateway revoked a turn's token (an empty authenticate): it does so only once the attempt is over on its side.
+  "AHP_TOKEN_REVOKED",
+  // A member-removal read of a session or chat this host forgot (link loss or restart ended every turn on it).
+  "AHP_SESSION_FORGOTTEN",
+  // A running turn the host ends itself: its seat left Tribe, or it reached its ceiling (sessions.ts armClocks).
+  "AHP_SEAT_GONE",
+  "AHP_TURN_CEILING",
   "AHP_TURN_FAILED",
   "AHP_TURN_UNKNOWN",
   "AHP_TURN_NOT_YOURS",
@@ -92,9 +101,12 @@ export const AHP_SESSION_CODES = [
   // #44360 P1: a turn clock's callback threw; caught and said by name (the daemon has no uncaughtException handler).
   "AHP_TOKEN_RENEW_FAILED",
   "AHP_TURN_DEADLINE_FAILED",
+  "AHP_TURN_CEILING_FAILED",
   "AHP_SESSIONS_DROPPED",
   "AHP_REPLY_POST_UNWIRED",
   "AHP_REPLY_ALREADY_POSTED",
+  // @cto pmr-1211-D MED 2: a finish after a turn that ended without a post; the message names how it ended.
+  "AHP_TURN_ENDED_UNPOSTED",
   "AHP_REPLY_EMPTY",
   "AHP_REPLY_TOO_LARGE",
   "AHP_REPLY_TOKEN_MISSING",
@@ -106,6 +118,8 @@ export const AHP_SESSION_CODES = [
   "AHP_THREAD_REF_INVALID",
   // The wake ball (@cto 1cc8d6ae): settled on every end of the turn; one a restart left open closes AHP_HOST_RESTARTED.
   "AHP_TURN_BALL_UNSETTLED",
+  // @cto pmr-1211-D MED 1: the ball the host moves or settles is no longer open (closed outside hightea.turn.end).
+  "AHP_TURN_BALL_GONE",
   "AHP_HOST_RESTARTED",
   // The seat's hightea.turn.end call (turn-end.ts).
   "AHP_HOST_NOT_ACTIVE",
@@ -209,12 +223,20 @@ export type WakeReason = (typeof WAKE_REASONS)[number]
  * host identity, never a seat (@cto 1cc8d6ae). The ball lives exactly as long as the turn: its due is the turn's
  * deadline, and every end of the turn settles it once, on the seat's behalf, with a named outcome.
  */
+/** The wake ball the host moves or settles is no longer open: closed some other way than hightea.turn.end. */
+export class WakeBallGone extends Error {
+  constructor(readonly ballId: string) {
+    super(`ball ${ballId} is no longer open`)
+    this.name = "WakeBallGone"
+  }
+}
+
 export interface SeatWaker {
   /** Store the wake and open its ball, due at `dueAtMs`; resolves with the ball's id once Tribe holds both. */
   wake(seat: AhpSeat, ids: WakeIds, dueAtMs: number): Promise<string>
-  /** The turn's deadline moved (a renewal was answered): the ball's due moves with it. */
+  /** The turn's deadline moved (a renewal was answered): the ball's due moves with it. Throws WakeBallGone if not open. */
   redue(seat: AhpSeat, ballId: string, dueAtMs: number): void
-  /** Settle the ball as the seat, naming how the turn ended. Throws only when Tribe cannot write. */
+  /** Settle the ball as the seat, naming how the turn ended. Throws WakeBallGone if not open, or when Tribe cannot write. */
   settle(seat: AhpSeat, ballId: string, outcome: string): void
   /** At host start: settle every wake ball a previous run left open, with `outcome`; returns how many. */
   settleLeftover(outcome: string): number

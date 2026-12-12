@@ -18,8 +18,10 @@
  * can run longer, so while a turn is open this host sends AHP's `auth/required` every {@link TOKEN_RENEW_EVERY_MS}: the
  * Gateway renews the token (which the reply post needs anyway) and counts it as the turn's heartbeat (gateway.ts
  * #onAuthRequired). `x-hh/turnProgress` is the Gateway's report to the workspace, not a host frame, so it is not sent.
+ * It asks only while the seat shows life (in Tribe, or a hightea.turn.end call since the last ask); a seat that left
+ * ends the turn AHP_SEAT_GONE, and no turn outlives {@link TURN_CEILING_MS} from its start (@cto pmr-1211-D HIGH).
  */
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type {
   AhpHostCode,
   AhpSeat,
@@ -31,7 +33,7 @@ import type {
   WakeIds,
   WakeReason,
 } from "./contract.ts"
-import { HostRefusal, WAKE_REASONS } from "./contract.ts"
+import { HostRefusal, WAKE_REASONS, WakeBallGone } from "./contract.ts"
 import {
   authRequired,
   chatSnapshot,
@@ -57,6 +59,12 @@ export const TOKEN_RENEW_EVERY_MS = 10 * 60_000
  * due then, and a turn still open then (its renewal unanswered) ends TOKEN_RENEWAL_REFUSED.
  */
 export const TURN_QUIET_DEADLINE_MS = 17 * 60_000
+/**
+ * @cto pmr-1211-D (HIGH): the longest one Hightea turn may run on this host, counted from its start and never moved by a
+ * renewal. The backstop for a seat that stays in Tribe but never ends its turn (compacted, or lost the wake): the turn
+ * then ends AHP_TURN_CEILING. A seat that leaves Tribe ends sooner, at the next renewal ask (AHP_SEAT_GONE).
+ */
+export const TURN_CEILING_MS = 2 * 60 * 60_000
 /** Finished deliveries remembered, so a repeat finishTurn answers "already posted" instead of "unknown". */
 const FINISHED_REMEMBERED = 512
 /** The customization id this host names for its one Hightea server; the Gateway echoes it on `authenticate`. */
@@ -116,6 +124,10 @@ interface OpenTurn {
   renew?: unknown
   /** The turn deadline's timer (TURN_QUIET_DEADLINE_MS from the start or the last answered renewal). */
   deadline?: unknown
+  /** The turn's ceiling timer (TURN_CEILING_MS from its start; never re-armed). */
+  ceiling?: unknown
+  /** The seat called hightea.turn.end for this delivery since the last renewal ask: a sign of life beside presence. */
+  touched?: boolean
   /** The wake ball's id, once Tribe has stored it. */
   ballId?: string
   /** Set when the turn ended while its wake was still being stored: the ball settles with it once it exists. */
@@ -151,6 +163,28 @@ export function threadOfRef(ref: string): { roomId: string; rootMessageId: strin
 
 /** Hightea sends `_meta.reason` only toward a host that declares this (hi-ahp-ext WAKE_CONTEXT_CAPABILITY). */
 export const WAKE_CONTEXT = "wake-context@1"
+
+/**
+ * hh #44360 (hi-ahp-ext MEMBER_REMOVAL_CAPABILITY): this host takes scoped member removal (a removed member's turn ends
+ * here and its wake ball settles) and answers the Gateway's removal reads with chat snapshots. A host that is not
+ * Hightea's plugin is refused at connect (4004) unless it declares this.
+ */
+export const MEMBER_REMOVAL = "member-removal@1"
+/** The id prefix of every frame the Gateway sends because of a member removal (gateway.ts MEMBER_REMOVAL_REQUEST_PREFIX). */
+export const MEMBER_REMOVAL_REQUEST_PREFIX = "member-removal:"
+
+/** A chat name this host gives: `ahp-chat:/` and a UUID-shaped id. */
+const CHAT_NAME = /^ahp-chat:\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u
+
+/**
+ * A session's one chat, named from the session alone (@cto/hightea 13b036d2, option B). The name holds no state: after
+ * a lost link or a restart this host can still name the chat of a session it forgot, so a member-removal read of it is
+ * answered (with nothing running or waiting) instead of refused, which would hold the reconnect unready.
+ */
+export function chatOfSession(session: string): string {
+  const hex = createHash("sha256").update(`tribe-ahp-chat\0${session}`).digest("hex")
+  return `ahp-chat:/${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
 
 /**
  * Why the seat was woken, in Hightea's words (ahpd-ext-hi pipe.ts WAKE_REASON_WORDS, @cpo/hightea; "reply" is #44138
@@ -197,7 +231,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const turns = new Map<string, OpenTurn>()
   /** session → delivery token. Memory only (plan condition 5). */
   const tokens = new Map<string, string>()
-  const finished = new Set<string>()
+  /**
+   * delivery → how its turn ended and whether it posted a reply, so a late finishTurn is refused with the end it met
+   * (oldest forgotten first).
+   */
+  const finished = new Map<string, { outcome: string; posted: boolean }>()
 
   const say = (level: "info" | "error", code: AhpHostCode, text: string) => log[level](`ahp-host: ${code}: ${text}`)
 
@@ -206,39 +244,58 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     return undefined
   }
 
-  /** Settle the wake ball as the seat. A Tribe write failure is said by name and never thrown into the link. */
+  /**
+   * Settle the wake ball as the seat. A ball already gone, or a Tribe write failure, is said by name and never thrown
+   * into the link.
+   */
   const settleBall = (turn: OpenTurn, ballId: string, outcome: string) => {
     try {
       waker.settle(turn.seat, ballId, outcome)
     } catch (error) {
+      if (error instanceof WakeBallGone) {
+        say(
+          "error",
+          "AHP_TURN_BALL_GONE",
+          `delivery ${turn.deliveryId}: ball ${ballId} was not settled (${outcome}): it was closed some other way than hightea.turn.end`,
+        )
+        return
+      }
       const why = error instanceof Error ? error.message : String(error)
       say("error", "AHP_TURN_BALL_UNSETTLED", `delivery ${turn.deliveryId}: ball ${ballId} (${outcome}): ${why}`)
     }
   }
 
-  const clearTimers = (turn: OpenTurn) => {
+  /** The two clocks a renewal re-arms: the renewal ask and the deadline. */
+  const clearClocks = (turn: OpenTurn) => {
     if (turn.renew !== undefined) timers.clear(turn.renew)
     if (turn.deadline !== undefined) timers.clear(turn.deadline)
     turn.renew = undefined
     turn.deadline = undefined
   }
 
+  /** Every clock a turn has, its ceiling too: only an end clears this one. */
+  const clearTimers = (turn: OpenTurn) => {
+    clearClocks(turn)
+    if (turn.ceiling !== undefined) timers.clear(turn.ceiling)
+    turn.ceiling = undefined
+  }
+
   /**
    * Every end of a turn comes through here: its tracking, timers and token go together, the delivery is remembered as
    * finished, and the wake ball is settled with `outcome` (or, while the wake is still being stored, once it exists).
    */
-  const endTracking = (turn: OpenTurn, outcome: string, remember = true) => {
+  const endTracking = (turn: OpenTurn, outcome: string, remember = true, posted = false) => {
     clearTimers(turn)
     if (turns.get(turn.deliveryId) === turn) turns.delete(turn.deliveryId)
     tokens.delete(turn.session)
-    if (remember) finished.add(turn.deliveryId)
-    const oldest = finished.size > FINISHED_REMEMBERED ? finished.values().next().value : undefined
+    if (remember) finished.set(turn.deliveryId, { outcome, posted })
+    const oldest = finished.size > FINISHED_REMEMBERED ? finished.keys().next().value : undefined
     if (oldest !== undefined) finished.delete(oldest)
     turn.endedAs = outcome
     if (turn.ballId !== undefined) settleBall(turn, turn.ballId, outcome)
   }
 
-  /** A running turn whose renewal the Gateway refused or never answered: an error by name, one alarm line. */
+  /** A running turn whose renewal the Gateway never answered by its deadline: an error by name, one alarm line. */
   const renewalRefused = (turn: OpenTurn, why: string) => {
     endTracking(turn, "TOKEN_RENEWAL_REFUSED")
     say("error", "TOKEN_RENEWAL_REFUSED", `delivery ${turn.deliveryId}: ${why}; the turn ends and its token is gone`)
@@ -254,6 +311,51 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   }
 
   /**
+   * A running turn the host ends itself, with an alarm line and AHP's chat/error back: `code` names the end for the
+   * seat's ball and the log, `errorType` is the bounded class the Gateway keeps (hi-ahp-ext BOUNDED_ERROR_CODES).
+   */
+  const endWithError = (turn: OpenTurn, code: AhpHostCode, errorType: string, why: string) => {
+    endTracking(turn, code)
+    say("error", code, `delivery ${turn.deliveryId}: ${why}; the turn ends and its token is gone`)
+    turn.notify(
+      "action",
+      turnErrorAction({ chat: turn.chat, turnId: turn.turnId }, Math.max(0, now() - turn.startedAtMs), errorType, code),
+    )
+  }
+
+  /** The turn's ceiling, armed once when it starts running; a renewal never moves it. */
+  const armCeiling = (turn: OpenTurn) => {
+    turn.ceiling = timers.set(() => {
+      if (turns.get(turn.deliveryId) !== turn) return
+      // #44360 P1: a timer callback never throws into the daemon; the end is said by name instead.
+      try {
+        endWithError(
+          turn,
+          "AHP_TURN_CEILING",
+          "SEAT_DID_NOT_ANSWER",
+          `${turn.seat.seat} did not end the turn within ${String(TURN_CEILING_MS / 60_000)} min of its start`,
+        )
+      } catch (error) {
+        say("error", "AHP_TURN_CEILING_FAILED", `delivery ${turn.deliveryId}: the turn ceiling threw: ${describe(error)}`)
+      }
+    }, TURN_CEILING_MS)
+  }
+
+  /**
+   * The Gateway revoked the turn's token (an empty authenticate). It sends one only once the attempt is already over on
+   * its side (gateway.ts #revokeHostToken): a turn it ended, a member removal (before its chat/turnCancelled), or a
+   * renewal it refused. So the turn ends here by that name, at info: no chat/error back (the attempt is over), no alarm.
+   */
+  const tokenRevoked = (turn: OpenTurn) => {
+    endTracking(turn, "AHP_TOKEN_REVOKED")
+    say(
+      "info",
+      "AHP_TOKEN_REVOKED",
+      `delivery ${turn.deliveryId}: the Gateway revoked the turn's token (an empty authenticate); the turn ends and nothing more is posted`,
+    )
+  }
+
+  /**
    * (Re)arm a running turn's two clocks from now: the renewal ask at TOKEN_RENEW_EVERY_MS and the deadline at
    * TURN_QUIET_DEADLINE_MS. Only an open turn has them; every end clears both.
    *
@@ -263,12 +365,20 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
    * live token anyway. `x-hh/turnProgress` is the Gateway's own report to the workspace, not a host frame.
    */
   const armClocks = (turn: OpenTurn) => {
-    clearTimers(turn)
+    clearClocks(turn)
     // #44360 P1: both clocks fire from timers, outside any caught chain, and the daemon has no uncaughtException
     // handler, so a throw in either would end the message bus for every seat. Each is said by name instead.
     const renew = () => {
       if (turns.get(turn.deliveryId) !== turn) return
       try {
+        // @cto pmr-1211-D (HIGH): a token is asked only for a seat that shows life, or the Gateway would keep a dead
+        // seat's turn running for ever. Life is presence in Tribe, or a hightea.turn.end call for this delivery since
+        // the last ask.
+        if (!turn.touched && roster.wakeOf(turn.seat, true) === "unwakable") {
+          endWithError(turn, "AHP_SEAT_GONE", "SEAT_UNREACHABLE", `${turn.seat.seat} left Tribe and has not ended the turn`)
+          return
+        }
+        turn.touched = false
         say(
           "info",
           "AHP_TOKEN_RENEW_ASKED",
@@ -319,7 +429,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       throw new HostRefusal("FOREIGN_SESSION", `session ${session} belongs to another member on this host`)
     }
     if (known === undefined) {
-      const chat = `ahp-chat:/${randomUUID()}`
+      const chat = chatOfSession(session)
       sessions.set(session, { session, chat, memberId })
       chats.set(chat, session)
     }
@@ -328,7 +438,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     return null
   }
 
-  const subscribe = (params: unknown) => {
+  const subscribe = (params: unknown, ctx: HostContext) => {
     const channel = isRecord(params) ? str(params.channel) : undefined
     if (channel === undefined) throw new HostRefusal("OPERATION_SHAPE_INVALID", "subscribe needs a channel")
     const record = sessions.get(channel)
@@ -338,6 +448,20 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       let running: string | undefined
       for (const turn of turns.values()) if (turn.chat === channel && turn.state !== "waking") running = turn.turnId
       return chatSnapshot(channel, running)
+    }
+    // The Gateway's member-removal read on reconnect (gateway.ts #reconcileMemberRemovals) of a session this host forgot.
+    // Every turn is this connection's: a lost link or a restart ends each one and forgets its session, so nothing runs
+    // or waits on a forgotten one, and the true answer is its chat (named from the session alone) holding nothing. The
+    // answer records nothing. Any other read of an unknown channel is still FOREIGN_SESSION.
+    if (typeof ctx.requestId === "string" && ctx.requestId.startsWith(MEMBER_REMOVAL_REQUEST_PREFIX)) {
+      say(
+        "info",
+        "AHP_SESSION_FORGOTTEN",
+        `a member-removal read of ${channel}, which this host no longer holds: nothing runs or waits on it`,
+      )
+      return CHAT_NAME.test(channel)
+        ? chatSnapshot(channel, undefined)
+        : sessionSnapshot(channel, chatOfSession(channel))
     }
     throw new HostRefusal("FOREIGN_SESSION", `${channel} is no session or chat this host holds now`)
   }
@@ -361,9 +485,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     const open = [...turns.values()].find((turn) => turn.session === session)
     if (token === "") {
       tokens.delete(session)
-      // The Gateway revokes a running turn's token only when its renewal was refused or the attempt is over
-      // (gateway.ts #onAuthRequired → #revokeHostToken): the turn ends here, and nothing is posted on the old token.
-      if (open !== undefined) renewalRefused(open, "the Gateway revoked the turn's token (an empty authenticate)")
+      if (open !== undefined) tokenRevoked(open)
       return null
     }
     if (!sessions.has(session)) {
@@ -377,12 +499,20 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         try {
           waker.redue(open.seat, open.ballId, now() + TURN_QUIET_DEADLINE_MS)
         } catch (error) {
-          const why = error instanceof Error ? error.message : String(error)
-          say(
-            "error",
-            "AHP_TURN_BALL_UNSETTLED",
-            `delivery ${open.deliveryId}: ball ${open.ballId} kept its due: ${why}`,
-          )
+          if (error instanceof WakeBallGone) {
+            say(
+              "error",
+              "AHP_TURN_BALL_GONE",
+              `delivery ${open.deliveryId}: ball ${open.ballId} kept no due: it was closed some other way than hightea.turn.end`,
+            )
+          } else {
+            const why = error instanceof Error ? error.message : String(error)
+            say(
+              "error",
+              "AHP_TURN_BALL_UNSETTLED",
+              `delivery ${open.deliveryId}: ball ${open.ballId} kept its due: ${why}`,
+            )
+          }
         }
       }
     }
@@ -498,6 +628,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     turn.state = "running"
     armClocks(turn)
+    armCeiling(turn)
     say("info", "AHP_TURN_STARTED", `delivery ${deliveryId} turn ${turnId}: woke ${seat.seat}`)
     turn.notify("action", turnStartedAction(ids, clientSeq, startedAtMs))
   }
@@ -535,6 +666,14 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         "AHP_TURN_REMOVED",
         `delivery ${turn.deliveryId}: the Gateway removed the turn (${type}); its token is gone`,
       )
+      return null
+    }
+    // A running turn's removal comes after the Gateway revoked its token (gateway.ts revokeAgent), which already ended
+    // it here, once. The removal only names why, so the seat's late finish hears it; nothing is settled a second time.
+    const deliveryId = str(meta.deliveryId)
+    if (deliveryId !== undefined && finished.get(deliveryId)?.outcome === "AHP_TOKEN_REVOKED") {
+      finished.set(deliveryId, { outcome: "AHP_TURN_REMOVED", posted: false })
+      say("info", "AHP_TURN_REMOVED", `delivery ${deliveryId}: the Gateway removed the turn (${type}) it had ended`)
     }
     return null
   }
@@ -561,8 +700,28 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const finishTurn = async (request: FinishTurnRequest, outcome: TurnOutcome): Promise<FinishTurnResult> => {
     const turn = turns.get(request.deliveryId)
     if (turn === undefined || turn.state === "waking") {
-      if (finished.has(request.deliveryId)) {
-        throw new HostRefusal("AHP_REPLY_ALREADY_POSTED", `delivery ${request.deliveryId} already ended on this host`)
+      const ended = finished.get(request.deliveryId)?.outcome
+      if (ended === "AHP_TURN_REMOVED") {
+        throw new HostRefusal(
+          "AHP_TURN_REMOVED",
+          `delivery ${request.deliveryId} was removed by Hightea (its member was removed); nothing is posted`,
+        )
+      }
+      if (ended === "AHP_TOKEN_REVOKED") {
+        throw new HostRefusal(
+          "AHP_TOKEN_REVOKED",
+          `Hightea revoked delivery ${request.deliveryId}'s token, which ended its turn; nothing is posted`,
+        )
+      }
+      // @cto pmr-1211-D MED 2: "already posted" only for a turn that did post; every other end is named as it was.
+      if (finished.get(request.deliveryId)?.posted === true) {
+        throw new HostRefusal("AHP_REPLY_ALREADY_POSTED", `delivery ${request.deliveryId} already posted its reply`)
+      }
+      if (ended !== undefined) {
+        throw new HostRefusal(
+          "AHP_TURN_ENDED_UNPOSTED",
+          `delivery ${request.deliveryId} ended ${ended}; nothing was posted for it, and its turn is over on this host`,
+        )
       }
       throw new HostRefusal(
         "AHP_TURN_UNKNOWN",
@@ -575,6 +734,8 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         `delivery ${request.deliveryId} was given to ${turn.seat.seat}, not ${request.caller}`,
       )
     }
+    // The seat is alive and at work on this delivery, whatever its presence reads at the next renewal ask.
+    turn.touched = true
     if (turn.state === "finishing") {
       throw new HostRefusal("AHP_REPLY_ALREADY_POSTED", `delivery ${request.deliveryId} is already ending`)
     }
@@ -629,7 +790,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       }
     }
     turn.state = "finishing"
-    endTracking(turn, posted ? `${outcome}, posted` : outcome)
+    endTracking(turn, posted ? `${outcome}, posted` : outcome, true, posted)
     const duration = Math.max(0, now() - turn.startedAtMs)
     if (outcome === "done") turn.notify("action", turnCompleteAction(ids, duration))
     else turn.notify("action", turnErrorAction(ids, duration, "AHP_TURN_FAILED", "AHP_TURN_FAILED"))
@@ -660,6 +821,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   return {
     register(tables) {
       tables.capability({ capability: WAKE_CONTEXT, enabled: () => true })
+      tables.capability({ capability: MEMBER_REMOVAL, enabled: () => true })
       tables.method("createSession", createSession)
       tables.method("subscribe", subscribe)
       tables.method("authenticate", authenticate)
@@ -714,10 +876,10 @@ export function tribeSeatWaker(api: TribeSend): SeatWaker {
       return Promise.resolve(requestId)
     },
     redue(seat, ballId, dueAtMs) {
-      requests().redue(ballId, seat.seat, dueAtMs)
+      if (!requests().redue(ballId, seat.seat, dueAtMs)) throw new WakeBallGone(ballId)
     },
     settle(seat, ballId, outcome) {
-      requests().settleAs(ballId, seat.seat, ballSettleText(outcome))
+      if (!requests().settleAs(ballId, seat.seat, ballSettleText(outcome))) throw new WakeBallGone(ballId)
     },
     settleLeftover(outcome) {
       const left = requests().openOf(WAKE_SENDER, WAKE_TOPIC)
