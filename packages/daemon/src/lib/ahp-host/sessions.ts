@@ -131,6 +131,8 @@ export interface SessionHost {
   stats(): { sessions: number; turns: number; tokens: number }
   /** Whether a turn this host runs now holds wake ball `ballId`: only then is a manual close of it refused. */
   ownsBall(ballId: string): boolean
+  /** #44621: the seats that hold an open Hightea turn now (seat-activity.ts samples them working). */
+  workingSeats(): ReadonlySet<string>
 }
 
 interface SessionRecord {
@@ -987,6 +989,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     linkChanged,
     stats: () => ({ sessions: sessions.size, turns: turns.size, tokens: tokens.size }),
     ownsBall: (ballId) => [...turns.values()].some((turn) => turn.ballId === ballId),
+    workingSeats: () => new Set([...turns.values()].map((turn) => turn.seat.seat)),
   }
 }
 

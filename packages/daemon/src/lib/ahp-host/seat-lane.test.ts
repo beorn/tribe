@@ -92,6 +92,8 @@ async function joinedHost(seatFile: string | undefined) {
     lane.current()?.close()
   })
   await until(() => changes.includes(true), "link up")
+  // The link is up once its answer is sent; the fake Gateway reads it a moment later.
+  await until(() => frames.some((frame) => frame.id === "initialize:1"), "the initialize answer")
   const ask = async (id: string, method: string, params: unknown) => {
     socket!.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
     await until(() => frames.some((frame) => frame.id === id), `the answer to ${id}`)

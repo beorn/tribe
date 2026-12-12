@@ -130,6 +130,8 @@ describe("ahp-host plugin", () => {
     const secret = ensureHostSecret(paths)
     const opened: Array<Bun.ServerWebSocket<unknown>> = []
     const upgrades: Array<string | null> = []
+    /** Every frame the host sent but its pings, parsed. */
+    const received: Array<Record<string, any>> = []
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -151,6 +153,7 @@ describe("ahp-host plugin", () => {
         },
         message(ws, message) {
           if (String(message) === HOST_PING) ws.send(HOST_PONG)
+          else received.push(JSON.parse(String(message)) as Record<string, any>)
         },
       },
     })
@@ -161,7 +164,7 @@ describe("ahp-host plugin", () => {
       hostId: "host_plugin",
       state: "registered",
     })
-    return { paths, secret, opened, upgrades }
+    return { paths, secret, opened, upgrades, received }
   }
 
   /** A joined plugin linked to an in-process fake Gateway (never staging), with a temp state folder. */
@@ -217,6 +220,75 @@ describe("ahp-host plugin", () => {
       "the Gateway refused this host's installation proof: COMPUTER_INSTALLATION_KEY_UNREADABLE",
     )
     expect(refused[0]!.summary).not.toContain("version")
+  })
+
+  // #44621: the plugin declares seat-activity@1, samples its member-bound live seats every 30 s on the link, and
+  // answers the Gateway's relayed list catalogue with no lists instead of METHOD_NOT_FOUND.
+  it("declares seat-activity@1, sends a seat sample every 30 s, and answers the relayed catalogue empty", async () => {
+    const gateway = fakeGateway()
+    const pending = new Map<number, { fn: () => void; ms: number }>()
+    let next = 1
+    const timers = {
+      set: (fn: () => void, ms: number) => (pending.set(next, { fn, ms }), next++),
+      clear: (handle: unknown) => void pending.delete(handle as number),
+    }
+    const seat = { seat: "@dev/5", memberId: "mem_dev5", nativeAgentId: "@dev/5" }
+    const logs: string[] = []
+    const changes: boolean[] = []
+    const plugin = createAhpHostPlugin({
+      paths: gateway.paths,
+      writeAlert: () => {},
+      onLinkChange: (up) => changes.push(up),
+      link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, jitter: () => 0.5, timers },
+      roster: () => ({
+        seats: () => [seat, { seat: "@dev/7", nativeAgentId: "@dev/7" }],
+        byMember: (memberId) => (memberId === seat.memberId ? seat : undefined),
+        bySeat: (name) => (name === seat.seat ? seat : undefined),
+        wakeOf: (_one, up) => (up ? "awake" : "unwakable"),
+        onChange: () => () => {},
+      }),
+    })
+    const dispose = plugin.start(api)
+    cleanups.push(() => dispose?.())
+    await until(() => changes.includes(true), "link up")
+    await until(() => gateway.received.some((frame) => frame.id === "initialize:1"), "the initialize answer")
+    const init = gateway.received.find((frame) => frame.id === "initialize:1")
+    expect(init?.result?._meta?.capabilities).toContain("seat-activity@1")
+    for (const [id, timer] of Array.from(pending)) {
+      if (timer.ms !== 30_000) continue
+      pending.delete(id)
+      timer.fn()
+    }
+    await until(() => gateway.received.some((frame) => frame.method === "x-hh/seatSample"), "a seat sample")
+    const samples = gateway.received.filter((frame) => frame.method === "x-hh/seatSample")
+    expect(samples).toEqual([
+      {
+        jsonrpc: "2.0",
+        method: "x-hh/seatSample",
+        params: {
+          agentMemberId: "mem_dev5",
+          seat: "@dev/5",
+          generation: expect.stringMatching(/^tribe-[0-9a-f]{8}$/u),
+          state: "idle",
+          sampleMs: expect.any(Number),
+        },
+      },
+    ])
+    gateway.opened[0]!.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: "host-list:r1",
+        method: "x-hh-lists/relayCatalogue",
+        params: { principal: { memberId: "mem_viewer" } },
+      }),
+    )
+    await until(() => gateway.received.some((frame) => frame.id === "host-list:r1"), "the catalogue answer")
+    expect(gateway.received.find((frame) => frame.id === "host-list:r1")).toEqual({
+      jsonrpc: "2.0",
+      id: "host-list:r1",
+      result: { lists: [] },
+    })
+    expect(logs.filter((line) => /METHOD_NOT_FOUND|SEAT_SAMPLE/u.test(line))).toEqual([])
   })
 
   // #44360 host lock: one Tribe per host identity. A second daemon reading the same state folder (a test daemon on the
