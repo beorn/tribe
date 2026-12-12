@@ -16,7 +16,13 @@
  */
 import type { TribeClientApi } from "../plugin-api.ts"
 import { registerAgentsList } from "./agents-list.ts"
-import { type BindingStore, loadBindingStore, reconcileAgentBindings, registerAgentShare } from "./bindings.ts"
+import {
+  type BindingStore,
+  dropUnlistedBindings,
+  loadBindingStore,
+  reconcileAgentBindings,
+  registerAgentShare,
+} from "./bindings.ts"
 import type { HostRegistration } from "./index.ts"
 import { type LoadedSeatRoster, loadSeatRoster } from "./seats.ts"
 
@@ -45,6 +51,8 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
   let roster: LoadedSeatRoster | undefined
   let bindings: BindingStore | undefined
   let presence: () => readonly string[] = () => []
+  /** pmr-1211-J LOW 1: the last initialize's set was kept whole while the seat file did not read. */
+  let unfiltered = false
   const say = (level: "info" | "error", line: string) => options.log[level](line)
   const started = (): { store: BindingStore; roster: LoadedSeatRoster } => {
     // Lane 1 builds the roster before any registration runs or the link dials; without one there is no seat.
@@ -68,6 +76,14 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
             : options.log.error(`ahp-host: ${detail}`),
         ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
       })
+      unfiltered = false
+      const seats = roster
+      const store = bindings
+      seats.onChange(() => {
+        if (!unfiltered || seats.reading().state !== "ok") return
+        unfiltered = false
+        dropUnlistedBindings({ store, roster: seats, log: say })
+      })
       return roster
     },
     registrations: [
@@ -85,7 +101,9 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
       (tables) => registerAgentShare(tables, () => ({ ...started(), presence, log: say })),
     ],
     current: () => roster,
-    reconcileBindings: (raw) => reconcileAgentBindings(raw, { ...started(), log: say }),
+    reconcileBindings: (raw) => {
+      unfiltered = reconcileAgentBindings(raw, { ...started(), log: say }).unfiltered
+    },
     aliasMembers: () => {
       const { store, roster: seats } = started()
       const shared = new Set(store.all().map((binding) => binding.memberId))

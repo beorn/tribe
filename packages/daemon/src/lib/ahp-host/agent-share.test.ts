@@ -318,6 +318,31 @@ it("agent-share refuses by Hightea's own codes: unknown native, conflict, and a 
   ).toBe("OPERATION_NOT_ALLOWLISTED")
 })
 
+// pmr-1211-J LOW 1: a daemon that started with the seat file missing or invalid filtered every binding against no seats
+// and persisted [], so each shared seat read AGENT_NOT_MAPPED until the next reconnect.
+it("an initialize while the seat file cannot be read keeps its bindings whole, and filters them on the next good read", async () => {
+  const host = await sharedHost([{ seat: "@dev/7" }])
+  const seatFile = joinPath(host.paths.dir, SEAT_FILE_NAME)
+  writeFileSync(seatFile, "{ not json")
+  host.setInstallation({
+    agentBindings: [
+      { memberId: "mem_7", nativeAgentId: "@dev/7" },
+      { memberId: "mem_gone", nativeAgentId: "@dev/gone" },
+    ],
+  })
+  await host.start()
+  const stored = () =>
+    (JSON.parse(readFileSync(bindingsPath(host.paths.dir), "utf8")) as { bindings: { memberId: string }[] }).bindings
+      .map((binding) => binding.memberId)
+      .sort()
+  expect(stored()).toEqual(["mem_7", "mem_gone"])
+  writeFileSync(seatFile, JSON.stringify({ v: 1, workspaceId: WORKSPACE, seats: [{ seat: "@dev/7" }] }))
+  await until(() => stored().length === 1, "the bindings filtered on the good read")
+  expect(stored()).toEqual(["mem_7"])
+  expect((await host.createSession("mem_7")).error).toBeUndefined()
+  expect(host.logs.some((line) => line.includes("mem_gone→@dev/gone"))).toBe(true)
+})
+
 it("a bind persists in <stateDir>/bindings.json (0600) and maps again after a plugin restart", async () => {
   const host = await sharedHost([{ seat: "@dev/7" }])
   await host.start()
