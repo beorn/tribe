@@ -17,12 +17,13 @@
  * @reach    fs-walk <fixture-only: lists Hightea's recorded host-frames*.json under HIGHTEA_ROOT, outside this repo>
  */
 import { execFileSync } from "node:child_process"
-import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto"
+import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { afterAll, describe, expect, test } from "vitest"
 import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
-import { HostRefusal, type ReplyPost, type SeatRoster, type SeatWaker } from "./contract.ts"
+import { HostRefusal, type SeatRoster, type SeatWaker } from "./contract.ts"
+import { createMcpReplyPoster } from "./reply-poster.ts"
 import { agentsListResult, registerAgentsList } from "./agents-list.ts"
 import { agentShareInput, parseAgentBindings } from "./bindings.ts"
 import { registerLinkRows } from "./index.ts"
@@ -36,6 +37,7 @@ import {
   initializeResult,
   installationProof,
   installationProofBytes,
+  installationSigner,
   localAgentId,
   refusalError,
   tribeHostName,
@@ -538,7 +540,9 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
   test("each request is answered (resourceRead refused by name), the wake reaches the seat, and the turn's actions read as Hightea reads them", async () => {
     const socket = new MemorySocket()
     const tribe: Array<{ recipient: string; content: string }> = []
-    const posts: ReplyPost[] = []
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+    const installation = installationSigner(privateKey)
+    const posts: Array<{ body: string; authorization: string | undefined }> = []
     const logs: string[] = []
     const roster: SeatRoster = {
       seats: () => [SEAT],
@@ -562,7 +566,15 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
     const sessions = createSessionHost({
       roster,
       waker,
-      poster: { post: async (reply) => (posts.push(reply), { ok: true }) },
+      poster: createMcpReplyPoster({
+        origin: "https://hightea.example",
+        workspaceId: "hf-44360",
+        installation: () => installation,
+        fetch: async (_url, init) => {
+          posts.push({ body: init.body, authorization: init.headers.authorization })
+          return { ok: true, status: 200, text: async () => JSON.stringify({ result: { content: [] } }) }
+        },
+      }),
       toolsResource: DOOR,
       log,
       timers,
@@ -653,9 +665,34 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
 
       const ended = await sessions.finishTurn({ caller: SEAT.seat, deliveryId: "d1", replyText: "answered" }, "done")
       expect(ended, "the seat's done ends the turn with its reply posted").toEqual({ ended: "complete", posted: true })
-      expect(posts, "the reply goes to the recorded thread under the turn's token").toEqual([
-        { roomId: "room-1", rootMessageId: "msg-1", deliveryId: "d1", text: "answered", token: TOKEN },
-      ])
+      expect(posts).toHaveLength(1)
+      expect(posts[0]!.authorization).toBe(`Bearer ${TOKEN}`)
+      const args = JSON.parse(posts[0]!.body).params.arguments
+      expect(args).toMatchObject({
+        roomId: "room-1",
+        deliveryId: "d1",
+        replyId: "d1",
+        text: "answered",
+        sig: { keyId: installation.keyId },
+      })
+      const signedPost = join(HIGHTEA_ROOT, "packages/hi-ahp-ext/src/signed-post.ts")
+      if (!existsSync(signedPost)) throw new Error(at(`missing ${signedPost}; ${CURE}`))
+      const { signedPostBytes } = await import(signedPost)
+      const fields = {
+        workspaceId: "hf-44360",
+        roomId: "room-1",
+        rootMessageId: "msg-1",
+        authorMemberId: SEAT.memberId,
+        clientId: "d1",
+        body: "answered",
+        attachmentIds: [],
+        createdAt: args.sig.createdAt,
+      }
+      const signature = Buffer.from(args.sig.signature, "base64url")
+      expect(verify(null, signedPostBytes(fields), publicKey, signature), at("the selected agent's signed reply")).toBe(
+        true,
+      )
+      expect(verify(null, signedPostBytes({ ...fields, authorMemberId: "other" }), publicKey, signature)).toBe(false)
       const revoke = await answerTo(filled("authenticate (revoke)", chat))
       expect(revoke.error, at("lane 1's answer to the recorded revoke")).toBeUndefined()
 

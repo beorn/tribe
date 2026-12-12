@@ -4,11 +4,12 @@
  *
  * One `tools/call room_post` to `<origin>/w/<workspaceId>` with the headers ahpd-ext-hi's house call sends (house.ts
  * houseHeaders) and the arguments its MCP face sends for a turn reply (mcp-server.ts room_post: roomId, text,
- * deliveryId, replyId = deliveryId, plus `idempotency-key: <deliveryId>`). Exactly one try: no retry, because a post
+ * deliveryId, replyId = deliveryId, sig, plus `idempotency-key: <deliveryId>`). Exactly one try: no retry, because a post
  * that reached the room and lost its answer must not be posted twice. The token goes only into the Authorization
  * header; no line here logs a header, a body or the answer's text.
  */
 import type { ReplyPost, ReplyPostOutcome, ReplyPoster } from "./contract.ts"
+import type { InstallationSigner } from "./frames.ts"
 
 /** The room's own limit on a message body (hicloud-cf-chat wire.ts MAX_BODY_BYTES); the host refuses past it first. */
 export const REPLY_MAX_BYTES = 40 * 1024
@@ -28,6 +29,7 @@ export interface McpReplyPosterOptions {
   /** The team's Hightea origin, as the join stored it. */
   readonly origin: string
   readonly workspaceId: string
+  readonly installation: () => InstallationSigner
   readonly fetch?: ReplyFetch
   readonly timeoutMs?: number
 }
@@ -74,12 +76,41 @@ export function doorCode(answer: unknown): string | undefined {
   return undefined
 }
 
+/** Hightea's signedPostBytes v1. Field order is part of the signature, checked against @hi/ahp-ext. */
+function signReply(options: McpReplyPosterOptions, reply: ReplyPost) {
+  const signer = options.installation()
+  const createdAt = new Date().toISOString()
+  const bytes = new TextEncoder().encode(
+    JSON.stringify({
+      v: 1,
+      workspaceId: options.workspaceId,
+      roomId: reply.roomId,
+      rootMessageId: reply.rootMessageId,
+      authorMemberId: reply.authorMemberId,
+      clientId: reply.deliveryId,
+      body: reply.text,
+      attachmentIds: [],
+      createdAt,
+    }),
+  )
+  return { keyId: signer.keyId, createdAt, signature: Buffer.from(signer.sign(bytes)).toString("base64url") }
+}
+
 export function createMcpReplyPoster(options: McpReplyPosterOptions): ReplyPoster {
   const url = mcpDoorUrl(options.origin, options.workspaceId)
   const send: ReplyFetch = options.fetch ?? ((target, init) => fetch(target, init))
   const timeoutMs = options.timeoutMs ?? REPLY_POST_TIMEOUT_MS
   return {
     async post(reply: ReplyPost): Promise<ReplyPostOutcome> {
+      if (!reply.authorMemberId) {
+        return { ok: false, code: "AHP_REPLY_MEMBER_MISSING", detail: "the turn has no bound author" }
+      }
+      let sig
+      try {
+        sig = signReply(options, reply)
+      } catch {
+        return { ok: false, code: "AHP_REPLY_SIGN_FAILED", detail: "the host could not sign its reply" }
+      }
       const body = JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
@@ -91,6 +122,7 @@ export function createMcpReplyPoster(options: McpReplyPosterOptions): ReplyPoste
             text: reply.text,
             deliveryId: reply.deliveryId,
             replyId: reply.deliveryId,
+            sig,
           },
         },
       })

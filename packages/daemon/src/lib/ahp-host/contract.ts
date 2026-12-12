@@ -315,6 +315,7 @@ export interface SeatWaker {
  * read from memory for this one call and goes only into the request's Authorization header.
  */
 export interface ReplyPost {
+  readonly authorMemberId: string
   readonly roomId: string
   readonly rootMessageId: string
   readonly deliveryId: string

@@ -11,7 +11,9 @@
  * Hightea 5eec4d9fa5), with their placeholders filled. The pinned contract test against that file is lane 3's; these
  * prove the behaviour: answers, the id-only wake, named refusals, the turn's end, and the token never leaving memory.
  */
+import { generateKeyPairSync } from "node:crypto"
 import { describe, expect, it } from "vitest"
+import { installationSigner } from "./frames.ts"
 import {
   type AhpSeat,
   HostRefusal,
@@ -567,7 +569,14 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     const done = await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1", replyText: "Done: fixed it." }, "done")
     expect(done).toEqual({ ended: "complete", posted: true })
     expect(h.posts).toEqual([
-      { roomId: "room-1", rootMessageId: "msg-1", deliveryId: "d1", text: "Done: fixed it.", token: TOKEN },
+      {
+        authorMemberId: SEAT.memberId,
+        roomId: "room-1",
+        rootMessageId: "msg-1",
+        deliveryId: "d1",
+        text: "Done: fixed it.",
+        token: TOKEN,
+      },
     ])
     expect(h.sent.slice(before)).toEqual([
       { method: "action", params: { channel: chat, action: { type: "chat/turnComplete", turnId: TURN, duration: 0 } } },
@@ -1358,7 +1367,16 @@ describe("ahp-host sessions: member removal reads of a forgotten session (option
 })
 
 describe("ahp-host reply poster (Hightea's MCP door)", () => {
-  const reply = { roomId: "room-1", rootMessageId: "msg-1", deliveryId: "d1", text: "Done.", token: TOKEN }
+  const reply = {
+    authorMemberId: SEAT.memberId,
+    roomId: "room-1",
+    rootMessageId: "msg-1",
+    deliveryId: "d1",
+    text: "Done.",
+    token: TOKEN,
+  }
+  const signer = installationSigner(generateKeyPairSync("ed25519").privateKey)
+  const options = { origin: ORIGIN, workspaceId: WORKSPACE, installation: () => signer }
 
   function fakeFetch(status: number, body: string) {
     const calls: Array<{ url: string; headers: Record<string, string>; body: string }> = []
@@ -1374,7 +1392,7 @@ describe("ahp-host reply poster (Hightea's MCP door)", () => {
       200,
       JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{}" }] } }),
     )
-    const poster = createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch })
+    const poster = createMcpReplyPoster({ ...options, fetch })
     expect(await poster.post(reply)).toEqual({ ok: true })
     expect(calls).toHaveLength(1)
     const call = calls[0]!
@@ -1389,10 +1407,43 @@ describe("ahp-host reply poster (Hightea's MCP door)", () => {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "room_post", arguments: { roomId: "room-1", text: "Done.", deliveryId: "d1", replyId: "d1" } },
+      params: {
+        name: "room_post",
+        arguments: {
+          roomId: "room-1",
+          text: "Done.",
+          deliveryId: "d1",
+          replyId: "d1",
+          sig: { keyId: signer.keyId, createdAt: expect.any(String), signature: expect.any(String) },
+        },
+      },
     })
     expect(call.body).not.toContain(TOKEN)
     expect(call.url).not.toContain(TOKEN)
+  })
+
+  it("refuses an unbound reply and ends a turn whose signer fails without sending anything", async () => {
+    const { calls, fetch } = fakeFetch(200, "{}")
+    const poster = createMcpReplyPoster({
+      ...options,
+      fetch,
+      installation: () => {
+        throw new Error("unavailable")
+      },
+    })
+    expect(await poster.post({ ...reply, authorMemberId: "" })).toMatchObject({
+      ok: false,
+      code: "AHP_REPLY_MEMBER_MISSING",
+    })
+    const h = harness({ poster })
+    await h.openTurn()
+    expect(await h.host.finishTurn({ caller: SEAT.seat, deliveryId: "d1", replyText: "hi" }, "done")).toEqual({
+      ended: "error",
+      posted: false,
+      code: "AHP_REPLY_SIGN_FAILED",
+    })
+    expect(h.host.stats().turns).toBe(0)
+    expect(calls).toEqual([])
   })
 
   it("names the door's refusal: a tool error's code, a refused bearer's code, an unreadable answer, an unreachable door", async () => {
@@ -1404,16 +1455,12 @@ describe("ahp-host reply poster (Hightea's MCP door)", () => {
         result: { content: [{ type: "text", text: "RATE_LIMITED: wait" }], isError: true },
       }),
     )
-    expect(
-      await createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: toolError.fetch }).post(reply),
-    ).toMatchObject({
+    expect(await createMcpReplyPoster({ ...options, fetch: toolError.fetch }).post(reply)).toMatchObject({
       ok: false,
       code: "RATE_LIMITED",
     })
     const bearer = fakeFetch(401, JSON.stringify({ error: "token expired", code: "TOKEN_EXPIRED_OR_REVOKED" }))
-    expect(
-      await createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: bearer.fetch }).post(reply),
-    ).toMatchObject({
+    expect(await createMcpReplyPoster({ ...options, fetch: bearer.fetch }).post(reply)).toMatchObject({
       ok: false,
       code: "TOKEN_EXPIRED_OR_REVOKED",
     })
@@ -1421,20 +1468,15 @@ describe("ahp-host reply poster (Hightea's MCP door)", () => {
       200,
       `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [] } })}\n\n`,
     )
-    expect(
-      await createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: sse.fetch }).post(reply),
-    ).toEqual({ ok: true })
+    expect(await createMcpReplyPoster({ ...options, fetch: sse.fetch }).post(reply)).toEqual({ ok: true })
     const junk = fakeFetch(200, "<html>")
-    expect(
-      await createMcpReplyPoster({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: junk.fetch }).post(reply),
-    ).toMatchObject({
+    expect(await createMcpReplyPoster({ ...options, fetch: junk.fetch }).post(reply)).toMatchObject({
       ok: false,
       code: "AHP_REPLY_POST_UNREADABLE",
     })
     let tries = 0
     const down = createMcpReplyPoster({
-      origin: ORIGIN,
-      workspaceId: WORKSPACE,
+      ...options,
       fetch: async () => {
         tries++
         throw new TypeError(`fetch failed for ${DOOR}`)

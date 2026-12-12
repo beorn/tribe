@@ -146,6 +146,7 @@ interface SessionRecord {
 
 interface OpenTurn {
   readonly session: string
+  readonly memberId: string
   readonly chat: string
   readonly turnId: string
   readonly deliveryId: string
@@ -732,6 +733,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     const turn: OpenTurn = {
       session,
+      memberId,
       chat,
       turnId,
       deliveryId,
@@ -933,7 +935,13 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       const result =
         thread === undefined
           ? { ok: false as const, code: "AHP_THREAD_REF_INVALID", detail: `${turn.threadRef} names no room thread` }
-          : await options.poster.post({ ...thread, deliveryId: turn.deliveryId, text: request.replyText, token })
+          : await options.poster.post({
+              ...thread,
+              authorMemberId: turn.memberId,
+              deliveryId: turn.deliveryId,
+              text: request.replyText,
+              token,
+            })
       if (!result.ok) {
         // One try, no retry loop: the turn ends with the door's code.
         endTracking(turn, `AHP_REPLY_POST_FAILED ${result.code}`)
