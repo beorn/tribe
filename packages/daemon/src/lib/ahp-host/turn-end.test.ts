@@ -403,7 +403,7 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
 })
 
 describe("the ahp-host plugin publishes its turn ender and sweeps a restart's balls", () => {
-  it("start settles leftover wake balls and publishes the host; stop withdraws it", () => {
+  it("start settles leftover wake balls and publishes the host; stop withdraws it and stops the seat-roster poll", () => {
     const root = mkdtempSync(join(tmpdir(), "44360-plugin-"))
     try {
       const paths = ahpHostPaths(join(root, "ahp-host"))
@@ -427,9 +427,19 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
         },
       }
       const socket: LinkSocket = { readyState: 0, send: () => {}, close: () => {}, addEventListener: () => {} }
+      // @cto pmr-1211-D: the seat roster re-reads its file on a timer, which a stopped plugin must not leave running.
+      let closed = 0
       const plugin = createAhpHostPlugin({
         paths,
         writeAlert: () => {},
+        roster: () => ({
+          seats: () => [],
+          byMember: () => undefined,
+          bySeat: () => undefined,
+          wakeOf: () => "unwakable",
+          onChange: () => () => {},
+          close: () => void (closed += 1),
+        }),
         sessions: { waker },
         link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, dial: () => socket },
       })
@@ -437,8 +447,10 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
       expect(swept).toEqual(["AHP_HOST_RESTARTED"])
       expect(logs).toContain("ahp-host: AHP_HOST_RESTARTED: settled 2 wake balls a previous run left open")
       expect(activeTurnEnder()).toBe(plugin.sessions())
+      expect(closed).toBe(0)
       dispose?.()
       expect(activeTurnEnder()).toBeUndefined()
+      expect(closed).toBe(1)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
