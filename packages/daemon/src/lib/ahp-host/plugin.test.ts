@@ -146,6 +146,26 @@ describe("ahp-host plugin", () => {
     expect(plugins[0]?.available()).toBe(true)
   })
 
+  it("names the affected team and missing host-secret in the startup refusal and alert", () => {
+    const paths = freshPaths()
+    writeJoinRecord(paths, {
+      origin: "https://h.example",
+      workspaceId: "ws_plugin",
+      hostId: "host_a",
+      state: "registered",
+    })
+    const lines: string[] = []
+    const plugin = createAhpHostPlugin({ dir: paths.root, writeAlert: (line) => lines.push(line) })
+    expect(plugin.available()).toBe(false)
+    const reason = plugin.unavailableReason?.()
+    expect(reason).toContain("ws_plugin")
+    expect(reason).toContain("host-secret")
+    expect(reason).toContain("tribe ahp join")
+    expect(alertsOf(lines)).toMatchObject([
+      { condition: "AHP_HOST_NOT_JOINED", summary: expect.stringContaining(reason!) },
+    ])
+  })
+
   it("names a secret file wider than 0600", () => {
     const paths = freshPaths()
     ensureHostSecret(paths)
