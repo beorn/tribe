@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { createTribeContext, type TribeContext } from "./context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
+import type { DeclaredRoster } from "./membership-declared-roster.ts"
 import { handleToolCall, type HandlerOpts } from "./handlers.ts"
 import {
   countDurableSessionRows,
@@ -65,6 +66,30 @@ function addSession(
     launch?.parentPid ?? null,
   )
   return ctx
+}
+
+function insertSessionLeftFact(db: Database, fact: { id: string; member: string; ts: number; reason: string }): void {
+  db.prepare(
+    "INSERT INTO messages (id, type, sender, recipient, kind, content, ref, ts, delivery) " +
+      "VALUES (?, 'event.session.left', 'daemon', '*', 'event', ?, ?, ?, 'push')",
+  ).run(fact.id, JSON.stringify({ member_id: fact.member, reason: fact.reason }), fact.member, fact.ts)
+}
+
+function insertArchivedSessionLeftFact(
+  db: Database,
+  fact: { id: string; member: string; ts: number; reason: string },
+): void {
+  db.prepare(
+    "INSERT INTO messages_archive (seq, id, type, sender, recipient, kind, content, ref, ts, delivery, archived_at) " +
+      "VALUES (?, ?, 'event.session.left', 'daemon', '*', 'event', ?, ?, ?, 'push', ?)",
+  ).run(
+    Date.now(),
+    fact.id,
+    JSON.stringify({ member_id: fact.member, reason: fact.reason }),
+    fact.member,
+    fact.ts,
+    fact.ts,
+  )
 }
 
 function parseToolJson(result: ReturnType<typeof handleToolCall>): Record<string, unknown> {
@@ -1060,5 +1085,95 @@ describe("stale transport registration repair (@ag/tribe/21669)", () => {
     expect(db.prepare("SELECT id FROM sessions WHERE id = 'incident-session-1'").get()).toBeNull()
     expect(registry.forgetTransportSessions).toHaveBeenLastCalledWith(["incident-session-1"])
     await scope[Symbol.asyncDispose]()
+  })
+
+  it("skips the departure fact for undeclared durable rows in health and keeps every count (#43526)", () => {
+    addSession(db, stmts, "ghost", "@ghost", { id: "launch-ghost", parentPid: 7777 })
+    addSession(db, stmts, "known", "@known", { id: "launch-known", parentPid: 7778 })
+    const ghost = db.prepare("SELECT updated_at FROM sessions WHERE id = 'ghost'").get() as { updated_at: number }
+    insertSessionLeftFact(db, { id: "fact-ghost", member: "ghost", ts: ghost.updated_at + 1, reason: "harness-exited" })
+    // One expected name with no durable row keeps the discrepancy present, so
+    // the sibling counts are visible (a clean roster reports all-clear).
+    const roster: DeclaredRoster = {
+      byName: new Map([
+        ["@known", false],
+        ["@missing", true],
+      ]),
+      expectedNames: new Set(["@missing"]),
+      onDemandNames: new Set(["@known"]),
+    }
+    const ctx = makeContext(db, stmts, "operator", "@operator")
+    const opts = {
+      cleanup: () => {},
+      userRenamed: false,
+      setUserRenamed: () => {},
+      getActiveSessionIds: () => new Set<string>(),
+      hasActiveTransport: () => false,
+      isReconnectGraceProtected: () => false,
+      getActiveSessionInfo: () => [],
+      getExpectedMembers: () => roster,
+    } as HandlerOpts
+
+    const withFact = parseToolJson(handleToolCall(ctx, "tribe.health", {}, opts)) as {
+      membership_discrepancy: Record<string, unknown>
+    }
+    expect(withFact.membership_discrepancy).toEqual(
+      expect.objectContaining({ departed_foreign_count: 1, dormant_count: 1 }),
+    )
+    const members = parseToolJson(handleToolCall(ctx, "tribe.members", {}, opts)) as {
+      departed_launches: Array<Record<string, unknown>>
+    }
+    expect(members.departed_launches).toEqual([
+      expect.objectContaining({
+        member_id: "ghost",
+        left_at: new Date(ghost.updated_at + 1).toISOString(),
+        reason: "harness-exited",
+      }),
+    ])
+
+    // The fact cannot move an undeclared row out of departed, and health never
+    // shows the detail it would dress: removing it may not change one count.
+    db.prepare("DELETE FROM messages WHERE id = 'fact-ghost'").run()
+    const withoutFact = parseToolJson(handleToolCall(ctx, "tribe.health", {}, opts)) as {
+      membership_discrepancy: Record<string, unknown>
+    }
+    expect(withoutFact.membership_discrepancy).toEqual(withFact.membership_discrepancy)
+  })
+
+  it("keeps the live tier's departure fact when both tiers share a timestamp (#43526)", () => {
+    addSession(db, stmts, "tie", "@tie", { id: "launch-tie", parentPid: 7780 })
+    const row = db.prepare("SELECT updated_at FROM sessions WHERE id = 'tie'").get() as { updated_at: number }
+    insertSessionLeftFact(db, { id: "tie-live", member: "tie", ts: row.updated_at + 5, reason: "transport-closed" })
+    insertArchivedSessionLeftFact(db, {
+      id: "tie-arch",
+      member: "tie",
+      ts: row.updated_at + 5,
+      reason: "harness-exited",
+    })
+    const roster: DeclaredRoster = {
+      byName: new Map([
+        ["@tie", false],
+        ["@missing", true],
+      ]),
+      expectedNames: new Set(["@missing"]),
+      onDemandNames: new Set(["@tie"]),
+    }
+    const ctx = makeContext(db, stmts, "operator", "@operator")
+    const opts = {
+      cleanup: () => {},
+      userRenamed: false,
+      setUserRenamed: () => {},
+      getActiveSessionIds: () => new Set<string>(),
+      hasActiveTransport: () => false,
+      isReconnectGraceProtected: () => false,
+      getActiveSessionInfo: () => [],
+      getExpectedMembers: () => roster,
+    } as HandlerOpts
+    const members = parseToolJson(handleToolCall(ctx, "tribe.members", {}, opts)) as {
+      dormant_launches: Array<Record<string, unknown>>
+    }
+    expect(members.dormant_launches).toEqual([
+      expect.objectContaining({ member_id: "tie", reason: "transport-closed" }),
+    ])
   })
 })

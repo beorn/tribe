@@ -4022,10 +4022,31 @@ function readSessionLeftFact(
   ctx: TribeContext,
   row: { id: string; name: string },
 ): { ts: number; content: string } | null {
-  return ctx.stmts.selectLatestSessionLeftFactForMember.get({ $member_id: row.id }) as {
-    ts: number
-    content: string
-  } | null
+  type Fact = { ts: number; content: string }
+  const live = ctx.stmts.selectNewestSessionLeftFactLive.get({ $member_id: row.id }) as Fact | null
+  const archived = ctx.stmts.selectNewestSessionLeftFactArchived.get({ $member_id: row.id }) as Fact | null
+  if (archived === null) return live
+  if (live === null) return archived
+  // Equal timestamps are the same fact seen in both tiers; the live copy is
+  // the one a later re-tier would keep, so it wins the tie.
+  return archived.ts > live.ts ? archived : live
+}
+
+/**
+ * Health-only reader (#43526, @cto 89b0a458). With a declared roster an
+ * undeclared durable row is always `departed`, and health never surfaces the
+ * `left_at`/`reason` its fact would dress (the departed lists are members-only).
+ * So health skips that read entirely; `tribe.members` keeps it. Nothing the
+ * fact could say moves an undeclared row out of `departed`, so the state,
+ * the counts and every sibling/foreign count stay identical.
+ */
+function readSessionLeftFactForHealth(
+  ctx: TribeContext,
+  row: { id: string; name: string },
+  roster: DeclaredRoster | undefined,
+): { ts: number; content: string } | null {
+  if (roster !== undefined && !roster.byName.has(row.name)) return null
+  return readSessionLeftFact(ctx, row)
 }
 
 /** The fact's `reason`, when it carries one; a fact without a reason is a
@@ -4941,13 +4962,14 @@ function projectHealthMembership(ctx: TribeContext, opts: HandlerOpts) {
   // handleSessions above); their sibling counts still ride inside
   // `membershipDiscrepancy` (finished_count/dormant_count/
   // departed_sibling_count/departed_foreign_count).
+  const healthRoster = opts.getExpectedMembers?.()
   const { discrepancy } = projectMembershipDiscrepancy(
     rows,
     activeIds,
     diagnosticDisconnected,
     retiredNames,
-    (row) => readSessionLeftFact(ctx, row),
-    opts.getExpectedMembers?.(),
+    (row) => readSessionLeftFactForHealth(ctx, row, healthRoster),
+    healthRoster,
     opts.getForeignIdentityTransport,
     opts.getLastRefusal,
   )
