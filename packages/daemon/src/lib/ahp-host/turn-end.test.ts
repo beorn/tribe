@@ -498,15 +498,17 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
       // @cto pmr-1211-D: the seat roster re-reads its file on a timer, which a stopped plugin must not leave running.
       let closed = 0
       const plugin = createAhpHostPlugin({
-        paths,
+        dir: paths.dir,
         writeAlert: () => {},
-        roster: () => ({
-          seats: () => [],
-          byMember: () => undefined,
-          bySeat: () => undefined,
-          wakeOf: () => "unwakable",
-          onChange: () => () => {},
-          close: () => void (closed += 1),
+        lane: () => ({
+          roster: () => ({
+            seats: () => [],
+            byMember: () => undefined,
+            bySeat: () => undefined,
+            wakeOf: () => "unwakable",
+            onChange: () => () => {},
+            close: () => void (closed += 1),
+          }),
         }),
         sessions: { waker },
         link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, dial: () => socket },
@@ -514,7 +516,9 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
       const dispose = plugin.start({} as TribeClientApi)
       expect(swept).toEqual(["AHP_HOST_RESTARTED"])
       expect(logs).toContain("ahp-host: AHP_HOST_RESTARTED: settled 2 wake balls a previous run left open")
-      expect(activeTurnEnder()).toBe(plugin.sessions())
+      // #44572: the registry routes to the one team's host; the plugin names it by workspace.
+      expect(plugin.sessions()).toBe(plugin.sessions("ws_a"))
+      expect(activeTurnEnder()).toBeDefined()
       expect(closed).toBe(0)
       dispose?.()
       expect(activeTurnEnder()).toBeUndefined()
@@ -548,7 +552,7 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
       const logs: string[] = []
       const socket: LinkSocket = { readyState: 0, send: () => {}, close: () => {}, addEventListener: () => {} }
       const plugin = createAhpHostPlugin({
-        paths,
+        dir,
         writeAlert: () => {},
         sessions: { waker: { wake: async () => "b", redue: () => {}, settle: () => {}, settleLeftover: () => 0 } },
         link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, dial: () => socket },
