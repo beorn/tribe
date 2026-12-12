@@ -360,7 +360,17 @@ const seats = seatLane({
 const tribe = withRuntime<typeof withSignalsShape>({
   plugins: process.env.TRIBE_NO_PLUGINS
     ? []
-    : [githubPlugin, healthMonitorPlugin, accountlyPlugin, hookLatencyPlugin, ...ahpHostPlugins({ roster: seats.roster, registrations: seats.registrations })],
+    : [
+        githubPlugin,
+        healthMonitorPlugin,
+        accountlyPlugin,
+        hookLatencyPlugin,
+        ...ahpHostPlugins({
+          roster: seats.roster,
+          registrations: seats.registrations,
+          socket: partialShape.config.socketPath,
+        }),
+      ],
   expectedMemberCount: () => getExpectedMembers()?.byName.size,
   publishActivePluginNames: (n) => {
     refs.activePluginNames = n

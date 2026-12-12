@@ -420,6 +420,8 @@ export async function verifyIdentity(token) {
       TRIBE_DB: dbPath,
       TRIBE_NO_AUTOSTART: "1",
       TRIBE_SUMMARIZER_MODEL: "off",
+      // #44360: a CLI test daemon loads no plugin: ahp-host would read the runner's real host files and dial as it.
+      TRIBE_NO_PLUGINS: "1",
       HAB_ID_TOKEN: token,
     })
     const daemon = spawn(
@@ -661,6 +663,7 @@ export async function verifyIdentity(token) {
       TRIBE_DB: dbPath,
       TRIBE_NO_AUTOSTART: "1",
       TRIBE_SUMMARIZER_MODEL: "off",
+      TRIBE_NO_PLUGINS: "1",
       HAB_ID_TOKEN: launchToken("list-sender-launch", "list-sender", "service"),
     })
     const daemon = spawn(
@@ -752,6 +755,7 @@ export async function verifyIdentity(token) {
       TRIBE_DB: dbPath,
       TRIBE_NO_AUTOSTART: "1",
       TRIBE_SUMMARIZER_MODEL: "off",
+      TRIBE_NO_PLUGINS: "1",
       HAB_ID_TOKEN: launchToken("approve-run-launch", "approve-run", "service"),
     })
     const daemon = spawn(
@@ -913,6 +917,8 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       TRIBE_DB: dbPath,
       TRIBE_NO_AUTOSTART: "1",
       TRIBE_SUMMARIZER_MODEL: "off",
+      // #44360: doctor reads the health monitor plugin, so plugins stay on; a temp data home keeps ahp-host off.
+      XDG_DATA_HOME: join(dir, "data"),
     }
     // A disposable daemon declares its own world (24644): a seat's inherited
     // roster made every live seat read as never-registered here.
@@ -3960,6 +3966,7 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       TRIBE_DB: dbPath,
       TRIBE_NO_AUTOSTART: "1",
       TRIBE_SUMMARIZER_MODEL: "off",
+      TRIBE_NO_PLUGINS: "1",
     }
     delete env.HAB_SERVICE_NAME // prove --force alone authorizes
     const daemon = spawn(

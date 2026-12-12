@@ -12,7 +12,9 @@
  * restore it there; do NOT scrub the env inside individual tests.
  */
 
+import { homedir } from "node:os"
 import { describe, expect, it } from "vitest"
+import { ahpHostStateDir } from "../src/lib/ahp-host-secret.ts"
 import { resolveSocketPath } from "../src/paths.ts"
 
 describe("hermetic socket env", () => {
@@ -23,5 +25,13 @@ describe("hermetic socket env", () => {
     expect(guard).toMatch(/tribe\.sock$/)
     expect(resolveSocketPath()).toBe(guard)
     expect(resolveSocketPath()).not.toContain(".local/share/tribe")
+  })
+
+  // #44360: a test daemon that resolved the runner's real AHP host folder dialed Hightea as that host.
+  it("XDG_DATA_HOME is pinned away from the real data folder, so no test resolves the real AHP host folder", () => {
+    const real = ahpHostStateDir({ HOME: homedir() })
+    expect(process.env.XDG_DATA_HOME?.trim()).toBeTruthy()
+    expect(ahpHostStateDir()).not.toBe(real)
+    expect(ahpHostStateDir().startsWith(homedir() + "/.local/share")).toBe(false)
   })
 })
