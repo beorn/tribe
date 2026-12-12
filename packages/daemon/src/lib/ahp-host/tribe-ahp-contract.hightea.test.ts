@@ -667,7 +667,10 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
       expect(ended, "the seat's done ends the turn with its reply posted").toEqual({ ended: "complete", posted: true })
       expect(posts).toHaveLength(1)
       expect(posts[0]!.authorization).toBe(`Bearer ${TOKEN}`)
-      const args = JSON.parse(posts[0]!.body).params.arguments
+      const request = JSON.parse(posts[0]!.body) as {
+        params: { arguments: { sig: { createdAt: string; signature: string } } }
+      }
+      const args = request.params.arguments
       expect(args).toMatchObject({
         roomId: "room-1",
         deliveryId: "d1",
