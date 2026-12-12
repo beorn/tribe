@@ -55,6 +55,8 @@ beforeEach(() => {
       "  child: process.env.TRIBE_PLUGIN_ADAPTER_CHILD ?? null,",
       "  name: process.env.TRIBE_NAME ?? null,",
       "  resumeJoined: process.env.TRIBE_PLUGIN_RESUME_JOINED ?? null,",
+      "  catalog: process.env.TRIBE_PLUGIN_HANDOVER_CATALOG ?? null,",
+      "  hostInitialize: process.env.TRIBE_PLUGIN_HOST_INITIALIZE ?? null,",
       "  providerParentPid: process.env.TRIBE_PLUGIN_PROVIDER_PARENT_PID ?? null,",
       "  reexecExitCode: process.env.TRIBE_PLUGIN_REEXEC_EXIT_CODE ?? null,",
       "  refusalExitCode: process.env.TRIBE_PLUGIN_PERSONA_REFUSAL_EXIT_CODE ?? null,",
@@ -62,6 +64,7 @@ beforeEach(() => {
       "}",
       'appendFileSync(process.env.SPAWN_MARKER!, JSON.stringify(seen) + "\\n")',
       'if (seen.resumeJoined === "1") process.exit(0)',
+      'process.send?.({ tribePluginCatalog: "a".repeat(32) })',
       'process.send?.({ tribePluginIdentity: { name: "@agent/contract", joined: true } })',
       `process.exit(${REEXEC_EXIT_CODE + JOINED_OFFSET})`,
       "",
@@ -111,6 +114,8 @@ interface SpawnRecord {
   readonly child: string | null
   readonly name: string | null
   readonly resumeJoined: string | null
+  readonly catalog: string | null
+  readonly hostInitialize: string | null
   readonly providerParentPid: string | null
   readonly reexecExitCode: string | null
   readonly refusalExitCode: string | null
@@ -152,5 +157,8 @@ describe("the supervisor<->child contract (27531 RED 6)", () => {
     // the joined marker, overriding the supervisor's own inherited TRIBE_NAME.
     expect(second!.name).toBe("@agent/contract")
     expect(second!.resumeJoined).toBe("1")
+    expect(first!.catalog).toBeNull()
+    expect(second!.catalog).toBe("a".repeat(32))
+    expect(second!.hostInitialize).toBeNull()
   }, 30_000)
 })
