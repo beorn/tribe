@@ -9,7 +9,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { convergeLaunchRenames, openDatabase } from "./database.ts"
 
 const dirs: string[] = []
@@ -69,6 +69,26 @@ describe("launch_renames converge (#43635)", () => {
     const before = db.prepare("SELECT id, name FROM sessions ORDER BY id").all()
     expect(convergeLaunchRenames(db)).toEqual(["launch_renames converge: table already gone, nothing to fold"])
     expect(db.prepare("SELECT id, name FROM sessions ORDER BY id").all()).toEqual(before)
+  })
+
+  it("upgrades a legacy store that never had launch_renames without a console warning", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-converge-"))
+    dirs.push(dir)
+    const path = join(dir, "tribe.db")
+    const legacy = openDatabase(path)
+    legacy.run("UPDATE _schema_meta SET value = '56' WHERE key = 'version'")
+    legacy.close()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      const upgraded = openDatabase(path)
+      expect(warn).not.toHaveBeenCalled()
+      expect(upgraded.prepare("SELECT value FROM _schema_meta WHERE key = 'version'").get()).toEqual({
+        value: "57",
+      })
+      upgraded.close()
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   it("drops an empty table silently: a fresh store folding nothing has nothing to report", () => {
