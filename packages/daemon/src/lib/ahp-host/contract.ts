@@ -109,6 +109,8 @@ export const AHP_SESSION_CODES = [
   "AHP_TURN_LONG",
   "AHP_TURN_FAILED",
   "AHP_TURN_UNKNOWN",
+  // #44572: two teams' hosts each hold the delivery a turn end names; it goes to neither (turn-end.ts).
+  "AHP_TURN_AMBIGUOUS",
   "AHP_TURN_NOT_YOURS",
   "AHP_TOKEN_RENEW_ASKED",
   // #44360 P1: a turn clock's callback threw; caught and said by name (the daemon has no uncaughtException handler).
@@ -177,6 +179,15 @@ export const AHP_LINK_CODES = [
   "AHP_BINDINGS_INVALID",
   // #40107: the members the proof aliased differ from the ones the seats serve now; proven again on the next connect.
   "AHP_ALIASES_STALE",
+  // #44572: the host's teams (index.ts): a one-team folder moved into teams/, its old root files retired once the team
+  // linked, a team folder that is not complete, a team started or stopped by the rescan, the rescan itself failing.
+  "AHP_HOST_MIGRATED",
+  "AHP_HOST_MIGRATION_FAILED",
+  "AHP_HOST_LEGACY_RETIRED",
+  "AHP_TEAM_INCOMPLETE",
+  "AHP_TEAM_STARTED",
+  "AHP_TEAM_STOPPED",
+  "AHP_TEAM_SCAN_FAILED",
 ] as const
 /** Lane 2's codes (seats.ts, agents-list.ts). */
 export const AHP_SEAT_CODES = [

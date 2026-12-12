@@ -1,14 +1,27 @@
 /**
- * #44360: the Tribe daemon as an AHP host for one Hightea team, as a daemon plugin named "ahp-host".
+ * #44360: the Tribe daemon as an AHP host for Hightea teams, as a daemon plugin named "ahp-host".
  *
- * Unavailable, by name, until this Tribe has joined (`tribe ahp join` writes the secret and the join record). Once joined,
- * start() builds the host tables, lets each lane register its rows, and keeps one link to the Gateway. Lane 1 registers
- * the rows below; a later lane passes its own registration (e.g. agent-wake@1 and x-hh/agents/list) in
- * `registrations`, on the same tables and the same connection, never a second host.
+ * Unavailable, by name, until this Tribe has joined a team (`tribe ahp join` writes the team's secret and join record).
+ * Once joined, start() runs one team per folder in `teams/<workspaceId>/` (#44572): each with its own host tables, seat
+ * lane, session host, reply poster, link and alert subject; the lanes register their rows on that team's tables. One
+ * process and one host lock serve them all, and every link proves with the one installation key at the root.
  *
- * One Tribe per host identity (host-lock.ts): availability takes the host lock in the state folder before it reads any
- * host file, and a daemon that finds it held reads nothing, dials nothing and is inactive, saying AHP_HOST_HELD once.
- * The lock is held while the plugin runs and released on stop (or by the OS when the daemon dies).
+ * #44572 (@cto/hightea 0cba6444): what keeps the teams apart.
+ * - A wake is served by the link it came on, from that team's own seat file, and its turn lives in that team's session
+ *   host; a seat's turn end goes to the one host that holds its delivery (turn-end.ts), never a default team.
+ * - Only the home team's link asserts `originWorkspaceId`; each link aliases only its own seat file's members.
+ * - A 4003/4004 stops that team's link alone and fires that team's alert subject (`ahp-host <slug|workspaceId>`).
+ * - Wake balls an earlier run left open are settled once per plugin start, before any team starts, never per team: a
+ *   team joining later would otherwise settle the live balls of the teams already running.
+ * - The folder is rescanned every `rescanMs` (5 s, the seat poll's cadence): a complete new folder starts that team's
+ *   link, and a folder moved to `left/` (`tribe ahp leave`) stops it.
+ *
+ * The one-team layout (the team's files at the root) is migrated into `teams/<workspaceId>/` on the first availability
+ * check, holding the lock (ahp-host-layout.ts); its old root files are renamed into `left/` once that team has linked.
+ *
+ * One Tribe per host identity (host-lock.ts): availability takes the host lock at the root before it reads any host
+ * file, and a daemon that finds it held reads nothing, dials nothing and is inactive, saying AHP_HOST_HELD once. The
+ * lock is held while the plugin runs and released on stop (or by the OS when the daemon dies).
  *
  * The three terminal states (not joined, revoked 4003, refused 4004) are raised as alert observations through the
  * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
@@ -16,21 +29,27 @@
  * turn (AHP_TURN_LONG), cleared when that turn ends (@cto 8782f679 row 5).
  */
 import type { KeyObject } from "node:crypto"
-import { existsSync } from "node:fs"
 import { createLogger } from "loggily"
 import { type AlertObservationInput, createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
 import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
 import { resourceNotServed } from "./frames.ts"
-import { type HostLinkOptions, startHostLink, terminalMeaning } from "./link.ts"
+import { type HostLink, type HostLinkOptions, startHostLink, terminalMeaning } from "./link.ts"
 import {
-  type AhpHostPaths,
+  type AhpHostJoinRecord,
   AhpHostFileError,
-  ahpHostPaths,
+  ahpHostStateDir,
   ensureInstallationKey,
+  hasHostState,
+  migrateLegacyLayout,
+  planMigration,
   readHostSecret,
   readJoinRecord,
   removeStrayHostTemps,
+  retireLegacyFiles,
+  scanTeams,
+  type TeamFolder,
+  teamsDir,
   TRIBE_HOST_SERVER_INFO,
 } from "tribe-wire/lib/ahp-host-join"
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
@@ -60,13 +79,23 @@ export const registerLinkRows: HostRegistration = (tables) => {
   })
 }
 
-/** The alert observation's labels: one emitter, one subject, a condition per terminal state. */
+/** The alert observation's labels: one emitter; the host-wide subject, and one subject per team (#44572). */
 export const AHP_HOST_ALERT_EMITTER = "tribe-ahp-host"
 export const AHP_HOST_ALERT_SUBJECT = "ahp-host"
 export const AHP_HOST_ALERT_CONDITIONS = ["AHP_HOST_NOT_JOINED", "AHP_LINK_REVOKED", "AHP_LINK_REFUSED"] as const
 type AlertCondition = (typeof AHP_HOST_ALERT_CONDITIONS)[number]
 /** @cto 8782f679 row 5: a turn past TURN_LONG_MS; its subject names the turn, so each long turn is its own alert. */
 export const AHP_TURN_LONG = "AHP_TURN_LONG"
+
+/** #44572: a team's name in alerts and log lines: its slug when the join kept one, else its workspace id. */
+export function teamLabel(record: Pick<AhpHostJoinRecord, "workspaceId" | "slug">): string {
+  return record.slug ?? record.workspaceId
+}
+
+/** #44572: one team's alert subject, so a revoke in one team pages for that team alone. */
+export function teamAlertSubject(record: Pick<AhpHostJoinRecord, "workspaceId" | "slug">): string {
+  return `${AHP_HOST_ALERT_SUBJECT} ${teamLabel(record)}`
+}
 
 /** The long-turn page for one turn: owned by @chief by default, naming the seat, the turn and its age. */
 export function longTurnAlert(turn: LongTurn, state: "firing" | "resolved", owner = "@chief"): AlertObservationInput {
@@ -85,13 +114,26 @@ export function longTurnAlert(turn: LongTurn, state: "firing" | "resolved", owne
   }
 }
 
-export interface AhpHostPluginOptions {
-  readonly paths?: AhpHostPaths
-  /** This daemon's socket, written beside the host lock so a refused daemon names who holds the host. */
-  readonly socket?: string
-  /** Rows to register after lane 1's, in order. */
+/** One team as the plugin starts it: its workspace, its own folder, and its join record. */
+export interface TeamInfo {
+  readonly workspaceId: string
+  readonly dir: string
+  readonly record: AhpHostJoinRecord
+}
+
+/**
+ * #44572: one team's lane 2 (seat-lane.ts seatLane on that team's folder): its roster, rows, bindings and aliases.
+ * Every field is that team's own; nothing in it may read another team's folder.
+ */
+export interface TeamLane {
+  /**
+   * The team's seat list, built from the plugin api when the team starts. Absent: no member is a seat, so every
+   * createSession is refused AGENT_NOT_MAPPED by name (said once at start). Its `close` runs when the team stops.
+   */
+  readonly roster?: (api: TribeClientApi) => SeatRoster & { close?(): void }
+  /** Rows to register on the team's tables after lane 1's, in order. */
   readonly registrations?: readonly HostRegistration[]
-  /** #40107: an initialize's agentBindings, handed on by the link (seat-lane.ts reconcileBindings). */
+  /** #40107: an initialize's agentBindings, handed on by the team's link (seat-lane.ts reconcileBindings). */
   readonly reconcileBindings?: (agentBindings: unknown) => void
   /**
    * #40107: the members the installation proof aliases (seat-lane.ts aliasMembers), read by the link after the bindings
@@ -100,24 +142,32 @@ export interface AhpHostPluginOptions {
    * next connect proves it.
    */
   readonly aliasMembers?: () => readonly string[]
-  readonly onLinkChange?: (up: boolean) => void
+}
+
+export interface AhpHostPluginOptions {
+  /** The host's root folder (default `$XDG_DATA_HOME/tribe/ahp-host`): the key, the lock, `teams/` and `left/`. */
+  readonly dir?: string
+  /** This daemon's socket, written beside the host lock so a refused daemon names who holds the host. */
+  readonly socket?: string
+  /** Rows every team registers after lane 1's, before its lane's own. */
+  readonly registrations?: readonly HostRegistration[]
+  /** #44572: each team's lane 2, built when that team starts (daemon-run.ts: seatLane on the team's folder). */
+  readonly lane?: (team: TeamInfo) => TeamLane
+  /** Every team link's up/down, with the team's workspace id. */
+  readonly onLinkChange?: (up: boolean, workspaceId: string) => void
   /** Who owns the terminal-state alarms (default @chief, as the GitHub watchlist's incidents). */
   readonly alertOwner?: string
   /** Where alert observation lines go (default stdout, which Hab's supervisor reads). */
   readonly writeAlert?: (line: string) => void
-  /** Test seams for the link: timers, jitter, dial, log. */
+  /** Test seams for the links: timers, jitter, dial, log. */
   readonly link?: Pick<HostLinkOptions, "timers" | "jitter" | "dial" | "log">
-  /**
-   * Lane 2's seat list, built from the plugin api at start. Absent: no member is a seat, so every createSession is
-   * refused AGENT_NOT_MAPPED by name (said once at start). Its `close`, when it has one (the seat file's re-read timer),
-   * runs when the plugin stops.
-   */
-  readonly roster?: (api: TribeClientApi) => SeatRoster & { close?(): void }
-  /** Test seams for the session host: the waker (default: an id-only Tribe row), the poster, or its fetch. */
+  /** Test seams for the session hosts: the waker (default: an id-only Tribe row), the poster, or its fetch. */
   readonly sessions?: { readonly waker?: SeatWaker; readonly poster?: ReplyPoster; readonly fetch?: ReplyFetch }
+  /** How often `teams/` is rescanned for joined and left teams, in ms (default 5000, the seat poll's). */
+  readonly rescanMs?: number
 }
 
-/** Nobody is a seat: the session host's roster until lane 2's is wired. */
+/** Nobody is a seat: a team's roster until its lane 2 is wired. */
 const NO_SEATS: SeatRoster = {
   seats: () => [],
   byMember: () => undefined,
@@ -127,8 +177,15 @@ const NO_SEATS: SeatRoster = {
 }
 
 export interface AhpHostPlugin extends TribePluginApi {
-  /** The running session host (finishTurn for the seat's turn-end call), or undefined while stopped. */
-  sessions(): SessionHost | undefined
+  /**
+   * A running team's session host (by workspace id), or, with no id, the only team's while exactly one runs; undefined
+   * otherwise. The seat's turn end goes through turn-end.ts's registry, never through this.
+   */
+  sessions(workspaceId?: string): SessionHost | undefined
+  /** The workspace ids of the teams running now, sorted. */
+  teams(): readonly string[]
+  /** Rescan `teams/` now (the timer does it every rescanMs): start new complete folders, stop removed ones. */
+  rescan(): void
 }
 
 const log = createLogger("tribe:ahp-host")
@@ -137,49 +194,58 @@ const daemonLog = {
   error: (line: string) => log.error?.(line),
 }
 
+const describe = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
 /**
- * The daemon's plugin list entry. A Tribe that was never joined (no join record) is off on purpose: no plugin, so the
- * loader's "not available" warning never pages for it, and one info line says how to turn it on. A joined Tribe gets
- * the plugin, whose own NOT_JOINED alarm then names a secret or record that went bad.
+ * The daemon's plugin list entry. A Tribe that never joined (no team folder, no one-team record) is off on purpose:
+ * no plugin, so the loader's "not available" warning never pages for it, and one info line says how to turn it on. A
+ * joined Tribe gets the plugin, whose own NOT_JOINED alarm then names a secret or record that went bad.
  */
 export function ahpHostPlugins(options: AhpHostPluginOptions = {}): TribePluginApi[] {
-  const paths = options.paths ?? ahpHostPaths()
-  if (!existsSync(paths.join)) {
+  const dir = options.dir ?? ahpHostStateDir()
+  if (!hasHostState(dir)) {
     log.info?.(
-      `ahp-host: off, this Tribe has not joined a Hightea team (no ${paths.join}); run \`tribe ahp join\` to join`,
+      `ahp-host: off, this Tribe has not joined a Hightea team (no ${teamsDir(dir)}); run \`tribe ahp join\` to join`,
     )
     return []
   }
-  return [createAhpHostPlugin({ ...options, paths })]
+  return [createAhpHostPlugin({ ...options, dir })]
+}
+
+interface Team {
+  readonly info: TeamInfo
+  readonly host: SessionHost
+  readonly link: HostLink
+  stop(): void
 }
 
 export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHostPlugin {
-  let sessions: SessionHost | undefined
-  const paths = options.paths ?? ahpHostPaths()
+  const root = options.dir ?? ahpHostStateDir()
   const linkLog = options.link?.log ?? daemonLog
+  const owner = options.alertOwner ?? "@chief"
   const alerts = createEdgeAlertEmitter(options.writeAlert ?? ((line) => process.stdout.write(line)))
-  const alert = (condition: AlertCondition, state: "firing" | "resolved", summary: string) => {
-    alerts.emit({
-      emitter: AHP_HOST_ALERT_EMITTER,
-      subject: AHP_HOST_ALERT_SUBJECT,
-      condition,
-      state,
-      owner: options.alertOwner ?? "@chief",
-      summary,
-    })
+  const alert = (subject: string, condition: AlertCondition, state: "firing" | "resolved", summary: string) => {
+    alerts.emit({ emitter: AHP_HOST_ALERT_EMITTER, subject, condition, state, owner, summary })
   }
+  const teams = new Map<string, Team>()
+  /** Why a team folder would not start, by workspace id: said once per distinct reason, retried each rescan. */
+  const refused = new Map<string, string>()
+  /** Incomplete entries in teams/ already said, so each is said once. */
+  const saidIncomplete = new Map<string, string>()
+  /** One installation key for every team: read (or minted) on the first initialize that asks, then held. */
+  let installationKey: KeyObject | undefined
   let lock: HostLock | undefined
-  let refusal: string | undefined
+  let lockRefusal: string | undefined
   /** Take the host lock (unless held already); a refusal is logged once per refused streak and returned. */
   const lockHost = (): string | undefined => {
     if (lock !== undefined) return undefined
-    const taken = takeHostLock(paths.dir, options.socket === undefined ? {} : { socket: options.socket })
+    const taken = takeHostLock(root, options.socket === undefined ? {} : { socket: options.socket })
     if (!taken.ok) {
-      if (refusal !== taken.reason) linkLog.error(`ahp-host: ${taken.reason}`)
-      refusal = taken.reason
+      if (lockRefusal !== taken.reason) linkLog.error(`ahp-host: ${taken.reason}`)
+      lockRefusal = taken.reason
       return taken.reason
     }
-    refusal = undefined
+    lockRefusal = undefined
     lock = taken.lock
     return undefined
   }
@@ -189,8 +255,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     try {
       held?.release()
     } catch (error) {
-      const why = error instanceof Error ? error.message : String(error)
-      linkLog.error(`ahp-host: AHP_HOST_LOCK_FAILED: the host lock's info file could not be removed: ${why}`)
+      linkLog.error(`ahp-host: AHP_HOST_LOCK_FAILED: the host lock's info file could not be removed: ${describe(error)}`)
     }
   }
   /**
@@ -205,37 +270,73 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     if (!heldBefore && (why !== undefined || !keep)) unlockHost()
     return why
   }
+  /** Holding the lock: move a one-team folder into teams/ (once), each step said by name. */
+  const migrate = (): void => {
+    if (planMigration(root).state !== "pending") return
+    const done = migrateLegacyLayout(root)
+    linkLog.info(
+      `ahp-host: AHP_HOST_MIGRATED: moved the one-team folder's team ${done.workspaceId ?? "?"} into ${teamsDir(root)}: ${done.steps
+        .filter((step) => step.action === "link" || step.action === "write" || step.action === "skip")
+        .map((step) => `${step.action} ${step.to}`)
+        .join("; ")}; the root's old files stay until that team links`,
+    )
+  }
+  /** A team folder's secret and record, read with every check, or the refusal that names the file. */
+  const readTeam = (folder: TeamFolder): { readonly secret: string; readonly record: AhpHostJoinRecord } => {
+    const secret = readHostSecret(folder.paths)
+    const record = readJoinRecord(folder.paths)
+    if (record.workspaceId !== folder.workspaceId) {
+      throw new AhpHostFileError(
+        "AHP_HOST_JOIN_INVALID",
+        folder.paths.join,
+        `names workspace ${record.workspaceId}, but sits in the folder of ${folder.workspaceId}; move it back, or leave and join again`,
+      )
+    }
+    return { secret, record }
+  }
   const missing = (): string | undefined => {
     try {
-      readHostSecret(paths)
-      readJoinRecord(paths)
-      alert("AHP_HOST_NOT_JOINED", "resolved", "this Tribe holds a usable host secret and join record")
+      migrate()
+      const scan = scanTeams(root)
+      let usable = 0
+      let first: string | undefined
+      for (const folder of scan.teams) {
+        try {
+          readTeam(folder)
+          usable++
+        } catch (error) {
+          if (!(error instanceof AhpHostFileError)) throw error
+          first ??= error.message
+          alert(
+            teamAlertSubject({ workspaceId: folder.workspaceId }),
+            "AHP_HOST_NOT_JOINED",
+            "firing",
+            `AHP_HOST_NOT_JOINED: ${error.message}`,
+          )
+        }
+      }
+      if (usable === 0) {
+        const why =
+          first ??
+          new AhpHostFileError(
+            "AHP_HOST_JOIN_MISSING",
+            teamsDir(root),
+            "this Tribe has joined no Hightea team; run `tribe ahp join <code> --origin <url> --team <slug>` once",
+          ).message
+        alert(AHP_HOST_ALERT_SUBJECT, "AHP_HOST_NOT_JOINED", "firing", `AHP_HOST_NOT_JOINED: ${why}`)
+        return why
+      }
+      alert(AHP_HOST_ALERT_SUBJECT, "AHP_HOST_NOT_JOINED", "resolved", "this Tribe holds a usable team folder")
       return undefined
     } catch (error) {
       if (!(error instanceof AhpHostFileError)) throw error
-      alert("AHP_HOST_NOT_JOINED", "firing", `AHP_HOST_NOT_JOINED: ${error.message}`)
+      alert(AHP_HOST_ALERT_SUBJECT, "AHP_HOST_NOT_JOINED", "firing", `AHP_HOST_NOT_JOINED: ${error.message}`)
       return error.message
     }
   }
-  return {
-    name: "ahp-host",
-    available: () => check(true) === undefined,
-    unavailableReason: () => check(false),
-    sessions: () => sessions,
-    start(api) {
-      const held = lockHost()
-      if (held !== undefined) throw new Error(held)
-      try {
-        return startHost(api)
-      } catch (error) {
-        unlockHost()
-        throw error
-      }
-    },
-  }
   /** @cto 8782f679 row 10: the host files' temp copies a write that did not finish left, each said by name. */
-  function sweepStrayTemps(): void {
-    const stray = removeStrayHostTemps(paths)
+  function sweepStrayTemps(dir: string): void {
+    const stray = removeStrayHostTemps({ dir })
     for (const path of stray.removed) {
       linkLog.info(
         `ahp-host: AHP_HOST_TEMP_REMOVED: removed ${path}, a copy of a host file that a write which did not finish left behind`,
@@ -250,109 +351,281 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       linkLog.error(`ahp-host: AHP_HOST_TEMP_UNREMOVED: ${path} ${why}; it may hold a copy of the host secret or key`)
     }
   }
-  function startHost(api: TribeClientApi): () => void {
-    sweepStrayTemps()
-    const secret = readHostSecret(paths)
-    const joined = readJoinRecord(paths)
-    const tables = createHostTables()
-    let installationKey: KeyObject | undefined
-    registerLinkRows(tables)
-    if (options.roster === undefined) {
-      linkLog.error(
-        "ahp-host: AHP_SEAT_UNKNOWN: no seat roster is wired, so every createSession is refused AGENT_NOT_MAPPED",
-      )
-    }
-    const waker = options.sessions?.waker ?? tribeSeatWaker(api)
-    // A daemon restart forgot every turn: no ball it left open outlives that (@cto 1cc8d6ae (c)).
+  let api: TribeClientApi | undefined
+  let waker: SeatWaker | undefined
+  let rescanTimer: ReturnType<typeof setInterval> | undefined
+  const runningSessions = (workspaceId?: string): SessionHost | undefined => {
+    if (workspaceId !== undefined) return teams.get(workspaceId)?.host
+    if (teams.size !== 1) return undefined
+    for (const team of teams.values()) return team.host
+    return undefined
+  }
+  return {
+    name: "ahp-host",
+    available: () => check(true) === undefined,
+    unavailableReason: () => check(false),
+    sessions: runningSessions,
+    teams: () => [...teams.keys()].sort(),
+    rescan: () => sync(),
+    start(startApi) {
+      const held = lockHost()
+      if (held !== undefined) throw new Error(held)
+      try {
+        return startHost(startApi)
+      } catch (error) {
+        unlockHost()
+        throw error
+      }
+    },
+  }
+
+  function startHost(startApi: TribeClientApi): () => void {
+    api = startApi
+    migrate()
+    sweepStrayTemps(root)
+    const seatWaker = options.sessions?.waker ?? tribeSeatWaker(startApi)
+    waker = seatWaker
+    // A daemon restart forgot every turn: no ball it left open outlives that (@cto 1cc8d6ae (c)). Once per start, before
+    // any team runs (#44572): a team that joins later must never settle the live balls of the teams already running.
     try {
-      const left = waker.settleLeftover("AHP_HOST_RESTARTED")
+      const left = seatWaker.settleLeftover("AHP_HOST_RESTARTED")
       if (left > 0) {
         linkLog.info(`ahp-host: AHP_HOST_RESTARTED: settled ${String(left)} wake balls a previous run left open`)
       }
     } catch (error) {
-      const why = error instanceof Error ? error.message : String(error)
-      linkLog.error(`ahp-host: AHP_TURN_BALL_UNSETTLED: the wake balls a previous run left could not be read: ${why}`)
+      linkLog.error(
+        `ahp-host: AHP_TURN_BALL_UNSETTLED: the wake balls a previous run left could not be read: ${describe(error)}`,
+      )
     }
-    const roster = options.roster?.(api)
+    sync()
+    rescanTimer = setInterval(() => {
+      try {
+        sync()
+      } catch (error) {
+        // A timer callback outside any caught chain: never a throw into the daemon.
+        linkLog.error(`ahp-host: AHP_TEAM_SCAN_FAILED: the rescan of ${teamsDir(root)} threw: ${describe(error)}`)
+      }
+    }, options.rescanMs ?? 5_000)
+    ;(rescanTimer as { unref?: () => void }).unref?.()
+    return () => {
+      if (rescanTimer !== undefined) clearInterval(rescanTimer)
+      rescanTimer = undefined
+      for (const workspaceId of teams.keys()) stopTeam(workspaceId, "the host stopped")
+      api = undefined
+      waker = undefined
+      unlockHost()
+    }
+  }
+
+  /** Start every complete team folder not running; stop every running team whose folder left teams/. */
+  function sync(): void {
+    if (api === undefined || waker === undefined) return
+    let scan: ReturnType<typeof scanTeams>
+    try {
+      scan = scanTeams(root)
+    } catch (error) {
+      linkLog.error(`ahp-host: AHP_TEAM_SCAN_FAILED: ${describe(error)}; the running teams stay as they are`)
+      return
+    }
+    const present = new Set(scan.teams.map((folder) => folder.workspaceId))
+    for (const workspaceId of teams.keys()) {
+      if (!present.has(workspaceId)) stopTeam(workspaceId, `its folder left ${teamsDir(root)} (tribe ahp leave)`, true)
+    }
+    // A folder that would not start and is gone now (left) pages no more.
+    for (const workspaceId of refused.keys()) {
+      if (present.has(workspaceId)) continue
+      refused.delete(workspaceId)
+      clearTeamAlerts([teamAlertSubject({ workspaceId })], "its folder left teams/")
+    }
+    for (const { name, why } of scan.incomplete) {
+      if (saidIncomplete.get(name) === why) continue
+      saidIncomplete.set(name, why)
+      linkLog.error(`ahp-host: AHP_TEAM_INCOMPLETE: ${teamsDir(root)}/${name} ${why}; it is not started`)
+    }
+    for (const folder of scan.teams) {
+      if (teams.has(folder.workspaceId)) continue
+      try {
+        startTeam(folder)
+        refused.delete(folder.workspaceId)
+      } catch (error) {
+        const why = describe(error)
+        if (refused.get(folder.workspaceId) === why) continue
+        refused.set(folder.workspaceId, why)
+        linkLog.error(`ahp-host: AHP_HOST_NOT_JOINED: team ${folder.workspaceId} is not started: ${why}`)
+        alert(
+          teamAlertSubject({ workspaceId: folder.workspaceId }),
+          "AHP_HOST_NOT_JOINED",
+          "firing",
+          `AHP_HOST_NOT_JOINED: ${why}`,
+        )
+      }
+    }
+  }
+
+  /** A team this host no longer serves (left) keeps no alarm: each condition on its subjects resolves. */
+  function clearTeamAlerts(subjects: readonly string[], why: string): void {
+    for (const subject of new Set(subjects)) {
+      for (const condition of AHP_HOST_ALERT_CONDITIONS) alert(subject, condition, "resolved", `${subject}: ${why}`)
+    }
+  }
+
+  function stopTeam(workspaceId: string, why: string, left = false): void {
+    const team = teams.get(workspaceId)
+    if (team === undefined) return
+    teams.delete(workspaceId)
+    team.stop()
+    if (left) {
+      clearTeamAlerts(
+        [teamAlertSubject(team.info.record), teamAlertSubject({ workspaceId })],
+        "this Tribe left the team",
+      )
+    }
+    linkLog.info(
+      `ahp-host: AHP_TEAM_STOPPED: team ${teamLabel(team.info.record)} (${workspaceId}) stopped: ${why}; every other team's link is untouched`,
+    )
+  }
+
+  function startTeam(folder: TeamFolder): void {
+    if (api === undefined || waker === undefined) throw new Error("the host is not started")
+    sweepStrayTemps(folder.paths.dir)
+    const { secret, record } = readTeam(folder)
+    const info: TeamInfo = { workspaceId: record.workspaceId, dir: folder.paths.dir, record }
+    const label = teamLabel(record)
+    const subject = teamAlertSubject(record)
+    // Every line this team says names it: several teams share one daemon log.
+    const teamLog = {
+      info: (line: string) => linkLog.info(`${line} [team ${label}]`),
+      error: (line: string) => linkLog.error(`${line} [team ${label}]`),
+    }
+    // Its folder may have paged under its workspace id before its record could be read (no slug then): clear both.
+    for (const named of new Set([subject, teamAlertSubject({ workspaceId: record.workspaceId })])) {
+      alert(named, "AHP_HOST_NOT_JOINED", "resolved", `team ${label} holds a usable host secret and join record`)
+    }
+    const tables = createHostTables()
+    registerLinkRows(tables)
+    const lane = options.lane?.(info)
+    if (lane?.roster === undefined) {
+      teamLog.error(
+        "ahp-host: AHP_SEAT_UNKNOWN: no seat roster is wired, so every createSession is refused AGENT_NOT_MAPPED",
+      )
+    }
+    const roster = lane?.roster?.(api)
+    let withdraw: (() => void) | undefined
+    let link: HostLink | undefined
+    let unwatchAliases: (() => void) | undefined
+    const cleanup = () => {
+      unwatchAliases?.()
+      withdraw?.()
+      link?.stop()
+      host.linkChanged(false)
+      roster?.close?.()
+    }
     const host = createSessionHost({
       roster: roster ?? NO_SEATS,
       waker,
+      // This team's own door: a reply is posted to the team whose wake it answers, under that turn's token.
       poster:
         options.sessions?.poster ??
         createMcpReplyPoster({
-          origin: joined.origin,
-          workspaceId: joined.workspaceId,
+          origin: record.origin,
+          workspaceId: record.workspaceId,
           ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
         }),
-      toolsResource: mcpDoorUrl(joined.origin, joined.workspaceId),
-      log: linkLog,
+      toolsResource: mcpDoorUrl(record.origin, record.workspaceId),
+      log: teamLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
-      longTurn: (turn, state) => void alerts.emit(longTurnAlert(turn, state, options.alertOwner ?? "@chief")),
+      longTurn: (turn, state) => void alerts.emit(longTurnAlert(turn, state, owner)),
     })
-    sessions = host
-    const withdraw = publishTurnEnder(host)
-    host.register(tables)
-    for (const register of options.registrations ?? []) register(tables)
-    /** The members the last proof aliased, and the differing set already said, so each change is said once. */
-    let proven: string | undefined
-    let saidStale: string | undefined
-    const aliasMembers = () => [...(options.aliasMembers?.() ?? [])]
-    const link = startHostLink({
-      tables,
-      origin: joined.origin,
-      workspaceId: joined.workspaceId,
-      hostId: joined.hostId,
-      secret,
-      // Minted on the first initialize that asks, then held: every connect proves with the same key. A file that
-      // cannot be read throws by name each time, so the link refuses that initialize and never mints a second key.
-      installationKey: () => (installationKey ??= ensureInstallationKey(paths)),
-      serverInfo: TRIBE_HOST_SERVER_INFO,
-      ...(options.reconcileBindings === undefined ? {} : { reconcileBindings: options.reconcileBindings }),
-      agentAliasMembers: () => {
-        const members = aliasMembers()
-        proven = JSON.stringify(members)
-        saidStale = undefined
-        return members
-      },
-      onLinkChange: (up) => {
-        host.linkChanged(up)
-        if (up) {
-          alert("AHP_LINK_REVOKED", "resolved", `host ${joined.hostId} is linked`)
-          alert("AHP_LINK_REFUSED", "resolved", `host ${joined.hostId} is linked`)
-        }
-        options.onLinkChange?.(up)
-      },
-      onTerminal: (code, closeCode, reason) => {
-        const said = reason === "" ? "" : `: ${reason}`
-        alert(
-          code,
-          "firing",
-          `${code}: ${terminalMeaning(closeCode, reason, joined.hostId)} (the Gateway closed host ${joined.hostId} with ${String(closeCode)}${said}); Tribe will not redial`,
+    try {
+      withdraw = publishTurnEnder(host)
+      host.register(tables)
+      for (const register of options.registrations ?? []) register(tables)
+      for (const register of lane?.registrations ?? []) register(tables)
+      /** The members the last proof aliased, and the differing set already said, so each change is said once. */
+      let proven: string | undefined
+      let saidStale: string | undefined
+      let retired = false
+      const aliasMembers = () => [...(lane?.aliasMembers?.() ?? [])]
+      const teamLink = startHostLink({
+        tables,
+        origin: record.origin,
+        workspaceId: record.workspaceId,
+        hostId: record.hostId,
+        secret,
+        // One key for every team, minted on the first initialize that asks, then held: every connect of every team
+        // proves with it. A file that cannot be read throws by name each time, so the link refuses that initialize and
+        // never mints a second key.
+        installationKey: () => (installationKey ??= ensureInstallationKey({ dir: root })),
+        // One home per origin: only its link asserts the origin (@cto/hightea condition 2).
+        assertOrigin: record.home === true,
+        serverInfo: TRIBE_HOST_SERVER_INFO,
+        ...(lane?.reconcileBindings === undefined ? {} : { reconcileBindings: lane.reconcileBindings }),
+        agentAliasMembers: () => {
+          const members = aliasMembers()
+          proven = JSON.stringify(members)
+          saidStale = undefined
+          return members
+        },
+        onLinkChange: (up) => {
+          host.linkChanged(up)
+          if (up) {
+            alert(subject, "AHP_LINK_REVOKED", "resolved", `team ${label}: host ${record.hostId} is linked`)
+            alert(subject, "AHP_LINK_REFUSED", "resolved", `team ${label}: host ${record.hostId} is linked`)
+            if (!retired) {
+              retired = true
+              retireLegacy(record.workspaceId, teamLog)
+            }
+          }
+          options.onLinkChange?.(up, record.workspaceId)
+        },
+        onTerminal: (code, closeCode, reason) => {
+          const said = reason === "" ? "" : `: ${reason}`
+          alert(
+            subject,
+            code,
+            "firing",
+            `${code}: team ${label}: ${terminalMeaning(closeCode, reason, record.hostId)} (the Gateway closed host ${record.hostId} with ${String(closeCode)}${said}); Tribe will not redial this team's link, and every other team's link stays up`,
+          )
+        },
+        log: teamLog,
+        ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
+        ...(options.link?.jitter === undefined ? {} : { jitter: options.link.jitter }),
+        ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
+      })
+      link = teamLink
+      unwatchAliases = roster?.onChange(() => {
+        if (proven === undefined || !teamLink.linkUp()) return
+        const now = aliasMembers()
+        const seen = JSON.stringify(now)
+        if (seen === proven || seen === saidStale) return
+        saidStale = seen
+        teamLog.error(
+          `ahp-host: AHP_ALIASES_STALE: this host's proof aliased members ${proven} when it connected, and its seats now serve ${seen} from the seat file; Hightea reads the new set from the next connect's proof (a Tribe daemon restart reconnects now)`,
         )
-      },
-      log: linkLog,
-      ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
-      ...(options.link?.jitter === undefined ? {} : { jitter: options.link.jitter }),
-      ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
-    })
-    const unwatchAliases = roster?.onChange(() => {
-      if (proven === undefined || !link.linkUp()) return
-      const now = aliasMembers()
-      const seen = JSON.stringify(now)
-      if (seen === proven || seen === saidStale) return
-      saidStale = seen
-      linkLog.error(
-        `ahp-host: AHP_ALIASES_STALE: this host's proof aliased members ${proven} when it connected, and its seats now serve ${seen} from the seat file; Hightea reads the new set from the next connect's proof (a Tribe daemon restart reconnects now)`,
+      })
+    } catch (error) {
+      cleanup()
+      throw error
+    }
+    teams.set(record.workspaceId, { info, host, link, stop: cleanup })
+    teamLog.info(
+      `ahp-host: AHP_TEAM_STARTED: team ${label} (${record.workspaceId}) at ${record.origin} as host ${record.hostId}${record.home === true ? ", home team" : ""}`,
+    )
+  }
+
+  /** Condition 6: the migrated team has linked from its new folder, so the root's old files move into left/. */
+  function retireLegacy(workspaceId: string, teamLog: { info(line: string): void; error(line: string): void }): void {
+    try {
+      const moved = retireLegacyFiles(root, workspaceId)
+      if (moved.length > 0) {
+        teamLog.info(
+          `ahp-host: AHP_HOST_LEGACY_RETIRED: the team linked from its own folder, so the one-team layout's old files moved: ${moved.map((move) => `${move.from} -> ${move.to}`).join("; ")}`,
+        )
+      }
+    } catch (error) {
+      teamLog.error(
+        `ahp-host: AHP_HOST_MIGRATION_FAILED: the one-team layout's old files could not be moved into left/: ${describe(error)}; they stay at the root, and the team runs from its own folder`,
       )
-    })
-    return () => {
-      unwatchAliases?.()
-      withdraw()
-      link.stop()
-      host.linkChanged(false)
-      roster?.close?.()
-      sessions = undefined
-      unlockHost()
     }
   }
 }

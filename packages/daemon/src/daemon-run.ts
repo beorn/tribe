@@ -18,7 +18,6 @@ import { accountlyPlugin } from "./lib/accountly-plugin.ts"
 import { hookLatencyPlugin } from "./lib/hook-latency-plugin.ts"
 import { ahpHostPlugins } from "./lib/ahp-host/index.ts"
 import { seatLane } from "./lib/ahp-host/seat-lane.ts"
-import { ahpHostPaths } from "tribe-wire/lib/ahp-host-join"
 import type { TribePluginHandle } from "./lib/plugin-api.ts"
 
 import {
@@ -352,11 +351,9 @@ const withSignalsShape = withSignals<typeof withHotReloadShape>({
   onShutdown: () => refs.shutdown(),
   onReload: () => withHotReloadShape.hotReload.reload(),
 })(withHotReloadShape)
-// #44360 lane 2: the seat file beside the host secret names which Tribe seat each Hightea agent member wakes.
-const seats = seatLane({
-  dir: ahpHostPaths().dir,
-  log: { info: (line) => log.info?.(line), error: (line) => log.error?.(line) },
-})
+// #44360 lane 2: each team's seat file names which Tribe seat each of that team's Hightea agent members wakes. #44572:
+// one seat lane per team, on that team's own folder (teams/<workspaceId>/), built when the team starts.
+const seatLog = { info: (line: string) => log.info?.(line), error: (line: string) => log.error?.(line) }
 const tribe = withRuntime<typeof withSignalsShape>({
   plugins: process.env.TRIBE_NO_PLUGINS
     ? []
@@ -366,10 +363,7 @@ const tribe = withRuntime<typeof withSignalsShape>({
         accountlyPlugin,
         hookLatencyPlugin,
         ...ahpHostPlugins({
-          roster: seats.roster,
-          registrations: seats.registrations,
-          reconcileBindings: seats.reconcileBindings,
-          aliasMembers: seats.aliasMembers,
+          lane: (team) => seatLane({ dir: team.dir, log: seatLog }),
           socket: partialShape.config.socketPath,
         }),
       ],
