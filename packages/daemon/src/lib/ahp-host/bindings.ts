@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto"
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { HostRefusal, type HostTables, type SeatRoster } from "./contract.ts"
+import { COMPUTER_PAIRING_CHANNEL, INVOKE_OPERATION_METHOD, registerOperation } from "./operations.ts"
 
 /** The store's one path inside a state folder. Every reader and writer takes it from here. */
 export function bindingsPath(stateDir: string): string {
@@ -164,10 +165,9 @@ export function loadBindingStore(options: BindingStoreOptions): BindingStore {
   }
 }
 
-/** The pairing channel and the share operation (hi-ahp-ext COMPUTER_PAIRING_CHANNEL, COMPUTER_AGENT_SHARE_OPERATION). */
-export const COMPUTER_PAIRING_CHANNEL = "x-hh-pairing://"
+/** The share operation (hi-ahp-ext COMPUTER_AGENT_SHARE_OPERATION); the channel and method live in operations.ts. */
+export { COMPUTER_PAIRING_CHANNEL, INVOKE_OPERATION_METHOD }
 export const AGENT_SHARE_OPERATION = "agent-share"
-export const INVOKE_OPERATION_METHOD = "x-ahpd/invokeOperation"
 
 export interface AgentShareInput {
   readonly action: "bind" | "unbind"
@@ -267,9 +267,9 @@ export function applyAgentShare(input: AgentShareInput, options: AgentShareOptio
   return accepted
 }
 
-/** The agent-share method on the host tables. Only the Gateway link reaches it: no local command binds. */
+/** The agent-share operation on the host tables (operations.ts). Only the Gateway link reaches it: no local command binds. */
 export function registerAgentShare(tables: HostTables, options: () => AgentShareOptions): void {
-  tables.method(INVOKE_OPERATION_METHOD, (params) => applyAgentShare(agentShareInput(params), options()))
+  registerOperation(tables, AGENT_SHARE_OPERATION, (params) => applyAgentShare(agentShareInput(params), options()))
 }
 
 /**

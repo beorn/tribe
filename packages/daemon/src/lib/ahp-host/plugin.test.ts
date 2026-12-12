@@ -56,7 +56,9 @@ describe("ahp-host plugin", () => {
     const plugin = createAhpHostPlugin({ dir: paths.root, writeAlert: (line) => lines.push(line) })
     expect(plugin.name).toBe("ahp-host")
     expect(plugin.available()).toBe(false)
-    expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_JOIN_MISSING: .*teams: this Tribe has joined no Hightea team/u)
+    expect(plugin.unavailableReason?.()).toMatch(
+      /^AHP_HOST_JOIN_MISSING: .*teams: this Tribe has joined no Hightea team/u,
+    )
     expect(plugin.unavailableReason?.()).toContain(teamsDir(paths.root))
     const alerts = alertsOf(lines)
     expect(alerts).toHaveLength(1)
@@ -111,7 +113,12 @@ describe("ahp-host plugin", () => {
     const paths = freshPaths()
     expect(ahpHostPlugins({ dir: paths.root, writeAlert: () => {} })).toEqual([])
     ensureHostSecret(paths)
-    writeJoinRecord(paths, { origin: "https://h.example", workspaceId: "ws_plugin", hostId: "host_a", state: "registered" })
+    writeJoinRecord(paths, {
+      origin: "https://h.example",
+      workspaceId: "ws_plugin",
+      hostId: "host_a",
+      state: "registered",
+    })
     const plugins = ahpHostPlugins({ dir: paths.root, writeAlert: () => {} })
     expect(plugins.map((plugin) => plugin.name)).toEqual(["ahp-host"])
     expect(plugins[0]?.available()).toBe(true)
@@ -120,7 +127,12 @@ describe("ahp-host plugin", () => {
   it("names a secret file wider than 0600", () => {
     const paths = freshPaths()
     ensureHostSecret(paths)
-    writeJoinRecord(paths, { origin: "https://h.example", workspaceId: "ws_plugin", hostId: "host_a", state: "registered" })
+    writeJoinRecord(paths, {
+      origin: "https://h.example",
+      workspaceId: "ws_plugin",
+      hostId: "host_a",
+      state: "registered",
+    })
     chmodSync(paths.secret, 0o640)
     const plugin = createAhpHostPlugin({ dir: paths.root, writeAlert: () => {} })
     expect(plugin.available()).toBe(false)

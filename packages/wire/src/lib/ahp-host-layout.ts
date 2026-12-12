@@ -64,7 +64,10 @@ function errnoCode(error: unknown): string | undefined {
 
 /** A time for a folder name: ISO, with no colon. */
 export function folderStamp(now: Date): string {
-  return now.toISOString().replaceAll(":", "-").replace(/\.\d{3}Z$/u, "Z")
+  return now
+    .toISOString()
+    .replaceAll(":", "-")
+    .replace(/\.\d{3}Z$/u, "Z")
 }
 
 /** The join records of every complete team folder (unreadable ones left out; the plugin names those). */
@@ -127,7 +130,9 @@ export function planMigration(root: string): MigrationPlan {
       })
     } else if (!existsSync(from)) continue
     else if (existsSync(to)) steps.push({ action: "skip", from, to, why: "already there (an earlier start linked it)" })
-    else steps.push({ action: "link", from, to, why: "hard link: the same file under its team folder, nothing rewritten" })
+    else {
+      steps.push({ action: "link", from, to, why: "hard link: the same file under its team folder, nothing rewritten" })
+    }
   }
   return {
     state: "pending",
@@ -211,17 +216,26 @@ export interface TeamScan {
   readonly teams: readonly TeamFolder[]
   /** Entries in teams/ that are not a complete team folder, and why. */
   readonly incomplete: readonly { readonly name: string; readonly why: string }[]
+  /**
+   * #44572 S3: folders a pairing is still filling (pairing.json, no join record yet). Not a team and not broken: the
+   * pairing writes host-secret, then host-join.json, and only then is the folder a team.
+   */
+  readonly pairing: readonly string[]
 }
+
+/** The record a pending pairing keeps in its team folder until Hightea registers the host (S3, pairing.ts). */
+export const PAIRING_FILE = "pairing.json"
 
 /** The team folders under `<root>/teams/`, sorted. A missing teams/ holds none. */
 export function scanTeams(root: string): TeamScan {
   const teams: TeamFolder[] = []
   const incomplete: Array<{ name: string; why: string }> = []
+  const pairing: string[] = []
   let names: string[]
   try {
     names = readdirSync(teamsDir(root)).sort()
   } catch (error) {
-    if (errnoCode(error) === "ENOENT") return { teams, incomplete }
+    if (errnoCode(error) === "ENOENT") return { teams, incomplete, pairing }
     throw new AhpHostFileError(
       "AHP_HOST_FILE_UNREADABLE",
       teamsDir(root),
@@ -235,6 +249,10 @@ export function scanTeams(root: string): TeamScan {
       incomplete.push({ name, why: "is not named by a workspace id (ws_…)" })
       continue
     }
+    if (!existsSync(paths.join) && existsSync(join(paths.dir, PAIRING_FILE))) {
+      pairing.push(name)
+      continue
+    }
     const missing = [paths.join, paths.secret].filter((path) => !existsSync(path))
     if (missing.length > 0) {
       incomplete.push({ name, why: `has no ${missing.map((path) => path.slice(paths.dir.length + 1)).join(" or ")}` })
@@ -242,7 +260,7 @@ export function scanTeams(root: string): TeamScan {
     }
     teams.push({ workspaceId: name, paths })
   }
-  return { teams, incomplete }
+  return { teams, incomplete, pairing }
 }
 
 /** Whether this root has anything for the daemon's host plugin: a team folder, or a one-team layout to migrate. */
@@ -315,7 +333,9 @@ export function leaveTeam(root: string, team: string, now: Date = new Date()): L
     )
   }
   const match = matches[0]
-  if (match === undefined) throw new AhpLeaveError("AHP_LEAVE_UNKNOWN", `no team folder in ${teamsDir(root)} is ${JSON.stringify(wanted)}`)
+  if (match === undefined) {
+    throw new AhpLeaveError("AHP_LEAVE_UNKNOWN", `no team folder in ${teamsDir(root)} is ${JSON.stringify(wanted)}`)
+  }
   const { folder, record } = match
   retireLegacyFiles(root, folder.workspaceId, now)
   const to = join(leftDir(root), `${folder.workspaceId}-${folderStamp(now)}`)

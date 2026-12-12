@@ -142,7 +142,13 @@ describe("ahp-host join", () => {
       pluginVersion: wirePackage.version,
       ahpdVersion: wirePackage.version,
     })
-    expect(record).toEqual({ origin: "https://hightea.example", ...RECEIPT, slug: "hab one", home: true, dir: team.dir })
+    expect(record).toEqual({
+      origin: "https://hightea.example",
+      ...RECEIPT,
+      slug: "hab one",
+      home: true,
+      dir: team.dir,
+    })
     const { dir: _dir, ...stored } = record
     expect(readJoinRecord(team)).toEqual(stored)
     expect(mode(team.join)).toBe(0o600)
@@ -190,7 +196,9 @@ describe("ahp-host join", () => {
       expect(AHP_JOIN_CODES).toContain(code)
       expect((error as Error).message).not.toContain("server prose")
       // The secret waits in joining/ for a retry; no team folder is written.
-      expect((error as Error).message).not.toContain(readHostSecret(joiningPaths(paths.dir, "https://hightea.example", "t")))
+      expect((error as Error).message).not.toContain(
+        readHostSecret(joiningPaths(paths.dir, "https://hightea.example", "t")),
+      )
       expect(codeOf(() => readJoinRecord(paths))).toBe("AHP_HOST_JOIN_MISSING")
       expect(codeOf(() => readJoinRecord(teamOf(paths)))).toBe("AHP_HOST_JOIN_MISSING")
     },
@@ -420,7 +428,9 @@ describe("#44572 tribe ahp leave and migrate", () => {
       `Left team hab1 (ws_abc123): its folder is kept in ${kept}.`,
       "A running Tribe daemon stops this team's link within 5 s; every other team's link stays up.",
     ])
-    expect(readJoinRecord({ dir: kept, join: joinPath(kept, "host-join.json"), secret: "" }).workspaceId).toBe("ws_abc123")
+    expect(readJoinRecord({ dir: kept, join: joinPath(kept, "host-join.json"), secret: "" }).workspaceId).toBe(
+      "ws_abc123",
+    )
     expect(codeOf(() => readJoinRecord(teamOf(paths)))).toBe("AHP_HOST_JOIN_MISSING")
     const again = io()
     expect(await runAhpLeave({ team: "hab1" }, again.io, { paths })).toBe(1)

@@ -236,7 +236,10 @@ export async function runAhpLeave(
   const team = args.team?.trim() ?? ""
   try {
     if (team === "") {
-      throw new AhpLeaveError("AHP_LEAVE_UNKNOWN", "--team <slug|workspaceId> is required; usage: tribe ahp leave --team <slug|ws>")
+      throw new AhpLeaveError(
+        "AHP_LEAVE_UNKNOWN",
+        "--team <slug|workspaceId> is required; usage: tribe ahp leave --team <slug|ws>",
+      )
     }
     const left = leaveTeam(root, team, options.now)
     if (args.json) await io.json({ ok: true, ...left })
@@ -248,7 +251,9 @@ export async function runAhpLeave(
   } catch (error) {
     const named = error instanceof AhpLeaveError || error instanceof AhpHostFileError
     const code = named ? error.code : "AHP_LEAVE_FAILED"
-    const message = named ? error.message : `AHP_LEAVE_FAILED: ${error instanceof Error ? error.message : String(error)}`
+    const message = named
+      ? error.message
+      : `AHP_LEAVE_FAILED: ${error instanceof Error ? error.message : String(error)}`
     if (args.json) await io.json({ ok: false, code, error: message })
     else io.err(`tribe ahp leave: ${message}`)
     return team === "" ? 2 : 1
@@ -277,7 +282,9 @@ export async function runAhpMigrate(
   } catch (error) {
     const named = error instanceof AhpHostFileError
     const code = named ? error.code : "AHP_MIGRATE_FAILED"
-    const message = named ? error.message : `AHP_MIGRATE_FAILED: ${error instanceof Error ? error.message : String(error)}`
+    const message = named
+      ? error.message
+      : `AHP_MIGRATE_FAILED: ${error instanceof Error ? error.message : String(error)}`
     if (args.json) await io.json({ ok: false, code, error: message })
     else io.err(`tribe ahp migrate: ${message}`)
     return 1

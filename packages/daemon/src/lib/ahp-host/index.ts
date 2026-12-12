@@ -33,7 +33,7 @@ import { createLogger } from "loggily"
 import { type AlertObservationInput, createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
 import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
-import { resourceNotServed } from "./frames.ts"
+import { type InstallationSigner, installationSigner, resourceNotServed } from "./frames.ts"
 import { type HostLink, type HostLinkOptions, startHostLink, terminalMeaning } from "./link.ts"
 import {
   type AhpHostJoinRecord,
@@ -53,6 +53,7 @@ import {
   TRIBE_HOST_SERVER_INFO,
 } from "tribe-wire/lib/ahp-host-join"
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
+import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
@@ -186,6 +187,22 @@ export interface AhpHostPlugin extends TribePluginApi {
   teams(): readonly string[]
   /** Rescan `teams/` now (the timer does it every rescanMs): start new complete folders, stop removed ones. */
   rescan(): void
+  /**
+   * #44572 S3 seam: every team this Tribe has joined (a complete folder in teams/, running or not), so a pairing for one
+   * is refused before anything is written.
+   */
+  joinedWorkspaceIds(): ReadonlySet<string>
+  /**
+   * #44572 S3 seam: the one installation key as a signer, built once (the key never leaves it). Throws by name when the
+   * key cannot be read or made, as the link's proof does.
+   */
+  installation(): InstallationSigner
+  /**
+   * #44572 S3 seam (pairing's onRegistered): a teams/<ws>/ folder just became complete; start it now instead of at the
+   * next rescan. Idempotent: a team already running, or a folder not complete yet, changes nothing; before start the
+   * host's own first scan starts it.
+   */
+  teamRegistered(team: { readonly workspaceId: string }): void
 }
 
 const log = createLogger("tribe:ahp-host")
@@ -234,6 +251,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
   const saidIncomplete = new Map<string, string>()
   /** One installation key for every team: read (or minted) on the first initialize that asks, then held. */
   let installationKey: KeyObject | undefined
+  let signer: InstallationSigner | undefined
   let lock: HostLock | undefined
   let lockRefusal: string | undefined
   /** Take the host lock (unless held already); a refusal is logged once per refused streak and returned. */
@@ -255,7 +273,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     try {
       held?.release()
     } catch (error) {
-      linkLog.error(`ahp-host: AHP_HOST_LOCK_FAILED: the host lock's info file could not be removed: ${describe(error)}`)
+      linkLog.error(
+        `ahp-host: AHP_HOST_LOCK_FAILED: the host lock's info file could not be removed: ${describe(error)}`,
+      )
     }
   }
   /**
@@ -367,6 +387,13 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     sessions: runningSessions,
     teams: () => [...teams.keys()].sort(),
     rescan: () => sync(),
+    joinedWorkspaceIds: () => new Set([...teams.keys(), ...scanTeams(root).teams.map((folder) => folder.workspaceId)]),
+    installation: () => (signer ??= installationSigner((installationKey ??= ensureInstallationKey({ dir: root })))),
+    teamRegistered: ({ workspaceId }) => {
+      if (teams.has(workspaceId)) return
+      linkLog.info(`ahp-host: team ${workspaceId} registered; starting its folder now`)
+      sync()
+    },
     start(startApi) {
       const held = lockHost()
       if (held !== undefined) throw new Error(held)
@@ -531,6 +558,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
           workspaceId: record.workspaceId,
           ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
         }),
+      // #40107: the room read at wake, at this team's door with the same fetch seam as the reply post.
+      reader: createMcpRoomReader({
+        origin: record.origin,
+        workspaceId: record.workspaceId,
+        ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
+      }),
       toolsResource: mcpDoorUrl(record.origin, record.workspaceId),
       log: teamLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),

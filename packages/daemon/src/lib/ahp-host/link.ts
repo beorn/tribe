@@ -40,6 +40,7 @@ import {
   methodNotFoundError,
   notInitializedError,
   refusalError,
+  tribeHostName,
   unsupportedProtocolVersionError,
 } from "./frames.ts"
 import type { HostTablesView } from "./tables.ts"
@@ -422,11 +423,14 @@ export function startHostLink(options: HostLinkOptions): HostLink {
         return
       }
     }
+    // #44360: the computer's name, so Hightea stops showing "This agent host" (frames.ts tribeHostName).
+    const hostName = tribeHostName()
     const result = initializeResult({
       name: options.serverInfo.name,
       version: options.serverInfo.version,
       capabilities: tables.capabilities(),
       ...(installation === undefined ? {} : { installation }),
+      ...(hostName === undefined ? {} : { hostName }),
     })
     if (!sendOn(connection, { jsonrpc: "2.0", id, result })) {
       say("error", "AHP_ANSWER_DROPPED", "the link closed before the initialize answer could be sent")

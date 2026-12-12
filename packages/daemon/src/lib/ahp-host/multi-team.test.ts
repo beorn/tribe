@@ -6,14 +6,26 @@
  * @level l2
  * @consumer the ahp-host plugin wired by daemon-run.ts (index.ts startTeam, seat-lane.ts per team, turn-end.ts registry),
  *           `tribe ahp join|leave|migrate` (wire cli/ahp.ts, ahp-host-layout.ts), and Hightea's Gateway per team.
+ * @reach fs-walk <fixture-only: the plugin and the layout scan temporary ahp-host state folders under the test tmp base>
  * @testonly none: two in-process fake Gateways (Bun.serve, never staging); the real plugin, seat lanes, link, session
  *           hosts and reply posters; only the seat waker and the door's fetch are recording fakes.
  *
  * @cto/hightea GO conditions (0cba6444) this file holds: 1 (the key stays at the root), 2 (only home asserts origin),
  * 3 Tribe's side (each link aliases its own team's members), 5 (isolation: T2, T3, T4), 6 (migration: T6).
  */
-import { createPublicKey } from "node:crypto"
-import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createHash, createPublicKey, verify } from "node:crypto"
+import {
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join as joinPath, relative } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -40,6 +52,8 @@ import type { TribeClientApi } from "../plugin-api.ts"
 import { bindingsPath } from "./bindings.ts"
 import type { SeatWaker } from "./contract.ts"
 import { HOST_PING, HOST_PONG } from "./frames.ts"
+import { registerOperation } from "./operations.ts"
+import { createHostTables } from "./tables.ts"
 import { AHP_HOST_ALERT_EMITTER, createAhpHostPlugin, teamAlertSubject } from "./index.ts"
 import { mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { seatLane } from "./seat-lane.ts"
@@ -106,7 +120,11 @@ function fakeGateway(workspaceId: string, hostId: string) {
             params: {
               protocolVersions: ["1.1.0"],
               _meta: {
-                "x-hh/computer-installation": { challenge: `conn-${workspaceId}-${String(opened.length)}`, workspaceId, hostId },
+                "x-hh/computer-installation": {
+                  challenge: `conn-${workspaceId}-${String(opened.length)}`,
+                  workspaceId,
+                  hostId,
+                },
               },
             },
           }),
@@ -148,7 +166,12 @@ function fakeGateway(workspaceId: string, hostId: string) {
   const wake = async (memberId: string, deliveryId: string) => {
     const session = `ahp-session:/${workspaceId}-s${String(++sessions)}`
     const turnId = `turn-${deliveryId}`
-    const routing = { deliveryId, turnId, agentMemberId: memberId, threadRef: `hightea://thread/room-${workspaceId}/m1` }
+    const routing = {
+      deliveryId,
+      turnId,
+      agentMemberId: memberId,
+      threadRef: `hightea://thread/room-${workspaceId}/m1`,
+    }
     const created = await ask("createSession", { channel: session, _meta: routing })
     if (created.error !== undefined) return { created }
     const subscribed = await ask("subscribe", { channel: session })
@@ -158,7 +181,11 @@ function fakeGateway(workspaceId: string, hostId: string) {
       resource: door,
       token: `tok-${deliveryId}-AAAABBBBCCCCDDDD`,
     })
-    notify("dispatchAction", { channel: chat, clientSeq: 1, action: { type: "chat/turnStarted", turnId, _meta: routing } })
+    notify("dispatchAction", {
+      channel: chat,
+      clientSeq: 1,
+      action: { type: "chat/turnStarted", turnId, _meta: routing },
+    })
     return { created, subscribed, authenticated, session, chat }
   }
   return {
@@ -209,6 +236,8 @@ function startHost(root: string, options: { rescanMs?: number } = {}) {
   const changes: Array<{ up: boolean; workspaceId: string }> = []
   const wakes: Array<{ seat: string; deliveryId: string; session: string }> = []
   const posts: Array<{ url: string; deliveryId: string; authorization: string }> = []
+  /** #40107's room read at wake goes to the same door: each one, so a test can say whose door and whose token. */
+  const reads: Array<{ url: string; authorization: string }> = []
   const log = { info: (line: string) => logs.push(line), error: (line: string) => logs.push(line) }
   let balls = 0
   const waker: SeatWaker = {
@@ -221,7 +250,25 @@ function startHost(root: string, options: { rescanMs?: number } = {}) {
     settleLeftover: () => 0,
   }
   const fetch: ReplyFetch = async (url, init) => {
-    const body = JSON.parse(init.body) as { params: { arguments: { deliveryId: string } } }
+    const body = JSON.parse(init.body) as { params: { name: string; arguments: { deliveryId: string } } }
+    if (body.params.name === "thread_read") {
+      reads.push({ url, authorization: init.headers.authorization ?? "" })
+      const thread = {
+        root: { at: "2026-12-12T09:00:00Z", author: "Ann", text: "hello" },
+        replies: [],
+        olderUnread: false,
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: JSON.stringify(thread) }] },
+          }),
+      }
+    }
     posts.push({ url, deliveryId: body.params.arguments.deliveryId, authorization: init.headers.authorization ?? "" })
     return {
       ok: true,
@@ -255,7 +302,7 @@ function startHost(root: string, options: { rescanMs?: number } = {}) {
   }
   cleanups.push(stop)
   const upCount = (workspaceId: string) => changes.filter((c) => c.up && c.workspaceId === workspaceId).length
-  return { plugin, logs, alerts, changes, wakes, posts, lanes, stop, upCount }
+  return { plugin, logs, alerts, changes, wakes, posts, reads, lanes, stop, upCount }
 }
 
 /** Two teams, A (home) and B (not home), both serving seat @dev/7 under their own member ids; A also serves @dev/4. */
@@ -355,6 +402,10 @@ describe("#44572 one Tribe, two Hightea teams", () => {
     await a.wake("mem_a7", "dA1")
     await b.wake("mem_b7", "dB1")
     await until(() => host.wakes.length === 2, "both wakes")
+    // Each wake read its room at its own team's door under its own turn's token.
+    await until(() => host.reads.length === 2, "both room reads")
+    expect(host.reads).toContainEqual({ url: a.door, authorization: "Bearer tok-dA1-AAAABBBBCCCCDDDD" })
+    expect(host.reads).toContainEqual({ url: b.door, authorization: "Bearer tok-dB1-AAAABBBBCCCCDDDD" })
     const completes = (gateway: Gateway) =>
       gateway.frames.filter(
         (frame) =>
@@ -373,7 +424,11 @@ describe("#44572 one Tribe, two Hightea teams", () => {
       ended: "complete",
       posted: true,
     })
-    expect(host.posts.at(-1)).toEqual({ url: b.door, deliveryId: "dB1", authorization: "Bearer tok-dB1-AAAABBBBCCCCDDDD" })
+    expect(host.posts.at(-1)).toEqual({
+      url: b.door,
+      deliveryId: "dB1",
+      authorization: "Bearer tok-dB1-AAAABBBBCCCCDDDD",
+    })
     await until(() => completes(b).length === 1, "B's turnComplete")
     expect(completes(a)).toHaveLength(1)
     // A delivery no team holds is refused by name, never sent to a default team.
@@ -416,7 +471,9 @@ describe("#44572 one Tribe, two Hightea teams", () => {
     await until(() => host.changes.some((c) => !c.up && c.workspaceId === a.workspaceId), "A down")
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(a.opened).toHaveLength(1)
-    expect(host.changes.filter((c) => c.workspaceId === b.workspaceId)).toEqual([{ up: true, workspaceId: b.workspaceId }])
+    expect(host.changes.filter((c) => c.workspaceId === b.workspaceId)).toEqual([
+      { up: true, workspaceId: b.workspaceId },
+    ])
     const fired = host.alerts.slice(before).filter((alert) => alert.state === "firing")
     expect(fired).toHaveLength(1)
     expect(fired[0]).toMatchObject({
@@ -452,7 +509,12 @@ describe("#44572 one Tribe, two Hightea teams", () => {
           headers: { "content-type": "application/json" },
         })) as unknown as typeof fetch,
     })
-    expect(joined).toMatchObject({ workspaceId: b.workspaceId, slug: "team-b", home: true, dir: teamPaths(root, b.workspaceId).dir })
+    expect(joined).toMatchObject({
+      workspaceId: b.workspaceId,
+      slug: "team-b",
+      home: true,
+      dir: teamPaths(root, b.workspaceId).dir,
+    })
     writeFileSync(
       joinPath(joined.dir, SEAT_FILE_NAME),
       JSON.stringify({ v: 1, workspaceId: b.workspaceId, seats: [{ seat: "@dev/7", memberId: "mem_b7" }] }),
@@ -471,12 +533,75 @@ describe("#44572 one Tribe, two Hightea teams", () => {
     // A never saw a thing: one socket, still up, still serving.
     expect(a.opened).toHaveLength(1)
     expect(a.closes()).toBe(0)
-    expect(host.changes.filter((c) => c.workspaceId === a.workspaceId)).toEqual([{ up: true, workspaceId: a.workspaceId }])
+    expect(host.changes.filter((c) => c.workspaceId === a.workspaceId)).toEqual([
+      { up: true, workspaceId: a.workspaceId },
+    ])
     expect((await a.wake("mem_a7", "dA1")).created.error).toBeUndefined()
     // B's delivery is gone with its host: a turn end for it is refused by name.
     expect(await endHighteaTurn("@dev/7", { deliveryId: "dB1", outcome: "done", text: "x" })).toMatchObject({
       code: "AHP_TURN_UNKNOWN",
     })
+  })
+
+  it("S3 seams: a pairing folder is no team; teamRegistered starts a completed folder at once and only once; joinedWorkspaceIds and the signer", async () => {
+    const root = freshRoot()
+    const a = fakeGateway("ws_team_a", "host_a")
+    joinFolder(root, a, { slug: "team-a", home: true, seats: [{ seat: "@dev/7", memberId: "mem_a7" }] })
+    // No rescan inside this test: only teamRegistered can start B.
+    const host = startHost(root, { rescanMs: 60_000 })
+    await until(() => host.upCount(a.workspaceId) === 1, "A up")
+    const b = fakeGateway("ws_team_b", "host_b")
+    const bPaths = teamPaths(root, b.workspaceId)
+    mkdirSync(bPaths.dir, { recursive: true, mode: 0o700 })
+    writeFileSync(joinPath(bPaths.dir, "pairing.json"), "{}", { mode: 0o600 })
+    host.plugin.rescan()
+    expect(scanTeams(root)).toMatchObject({
+      teams: [{ workspaceId: a.workspaceId }],
+      incomplete: [],
+      pairing: [b.workspaceId],
+    })
+    expect(host.logs.filter((line) => line.includes("AHP_TEAM_INCOMPLETE"))).toEqual([])
+    expect(host.plugin.joinedWorkspaceIds()).toEqual(new Set([a.workspaceId]))
+    // Registered: the pairing writes host-secret, then host-join.json, then calls onRegistered.
+    joinFolder(root, b, { slug: "team-b", home: false, seats: [{ seat: "@dev/7", memberId: "mem_b7" }] })
+    host.plugin.teamRegistered({ workspaceId: b.workspaceId })
+    host.plugin.teamRegistered({ workspaceId: b.workspaceId })
+    await until(() => host.upCount(b.workspaceId) === 1, "B up at once")
+    host.plugin.rescan()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(b.opened).toHaveLength(1)
+    expect(host.plugin.joinedWorkspaceIds()).toEqual(new Set([a.workspaceId, b.workspaceId]))
+    // The signer: built once, Hightea's computerId for the key, and signatures the key's public half verifies.
+    const signer = host.plugin.installation()
+    expect(host.plugin.installation()).toBe(signer)
+    const key = ensureInstallationKey({ dir: root })
+    const raw = Buffer.from(String(createPublicKey(key).export({ format: "jwk" }).x), "base64url")
+    expect(signer.keyId).toBe(createHash("sha256").update(raw).digest("base64url"))
+    expect(signer).not.toHaveProperty("privateKey")
+    const bytes = new TextEncoder().encode("hightea/computer-share/v1 test")
+    expect(verify(null, bytes, createPublicKey(key), signer.sign(bytes))).toBe(true)
+  })
+})
+
+describe("#44572 invokeOperation dispatch", () => {
+  it("routes by operationId, so pair registers beside agent-share; an unregistered one is refused naming what is served", async () => {
+    const tables = createHostTables()
+    registerOperation(tables, "agent-share", () => ({ status: "share" }))
+    registerOperation(tables, "pair", (params) => ({ status: "pair", input: (params as { input: unknown }).input }))
+    expect(() => registerOperation(tables, "pair", () => null)).toThrow(/pair is registered twice/u)
+    const invoke = tables.handler("x-ahpd/invokeOperation")
+    const ctx = {} as Parameters<NonNullable<typeof invoke>>[1]
+    expect(await invoke?.({ channel: "x-hh-pairing://", operationId: "pair", input: { a: 1 } }, ctx)).toEqual({
+      status: "pair",
+      input: { a: 1 },
+    })
+    expect(await invoke?.({ channel: "x-hh-pairing://", operationId: "agent-share", input: {} }, ctx)).toEqual({
+      status: "share",
+    })
+    expect(() => invoke?.({ channel: "x-hh-pairing://", operationId: "other" }, ctx)).toThrow(
+      /OPERATION_NOT_ALLOWLISTED|serves only agent-share, pair/u,
+    )
+    expect(() => invoke?.({ channel: "x-other://", operationId: "pair" }, ctx)).toThrow()
   })
 })
 
@@ -490,9 +615,27 @@ describe("#44572 join", () => {
 
   it("writes teams/<ws>/, home only for the first team of an origin, and refuses only the same team again", async () => {
     const root = freshRoot()
-    const first = await joinTeam({ origin: "https://h.example", teamSlug: "one", code: "c1", paths: { dir: root }, fetch: receipt("ws_one", "host_1") })
-    const second = await joinTeam({ origin: "https://h.example", teamSlug: "two", code: "c2", paths: { dir: root }, fetch: receipt("ws_two", "host_2") })
-    const other = await joinTeam({ origin: "https://staging.example", teamSlug: "one", code: "c3", paths: { dir: root }, fetch: receipt("ws_stage", "host_3") })
+    const first = await joinTeam({
+      origin: "https://h.example",
+      teamSlug: "one",
+      code: "c1",
+      paths: { dir: root },
+      fetch: receipt("ws_one", "host_1"),
+    })
+    const second = await joinTeam({
+      origin: "https://h.example",
+      teamSlug: "two",
+      code: "c2",
+      paths: { dir: root },
+      fetch: receipt("ws_two", "host_2"),
+    })
+    const other = await joinTeam({
+      origin: "https://staging.example",
+      teamSlug: "one",
+      code: "c3",
+      paths: { dir: root },
+      fetch: receipt("ws_stage", "host_3"),
+    })
     expect([first.home, second.home, other.home]).toEqual([true, false, true])
     expect(readJoinRecord(teamPaths(root, "ws_two"))).toEqual({
       origin: "https://h.example",
@@ -515,7 +658,13 @@ describe("#44572 join", () => {
     expect(fetched).toBe(0)
     // A receipt naming a team already joined (a migrated folder has no slug) is refused, and the new host's secret kept aside.
     await expect(
-      joinTeam({ origin: "https://h.example", teamSlug: "alias-of-one", code: "c5", paths: { dir: root }, fetch: receipt("ws_one", "host_9") }),
+      joinTeam({
+        origin: "https://h.example",
+        teamSlug: "alias-of-one",
+        code: "c5",
+        paths: { dir: root },
+        fetch: receipt("ws_one", "host_9"),
+      }),
     ).rejects.toMatchObject({ code: "AHP_JOIN_ALREADY_JOINED", message: expect.stringContaining("revoke host host_9") })
     expect(readJoinRecord(teamPaths(root, "ws_one")).hostId).toBe("host_1")
     expect(readdirSync(leftDir(root)).filter((name) => name.startsWith("ws_one-duplicate-"))).toHaveLength(1)
@@ -524,9 +673,20 @@ describe("#44572 join", () => {
   it("refuses while a one-team folder still waits for the daemon's migration", async () => {
     const root = freshRoot()
     ensureHostSecret(ahpHostPaths(root))
-    writeJoinRecord(ahpHostPaths(root), { origin: "https://h.example", workspaceId: "ws_old", hostId: "host_old", state: "registered" })
+    writeJoinRecord(ahpHostPaths(root), {
+      origin: "https://h.example",
+      workspaceId: "ws_old",
+      hostId: "host_old",
+      state: "registered",
+    })
     await expect(
-      joinTeam({ origin: "https://h.example", teamSlug: "new", code: "c", paths: { dir: root }, fetch: receipt("ws_new", "host_new") }),
+      joinTeam({
+        origin: "https://h.example",
+        teamSlug: "new",
+        code: "c",
+        paths: { dir: root },
+        fetch: receipt("ws_new", "host_new"),
+      }),
     ).rejects.toMatchObject({ code: "AHP_JOIN_MIGRATION_PENDING" })
   })
 })

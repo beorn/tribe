@@ -51,6 +51,7 @@ import {
 } from "./frames.ts"
 import type { LinkLog, LinkTimers } from "./link.ts"
 import { REPLY_MAX_BYTES } from "./reply-poster.ts"
+import { ROOM_READ_TIMEOUT_MS, roomBlock, type RoomReader, type RoomReadOutcome } from "./room-read.ts"
 import type { HostRequests } from "../host-requests.ts"
 
 /** Token life is 15 min (AGENT_TOKEN_TTL_MS); ask for a fresh one well before it lapses and before the 17 min deadline. */
@@ -104,6 +105,11 @@ export interface SessionHostOptions {
   readonly waker: SeatWaker
   /** Absent: a finishTurn with reply text is refused AHP_REPLY_POST_UNWIRED. */
   readonly poster?: ReplyPoster
+  /**
+   * #40107: reads the turn's thread at wake under the turn's own token (room-read.ts). Absent: the ball says
+   * AHP_ROOM_READ_UNWIRED and the wake goes on.
+   */
+  readonly reader?: RoomReader
   /** Where the Gateway aims each session's token: the MCP door the reply is posted to. */
   readonly toolsResource: string
   readonly log: LinkLog
@@ -242,15 +248,18 @@ const wakeReasonOf = (value: unknown): WakeReason | undefined =>
 export const HIGHTEA_TURN_END_TOOL = "hightea.turn.end"
 
 /**
- * The one line a seat is woken with: ids only (plan condition 3), never message text or a token, and the one call that
- * ends the turn. A Tribe reply to this row posts nothing to Hightea and is refused.
+ * The ball a seat is woken with. Its own line is ids only (plan condition 3), never a token, and names the one call that
+ * ends the turn. Below it, when the host read the room (#40107, @cto/hightea 2bca537c), the thread's messages sit in a
+ * marked block of other people's words, or one line naming why they were not read (room-read.ts roomBlock). A Tribe
+ * reply to this row posts nothing to Hightea and is refused.
  */
 export function wakeLine(ids: WakeIds): string {
   return (
     `hightea turn: thread ${ids.threadRef} delivery ${ids.deliveryId} turn ${ids.turnId} session ${ids.session}. ` +
     (ids.reason === undefined ? "" : `${WAKE_REASON_WORDS[ids.reason]} `) +
     `Answer through the Tribe tool ${HIGHTEA_TURN_END_TOOL} with deliveryId ${ids.deliveryId}, outcome done and ` +
-    `text your reply (outcome failed and no text if you cannot); a Tribe reply posts nothing to Hightea.`
+    `text your reply (outcome failed and no text if you cannot); a Tribe reply posts nothing to Hightea.` +
+    (ids.room === undefined ? "" : `\n\n${roomBlock(ids.room)}`)
   )
 }
 
@@ -609,6 +618,44 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     return null
   }
 
+  /**
+   * #40107: the turn's thread, read once under the turn's own token (room-read.ts). Never throws and never waits past
+   * ROOM_READ_TIMEOUT_MS: every failure is an outcome naming its code, which the ball carries while the wake goes on.
+   */
+  const readRoom = async (turn: OpenTurn): Promise<RoomReadOutcome> => {
+    const reader = options.reader
+    if (reader === undefined) {
+      return { ok: false, code: "AHP_ROOM_READ_UNWIRED", detail: "this host has no room reader" }
+    }
+    const token = tokens.get(turn.session)
+    if (token === undefined) {
+      return { ok: false, code: "AHP_ROOM_READ_TOKEN_MISSING", detail: "no token came for the turn before its wake" }
+    }
+    let timer: unknown
+    const late = new Promise<RoomReadOutcome>((resolve) => {
+      timer = timers.set(
+        () =>
+          resolve({
+            ok: false,
+            code: "AHP_ROOM_READ_TIMEOUT",
+            detail: `the read did not answer within ${String(ROOM_READ_TIMEOUT_MS)} ms`,
+          }),
+        ROOM_READ_TIMEOUT_MS,
+      )
+    })
+    const read = reader.read(token).catch((error: unknown): RoomReadOutcome => ({
+      ok: false,
+      code: "AHP_ROOM_READ_FAILED",
+      // Only the class: an exception can carry the URL.
+      detail: `the read threw (${error instanceof Error ? error.name : "error"})`,
+    }))
+    try {
+      return await Promise.race([read, late])
+    } finally {
+      timers.clear(timer)
+    }
+  }
+
   const listSessions = () => ({
     items: [...sessions.values()].map((record) => sessionRow(record.session, record.memberId, server)),
   })
@@ -692,11 +739,25 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       state: "waking",
     }
     turns.set(deliveryId, turn)
+    const room = await readRoom(turn)
+    if (turns.get(deliveryId) !== turn) {
+      // Removed, revoked or forgotten while its room was read: no wake is stored, and nothing is acknowledged.
+      say("info", "AHP_ROOM_READ_ABANDONED", `delivery ${deliveryId}: the turn ended while its room was read; no wake`)
+      return
+    }
+    if (!room.ok) {
+      say(
+        "error",
+        "AHP_ROOM_READ_FAILED",
+        `delivery ${deliveryId}: the room was not read (${room.code}: ${room.detail}); the wake goes on without it`,
+      )
+    }
     let ballId: string
     try {
+      // The wake's one recipient is the seat the delivery names: the same addressing as before the room read.
       ballId = await waker.wake(
         seat,
-        { session, chat, turnId, deliveryId, threadRef, ...(reason === undefined ? {} : { reason }) },
+        { session, chat, turnId, deliveryId, threadRef, ...(reason === undefined ? {} : { reason }), room },
         startedAtMs + TURN_QUIET_DEADLINE_MS,
       )
     } catch (error) {
@@ -723,7 +784,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     turn.state = "running"
     armClocks(turn)
     armLong(turn)
-    say("info", "AHP_TURN_STARTED", `delivery ${deliveryId} turn ${turnId}: woke ${seat.seat}`)
+    say(
+      "info",
+      "AHP_TURN_STARTED",
+      `delivery ${deliveryId} turn ${turnId}: woke ${seat.seat} (${room.ok ? `room read, ${String(room.messages.length)} messages` : `room not read: ${room.code}`})`,
+    )
     turn.notify("action", turnStartedAction(ids, clientSeq, startedAtMs))
   }
 

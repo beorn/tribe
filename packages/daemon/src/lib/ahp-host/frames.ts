@@ -4,6 +4,7 @@
  * (ahpd-ext-hi runtime.ts ~300-330 turn actions).
  */
 import { createHash, createPublicKey, type KeyObject, sign } from "node:crypto"
+import { hostname } from "node:os"
 import { HostRefusal } from "./contract.ts"
 
 /** The only AHP version this host speaks; the Gateway closes 4004 on anything else. */
@@ -106,18 +107,63 @@ export function installationProof(
   }
 }
 
+/**
+ * #44572: the installation key as a signer, for S3's pairing (computer-pairing@1): the key stays inside; a caller gets
+ * its id and signatures only. `keyId` is Hightea's computerId for this key: base64url SHA-256 of the raw 32 public-key
+ * bytes (hicloud-cf-team member-ask-token.ts memberAskKeyId, ahpd-ext-hi trusted-keys.ts trustedKeyId).
+ */
+export interface InstallationSigner {
+  readonly keyId: string
+  /** The raw 32-byte Ed25519 public key, base64url. */
+  readonly publicKey: string
+  /** Ed25519 over `bytes`. */
+  sign(bytes: Uint8Array): Uint8Array
+}
+
+export function installationSigner(key: KeyObject): InstallationSigner {
+  const jwk = createPublicKey(key).export({ format: "jwk" })
+  if (typeof jwk.x !== "string") throw new Error("the installation key has no Ed25519 public half")
+  const publicKey = jwk.x
+  return {
+    keyId: createHash("sha256").update(Buffer.from(publicKey, "base64url")).digest("base64url"),
+    publicKey,
+    sign: (bytes) => new Uint8Array(sign(null, bytes, key)),
+  }
+}
+
+/**
+ * #44360: the name this host gives itself in initialize `_meta.hostName` (hicloud-cf-gw gateway.ts #recordHostName), so
+ * Hightea's screens name the computer instead of "This agent host". Both fields must pass Hightea's HostNameSchema
+ * (hicloud-cf-team host-join-types.ts: trimmed, 1 to 64 characters, no control characters); the Gateway sets the name only
+ * while the host's row has none or still reads `machine`, so a name a person chose stays. `machine` is the short host
+ * name (`hab1` of `hab1.example.lan`); a machine with no usable name sends none.
+ */
+export const HOST_NAME_SUFFIX = " · Tribe"
+export function tribeHostName(machineName: string = hostname()): { name: string; machine: string } | undefined {
+  const machine = (machineName.split(".")[0] ?? "")
+    .replace(/[\u0000-\u001f\u007f]/gu, "")
+    .trim()
+    .slice(0, 64 - HOST_NAME_SUFFIX.length)
+    .trim()
+  return machine === "" ? undefined : { name: `${machine}${HOST_NAME_SUFFIX}`, machine }
+}
+
 /** The answer to the Gateway's initialize. `_meta` is always present: the Gateway reads a missing one as unreported. */
 export function initializeResult(opts: {
   name: string
   version: string
   capabilities: readonly string[]
   installation?: InstallationProof
+  hostName?: { readonly name: string; readonly machine: string }
 }) {
   return {
     protocolVersion: AHP_PROTOCOL_VERSION,
     serverInfo: { name: opts.name, version: opts.version },
     _meta: {
       capabilities: [...opts.capabilities],
+      ...(opts.hostName === undefined
+        ? {}
+        : { hostName: { name: opts.hostName.name, machine: opts.hostName.machine } }),
       ...(opts.installation === undefined
         ? {}
         : {

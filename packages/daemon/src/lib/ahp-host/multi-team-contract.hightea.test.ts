@@ -26,7 +26,7 @@ import { createPublicKey, generateKeyPairSync, type KeyObject } from "node:crypt
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, test } from "vitest"
-import { installationProof, localAgentId } from "./frames.ts"
+import { installationProof, installationSigner, localAgentId } from "./frames.ts"
 
 const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
 const CURE = `clone the Hightea repo at ${HIGHTEA_ROOT}, or set HIGHTEA_ROOT to a checkout that has packages/hicloud-cf-team`
@@ -59,8 +59,12 @@ const { ComputerApprovals } = (await import(MODULES.approvals)) as {
 const { MembersStore } = (await import(MODULES.members)) as {
   MembersStore: new (options: { db: unknown }) => { ensureMigrated(): Promise<void> }
 }
-const { storageToD1Database } = (await import(MODULES.migrations)) as { storageToD1Database: (storage: unknown) => unknown }
-const { memberAskKeyId } = (await import(MODULES.askToken)) as { memberAskKeyId: (publicKey: string) => Promise<string> }
+const { storageToD1Database } = (await import(MODULES.migrations)) as {
+  storageToD1Database: (storage: unknown) => unknown
+}
+const { memberAskKeyId } = (await import(MODULES.askToken)) as {
+  memberAskKeyId: (publicKey: string) => Promise<string>
+}
 const { sqliteStorage } = (await import(MODULES.testing)) as {
   sqliteStorage: () => {
     sql: { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
@@ -99,12 +103,21 @@ describe("#44572 condition 3: team B's link aliasing a team-A member, against Hi
     expect(await approvals.attestInstallation(teamA, proofA), at("home team A attests")).toBe(computerId)
     expect(await approvals.attestInstallation(teamB, proofB), at("team B attests")).toBe(computerId)
     expect(proofB.originWorkspaceId).toBeUndefined()
+    // The S3 signer's keyId is the computerId Hightea derives for this key (a pairing's input.computerId must equal it).
+    expect(installationSigner(privateKey).keyId, at("signer keyId = Hightea computerId")).toBe(computerId)
     // A non-home proof that asserted A's origin on B's socket would be refused whole (condition 2's reason).
-    const wrongOrigin = installationProof(privateKey, { ...teamB, challenge: "conn-b2" }, {
-      members: [memberOfB],
-      originWorkspaceId: teamA.workspaceId,
-    })
-    expect(await approvals.attestInstallation({ ...teamB, challenge: "conn-b2" }, wrongOrigin), at("origin of another team")).toBeNull()
+    const wrongOrigin = installationProof(
+      privateKey,
+      { ...teamB, challenge: "conn-b2" },
+      {
+        members: [memberOfB],
+        originWorkspaceId: teamA.workspaceId,
+      },
+    )
+    expect(
+      await approvals.attestInstallation({ ...teamB, challenge: "conn-b2" }, wrongOrigin),
+      at("origin of another team"),
+    ).toBeNull()
   })
 
   test("FINDING: Hightea's attestation accepts a team-B proof that aliases a team-A member (no refusal; it never resolves only because readers scope members by team)", async () => {
