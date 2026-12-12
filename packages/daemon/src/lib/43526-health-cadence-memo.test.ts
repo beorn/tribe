@@ -14,7 +14,13 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import { createTribeContext, type TribeContext } from "./context.ts"
-import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
+import {
+  createStatements,
+  NEWEST_SESSION_LEFT_FACT_ARCHIVED_SQL,
+  NEWEST_SESSION_LEFT_FACT_LIVE_SQL,
+  openDatabase,
+  type TribeStatements,
+} from "./database.ts"
 import { handleToolCall, type HandlerOpts } from "./handlers.ts"
 import {
   createHealthCadenceMemo,
@@ -116,6 +122,25 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
     const fresh = memo.project(db, options(t0 + 30_000), true)
     expect(fresh.cadence_age_ms).toBe(0)
     expect(fresh.response_latency.count).toBe(firstLatencies + 1)
+  })
+
+  it("pins each newest-leave-fact statement to one index descent with no temp b-tree (#43526)", () => {
+    // @cto 89b0a458: the per-tier split exists so each probe is one descent of
+    // (type, ref, ts DESC) with LIMIT 1. A plan that re-adds an index scan or a
+    // temp b-tree is the 17x regression this pin exists to catch.
+    const plan = (sql: string) =>
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all({ $member_id: "member-pin" }) as Array<{ detail: string }>).map(
+        (row) => row.detail,
+      )
+    expect(plan(NEWEST_SESSION_LEFT_FACT_LIVE_SQL)).toEqual([
+      "SEARCH messages USING INDEX idx_messages_event_type_ref_ts (type=? AND ref=?)",
+    ])
+    expect(plan(NEWEST_SESSION_LEFT_FACT_ARCHIVED_SQL)).toEqual([
+      "SEARCH messages_archive USING INDEX idx_messages_archive_event_type_ref_ts (type=? AND ref=?)",
+    ])
+    // database.ts prepares these exact constants, so the pin guards the real statements.
+    expect(stmts.selectNewestSessionLeftFactLive).toBeDefined()
+    expect(stmts.selectNewestSessionLeftFactArchived).toBeDefined()
   })
 
   it("a read past the TTL recomputes instead of serving the stale memo", () => {
