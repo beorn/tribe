@@ -479,6 +479,6 @@ export const githubPlugin: TribePluginApi = {
   },
 
   instructions() {
-    return "- GitHub watchlist: `tribe watch add <issue or PR url> --owner <seat>` routes its replies, reviews and merges to that seat"
+    return "- GitHub watchlist: `tribe watch add <issue or PR url> --owner <seat> [--interval 24h]` routes its replies, reviews and merges to that seat"
   },
 }

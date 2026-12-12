@@ -427,7 +427,7 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
     expect(paths.filter((path) => path === "/repos/ahpio/ahpd/issues/2")).toHaveLength(1)
     expect(paths.filter((path) => path === "/repos/ahpio/ahpd/issues/3")).toHaveLength(0)
     expect(said.join("\n")).toMatch(
-      /polled 2 of 3 due items this slot, shared anonymous budget 8\/60 left; 1 stay due/u,
+      /polled 2 of 3 due items this slot, shared anonymous budget 8\/60 left; 1 remain due/u,
     )
 
     // The next slot, budget back, reads the carried item.

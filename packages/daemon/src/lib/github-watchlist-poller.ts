@@ -512,7 +512,7 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       if (carried > 0) {
         options.log?.info?.(
           `github watchlist: polled ${polledItems} of ${dueItems.length} due items this slot, ` +
-            `shared anonymous budget ${budgetRemaining}/${budgetTotal ?? "?"} left; ${carried} stay due`,
+            `shared anonymous budget ${budgetRemaining}/${budgetTotal ?? "?"} left; ${carried} remain due`,
         )
       }
 
