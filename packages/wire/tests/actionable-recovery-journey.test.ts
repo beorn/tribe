@@ -2966,11 +2966,18 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
           }),
         ),
       )
-      expect(outcomes.map((outcome) => outcome.kind), JSON.stringify(outcomes)).toEqual(Array(8).fill("ok"))
+      expect(
+        outcomes.map((outcome) => outcome.kind),
+        JSON.stringify(outcomes),
+      ).toEqual(Array(8).fill("ok"))
       const db = openDatabase(dbPath)
       try {
-        const rows = db.prepare("SELECT content FROM messages WHERE content LIKE 'overlap %'").all() as { content: string }[]
-        expect(rows.map((row) => row.content).sort()).toEqual(Array.from({ length: 8 }, (_, index) => `overlap ${String(index)}`))
+        const rows = db.prepare("SELECT content FROM messages WHERE content LIKE 'overlap %'").all() as {
+          content: string
+        }[]
+        expect(rows.map((row) => row.content).sort()).toEqual(
+          Array.from({ length: 8 }, (_, index) => `overlap ${String(index)}`),
+        )
       } finally {
         db.close()
       }

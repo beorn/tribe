@@ -7,6 +7,7 @@
  * @consumer getAllUnreadDms (tribe.health unread) and getUnreadDms (inbox status/fetch) via unreadAttentionSql
  * @testonly none: real SQLite, real sendMessage rows, the real projections; the plan is pinned with EXPLAIN QUERY PLAN.
  */
+import { assertSingleStatement } from "@bearly/sqlite"
 import type { Database } from "bun:sqlite"
 import { mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -100,9 +101,10 @@ describe("the fleet unread read counts through the partial candidate index (#435
   })
 
   it("pins the plan to the partial index on both the enumeration and each per-mailbox count", () => {
-    const details = (db.prepare(`EXPLAIN QUERY PLAN ${GET_ALL_UNREAD_DMS_SQL}`).all() as Array<{ detail: string }>).map(
-      (row) => row.detail,
-    )
+    const rows = db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${GET_ALL_UNREAD_DMS_SQL}`)).all() as Array<{
+      detail: string
+    }>
+    const details = rows.map((row) => row.detail)
     expect(details).toMatchInlineSnapshot(`
       [
         "MATERIALIZE unread",
