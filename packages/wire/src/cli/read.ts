@@ -553,6 +553,52 @@ export function tribeFetchScope(
  * runs the canonical `handleFetch` unchanged, so the JSON printed here is the
  * same result the MCP fetch tool returns for the same snapshot arguments.
  */
+/**
+ * The daemon's canonical fetch payload for one snapshot lookup. The one home of
+ * the identity-token plumbing and the two refusal shapes, shared by `tribe
+ * fetch` and `tribe log --id` so a single-message read cannot drift from the
+ * verb that owns snapshot lookups. Answers null (already reported on stderr,
+ * exitCode 2) when the daemon refuses or returns no payload.
+ */
+async function fetchSnapshotPayload(params: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+  const idToken = readIdentityTokenFromEnvironment(process.env)
+  if (idToken !== null) params.idToken = idToken
+
+  let raw: unknown
+  try {
+    const sender = idToken === null ? null : launchSender("tribe.fetch", process.env)
+    raw =
+      sender?.kind === "service"
+        ? await withCliDaemonClient(async (client) => {
+            // A scheduled service can read before its first send has registered its launch (#37231).
+            await registerLaunchSender(client, sender, { producer: "tribe.fetch", socketPath: resolveSocketPath() })
+            return client.call("cli_session_fetch_read_v1", params)
+          })
+        : await callDaemon("cli_session_fetch_read_v1", params)
+  } catch (error) {
+    console.error(`tribe fetch: ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 2
+    return null
+  }
+  const payload = mcpJsonContent(raw)
+  if (payload === null || typeof payload !== "object") {
+    console.error(
+      "tribe fetch: daemon returned no fetch result. Run 'tribe doctor' to compare the running daemon with this checkout before retrying.",
+    )
+    process.exitCode = 2
+    return null
+  }
+  // A daemon refusal (including the tokenless one) is a SUCCESSFUL response
+  // carrying `error`, not a thrown RPC fault; without this it would print as a
+  // well-formed empty read.
+  if (typeof (payload as { error?: unknown }).error === "string") {
+    console.error(`tribe fetch: ${(payload as { error: string }).error}`)
+    process.exitCode = 2
+    return null
+  }
+  return payload as Record<string, unknown>
+}
+
 async function cmdFetch(opts: {
   ids?: string
   topics?: string
@@ -626,41 +672,8 @@ async function cmdFetch(opts: {
     console.error(`tribe fetch: ${limitRefusal}`)
     process.exit(2)
   }
-  const idToken = readIdentityTokenFromEnvironment(process.env)
-  if (idToken !== null) params.idToken = idToken
-
-  let raw: unknown
-  try {
-    const sender = idToken === null ? null : launchSender("tribe.fetch", process.env)
-    raw =
-      sender?.kind === "service"
-        ? await withCliDaemonClient(async (client) => {
-            // A scheduled service can read before its first send has registered its launch (#37231).
-            await registerLaunchSender(client, sender, { producer: "tribe.fetch", socketPath: resolveSocketPath() })
-            return client.call("cli_session_fetch_read_v1", params)
-          })
-        : await callDaemon("cli_session_fetch_read_v1", params)
-  } catch (error) {
-    console.error(`tribe fetch: ${error instanceof Error ? error.message : String(error)}`)
-    process.exitCode = 2
-    return
-  }
-  const payload = mcpJsonContent(raw)
-  if (payload === null || typeof payload !== "object") {
-    console.error(
-      "tribe fetch: daemon returned no fetch result. Run 'tribe doctor' to compare the running daemon with this checkout before retrying.",
-    )
-    process.exitCode = 2
-    return
-  }
-  // A daemon refusal (including the tokenless one) is a SUCCESSFUL response
-  // carrying `error`, not a thrown RPC fault; without this it would print as a
-  // well-formed empty read.
-  if (typeof (payload as { error?: unknown }).error === "string") {
-    console.error(`tribe fetch: ${(payload as { error: string }).error}`)
-    process.exitCode = 2
-    return
-  }
+  const payload = await fetchSnapshotPayload(params)
+  if (payload === null) return
   // 28909 — the bound line is a property of the READ, not of where the payload
   // goes: print it in file mode too, so a file write at the limit still says the
   // rows past it exist (stdout stays the single summary line).
@@ -722,6 +735,80 @@ export function tribeLogScope(count: number, limit: number, all: boolean): strin
   return `${count} message${count !== 1 ? "s" : ""}${all ? "" : " (all that exist)"}`
 }
 
+/**
+ * `tribe log --id` — one message by id, human-readable. A single message is a
+ * snapshot lookup, so this reuses the fetch handler (the verb that owns ids)
+ * instead of adding a second id path to `cli_log`. It passes `receipt: false`:
+ * inspecting a message is not the act of acknowledging a mailbox, so the read
+ * never moves the cursor or marks a row read.
+ */
+async function cmdLogById(
+  rawIds: string,
+  opts: { follow: boolean; all: boolean; json: boolean; refPrefix?: string; replyPrefix?: string },
+): Promise<void> {
+  if (opts.follow || opts.all || opts.refPrefix !== undefined || opts.replyPrefix !== undefined) {
+    console.error(
+      "tribe log: --id is its own snapshot read; drop --follow, --all, --ref-prefix and --reply-prefix, or use those without --id",
+    )
+    process.exit(2)
+  }
+  const ids = parseCommaList(rawIds) ?? []
+  if (ids.length === 0) {
+    console.error("tribe log: --id needs at least one message id")
+    process.exit(2)
+  }
+  const payload = await fetchSnapshotPayload({ ids, receipt: false })
+  if (payload === null) return
+  const events = Array.isArray(payload.events) ? (payload.events as Array<Record<string, unknown>>) : []
+  const unknown = Array.isArray(payload.settlement_unknown_ids)
+    ? payload.settlement_unknown_ids.filter((id): id is string => typeof id === "string")
+    : []
+  if (opts.json) {
+    await writeJsonStdout({ events, ...(unknown.length > 0 ? { unknown_ids: unknown } : {}) })
+    if (unknown.length > 0) {
+      console.error(`tribe log: no message and no tracked request with ${quoteIds(unknown)}`)
+      process.exitCode = 2
+    }
+    return
+  }
+  if (events.length === 0) {
+    console.error(
+      `tribe log: no message and no tracked request with ${quoteIds(unknown.length > 0 ? unknown : ids)} — pass a full id or a unique 8+ character prefix`,
+    )
+    process.exitCode = 2
+    return
+  }
+  console.log(
+    `TRIBE MESSAGE — ${events.length} row${events.length !== 1 ? "s" : ""}${unknown.length > 0 ? `; no message for ${quoteIds(unknown)}` : ""}\n`,
+  )
+  for (const event of events) fmtMessageDetail(event)
+  if (unknown.length > 0) {
+    console.error(`tribe log: no message and no tracked request with ${quoteIds(unknown)}`)
+    process.exitCode = 2
+  }
+}
+
+function quoteIds(ids: readonly string[]): string {
+  return ids.map((id) => `'${id}'`).join(", ")
+}
+
+/** The FULL body, unlike fmtMsg's 120-character recent-log line: an explicit id read asks for the message. */
+function fmtMessageDetail(event: Record<string, unknown>): void {
+  const from = String(event.from ?? "?")
+  const to = String(event.to ?? "?")
+  const bead = typeof event.bead === "string" && event.bead.length > 0 ? ` bead=${event.bead}` : ""
+  const ref = typeof event.ref === "string" && event.ref.length > 0 ? ` ref=${event.ref}` : ""
+  const reply = typeof event.reply === "string" && event.reply.length > 0 ? ` reply=${event.reply}` : ""
+  const ts = typeof event.ts === "string" ? event.ts : new Date(Number(event.ts ?? 0)).toISOString()
+  console.log(`  ${ts}  ${from} → ${to}  [${String(event.type ?? "?")}]${bead}${ref}${reply}`)
+  console.log(`  id=${String(event.id ?? "?")}${event.body_archived === true ? " (body archived)" : ""}`)
+  if (typeof event.summary === "string" && event.summary.length > 0) console.log(`  summary: ${event.summary}`)
+  if (typeof event.content === "string" && event.content.length > 0) {
+    for (const line of event.content.split("\n")) console.log(`  ${line}`)
+  }
+  console.log("")
+}
+
 async function cmdLog(
   limit: number,
   all: boolean,
@@ -729,7 +816,12 @@ async function cmdLog(
   json: boolean,
   refPrefix?: string,
   replyPrefix?: string,
+  ids?: string,
 ): Promise<void> {
+  if (ids !== undefined) {
+    await cmdLogById(ids, { follow, all, json, refPrefix, replyPrefix })
+    return
+  }
   if (follow && json) {
     console.error("tribe log: --follow and --json are mutually exclusive; omit --follow for one JSON snapshot")
     process.exit(2)
@@ -3501,7 +3593,7 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
 
   program
     .command("log")
-    .description("Show recent messages")
+    .description("Show recent messages, or one message by id")
     .option("-n, --limit <n>", "Number of messages", int, 20)
     .option(
       "-a, --all",
@@ -3511,6 +3603,10 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
     .option("--json", "Print one machine-readable JSON snapshot")
     .option("--ref-prefix <prefix>", "Only messages whose durable ref starts with this literal prefix")
     .option("--reply-prefix <prefix>", "Also include messages whose tracked reply id starts with this literal prefix")
+    .option(
+      "--id <ids>",
+      "Print message(s) by full id or unique 8+ character prefix, full body (same snapshot read as `tribe fetch --ids`; never moves the mailbox cursor)",
+    )
     .action(
       async (opts: {
         limit?: number
@@ -3519,7 +3615,8 @@ export function registerReadCommands(program: Command, doctorSections?: () => Pr
         json?: boolean
         refPrefix?: string
         replyPrefix?: string
-      }) => cmdLog(opts.limit ?? 20, !!opts.all, !!opts.follow, !!opts.json, opts.refPrefix, opts.replyPrefix),
+        id?: string
+      }) => cmdLog(opts.limit ?? 20, !!opts.all, !!opts.follow, !!opts.json, opts.refPrefix, opts.replyPrefix, opts.id),
     )
 
   program

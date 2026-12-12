@@ -167,6 +167,20 @@ Output the rewritten line. Nothing else.`
 
 let regexOnlyMode = false
 
+// #44053: the regex-only alert is an edge rule with a `clear` matcher, so the intentional-off
+// state (the alert's own advice) must say so once per process; otherwise setting TRIBE_REWRITE=off
+// can never resolve the alarm it was recommended for.
+let rewriteOffAnnounced = false
+
+export function announceRewriteOffIntent(): void {
+  if (process.env.TRIBE_REWRITE !== "off" || rewriteOffAnnounced) return
+  rewriteOffAnnounced = true
+  log.info?.(
+    "broadcast scrubber rewrite disabled on purpose (TRIBE_REWRITE=off); regex scrub remains active",
+    { component: "broadcast-scrubber", mode: "regex-only", reason: "rewrite-off" },
+  )
+}
+
 function enterRegexOnly(
   reason: "no-llm-backend" | "no-haiku-model" | "empty-rewrite" | "rewrite-error",
   error?: unknown,

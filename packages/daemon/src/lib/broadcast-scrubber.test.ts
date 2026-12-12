@@ -193,6 +193,37 @@ describe("broadcast-scrubber — regex-only WARN and recovery (#43729)", () => {
     expect(parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")).toHaveLength(0)
   })
 
+  test("announceRewriteOffIntent logs one INFO clear edge when rewrite is off on purpose", async () => {
+    const { code, stderr } = await runScrubberProbe(
+      `
+      import { announceRewriteOffIntent } from ${JSON.stringify(SCRUBBER)};
+      announceRewriteOffIntent();
+      announceRewriteOffIntent();
+      `,
+      { TRIBE_REWRITE: "off" },
+    )
+    expect(code, stderr).toBe(0)
+    const rows = parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.level).toBe("info")
+    expect(rows[0]?.component).toBe("broadcast-scrubber")
+    expect(rows[0]?.mode).toBe("regex-only")
+    expect(rows[0]?.reason).toBe("rewrite-off")
+    expect(String(rows[0]?.msg)).toContain("TRIBE_REWRITE=off")
+  })
+
+  test("announceRewriteOffIntent stays silent when rewrite is on", async () => {
+    const { code, stderr } = await runScrubberProbe(
+      `
+      import { announceRewriteOffIntent } from ${JSON.stringify(SCRUBBER)};
+      announceRewriteOffIntent();
+      `,
+      { TRIBE_REWRITE: undefined },
+    )
+    expect(code, stderr).toBe(0)
+    expect(parseJsonLogs(stderr).filter((r) => r.name === "tribe:broadcast")).toHaveLength(0)
+  })
+
   test("logs one WARN with reason no-haiku-model when backend has no Haiku model", async () => {
     const dir = mkdtempSync(join(tmpdir(), "scrubber-no-haiku-"))
     try {

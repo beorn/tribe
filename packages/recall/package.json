@@ -20,7 +20,12 @@
   "exports": {
     ".": "./src/index.ts",
     "./cli": "./src/cli.ts",
-    "./prompt-filter": "./src/lib/prompt-filter.ts"
+    "./prompt-filter": "./src/lib/prompt-filter.ts",
+    "./lib/staleness": "./src/lib/staleness.ts",
+    "./lib/llm-backend": "./src/lib/llm-backend.ts",
+    "./lib/agent": "./src/lib/agent.ts",
+    "./history/recall-shared": "./src/history/recall-shared.ts",
+    "./lib/inject-core": "./src/lib/inject-core.ts"
   },
   "dependencies": {
     "@bearly/durable-file": "0.2.0",

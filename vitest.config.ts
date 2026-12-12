@@ -11,7 +11,10 @@ export default defineConfig({
   test: {
     include: ["packages/**/tests/**/*.test.ts", "packages/daemon/src/**/*.test.ts", "plugins/**/tests/**/*.test.ts"],
     // .slow. tests hit real services (sockets, daemons) — opt-in only.
-    exclude: ["**/node_modules/**", "**/dist/**", "**/*.slow.*"],
+    // .hightea. tests read a Hightea checkout at HIGHTEA_ROOT and fail by name without one (#44360, @cto 32aabd3b).
+    // Tribe's own CI has no Hightea checkout, so they stay out of this suite. The hh dev repo's `vendor` project
+    // runs them in its queue's check, where the checkout exists.
+    exclude: ["**/node_modules/**", "**/dist/**", "**/*.slow.*", "**/*.hightea.*"],
     // tmpdir-redirect keeps fixtures/sockets out of the shared macOS tmpdir,
     // whose degraded readdir wedges spawned bun subprocesses (see file header).
     // isolate-managed-seat keeps a managed seat's declared roster and launch

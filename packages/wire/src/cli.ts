@@ -34,6 +34,7 @@
  */
 
 import { isEntryModule } from "./lib/entry-module.ts"
+import type { Command } from "@silvery/commander"
 import type { DoctorSection } from "./cli/read.ts"
 
 export type { DoctorDiagnosticCheck, DoctorSection } from "./cli/read.ts"
@@ -102,6 +103,21 @@ export async function main(argv: readonly string[], options: WireCliOptions = {}
   }
 }
 
+/**
+ * Register every Commander-routed verb family on `program`: the one list of what `tribe` answers. The CLI below
+ * and hh's skill-citation guard both build their tree here, so a family added to the CLI is one the guard knows.
+ */
+export async function registerWireCommands(program: Command, options: WireCliOptions = {}): Promise<void> {
+  const { registerReadCommands } = await import("./cli/read.ts")
+  const { registerSendCommands } = await import("./cli/send.ts")
+  const { registerWatchCommands } = await import("./cli/watch.ts")
+  const { registerAhpCommands } = await import("./cli/ahp.ts")
+  registerReadCommands(program, options.doctorSections)
+  registerSendCommands(program)
+  registerWatchCommands(program)
+  registerAhpCommands(program)
+}
+
 /** The Commander-routed verb families, run under `main`'s health-probe guarantee. */
 async function runCommanderSubcommands(argv: readonly string[], options: WireCliOptions): Promise<number> {
   const { Command, CommanderError } = await import("@silvery/commander")
@@ -118,14 +134,7 @@ async function runCommanderSubcommands(argv: readonly string[], options: WireCli
       `    See: bun packages/wire/src/stdio-adapter.ts --help\n`,
   )
 
-  const { registerReadCommands } = await import("./cli/read.ts")
-  const { registerSendCommands } = await import("./cli/send.ts")
-  const { registerWatchCommands } = await import("./cli/watch.ts")
-  const { registerAhpCommands } = await import("./cli/ahp.ts")
-  registerReadCommands(program, options.doctorSections)
-  registerSendCommands(program)
-  registerWatchCommands(program)
-  registerAhpCommands(program)
+  await registerWireCommands(program, options)
 
   // Commander handles --help and unknown-subcommand errors, and answers them as an exit code.
   try {

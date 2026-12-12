@@ -1446,10 +1446,9 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       expect(existsSync(socketPath)).toBe(false)
 
       // Keep tribe.sock missing past the 6s CONNECT_RETRY_WINDOW_MS but well under the 25s readiness budget.
-      // 12s, not 8s: the notice below proves the child's ONE connect call spanned the outage (elapsed >= 7s), and
-      // under full-suite load the child's post-destroy backoff timer can fire seconds late — with 8s a starved
-      // child could make its first attempt only after re-attach (attempts == 1, no notice) though the product
-      // behaved (#44350, fixer 5bfc1318).
+      // The one-connect-window proof (no bail at 6s into outer exponential backoff) lives on a virtual clock in
+      // 44112-connect-window.test.ts: observing it here needed the child's stderr notice, whose absence under
+      // load only proved the child was starved, not that the window misbehaved (#44350 recur, fixer cc8ffff3).
       await new Promise<void>((resolveGap) => setTimeout(resolveGap, 12_000))
       phase = "after-restart"
       server = await attachServer()
@@ -1458,11 +1457,6 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       expect(result.signal).toBeNull()
       expect(result.code, result.stderr).toBe(0)
       expect(JSON.parse(result.stdout)).toMatchObject({ status: "woken", timed_out: false, unread_count: 1 })
-
-      // Must recover inside ONE connectToDaemon retry window (>= 7s), not bail at 6s into outer exponential backoff.
-      const match = /connected to .* after (\d+) ms and (\d+) attempts/.exec(result.stderr)
-      expect(match, result.stderr).not.toBeNull()
-      expect(Number(match?.[1])).toBeGreaterThanOrEqual(7_000)
 
       // Original mailbox baseline (37) and original 40s deadline are preserved after reconnect.
       const waits = recorded.filter((call) => call.method === "cli_inbox_wait")
@@ -2708,6 +2702,125 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  // #44472 — `tribe log --id`: one message by id is a snapshot lookup, so the
+  // verb reuses the fetch handler (receipt:false) and prints the FULL body,
+  // unlike the 120-character cut in a recent-log line.
+  it("log --id prints one message's full body from the fetch snapshot read", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-wire-log-id-"))
+    const socketPath = join(dir, "tribe.sock")
+    const body = "y".repeat(300)
+    const messageId = "b6bd2b9f-1111-4222-8333-944455556666"
+    const events = [
+      {
+        id: messageId,
+        rowid: 42,
+        type: "response",
+        from: "@chief",
+        to: "@dev/22",
+        content: body,
+        bead: null,
+        ref: "ball-1",
+        reply: null,
+        ts: "2026-12-11T23:48:31.994Z",
+        summary: "one line",
+        settlement: "untracked",
+      },
+    ]
+    let seen: { method?: string; params?: Record<string, unknown> } = {}
+    const server = createServer((socket) => {
+      let buffer = ""
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8")
+        const newline = buffer.indexOf("\n")
+        if (newline < 0) return
+        const request = JSON.parse(buffer.slice(0, newline)) as {
+          id: number
+          method?: string
+          params?: Record<string, unknown>
+        }
+        seen = { method: request.method, params: request.params }
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { events, cursor: 1 } })}\n`)
+      })
+    })
+    try {
+      await new Promise<void>((resolveListen, rejectListen) => {
+        server.once("error", rejectListen)
+        server.listen(socketPath, () => {
+          server.off("error", rejectListen)
+          resolveListen()
+        })
+      })
+      const result = await runCliAsync(["log", "--id", messageId], {
+        ...process.env,
+        TRIBE_SOCKET: socketPath,
+        TRIBE_NO_AUTOSTART: "1",
+      })
+
+      expect(result).toMatchObject({ code: 0, stderr: "" })
+      expect(result.stdout).toContain("TRIBE MESSAGE — 1 row")
+      expect(result.stdout).toContain("one line")
+      // The full body, past fmtMsg's 120-character recent-log cut.
+      expect(result.stdout).toContain(body)
+      // One snapshot read through the verb that owns ids, and inspection is
+      // not a mailbox acknowledgement.
+      expect(seen.method).toBe("cli_session_fetch_read_v1")
+      expect(seen.params?.ids).toEqual([messageId])
+      expect(seen.params?.receipt).toBe(false)
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("log --id names an id that resolves to nothing, and exits 2", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tribe-wire-log-id-unknown-"))
+    const socketPath = join(dir, "tribe.sock")
+    const missingId = "00000000-dead-beef-0000-000000000000"
+    const server = createServer((socket) => {
+      let buffer = ""
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8")
+        const newline = buffer.indexOf("\n")
+        if (newline < 0) return
+        const request = JSON.parse(buffer.slice(0, newline)) as { id: number }
+        socket.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.id,
+            result: { events: [], cursor: 1, settlement_unknown_ids: [missingId] },
+          })}\n`,
+        )
+      })
+    })
+    try {
+      await new Promise<void>((resolveListen, rejectListen) => {
+        server.once("error", rejectListen)
+        server.listen(socketPath, () => {
+          server.off("error", rejectListen)
+          resolveListen()
+        })
+      })
+      const result = await runCliAsync(["log", "--id", missingId], {
+        ...process.env,
+        TRIBE_SOCKET: socketPath,
+        TRIBE_NO_AUTOSTART: "1",
+      })
+
+      expect(result.code).toBe(2)
+      expect(result.stderr).toContain(`no message and no tracked request with '${missingId}'`)
+      expect(result.stdout).toBe("")
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("log --id refuses --follow by name instead of mixing a follow with a snapshot", () => {
+    const result = runCli(["log", "--id", "b6bd2b9f-1111", "--follow"])
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain("--id is its own snapshot read")
   })
 
   it("log --all --json flushes snapshots larger than the stdout pipe buffer", async () => {
