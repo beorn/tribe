@@ -475,17 +475,11 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
             lastReviewCommentId: Math.max(prev.lastReviewCommentId, latestReviewCommentId),
             lastPollAt: nowIso,
           }
-          if (
-            updatedCursor.state !== prev.state ||
-            updatedCursor.merged !== prev.merged ||
-            updatedCursor.closedAt !== prev.closedAt ||
-            updatedCursor.lastCommentId !== prev.lastCommentId ||
-            updatedCursor.lastReviewId !== prev.lastReviewId ||
-            updatedCursor.lastReviewCommentId !== prev.lastReviewCommentId
-          ) {
-            nextCursors[key] = updatedCursor
-            cursorDirty = true
-          }
+          // The poll instant is recorded even when nothing else moved: a per-item cadence
+          // (#watchlist) is read from it, and a quiet item that never saved it would be due on
+          // every tick again.
+          nextCursors[key] = updatedCursor
+          cursorDirty = true
         } catch (err) {
           // delete-fallback-allow: a failed item fetch never adds to expiredKeys, so errors can only shrink the expired set.
           const message = err instanceof Error ? err.message : String(err)
