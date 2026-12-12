@@ -468,6 +468,16 @@ export function openDatabase(path: string): Database {
   // this predicate, and tracked-ball recipients come from pending_request below.
   db.run(`CREATE INDEX IF NOT EXISTS idx_messages_unread_candidates ON messages(recipient, rowid)
     WHERE kind = 'direct' AND (${ATTENTION_PREDICATE_SQL})`)
+  // #43526 (@cto f992c278): the per-mailbox count walked idx_messages_unread_candidates
+  // and then read one message page per candidate row just to fetch sender/ts/id and
+  // re-check type — 19.96 MB across 78 mailboxes on the 2.83 GB copy, 8.05 MB for
+  // yrd-hightea's 2,095 rows alone. This covering sibling carries every column the
+  // count reads, so the same scan is index-only (2.85 MB, measured). The small
+  // (recipient, rowid) index above stays: the fleet recipients enumeration scans it
+  // and a wider entry would only make that scan read more.
+  db.run(`CREATE INDEX IF NOT EXISTS idx_messages_unread_counts
+    ON messages(recipient, rowid, id, ts, sender, type, attention_required, request, ref, is_incident)
+    WHERE kind = 'direct' AND (${ATTENTION_PREDICATE_SQL})`)
   // The archive half of the same retirement lookup. A reply that has already
   // been archived still retires its request, so the journal-sourced predicate
   // probes both tables; without this the archived half stayed a full scan and
@@ -2408,11 +2418,14 @@ function trackedResponseCursorGateSql(ownerParameter: string): string {
 // wake whatever its type. The untracked direct branch above keeps its
 // actionable-type/attention_required classification.
 
-/** One attention projection for both a mailbox and the fleet health read. */
+/** One attention projection for both a mailbox and the fleet health read.
+ *  It reads idx_messages_unread_counts (the covering sibling of the candidate
+ *  index) so a count is an index-only range: #43526 measured 19.96 MB of table
+ *  pages for 78 mailboxes before it and 2.85 MB after. */
 function unreadAttentionSql(recipient: string): string {
   return `
     SELECT m.id, m.ts
-    FROM messages AS m INDEXED BY idx_messages_unread_candidates
+    FROM messages AS m INDEXED BY idx_messages_unread_counts
     WHERE m.recipient = ${recipient}
       AND m.kind = 'direct'
       AND m.sender != ${recipient}
@@ -2643,7 +2656,8 @@ export const NEWEST_SESSION_LEFT_FACT_ARCHIVED_SQL = `
 
 /** The #43526 fleet-wide unread read, as text so a test can pin its plan.
  *  Recipients come from the partial candidate index plus pending_request (the
- *  tracked-ball arm), and each count walks the same index by (recipient, rowid). */
+ *  tracked-ball arm), and each count walks the covering idx_messages_unread_counts
+ *  by (recipient, rowid) — index-only, so it never reads a message page. */
 export const GET_ALL_UNREAD_DMS_SQL = `
       WITH recipients AS (
         SELECT DISTINCT recipient

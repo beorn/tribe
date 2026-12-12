@@ -161,6 +161,8 @@ describe("openDatabase", () => {
         if (columns.some((column) => column.name === "is_incident")) {
           // 34009: a v37 journal has no incident index either, and SQLite refuses to drop a column an index names.
           db.run(assertSingleStatement(`DROP INDEX IF EXISTS idx_${table}_incident_request`))
+          // #43526: same rule for the covering unread index, which names is_incident.
+          db.run(assertSingleStatement(`DROP INDEX IF EXISTS idx_messages_unread_counts`))
           db.run(assertSingleStatement(`ALTER TABLE ${table} DROP COLUMN is_incident`))
         }
         const sequence = table === "messages_archive" ? "seq, archived_at, " : ""
