@@ -3,9 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, chmodS
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
+import { ahpHostPaths, ahpHostStateDir } from "tribe-wire/lib/ahp-host-join"
 import {
-  ahpFiles,
-  ahpStateDir,
   assertHostJoined,
   assertNoTokenMaterial,
   assertTurnSeen,
@@ -66,13 +65,13 @@ describe("parseJoinReceipt", () => {
 describe("the file gate", () => {
   it("names both files when the host is not joined", () => {
     const dir = mkdtempSync(join(tmpdir(), "ahp-live-"))
-    const files = ahpFiles(dir)
+    const files = ahpHostPaths(dir)
     expect(() => assertHostJoined(files)).toThrow(/missing .*host-secret, .*host-join\.json/)
   })
 
   it("reads a joined host and its secret", () => {
     const dir = mkdtempSync(join(tmpdir(), "ahp-live-"))
-    const files = ahpFiles(dir)
+    const files = ahpHostPaths(dir)
     tempHost(files, JSON.stringify({ origin: "https://x.example", workspaceId: "ws_a", hostId: "h", state: "pending" }))
     expect(assertHostJoined(files)).toMatchObject({ hostId: "h", state: "pending" })
     expect(readSecret(files)).toBe("s-1")
@@ -80,14 +79,14 @@ describe("the file gate", () => {
 
   it("refuses a join record that is not Tribe's shape", () => {
     const dir = mkdtempSync(join(tmpdir(), "ahp-live-"))
-    const files = ahpFiles(dir)
+    const files = ahpHostPaths(dir)
     tempHost(files, JSON.stringify({ hello: "world" }))
     expect(() => assertHostJoined(files)).toThrow(/lacks origin\/workspaceId\/hostId/)
   })
 
   it("refuses an empty secret for the proof", () => {
     const dir = mkdtempSync(join(tmpdir(), "ahp-live-"))
-    const files = ahpFiles(dir)
+    const files = ahpHostPaths(dir)
     tempHost(
       files,
       JSON.stringify({ origin: "https://x.example", workspaceId: "ws_a", hostId: "h", state: "pending" }),
@@ -97,8 +96,8 @@ describe("the file gate", () => {
   })
 
   it("puts the folder under XDG_DATA_HOME/tribe/ahp-host", () => {
-    expect(ahpStateDir({ XDG_DATA_HOME: "/data", HOME: "/home/x" })).toBe("/data/tribe/ahp-host")
-    expect(ahpStateDir({ HOME: "/home/x" })).toBe("/home/x/.local/share/tribe/ahp-host")
+    expect(ahpHostStateDir({ XDG_DATA_HOME: "/data", HOME: "/home/x" })).toBe("/data/tribe/ahp-host")
+    expect(ahpHostStateDir({ HOME: "/home/x" })).toBe("/home/x/.local/share/tribe/ahp-host")
   })
 })
 
@@ -109,7 +108,7 @@ describe("seat file", () => {
       const dir = join(root, "teams", `ws_${name}`)
       mkdirSync(dir, { recursive: true })
       tempHost(
-        ahpFiles(dir),
+        ahpHostPaths(dir),
         JSON.stringify({
           origin: `https://${name}.example`,
           workspaceId: `ws_${name}`,

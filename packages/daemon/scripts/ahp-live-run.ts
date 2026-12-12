@@ -23,7 +23,7 @@
  *          --timeout-ms, --json
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { leaveTeam, readJoinRecord, scanTeams } from "tribe-wire/lib/ahp-host-join"
+import { type AhpHostPaths, ahpHostStateDir, leaveTeam, readJoinRecord, scanTeams } from "tribe-wire/lib/ahp-host-join"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -44,22 +44,6 @@ export class LiveRunError extends Error {
     super(message)
     this.name = "LiveRunError"
   }
-}
-
-/** Tribe's data folder for this host, the same rule as wire's ahp-host-secret.ts. */
-export function ahpStateDir(env: Readonly<Record<string, string | undefined>> = process.env): string {
-  const dataHome = env.XDG_DATA_HOME?.trim() || resolve(env.HOME?.trim() || homedir(), ".local/share")
-  return resolve(dataHome, "tribe", "ahp-host")
-}
-
-export interface AhpFiles {
-  dir: string
-  secret: string
-  join: string
-}
-
-export function ahpFiles(dir: string): AhpFiles {
-  return { dir, secret: join(dir, "host-secret"), join: join(dir, "host-join.json") }
 }
 
 /** `tribe ahp join --json` prints this with ok:true; the secret is never in it. */
@@ -93,7 +77,7 @@ export function parseJoinReceipt(value: unknown): JoinRecord {
 }
 
 /** The file gate itself: both files present and the join record readable as Tribe's own shape. */
-export function assertHostJoined(files: AhpFiles): JoinRecord {
+export function assertHostJoined(files: AhpHostPaths): JoinRecord {
   const missing = [files.secret, files.join].filter((path) => !existsSync(path))
   if (missing.length > 0) {
     throw new LiveRunError(
@@ -110,7 +94,7 @@ export function assertHostJoined(files: AhpFiles): JoinRecord {
 }
 
 /** The host secret as the proof's needle; never printed. */
-export function readSecret(files: AhpFiles): string {
+export function readSecret(files: AhpHostPaths): string {
   const secret = readFileSync(files.secret, "utf8").trim()
   if (secret.length === 0) throw new LiveRunError(`${files.secret} is empty; refusing to call the proof token-absent`)
   return secret
@@ -244,7 +228,7 @@ export function defaultLogPath(): string {
 function parseOptions(argv: string[]): { step: string; options: Options } {
   const [step, ...rest] = argv
   if (!step) throw new LiveRunError("missing step (join|seat|restart|capture|rollback|status|all)")
-  const stateDir = ahpStateDir()
+  const stateDir = ahpHostStateDir()
   const options: Options = {
     stateDir,
     artifactsDir: join(stateDir, "artifacts"),
@@ -312,7 +296,7 @@ function report(options: Options, value: Record<string, unknown>): void {
   if (options.json) process.stdout.write(`${JSON.stringify(value)}\n`)
 }
 
-function filesOf(options: Options): AhpFiles {
+function filesOf(options: Options): AhpHostPaths {
   const origin = options.origin && new URL(options.origin).origin
   const matches = scanTeams(options.stateDir).teams.filter(({ paths, workspaceId }) => {
     const record = readJoinRecord(paths)
