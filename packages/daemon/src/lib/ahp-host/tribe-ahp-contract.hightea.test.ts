@@ -27,6 +27,7 @@ import { agentsListResult, registerAgentsList } from "./agents-list.ts"
 import { agentShareInput, parseAgentBindings } from "./bindings.ts"
 import { registerLinkRows } from "./index.ts"
 import { type LinkSocket, startHostLink } from "./link.ts"
+import { parseThreadRead, THREAD_READ_ARGUMENTS, threadReadRequest } from "./room-read.ts"
 import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
 import { createHostTables } from "./tables.ts"
 import {
@@ -772,5 +773,167 @@ describe("#40107: the agent share reads as Hightea's Gateway sends and reads it"
       { id: "@dev/7", name: "Seven" },
     ])
     expect(hi.readConfiguredAgents(answer.configuredAgents), at("configuredAgents")).toMatchObject({ kind: "ok" })
+  })
+})
+
+/**
+ * #40107 (@cto/hightea GO 2bca537c, re-ruled cac6bd02): the room read at wake. Tribe's thread_read is run through
+ * Hightea's own room tools (hicloud-cf-chat mcp-room-tools.ts createChatMcpTools, imported by path), so its arguments
+ * are parsed by Hightea's own schema and argument checks, and its answer is read back by Tribe's parser.
+ *
+ * The request carries no roomId and no messageId: under an agent token Hightea then reads the turn's own room and
+ * thread (mcp-room-tools.ts:594-597, readThread: `stringArg(..., "roomId", false) ?? principal.turn.roomId` and the
+ * same for `messageId`). The token's reach is the agent member's rooms, as the agent's own credential's
+ * (workspace-mcp.ts canRead by memberId; accepted in cac6bd02), so these defaults are what keep the read on the turn.
+ */
+const ROOM_TOOLS = join(HIGHTEA_ROOT, "packages/hicloud-cf-chat/src/mcp-room-tools.ts")
+if (!existsSync(ROOM_TOOLS)) {
+  throw new Error(`tribe-ahp contract: Hightea's room tools ${ROOM_TOOLS} are missing; ${CURE}`)
+}
+const roomTools = (await import(ROOM_TOOLS)) as {
+  createChatMcpTools?: (ports: unknown) => ReadonlyArray<{
+    name: string
+    inputSchema: {
+      properties: Record<string, { type?: string; minimum?: number; maximum?: number }>
+      required: string[]
+      additionalProperties: boolean
+    }
+    execute: (
+      args: unknown,
+      principal: unknown,
+    ) => Promise<{ isError?: boolean; content: Array<{ text?: string }>; structuredContent?: unknown }>
+  }>
+}
+if (roomTools.createChatMcpTools === undefined) {
+  throw new Error(`tribe-ahp contract: ${ROOM_TOOLS} at Hightea ${HEAD} no longer exports createChatMcpTools`)
+}
+const TURN_ROOM = "room_turn"
+const TURN_ROOT = "msg_root"
+const asked: Array<{ port: string; roomId?: string; rootMessageId?: string; limit?: number }> = []
+const message = (id: string, author: string, body: string, rootMessageId: string | null) => ({
+  id,
+  roomId: TURN_ROOM,
+  rootMessageId,
+  authorMemberId: author,
+  authorKind: "person",
+  body,
+  mentions: [],
+  pageMentions: [],
+  deliveryId: null,
+  isTurnReply: false,
+  changeSeq: 1,
+  createdAt: `2026-12-11T22:0${id.slice(-1)}:00.000Z`,
+  editedAt: null,
+  deleted: false,
+  attachments: [],
+  automaticReason: null,
+})
+const ports = new Proxy(
+  {
+    canRead: async (_principal: unknown, roomId: string) => {
+      asked.push({ port: "canRead", roomId })
+      return { ok: true }
+    },
+    room: (roomId: string) => ({
+      thread: async (input: { rootMessageId: string; limit?: number }) => {
+        asked.push({
+          port: "thread",
+          roomId,
+          rootMessageId: input.rootMessageId,
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+        })
+        return {
+          ok: true,
+          value: {
+            root: message("msg_1", "mem_ana", "@Scout can you check the deploy?", null),
+            thread: { replyCount: 1 },
+            replies: { items: [message("msg_2", "mem_bo", "seconded", TURN_ROOT)], older: null, more: false },
+          },
+        }
+      },
+    }),
+    members: async (ids: readonly string[]) =>
+      new Map(ids.map((id) => [id, { name: id === "mem_ana" ? "Ana" : "Bo", kind: "person", owner: null }])),
+    seen: async () => {},
+  } as Record<string, unknown>,
+  {
+    get(target, name) {
+      if (typeof name === "string" && !(name in target)) {
+        return () => {
+          throw new Error(`thread_read asked the port ${name}, which this contract does not stub`)
+        }
+      }
+      return target[name as string]
+    },
+  },
+)
+const threadRead = roomTools.createChatMcpTools(ports).find((tool) => tool.name === "thread_read")
+if (threadRead === undefined) throw new Error(`tribe-ahp contract: Hightea ${HEAD} serves no thread_read tool`)
+const principal = {
+  workspaceId: "ws",
+  memberId: "mem_scout",
+  kind: "agent",
+  ownerMemberId: "mem_ana",
+  deliveryId: "d1",
+  turn: {
+    deliveryId: "d1",
+    memberId: "mem_scout",
+    roomId: TURN_ROOM,
+    messageId: TURN_ROOT,
+    triggeringMessageIds: ["msg_1"],
+  },
+}
+
+describe("#40107: the room read at wake is the thread_read Hightea answers for the turn", () => {
+  test("the request is one tools/call thread_read whose arguments Hightea's schema takes, with no roomId or messageId", () => {
+    const request = threadReadRequest()
+    expect(request.method).toBe("tools/call")
+    expect(request.params.name).toBe(threadRead.name)
+    const args: Record<string, unknown> = request.params.arguments
+    const schema = threadRead.inputSchema
+    expect(schema.additionalProperties, at("thread_read's schema")).toBe(false)
+    for (const required of schema.required) expect(args, at(`required ${required}`)).toHaveProperty(required)
+    for (const [key, value] of Object.entries(args)) {
+      const property = schema.properties[key]
+      expect(property, at(`thread_read takes ${key}`)).toBeDefined()
+      if (property?.type === "integer") {
+        expect(Number.isInteger(value), at(key)).toBe(true)
+        expect(value as number, at(key)).toBeGreaterThanOrEqual(property.minimum ?? -Infinity)
+        expect(value as number, at(key)).toBeLessThanOrEqual(property.maximum ?? Infinity)
+      }
+    }
+    // The pin: Hightea's defaults, not Tribe, name the room and thread (mcp-room-tools.ts:594-597).
+    expect(Object.keys(args)).not.toContain("roomId")
+    expect(Object.keys(args)).not.toContain("messageId")
+    expect(Object.keys(THREAD_READ_ARGUMENTS)).toEqual(Object.keys(args))
+    const source = readFileSync(ROOM_TOOLS, "utf8")
+    expect(source, at("readThread's turn defaults")).toContain(
+      'stringArg("thread_read", given, "roomId", false) ?? principal.turn.roomId',
+    )
+    expect(source, at("readThread's turn defaults")).toContain(
+      'stringArg("thread_read", given, "messageId", false) ?? principal.turn.messageId',
+    )
+  })
+
+  test("Hightea runs it for the turn's own room and thread, and Tribe reads the answer it gives", async () => {
+    asked.length = 0
+    const answer = await threadRead.execute(threadReadRequest().params.arguments, principal)
+    expect(answer.isError, at(`thread_read refused: ${answer.content[0]?.text ?? ""}`)).not.toBe(true)
+    expect(asked, at("the reads Hightea made")).toEqual([
+      { port: "canRead", roomId: TURN_ROOM },
+      { port: "thread", roomId: TURN_ROOM, rootMessageId: TURN_ROOT, limit: THREAD_READ_ARGUMENTS.limit },
+      { port: "canRead", roomId: TURN_ROOM },
+    ])
+    expect(parseThreadRead({ jsonrpc: "2.0", id: 1, result: answer }), at("Tribe's read of the answer")).toEqual({
+      ok: true,
+      olderUnread: false,
+      messages: [
+        { at: "2026-12-11T22:01:00.000Z", author: "Ana", text: "@Scout can you check the deploy?" },
+        { at: "2026-12-11T22:02:00.000Z", author: "Bo", text: "seconded" },
+      ],
+    })
+    // The text form alone (a door that drops structuredContent) reads the same.
+    const { structuredContent: _dropped, ...textOnly } = answer
+    expect(parseThreadRead({ jsonrpc: "2.0", id: 1, result: textOnly })).toMatchObject({ ok: true })
   })
 })
