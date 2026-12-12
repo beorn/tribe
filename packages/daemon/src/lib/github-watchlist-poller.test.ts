@@ -111,7 +111,7 @@ it("records completed GitHub ticks only when enabled and preserves silence on hu
   const warnSpy = vi.spyOn(console, "warn").mockImplementation(capture)
   const errorSpy = vi.spyOn(console, "error").mockImplementation(capture)
   const expectedLine =
-    /github-watchlist-poll: (skipped tick|run overran|run failed)|github watchlist: primary rate limit hit|github: watchlist only, anonymous reads|watchlist: \S+github-watchlist\.json, polled every/u
+    /github-watchlist-poll: (skipped tick|run overran|run failed)|github watchlist: (primary rate limit hit|skipped this slot)|github: watchlist only, anonymous reads|watchlist: \S+github-watchlist\.json, polled every/u
   let stop = githubPlugin.start(api)
 
   try {
@@ -229,6 +229,59 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
     const firing = incidentLines.filter((line) => line.state === "firing")
     expect(firing.map((line) => `${line.condition}:${line.owner}:${line.summary}`)).toEqual([
       "poll-failed:@chief:github rate limit low (5/60 remaining)",
+    ])
+  })
+
+  it("skips a pass the shared anonymous budget cannot carry and says so once, on the third slot", async () => {
+    const clock = { now: T0 }
+    const paths: string[] = []
+    const { poller, watchlistPath } = makePoller((path) => {
+      paths.push(path)
+      return path === "/rate_limit"
+        ? { status: 200, data: { resources: { core: { remaining: 3, limit: 60 } } }, remaining: 3 }
+        : openIssue(path)
+    }, clock)
+    addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#287", owner: "@dev/15", operatorFollows: false })
+
+    for (let slot = 0; slot < 3; slot++) {
+      const out = await poller.pollOnce()
+      expect(out.skipped).toBe(true)
+      expect(out.errors).toEqual([])
+      clock.now += 60_000
+    }
+    // One watched item needs up to 4 calls, so 3 left is never a pass: no item read is even attempted.
+    expect(paths.filter((path) => path !== "/rate_limit")).toEqual([])
+    expect(incidentLines.map((line) => `${line.condition}:${line.state}:${line.owner}`)).toEqual([
+      "poll-failed:firing:@chief",
+    ])
+    expect(incidentLines[0]?.summary).toBe("github watchlist starved: shared anonymous budget 3/60 left")
+  })
+
+  it("polls anyway when the budget probe itself is refused, and clears starvation on a clean pass", async () => {
+    const clock = { now: T0 }
+    let remaining = 3
+    let probeRefused = false
+    const { poller, watchlistPath } = makePoller((path) => {
+      if (path === "/rate_limit") {
+        if (probeRefused) return { status: 500 }
+        return { status: 200, data: { resources: { core: { remaining, limit: 60 } } }, remaining }
+      }
+      return { ...openIssue(path), remaining }
+    }, clock)
+    addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#287", owner: "@dev/15", operatorFollows: false })
+
+    for (let slot = 0; slot < 3; slot++) {
+      expect((await poller.pollOnce()).skipped).toBe(true)
+      clock.now += 60_000
+    }
+    probeRefused = true
+    expect((await poller.pollOnce()).skipped).toBe(false)
+    remaining = 60
+    clock.now += 60_000
+    await poller.pollOnce()
+    expect(incidentLines.map((line) => `${line.condition}:${line.state}`)).toEqual([
+      "poll-failed:firing",
+      "poll-failed:resolved",
     ])
   })
 

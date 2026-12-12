@@ -32,6 +32,21 @@ export const GITHUB_RATE_LIMIT_LOW_FRACTION = 0.1
  */
 export const GITHUB_RATE_LIMIT_FALLBACK_PAUSE_MS = 30 * 60_000
 
+/**
+ * The free probe the poller reads before a pass. GitHub's anonymous budget is 60 calls an
+ * hour per public IP, and this host shares its IP with every other unauthenticated caller, so the
+ * watchlist must fit in whatever is left instead of racing to a 403: one read per slot, no cost.
+ */
+export const GITHUB_RATE_LIMIT_PROBE_PATH = "/rate_limit"
+/** Worst case per watched item: issue + comments, and reviews + review comments for a PR. */
+export const GITHUB_WATCHLIST_CALLS_PER_ITEM = 4
+/** Slots a budget-starved poller skips before it says so once; under 3 x the 10 min interval. */
+export const GITHUB_BUDGET_SKIPS_BEFORE_INCIDENT = 3
+
+interface GitHubRateLimitPayload {
+  readonly resources?: { readonly core?: { readonly remaining?: number; readonly limit?: number } }
+}
+
 export interface GitHubIssuePayload {
   readonly number: number
   readonly title: string
@@ -113,6 +128,8 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
   const expiryMs = options.expiryMs ?? GITHUB_WATCHLIST_EXPIRY_MS
   const incidentOwner = options.incidentOwner?.trim() || "@chief"
   let nextAllowedPollAtMs = 0
+  /** Consecutive slots skipped because the shared budget could not carry a pass. */
+  let budgetSkips = 0
   // The persisted rate-limit horizon (#44339): survives daemon restarts, so a restart inside a
   // limit window neither re-polls from cold nor re-pages the same episode.
   let persistedPauseUntilMs = options.cursorStore.state.rateLimitPausedUntilMs ?? 0
@@ -212,6 +229,66 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
         clearIncidentIfOpen("github watchlist: no watched items; clearing prior poll-failed incident")
         return { skipped: false, polledItems: 0, notificationsSent: 0, expiredTargets: [], errors: [] }
       }
+
+      // the shared-budget follow-up: the anonymous budget is per public IP and shared with every other unauthenticated
+      // caller on it, so read the free /rate_limit probe first and skip a pass the budget cannot
+      // carry. Skipping is not a mute: three skipped slots raise one incident that names the budget.
+      const needed = items.length * GITHUB_WATCHLIST_CALLS_PER_ITEM
+      let budgetRemaining: number | undefined
+      let budgetTotal: number | undefined
+      let probeLimit: RateLimitInfo | null = null
+      try {
+        const probe = await options.fetchJson<GitHubRateLimitPayload>(GITHUB_RATE_LIMIT_PROBE_PATH)
+        budgetRemaining = probe.data?.resources?.core?.remaining
+        budgetTotal = probe.data?.resources?.core?.limit
+      } catch (err) {
+        // A probe refused for the rate limit is itself the answer: nothing is left this hour.
+        probeLimit = rateLimitInfoOf(err)
+        if (probeLimit !== null) budgetRemaining = 0
+        else
+          options.log?.debug?.(
+            `github watchlist: budget probe failed: ${err instanceof Error ? err.message : String(err)}`,
+          )
+      }
+      if (budgetRemaining !== undefined && budgetRemaining < needed) {
+        if (probeLimit !== null) {
+          const pauseUntilMs = probeLimit.resetAtMs ?? nowMs + GITHUB_RATE_LIMIT_FALLBACK_PAUSE_MS
+          if (pauseUntilMs > nextAllowedPollAtMs) nextAllowedPollAtMs = pauseUntilMs
+          if (pauseUntilMs > persistedPauseUntilMs) {
+            persistedPauseUntilMs = pauseUntilMs
+            options.cursorStore.save({
+              items: options.cursorStore.state.items,
+              rateLimitPausedUntilMs: persistedPauseUntilMs,
+            })
+          }
+        }
+        budgetSkips++
+        const budget = `${budgetRemaining}/${budgetTotal ?? "?"}`
+        // The tick is alive and recorded; only an actual refusal or prolonged starvation pages.
+        options.pollHealth.report("watchlist", {
+          errors: [],
+          repoCount: items.length,
+          rateLimit: probeLimit,
+          rateLimitRemaining: budgetRemaining,
+          rateLimitTotal: budgetTotal,
+        })
+        options.log?.info?.(
+          `github watchlist: skipped this slot — shared anonymous budget ${budget} left, a pass needs up to ${needed}`,
+        )
+        if (probeLimit !== null) {
+          raiseIncident(
+            `github watchlist ${probeLimit.kind} rate limit hit`,
+            `github watchlist: budget probe refused at ${budget}`,
+          )
+        } else if (budgetSkips === GITHUB_BUDGET_SKIPS_BEFORE_INCIDENT) {
+          const warnLine =
+            `github watchlist: starved ${budgetSkips} slots — the host's shared anonymous budget is ${budget}, ` +
+            `a pass needs up to ${needed}; another unauthenticated caller on this IP is spending it`
+          raiseIncident(`github watchlist starved: shared anonymous budget ${budget} left`, warnLine)
+        }
+        return { skipped: true, polledItems: 0, notificationsSent: 0, expiredTargets: [], errors: [] }
+      }
+      budgetSkips = 0
 
       const errors: PollError[] = []
       let rateLimit: RateLimitInfo | null = null
