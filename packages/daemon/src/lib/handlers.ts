@@ -6349,10 +6349,7 @@ export function readAttentionProjection(
  * indexes, so it seeks the older non-partial (topic, ts) index instead — still
  * bounded per topic, never a table scan.
  */
-export function topicPreFilter(
-  topics: string[],
-  paramPrefix = "$topic",
-): { conditions: string[]; params: Record<string, string> } | null {
+export function topicPreFilter(topics: string[]): { conditions: string[]; params: Record<string, string> } | null {
   if (topics.includes("*")) return null
   const literals: string[] = []
   const prefixes: string[] = []
@@ -6365,18 +6362,18 @@ export function topicPreFilter(
   const conditions: string[] = []
   const params: Record<string, string> = {}
   if (literals.length === 1) {
-    conditions.push(`topic = ${paramPrefix}0`)
-    params[`${paramPrefix}0`] = literals[0]!
+    conditions.push("topic = $topic0")
+    params.$topic0 = literals[0]!
   } else if (literals.length > 1) {
-    conditions.push(`topic IN (${literals.map((_, i) => `${paramPrefix}${i}`).join(", ")})`)
+    conditions.push(`topic IN (${literals.map((_, i) => `$topic${i}`).join(", ")})`)
     literals.forEach((literal, i) => {
-      params[`${paramPrefix}${i}`] = literal
+      params[`$topic${i}`] = literal
     })
   }
   prefixes.forEach((prefix, i) => {
-    conditions.push(`topic GLOB ${paramPrefix}Glob${i}`)
+    conditions.push(`topic GLOB $topicGlob${i}`)
     // GLOB reads `?` and `[` as metachars even on the literal part.
-    params[`${paramPrefix}Glob${i}`] = `${prefix.replace(/[?[]/g, (c) => (c === "?" ? "[?]" : "[[]"))}*`
+    params[`$topicGlob${i}`] = `${prefix.replace(/[?[]/g, (c) => (c === "?" ? "[?]" : "[[]"))}*`
   })
   return conditions.length === 0 ? null : { conditions, params }
 }
@@ -6391,18 +6388,12 @@ function querySnapshotRows(
   const scanMatches = eligiblePage || filters.topics.length > 0
   const budget = filters.limit + (eligiblePage ? 1 : 0)
   const conditions = ["kind != 'event'"]
-  // 44818 — the same filters over the archive tier. `messages_archive.seq` is the
-  // original live `rowid` (retention's archive-move copies `rowid AS seq`), so one
-  // rowid order and one cursor span both tiers; every filter below keeps an
-  // archive index under it (`idx_messages_archive_{topic,sender,recipient}_seq`).
-  const archiveConditions = ["kind != 'event'"]
   const params: Record<string, number | string> = {
     $limit: scanMatches ? TRIBE_FETCH_TOPICS_WINDOW : filters.limit,
   }
 
   if (filters.since !== null) {
     conditions.push("rowid > $since")
-    archiveConditions.push("seq > $since")
     params.$since = filters.since
   }
   // 29947 — an older bound. A `--before` read starts BELOW the newest visible
@@ -6411,31 +6402,22 @@ function querySnapshotRows(
   // reversed), matching every other snapshot read.
   if (filters.before !== null) {
     conditions.push("rowid < $before")
-    archiveConditions.push("seq < $before")
     params.$before = filters.before
   } else if (filters.since === null && scanMatches) {
     conditions.push("rowid < $before")
-    archiveConditions.push("seq < $before")
     params.$before = Number.MAX_SAFE_INTEGER
   }
   if (filters.withPeer !== null) {
-    // A peer conversation is two directions. Spelled as an IN conjunction rather than an OR so the
-    // planner takes one index seek per sender: SQLite's OR optimization refuses partial indexes, and
-    // an unserved OR on the archive would walk every row (44818).
-    const peerPair = "sender IN ($self, $peer) AND recipient IN ($self, $peer) AND sender <> recipient"
-    conditions.push(peerPair)
-    archiveConditions.push(peerPair)
+    conditions.push("((sender = $self AND recipient = $peer) OR (sender = $peer AND recipient = $self))")
     params.$self = filters.currentName
     params.$peer = filters.withPeer
   }
   if (filters.from !== null) {
     conditions.push("sender = $from")
-    archiveConditions.push("sender = $from")
     params.$from = filters.from
   }
   if (filters.to !== null) {
     conditions.push("recipient = $to")
-    archiveConditions.push("recipient = $to")
     params.$to = filters.to
   }
   // 44817 — topics are a SQL pre-filter, not a post-scan. The glob itself
@@ -6446,26 +6428,14 @@ function querySnapshotRows(
     conditions.push(`(${topicFilter.conditions.join(" OR ")})`)
     Object.assign(params, topicFilter.params)
   }
-  const archiveTopicFilter = filters.topics.length > 0 ? topicPreFilter(filters.topics, "$aTopic") : null
-  if (archiveTopicFilter !== null) {
-    archiveConditions.push(`(${archiveTopicFilter.conditions.join(" OR ")})`)
-    Object.assign(params, archiveTopicFilter.params)
-  }
 
   const order = filters.since !== null ? "ASC" : "DESC"
   const query = ctx.db.prepare(
     assertSingleStatement(`
       SELECT id, rowid, type, sender, recipient, content, bead_id, ref, reply, ts, delivery, topic, room_id, summary,
-             attention_required, wakes_owner, is_incident, sender_authority, session_id, request, 0 AS body_archived
+             attention_required, wakes_owner, is_incident, sender_authority, session_id, request
       FROM messages
       WHERE ${conditions.join("\n        AND ")}
-      UNION ALL
-      SELECT id, seq AS rowid, type, sender, recipient, '' AS content, bead_id, ref, reply, ts, delivery, topic, room_id,
-             summary, attention_required, 0 AS wakes_owner, is_incident, sender_authority, session_id, request,
-             1 AS body_archived
-      FROM messages_archive
-      WHERE ${archiveConditions.join("\n        AND ")}
-        AND NOT EXISTS (SELECT 1 FROM messages AS hot WHERE hot.id = messages_archive.id)
       ORDER BY rowid ${order}
       LIMIT $limit
     `),
