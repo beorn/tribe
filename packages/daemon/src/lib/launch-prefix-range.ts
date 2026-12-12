@@ -18,16 +18,25 @@
  * (an empty prefix matches everything, so a range cannot narrow it, and the
  * caller must not silently turn that into a query matching nothing).
  */
+const MAX_CODE_POINT = 0x10ffff
+
 export function derivedLaunchPrefixUpperBound(prefix: string): string | null {
   if (prefix.length === 0) return null
   const codePoints = [...prefix]
-  const last = codePoints[codePoints.length - 1]
-  if (last === undefined) return null
+  // A trailing U+10FFFF has no in-range successor, and appending another maximum
+  // character does NOT bound the prefix from above: a longer string that begins
+  // with the prefix differs at the next position with a SMALLER code point, so it
+  // sorts before `prefix + U+10FFFF` and the append would drop it. Carry into the
+  // last smaller code point instead.
+  while (codePoints.length > 0 && codePoints[codePoints.length - 1]!.codePointAt(0) === MAX_CODE_POINT) {
+    codePoints.pop()
+  }
+  const last = codePoints.pop()
+  if (last === undefined) return null // every code point is U+10FFFF: no upper bound exists
   const lastCode = last.codePointAt(0)
   if (lastCode === undefined) return null
-  // U+10FFFF is the highest code point, so it has no in-range successor. Step
-  // up to the next representable string instead by appending, which still
-  // bounds the prefix from above.
-  if (lastCode >= 0x10ffff) return `${prefix}\u{10FFFF}`
-  return codePoints.slice(0, -1).join("") + String.fromCodePoint(lastCode + 1)
+  // Surrogates (U+D800..U+DFFF) are not scalar values; step over the gap.
+  const next = lastCode + 1
+  const successor = next >= 0xd800 && next <= 0xdfff ? 0xe000 : next
+  return codePoints.join("") + String.fromCodePoint(successor)
 }

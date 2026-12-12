@@ -2660,6 +2660,47 @@ describe("dispatcher durable log projection", () => {
       reply_prefix: "ball-rescue:v1:",
     })
   })
+
+  it("applies a combined prefix filter with a tied timestamp and a limit deterministically", async () => {
+    const harness = createDispatcherHarness()
+    cleanup = harness.dispose
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => 5_000_000)
+    try {
+      harness.sendWithRef("ball-controller:v1:tie-a")
+      harness.sendWithRef("ball-controller:v1:tie-b")
+      harness.sendWithRef("another-controller:v1:tie-c")
+      harness.sendReply("ball-rescue:v1:tie-d")
+      // A ref whose prefix ends in the maximum scalar and whose next scalar is also the maximum:
+      // an appended bound would drop it.
+      harness.sendWithRef("z\u{10FFFF}\u{10FFFF}tail")
+      const id = (sql: string, value: string) =>
+        (harness.db.prepare(sql).get(value) as { id: string }).id
+      const tieA = id("SELECT id FROM messages WHERE ref = ?", "ball-controller:v1:tie-a")
+      const tieB = id("SELECT id FROM messages WHERE ref = ?", "ball-controller:v1:tie-b")
+      const tieD = id("SELECT id FROM messages WHERE reply = ?", "ball-rescue:v1:tie-d")
+      const maxSuffix = id("SELECT id FROM messages WHERE ref = ?", "z\u{10FFFF}\u{10FFFF}tail")
+      const log = async (params: Record<string, unknown>) =>
+        parseResult<{ messages: Array<{ id: string }> }>(
+          await harness.dispatcher.handleRequest(
+            { jsonrpc: "2.0", id: "tied-prefix-log", method: "cli_log", params },
+            "conn-log",
+          ),
+        )
+      // All four rows share one `ts`. Newest-first limited to 2 is the two highest rowids, reversed to ascending.
+      expect(
+        (await log({ ref_prefix: "ball-controller:v1:", reply_prefix: "ball-rescue:v1:", limit: 2 })).messages.map(
+          (message) => message.id,
+        ),
+      ).toEqual([tieB, tieD])
+      expect((await log({ ref_prefix: "ball-controller:v1:", reply_prefix: "ball-rescue:v1:" })).messages).toHaveLength(3)
+      expect((await log({ ref_prefix: "ball-controller:v1:", limit: 10 })).messages.map((m) => m.id)).toEqual([tieA, tieB])
+      expect(
+        (await log({ ref_prefix: "z\u{10FFFF}", all: true })).messages.map((message) => message.id),
+      ).toEqual([maxSuffix])
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
 })
 
 describe("dispatcher session announcement recovery (@ag/tribe/21052/19442)", () => {

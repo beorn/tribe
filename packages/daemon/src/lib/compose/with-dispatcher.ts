@@ -4355,13 +4355,25 @@ export function withDispatcher<
             }
             const filters: string[] = []
             const values: Array<string | number> = []
+            // 34062: a prefix is a bytewise range on a BINARY-collated column, not `substr(col,1,length(?)) = ?`.
+            // No index can serve the substr form, so a no-match prefix walked all of `messages` (~10.6 s live)
+            // and queued every other call behind it on the single event loop to the 10 s client timeout. The
+            // partial indexes `idx_messages_ref` / `idx_messages_reply` (database.ts) serve this range.
+            const rangeFor = (column: "ref" | "reply", prefix: string): string => {
+              const upper = derivedLaunchPrefixUpperBound(prefix)
+              // An all-U+10FFFF prefix has no upper bound; the lower bound alone still narrows it.
+              if (upper === null) {
+                values.push(prefix)
+                return `${column} >= ?`
+              }
+              values.push(prefix, upper)
+              return `${column} >= ? AND ${column} < ?`
+            }
             if (refPrefix) {
-              filters.push("substr(ref, 1, length(?)) = ?")
-              values.push(refPrefix, refPrefix)
+              filters.push(rangeFor("ref", refPrefix))
             }
             if (replyPrefix) {
-              filters.push("substr(reply, 1, length(?)) = ?")
-              values.push(replyPrefix, replyPrefix)
+              filters.push(rangeFor("reply", replyPrefix))
             }
             const where = filters.length > 0 ? ` WHERE ${filters.join(" OR ")}` : ""
             const limitSql = all ? "" : " LIMIT ?"
@@ -4374,7 +4386,7 @@ export function withDispatcher<
               .prepare(
                 assertSingleStatement(`SELECT id, type, sender, recipient, kind, content, bead_id, ref,
                         ts, delivery, topic, room_id, request, reply, summary
-                 FROM messages${where} ORDER BY ts DESC${limitSql}`),
+                 FROM messages${where} ORDER BY ts DESC, rowid DESC${limitSql}`),
               )
               .all(...values) as Array<{ id: string; ts: number }>
             if (refPrefix) {

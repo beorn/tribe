@@ -392,6 +392,12 @@ export function openDatabase(path: string): Database {
   // #43449: send admission's recent-senders directory (RECENT_SENDERS_SQL) reads this index INDEXED BY, as a
   // covering range over the 4-hour window. Without it the UNION walked all of idx_messages_sender_ts on every send.
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_ts_sender ON messages(ts, sender)")
+  // 34062: `tribe log --ref-prefix/--reply-prefix` filtered with `substr(col,1,length(?)) = ?`, which no
+  // index can serve. A no-match prefix walked all of `messages` (~10.6 s live) and, on the single event
+  // loop, queued every other call behind it to the 10 s client timeout. The handler now range-seeks
+  // `col >= p AND col < upper(p)`, which these partial indexes serve (planner: SEARCH ... (col>? AND col<?)).
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_ref ON messages(ref) WHERE ref IS NOT NULL")
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(reply) WHERE reply IS NOT NULL")
   // `messages` has idx_messages_recipient_kind, but the archive had no
   // recipient-led index, so the per-session inbox-lag "oldest actionable"
   // probe walked the archive from the session's cursor — a full 872k-row scan
