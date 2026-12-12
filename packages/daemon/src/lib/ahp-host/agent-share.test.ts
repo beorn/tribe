@@ -440,3 +440,29 @@ it("#40107: a redial that does not cure the stale aliases raises AHP_ALIASES_STA
   expect(raised[0]).toMatchObject({ state: "firing", owner: "@chief" })
   expect(raised[0]!.summary).toContain("mem_file7")
 })
+
+// @cto dcca4452: the redial latch held a failed set B after the seats went back to the proven set A, so a new move to
+// B got no fresh redial. Back on A ends the mismatch; the next move to B redials once again.
+it("#40107: after a failed redial for B and a return to the proven A, a new move to B redials once more", async () => {
+  const host = await sharedHost([{ seat: "@dev/7", memberId: "mem_file7" }])
+  host.setInstallation({ agentBindings: [{ memberId: "mem_bound", nativeAgentId: "@dev/7" }] })
+  await host.start()
+  // Redials ask no proof, so Hightea keeps the proven set A (no aliases) throughout.
+  host.setInstallation(undefined)
+  const firing = () =>
+    host.alerts.filter((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "firing").length
+  expect((await host.share("unbind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
+  await until(() => firing() === 1, "the first stale-alias alert, for B")
+  expect(initializes(host)).toHaveLength(2)
+  // Back to A: the bound member serves the seat again, so the seats match the proof.
+  expect((await host.share("bind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
+  await until(
+    () => host.alerts.some((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "resolved"),
+    "the stale-alias alert resolved on A",
+  )
+  // B again: a fresh mismatch, so one fresh redial.
+  expect((await host.share("unbind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
+  await until(() => initializes(host).length === 3, "the fresh redial for B")
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(initializes(host), "one redial per continuous mismatch").toHaveLength(3)
+})
