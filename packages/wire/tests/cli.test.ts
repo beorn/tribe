@@ -2739,7 +2739,7 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
   })
 
   // #44472 — `tribe log --id`: one message by id is a snapshot lookup, so the
-  // verb reuses the fetch handler (receipt:false) and prints the FULL body,
+  // verb reuses the fetch handler (and sends no receipt key) and prints the FULL body,
   // unlike the 120-character cut in a recent-log line.
   it("log --id prints one message's full body from the fetch snapshot read", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tribe-wire-log-id-"))
@@ -2801,7 +2801,9 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       // not a mailbox acknowledgement.
       expect(seen.method).toBe("cli_session_fetch_read_v1")
       expect(seen.params?.ids).toEqual([messageId])
-      expect(seen.params?.receipt).toBe(false)
+      // #44694: the snapshot boundary refuses `receipt` when the key is present at all, false included, so
+      // the verb sends none; the fake socket would otherwise echo an answer over the real refusal.
+      expect(Object.prototype.hasOwnProperty.call(seen.params ?? {}, "receipt")).toBe(false)
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
       rmSync(dir, { recursive: true, force: true })

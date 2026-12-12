@@ -745,9 +745,10 @@ export function tribeLogScope(count: number, limit: number, all: boolean): strin
 /**
  * `tribe log --id` — one message by id, human-readable. A single message is a
  * snapshot lookup, so this reuses the fetch handler (the verb that owns ids)
- * instead of adding a second id path to `cli_log`. It passes `receipt: false`:
- * inspecting a message is not the act of acknowledging a mailbox, so the read
- * never moves the cursor or marks a row read.
+ * instead of adding a second id path to `cli_log`. It sends NO receipt key:
+ * inspecting a message is not the act of acknowledging a mailbox, and the
+ * authenticated snapshot boundary refuses `receipt` (false included) by name
+ * because a snapshot read never moves the cursor or marks a row read (#44694).
  */
 async function cmdLogById(
   rawIds: string,
@@ -764,7 +765,7 @@ async function cmdLogById(
     console.error("tribe log: --id needs at least one message id")
     process.exit(2)
   }
-  const payload = await fetchSnapshotPayload({ ids, receipt: false })
+  const payload = await fetchSnapshotPayload({ ids })
   if (payload === null) return
   const events = Array.isArray(payload.events) ? (payload.events as Array<Record<string, unknown>>) : []
   const unknown = Array.isArray(payload.settlement_unknown_ids)
