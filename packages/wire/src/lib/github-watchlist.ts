@@ -14,6 +14,8 @@ import { TRIBE_NAME_ENV, TRIBE_SESSION_NAME_ENV } from "../launch-environment.ts
 import { readIdentityTokenFromEnvironment, readUnverifiedTokenClaims } from "./identity-token.ts"
 
 export const GITHUB_WATCHLIST_MAX_ITEMS = 100
+export const GITHUB_WATCHLIST_MIN_POLL_INTERVAL_MS = 60_000
+
 export const GITHUB_WATCHLIST_EXPIRY_DAYS = 14
 export const GITHUB_WATCHLIST_EXPIRY_MS = GITHUB_WATCHLIST_EXPIRY_DAYS * 24 * 60 * 60 * 1000
 
@@ -53,11 +55,57 @@ export interface GitHubWatchlistState {
   readonly entries: readonly GitHubWatchEntry[]
 }
 
+const WATCH_INTERVAL_UNITS_MS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const
+
+/**
+ * Parse `--interval` for `tribe watch add`: `off` (or `none`/`never`) clears a per-item cadence, and a
+ * duration such as `90m`, `24h`, `1d` or plain milliseconds must be at least one minute.
+ */
+export function parseWatchIntervalDuration(text: string): number | null {
+  const trimmed = text.trim().toLowerCase()
+  if (trimmed === "off" || trimmed === "none" || trimmed === "never") return null
+  const match = /^(\d+)\s*(ms|s|m|h|d)?$/u.exec(trimmed)
+  const amount = match?.[1] === undefined ? Number.NaN : Number(match[1])
+  const unit = (match?.[2] ?? "ms") as keyof typeof WATCH_INTERVAL_UNITS_MS
+  const intervalMs = Number.isSafeInteger(amount) ? amount * WATCH_INTERVAL_UNITS_MS[unit] : Number.NaN
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < GITHUB_WATCHLIST_MIN_POLL_INTERVAL_MS) {
+    throw new Error(
+      `--interval must be "off" or a duration of at least ${GITHUB_WATCHLIST_MIN_POLL_INTERVAL_MS} ms ` +
+        `(for example 90m, 24h, 1d); got "${text}"`,
+    )
+  }
+  return intervalMs
+}
+
+/** Render a per-item cadence the way `--interval` accepts it: `1d`, `90m`, or `60000ms`. */
+export function formatWatchInterval(intervalMs: number): string {
+  for (const [unit, ms] of [
+    ["d", WATCH_INTERVAL_UNITS_MS.d],
+    ["h", WATCH_INTERVAL_UNITS_MS.h],
+    ["m", WATCH_INTERVAL_UNITS_MS.m],
+    ["s", WATCH_INTERVAL_UNITS_MS.s],
+  ] as const) {
+    if (intervalMs % ms === 0) return `${intervalMs / ms}${unit}`
+  }
+  return `${intervalMs}ms`
+}
+
+function checkedPollInterval(intervalMs: number): number {
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < GITHUB_WATCHLIST_MIN_POLL_INTERVAL_MS) {
+    throw new Error(`pollIntervalMs must be an integer of at least ${GITHUB_WATCHLIST_MIN_POLL_INTERVAL_MS} ms`)
+  }
+  return intervalMs
+}
 export interface AddGitHubWatchInput {
   readonly target: string
   readonly owner: string
   readonly operatorFollows?: boolean
   readonly now?: string
+  /**
+   * A number sets the per-item poll cadence, `null` clears it, and leaving it out keeps the existing
+   * cadence on an update (and no cadence on a new entry).
+   */
+  readonly pollIntervalMs?: number | null
 }
 
 export interface AddGitHubWatchResult {
@@ -281,7 +329,7 @@ export function parseGitHubWatchlistState(bytes: string, path: string): GitHubWa
       raw.pollIntervalMs !== undefined &&
       (typeof raw.pollIntervalMs !== "number" ||
         !Number.isSafeInteger(raw.pollIntervalMs) ||
-        raw.pollIntervalMs < 60_000)
+        raw.pollIntervalMs < GITHUB_WATCHLIST_MIN_POLL_INTERVAL_MS)
     ) {
       throw watchlistError(path, `entry[${i}].pollIntervalMs must be an integer of at least 60000 ms when present`)
     }
@@ -369,6 +417,12 @@ export function addGitHubWatchEntry(
     if (existing === undefined) {
       throw new Error(`Internal watchlist index error for ${parsed.canonical}`)
     }
+    const nextInterval =
+      input.pollIntervalMs === null
+        ? undefined
+        : input.pollIntervalMs === undefined
+          ? existing.pollIntervalMs
+          : checkedPollInterval(input.pollIntervalMs)
     const updated: GitHubWatchEntry = {
       kind: parsed.kind,
       target: parsed.canonical,
@@ -377,7 +431,7 @@ export function addGitHubWatchEntry(
       owner,
       operatorFollows: input.operatorFollows ?? existing.operatorFollows,
       addedAt: existing.addedAt,
-      ...(existing.pollIntervalMs !== undefined ? { pollIntervalMs: existing.pollIntervalMs } : {}),
+      ...(nextInterval === undefined ? {} : { pollIntervalMs: nextInterval }),
     }
     const nextEntries = [...current.entries]
     nextEntries[existingIndex] = updated
@@ -409,6 +463,9 @@ export function addGitHubWatchEntry(
     owner,
     operatorFollows: input.operatorFollows ?? false,
     addedAt: now,
+    ...(input.pollIntervalMs === undefined || input.pollIntervalMs === null
+      ? {}
+      : { pollIntervalMs: checkedPollInterval(input.pollIntervalMs) }),
   }
   const nextState: GitHubWatchlistState = { entries: [...current.entries, entry] }
   writeWatchlistAtomic(path, nextState)
