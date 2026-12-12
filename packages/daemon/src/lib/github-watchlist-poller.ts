@@ -123,6 +123,24 @@ function maxId(items: readonly { readonly id: number }[]): number {
   return max
 }
 
+/**
+ * Whether one watched item is due on this tick. An explicit `pollIntervalMs` on the entry gates it on
+ * the cursor's last successful poll (a first poll, or a cursor without a readable instant, is always due);
+ * an entry without the field is due every tick, exactly as before.
+ */
+export function watchItemDue(
+  entry: GitHubWatchEntry,
+  cursors: Readonly<Record<string, WatchedItemCursor>>,
+  nowMs: number,
+): boolean {
+  const interval = entry.pollIntervalMs
+  if (interval === undefined) return true
+  const last = cursors[watchEntryKey(entry)]?.lastPollAt
+  if (last === undefined) return true
+  const lastMs = Date.parse(last)
+  return !Number.isFinite(lastMs) || nowMs - lastMs >= interval
+}
+
 export function createWatchlistPoller(options: WatchlistPollerOptions): WatchlistPoller {
   const now = options.now ?? Date.now
   const expiryMs = options.expiryMs ?? GITHUB_WATCHLIST_EXPIRY_MS
@@ -230,10 +248,20 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
         return { skipped: false, polledItems: 0, notificationsSent: 0, expiredTargets: [], errors: [] }
       }
 
+      // A per-item cadence (#watchlist): an item that is not due is not read, and a pass with nothing due
+      // does not even probe the shared budget — otherwise a daily watch would raise a starvation incident
+      // on every 10-minute tick while the item itself is not due.
+      const dueItems = items.filter((entry) => watchItemDue(entry, options.cursorStore.state.items, nowMs))
+      if (dueItems.length === 0) {
+        budgetSkips = 0
+        options.log?.debug?.("github watchlist: no watched item is due this slot; nothing read")
+        return { skipped: true, polledItems: 0, notificationsSent: 0, expiredTargets: [], errors: [] }
+      }
+
       // the shared-budget follow-up: the anonymous budget is per public IP and shared with every other unauthenticated
       // caller on it, so read the free /rate_limit probe first and skip a pass the budget cannot
       // carry. Skipping is not a mute: three skipped slots raise one incident that names the budget.
-      const needed = items.length * GITHUB_WATCHLIST_CALLS_PER_ITEM
+      const needed = dueItems.length * GITHUB_WATCHLIST_CALLS_PER_ITEM
       let budgetRemaining: number | undefined
       let budgetTotal: number | undefined
       let probeLimit: RateLimitInfo | null = null
@@ -267,7 +295,7 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
         // The tick is alive and recorded; only an actual refusal or prolonged starvation pages.
         options.pollHealth.report("watchlist", {
           errors: [],
-          repoCount: items.length,
+          repoCount: dueItems.length,
           rateLimit: probeLimit,
           rateLimitRemaining: budgetRemaining,
           rateLimitTotal: budgetTotal,
@@ -315,7 +343,7 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       }
 
       let polledItems = 0
-      for (const entry of items) {
+      for (const entry of dueItems) {
         const number = entry.number
         if (number === undefined) continue
         const key = watchEntryKey(entry)

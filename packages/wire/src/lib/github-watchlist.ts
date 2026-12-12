@@ -40,6 +40,13 @@ export interface GitHubWatchEntry {
   readonly owner: string
   readonly operatorFollows: boolean
   readonly addedAt: string
+  /**
+   * Optional per-item minimum time between polls, in milliseconds, at least one minute.
+   * The poller's tick stays at its interval, but an item is only read when this much time has passed
+   * since its last successful poll, and a pass with nothing due does not probe the shared budget at all.
+   * Used for upstream items another unauthenticated caller starves the anonymous budget for (#watchlist).
+   */
+  readonly pollIntervalMs?: number
 }
 
 export interface GitHubWatchlistState {
@@ -270,6 +277,14 @@ export function parseGitHubWatchlistState(bytes: string, path: string): GitHubWa
     if (typeof raw.addedAt !== "string" || Number.isNaN(Date.parse(raw.addedAt))) {
       throw watchlistError(path, `entry[${i}].addedAt must be a valid ISO-8601 timestamp`)
     }
+    if (
+      raw.pollIntervalMs !== undefined &&
+      (typeof raw.pollIntervalMs !== "number" ||
+        !Number.isSafeInteger(raw.pollIntervalMs) ||
+        raw.pollIntervalMs < 60_000)
+    ) {
+      throw watchlistError(path, `entry[${i}].pollIntervalMs must be an integer of at least 60000 ms when present`)
+    }
     if (seenKeys.has(parsedTarget.key)) {
       throw watchlistError(path, `contains duplicate entry for ${parsedTarget.canonical}`)
     }
@@ -282,6 +297,7 @@ export function parseGitHubWatchlistState(bytes: string, path: string): GitHubWa
       owner: raw.owner.trim(),
       operatorFollows: raw.operatorFollows,
       addedAt: raw.addedAt,
+      ...(raw.pollIntervalMs !== undefined ? { pollIntervalMs: raw.pollIntervalMs } : {}),
     })
   }
   return { entries }
@@ -361,6 +377,7 @@ export function addGitHubWatchEntry(
       owner,
       operatorFollows: input.operatorFollows ?? existing.operatorFollows,
       addedAt: existing.addedAt,
+      ...(existing.pollIntervalMs !== undefined ? { pollIntervalMs: existing.pollIntervalMs } : {}),
     }
     const nextEntries = [...current.entries]
     nextEntries[existingIndex] = updated
