@@ -51,10 +51,17 @@ import {
 import type { TribeClientApi } from "../plugin-api.ts"
 import { bindingsPath } from "./bindings.ts"
 import type { SeatWaker } from "./contract.ts"
-import { HOST_PING, HOST_PONG } from "./frames.ts"
+import { HOST_PING, HOST_PONG, localAgentId } from "./frames.ts"
 import { registerOperation } from "./operations.ts"
 import { createHostTables } from "./tables.ts"
-import { AHP_HOST_ALERT_EMITTER, createAhpHostPlugin, teamAlertSubject } from "./index.ts"
+import {
+  AHP_HOST_ALERT_EMITTER,
+  type AhpHostPluginOptions,
+  COMPUTER_PAIRING_CAPABILITY,
+  createAhpHostPlugin,
+  teamAlertSubject,
+} from "./index.ts"
+import { computerShareProofBytes } from "./pairing.ts"
 import { mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { seatLane } from "./seat-lane.ts"
 import { SEAT_FILE_NAME } from "./seats.ts"
@@ -230,7 +237,7 @@ function joinFolder(
 const PRESENT = ["@dev/7", "@dev/4"]
 
 /** The plugin as daemon-run.ts wires it (a seat lane per team), with recording fakes for the waker and the door. */
-function startHost(root: string, options: { rescanMs?: number } = {}) {
+function startHost(root: string, options: { rescanMs?: number; pairing?: AhpHostPluginOptions["pairing"] } = {}) {
   const logs: string[] = []
   const alerts: Array<Record<string, unknown>> = []
   const changes: Array<{ up: boolean; workspaceId: string }> = []
@@ -284,7 +291,8 @@ function startHost(root: string, options: { rescanMs?: number } = {}) {
     dir: root,
     writeAlert: (line) => alerts.push(JSON.parse(line) as Record<string, unknown>),
     lane: (team) => {
-      const lane = seatLane({ dir: team.dir, log, pollMs: 20 })
+      // As daemon-run.ts wires it: the team's own folder, and condition 4's alias recomputation with the one key.
+      const lane = seatLane({ dir: team.dir, log, pollMs: 20, localAgentId: team.localAgentId })
       lanes.set(team.workspaceId, lane)
       return lane
     },
@@ -292,6 +300,7 @@ function startHost(root: string, options: { rescanMs?: number } = {}) {
     link: { log, jitter: () => 0.5 },
     sessions: { waker, fetch },
     ...(options.rescanMs === undefined ? {} : { rescanMs: options.rescanMs }),
+    ...(options.pairing === undefined ? {} : { pairing: options.pairing }),
   })
   expect(plugin.unavailableReason?.()).toBeUndefined()
   expect(plugin.available()).toBe(true)
@@ -861,3 +870,222 @@ function migrateLegacyLayoutPartially(from: string, to: string): void {
   mkdirSync(dirname(to), { recursive: true, mode: 0o700 })
   linkSync(from, to)
 }
+
+/**
+ * T5's one fake Hightea origin: the Gateway for every workspace at /gateway/<ws>/host (each challenges for its own
+ * workspace and host), and the computer-approvals routes (device request, share, register) a pair runs against.
+ */
+function fakeHighteaOrigin(hosts: Record<string, string>, registered: { workspaceId: string; workspaceSlug: string; hostId: string }) {
+  const sockets = new Map<string, Array<Bun.ServerWebSocket<{ workspaceId: string }>>>()
+  const frames = new Map<string, Frame[]>()
+  const authorizations = new Map<string, Array<string | null>>()
+  const calls: Array<{ path: string; body: Record<string, unknown> }> = []
+  let registers = 0
+  let asked = 0
+  const server = Bun.serve<{ workspaceId: string }>({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request, srv) {
+      const path = new URL(request.url).pathname
+      const gateway = /^\/gateway\/([^/]+)\/host$/u.exec(path)
+      if (gateway !== null) {
+        const workspaceId = decodeURIComponent(gateway[1]!)
+        if (hosts[workspaceId] === undefined) return new Response("no such workspace", { status: 404 })
+        authorizations.set(workspaceId, [...(authorizations.get(workspaceId) ?? []), request.headers.get("authorization")])
+        return srv.upgrade(request, { data: { workspaceId } }) ? undefined : new Response("no", { status: 400 })
+      }
+      const body = (await request.json()) as Record<string, unknown>
+      calls.push({ path, body })
+      if (path === "/api/computer-approvals") {
+        return Response.json({
+          requestId: "car_RRRRRRRRRRRRRRRRRRRRRRRR",
+          deviceSecret: "S".repeat(43),
+          expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        })
+      }
+      if (path === "/api/computer-approvals/share") return Response.json({ ok: true })
+      if (path === "/api/computer-approvals/register") {
+        // The first poll finds the share not settled yet, as Hightea answers while the approval commits.
+        if (++registers === 1) return Response.json({ error: { code: "HOST_REGISTRATION_UNSETTLED" } }, { status: 503 })
+        return Response.json({ ...registered, state: "registered" })
+      }
+      return new Response("not found", { status: 404 })
+    },
+    websocket: {
+      open(ws) {
+        const { workspaceId } = ws.data
+        const list = [...(sockets.get(workspaceId) ?? []), ws]
+        sockets.set(workspaceId, list)
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: `initialize:${String(list.length)}`,
+            method: "initialize",
+            params: {
+              protocolVersions: ["1.1.0"],
+              _meta: {
+                "x-hh/computer-installation": {
+                  challenge: `conn-${workspaceId}-${String(list.length)}`,
+                  workspaceId,
+                  hostId: hosts[workspaceId],
+                },
+              },
+            },
+          }),
+        )
+      },
+      message(ws, message) {
+        if (String(message) === HOST_PING) return void ws.send(HOST_PONG)
+        const { workspaceId } = ws.data
+        frames.set(workspaceId, [...(frames.get(workspaceId) ?? []), JSON.parse(String(message)) as Frame])
+      },
+    },
+  })
+  cleanups.push(() => void server.stop(true))
+  const origin = `http://127.0.0.1:${String(server.port)}`
+  const framesOf = (workspaceId: string) => frames.get(workspaceId) ?? []
+  const ask = async (workspaceId: string, method: string, params: unknown): Promise<Frame> => {
+    const ws = sockets.get(workspaceId)?.at(-1)
+    if (ws === undefined) throw new Error(`${workspaceId} has no socket`)
+    const id = `${workspaceId}-ask:${String(++asked)}`
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+    await until(() => framesOf(workspaceId).some((frame) => frame.id === id), `${workspaceId}'s answer to ${method}`)
+    return framesOf(workspaceId).find((frame) => frame.id === id)!
+  }
+  return { origin, sockets, framesOf, authorizations, calls, ask }
+}
+
+const APPROVAL_REF = `csa_${"A".repeat(32)}`
+const pairOp = (input: Record<string, unknown>) => ({ channel: "x-hh-pairing://", operationId: "pair", input })
+
+describe("#44572 S3: pairing a second team from the first team's link", () => {
+  it("T5: a pair op on team A's link pairs team B through the approvals routes, writes teams/B and dials B at once, no restart", async () => {
+    const root = freshRoot()
+    const hightea = fakeHighteaOrigin(
+      { ws_team_a: "host_a", ws_team_b: "host_b" },
+      { workspaceId: "ws_team_b", workspaceSlug: "team-b", hostId: "host_b" },
+    )
+    joinFolder(root, { workspaceId: "ws_team_a", hostId: "host_a", origin: hightea.origin } as Gateway, {
+      slug: "team-a",
+      home: true,
+      seats: [{ seat: "@dev/7", memberId: "mem_a7" }],
+    })
+    // No rescan inside this test: only the pairing's onRegistered can start B.
+    const host = startHost(root, { rescanMs: 60_000, pairing: { sleep: async () => {} } })
+    await until(() => host.upCount("ws_team_a") === 1, "A up")
+    const initialize = hightea.framesOf("ws_team_a").find((frame) => frame.id === "initialize:1")
+    expect((initialize?.result as { _meta: { capabilities: string[] } })._meta.capabilities).toContain(
+      COMPUTER_PAIRING_CAPABILITY,
+    )
+    const signer = host.plugin.installation()
+    const input = {
+      approvalRef: APPROVAL_REF,
+      accountId: "acct_owner",
+      computerId: signer.keyId,
+      workspaceId: "ws_team_b",
+      workspaceSlug: "team-b",
+    }
+    const answer = await hightea.ask("ws_team_a", "x-ahpd/invokeOperation", pairOp(input))
+    // gateway.ts #relayWorkspacePairing reads exactly {status: "accepted"}.
+    expect(answer).toMatchObject({ result: { status: "accepted" } })
+    await until(() => host.upCount("ws_team_b") === 1, "B linked without a restart", 5_000)
+    expect(host.plugin.teams()).toEqual(["ws_team_a", "ws_team_b"])
+    // The share was signed over Hightea's exact tuple by the one installation key.
+    const share = hightea.calls.find((call) => call.path === "/api/computer-approvals/share")!.body
+    expect(share).not.toHaveProperty("workspaceSlug")
+    const bytes = computerShareProofBytes({
+      accountId: "acct_owner",
+      computerId: signer.keyId,
+      workspaceId: "ws_team_b",
+      approvalRef: APPROVAL_REF,
+      requestId: "car_RRRRRRRRRRRRRRRRRRRRRRRR",
+      credentialDigest: String(share.credentialDigest),
+    })
+    const key = ensureInstallationKey({ dir: root })
+    expect(verify(null, bytes, createPublicKey(key), Buffer.from(String(share.signature), "base64url"))).toBe(true)
+    // B's folder: its own secret (the credential the register presented), a non-home record, no pending pair left.
+    const b = teamPaths(root, "ws_team_b")
+    const registerBody = hightea.calls.filter((call) => call.path === "/api/computer-approvals/register").at(-1)!.body
+    const credential = (registerBody.registration as { credentialSecret: string }).credentialSecret
+    expect(credential).toBe(`Bearer ${readHostSecret(b)}`)
+    expect(`sha256:${createHash("sha256").update(readHostSecret(b)).digest("hex")}`).toBe(share.credentialDigest)
+    expect(readJoinRecord(b)).toMatchObject({ workspaceId: "ws_team_b", hostId: "host_b", slug: "team-b", home: false })
+    expect(existsSync(joinPath(b.dir, "pairing.json"))).toBe(false)
+    expect(existsSync(joinPath(b.dir, "installation-key"))).toBe(false)
+    expect(statSync(b.secret).mode & 0o777).toBe(0o600)
+    expect(hightea.authorizations.get("ws_team_b")).toEqual([credential])
+    // B proves with the same key and asserts no origin (A is home); A's link never moved.
+    await until(() => hightea.framesOf("ws_team_b").some((frame) => frame.id === "initialize:1"), "B's initialize answer")
+    const proofB = hightea.framesOf("ws_team_b").find((frame) => frame.id === "initialize:1")
+    const installation = (proofB?.result as { _meta: Record<string, Proof> })._meta["x-hh/computer-installation"]!
+    expect(installation.publicKey).toBe(signer.publicKey)
+    expect(installation.originWorkspaceId).toBeUndefined()
+    expect(hightea.sockets.get("ws_team_a")).toHaveLength(1)
+    // No line names the device secret or the bearer.
+    for (const line of host.logs) {
+      expect(line).not.toContain("S".repeat(43))
+      expect(line).not.toContain(readHostSecret(b))
+    }
+  })
+
+  it("condition 7 end to end: a pair naming another computer, the receiving team, or a joined team is refused by name; nothing is asked or written", async () => {
+    const { root, a, b, host } = await twoTeams()
+    const signer = host.plugin.installation()
+    const base = { approvalRef: APPROVAL_REF, accountId: "acct_owner", computerId: signer.keyId, workspaceSlug: "team-c" }
+    const foreign = await a.ask(
+      "x-ahpd/invokeOperation",
+      pairOp({ ...base, computerId: `${"B".repeat(42)}A`, workspaceId: "ws_team_c" }),
+    )
+    expect(foreign.error).toMatchObject({ code: -32000, message: "COMPUTER_PAIRING_SCOPE_MISMATCH" })
+    const own = await a.ask("x-ahpd/invokeOperation", pairOp({ ...base, workspaceId: a.workspaceId }))
+    expect(own.error).toMatchObject({ code: -32000, message: "COMPUTER_PAIRING_OWN_WORKSPACE" })
+    const joined = await a.ask("x-ahpd/invokeOperation", pairOp({ ...base, workspaceId: b.workspaceId }))
+    expect(joined.error).toMatchObject({ code: -32000, message: "COMPUTER_PAIRING_OWN_WORKSPACE" })
+    expect(existsSync(teamPaths(root, "ws_team_c").dir)).toBe(false)
+    expect(readdirSync(joinPath(root, "teams")).sort()).toEqual([a.workspaceId, b.workspaceId])
+  })
+})
+
+describe("#44572 condition 4: a share naming a local agent alias", () => {
+  const share = (memberId: string, local: string) => ({
+    channel: "x-hh-pairing://",
+    operationId: "agent-share",
+    input: { action: "bind", memberId, localAgentId: local },
+  })
+
+  it("binds only on an exact recomputation of localAgentId(key, memberId) over this team's seats", async () => {
+    const { root, a, host } = await twoTeams()
+    const key = ensureInstallationKey({ dir: root })
+    const answer = await a.ask("x-ahpd/invokeOperation", share("mem_share", localAgentId(key, "mem_a7")))
+    expect(answer).toMatchObject({ result: { status: "accepted" } })
+    // The alias named seat @dev/7 (mem_a7's seat in A's seat file). The binding takes the seat from the seat file's
+    // member, so A's proof set moves and MED4 redials; this fake Gateway's next initialize carries no bindings, so the
+    // store is read from the log line the bind wrote, not from the file after the redial.
+    expect(host.logs).toContain("ahp-host: Hightea bound member mem_share to seat @dev/7")
+    await until(() => a.opened.length === 2, "A redials for the moved alias set")
+  })
+
+  it("refuses LOCAL_AGENT_UNKNOWN for another team's member's alias, a near miss, or an alias no seat has; binds nothing", async () => {
+    const { root, a, b, host } = await twoTeams()
+    const key = ensureInstallationKey({ dir: root })
+    const exact = localAgentId(key, "mem_a7")
+    const nearMiss = `${exact.slice(0, -1)}${exact.endsWith("A") ? "B" : "A"}`
+    for (const local of [localAgentId(key, "mem_b7"), nearMiss, localAgentId(key, "mem_nobody"), exact.toLowerCase()]) {
+      const answer = await a.ask("x-ahpd/invokeOperation", share("mem_x", local))
+      expect(answer.result, local).toBeUndefined()
+      expect(answer.error, local).toMatchObject({ code: -32000, message: "LOCAL_AGENT_UNKNOWN" })
+    }
+    // B's own member's alias binds on B, never on A: aliases resolve only within the receiving team.
+    expect(await b.ask("x-ahpd/invokeOperation", share("mem_y", localAgentId(key, "mem_b7")))).toMatchObject({
+      result: { status: "accepted" },
+    })
+    const held = (dir: string) =>
+      existsSync(bindingsPath(dir))
+        ? (JSON.parse(readFileSync(bindingsPath(dir), "utf8")) as { bindings: unknown[] }).bindings
+        : []
+    expect(held(teamPaths(root, a.workspaceId).dir)).toEqual([])
+    expect(host.logs.filter((line) => line.includes("Hightea bound member"))).toEqual([
+      "ahp-host: Hightea bound member mem_y to seat @dev/7",
+    ])
+  })
+})

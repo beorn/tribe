@@ -42,9 +42,11 @@ import {
   createEdgeAlertEmitter,
   formatAlertSyncLine,
 } from "tribe-wire/lib/alert-observation"
-import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
+import { type HostTables, HostRefusal, type ReplyPoster, type SeatRoster, type SeatWaker } from "./contract.ts"
 import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
-import { type InstallationSigner, installationSigner, resourceNotServed } from "./frames.ts"
+import { type InstallationSigner, installationSigner, localAgentId, resourceNotServed, tribeHostName } from "./frames.ts"
+import { registerOperation } from "./operations.ts"
+import { type PairingDeps, PairingRefusal, Pairings } from "./pairing.ts"
 import { type HostLink, type HostLinkOptions, realTimers, startHostLink, terminalMeaning } from "./link.ts"
 import {
   type AhpHostJoinRecord,
@@ -138,6 +140,8 @@ export interface TeamInfo {
   readonly workspaceId: string
   readonly dir: string
   readonly record: AhpHostJoinRecord
+  /** This installation's alias for a member (frames.ts localAgentId with the one key; condition 4's recomputation). */
+  readonly localAgentId: (memberId: string) => string
 }
 
 /**
@@ -185,7 +189,13 @@ export interface AhpHostPluginOptions {
   readonly sessions?: { readonly waker?: SeatWaker; readonly poster?: ReplyPoster; readonly fetch?: ReplyFetch }
   /** How often `teams/` is rescanned for joined and left teams, in ms (default 5000, the seat poll's). */
   readonly rescanMs?: number
+  /** #44572 S3 test seams for the pairing (pairing.ts): its fetch, clock, sleep and machine label. */
+  readonly pairing?: Partial<Pick<PairingDeps, "fetch" | "now" | "sleep" | "hostName">>
 }
+
+/** hi-ahp-ext COMPUTER_PAIRING_CAPABILITY and COMPUTER_PAIRING_OPERATION. */
+export const COMPUTER_PAIRING_CAPABILITY = "computer-pairing@1"
+export const COMPUTER_PAIRING_OPERATION = "pair"
 
 /** Nobody is a seat: a team's roster until its lane 2 is wired. */
 const NO_SEATS: SeatRoster = {
@@ -409,6 +419,11 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
   let api: TribeClientApi | undefined
   let waker: SeatWaker | undefined
   let rescanTimer: ReturnType<typeof setInterval> | undefined
+  /**
+   * #44572 S3: one pairing custody per Hightea origin (pairing.json records its origin, so each resumes only its own).
+   * Made when the first team of that origin starts, which also restores that origin's pending pairs; closed at stop.
+   */
+  const pairings = new Map<string, Pairings>()
   let alertSyncTimer: unknown
   const runningSessions = (workspaceId?: string): SessionHost | undefined => {
     if (workspaceId !== undefined) return teams.get(workspaceId)?.host
@@ -416,7 +431,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     for (const team of teams.values()) return team.host
     return undefined
   }
-  return {
+  const plugin: AhpHostPlugin = {
     name: "ahp-host",
     available: () => check(true) === undefined,
     unavailableReason: () => check(false),
@@ -441,6 +456,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       }
     },
   }
+  return plugin
 
   function startHost(startApi: TribeClientApi): () => void {
     api = startApi
@@ -488,6 +504,8 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       rescanTimer = undefined
       if (alertSyncTimer !== undefined) syncTimers.clear(alertSyncTimer)
       alertSyncTimer = undefined
+      for (const custody of pairings.values()) custody.close()
+      pairings.clear()
       for (const workspaceId of teams.keys()) stopTeam(workspaceId, "the host stopped")
       api = undefined
       waker = undefined
@@ -567,7 +585,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     if (api === undefined || waker === undefined) throw new Error("the host is not started")
     sweepStrayTemps(folder.paths.dir)
     const { secret, record } = readTeam(folder)
-    const info: TeamInfo = { workspaceId: record.workspaceId, dir: folder.paths.dir, record }
+    const info: TeamInfo = {
+      workspaceId: record.workspaceId,
+      dir: folder.paths.dir,
+      record,
+      localAgentId: (memberId) => localAgentId((installationKey ??= ensureInstallationKey({ dir: root })), memberId),
+    }
     const label = teamLabel(record)
     const subject = teamAlertSubject(record)
     // Every line this team says names it: several teams share one daemon log.
@@ -627,6 +650,21 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       registerHostLists(tables, record.workspaceId)
       for (const register of options.registrations ?? []) register(tables)
       for (const register of lane?.registrations ?? []) register(tables)
+      // #44572 S3 (computer-pairing@1): a pair op on this team's link pairs another team of this origin. Refusals answer
+      // by the pairing's own code; the Gateway reads {status: "accepted"} (gateway.ts #relayWorkspacePairing).
+      tables.capability({ capability: COMPUTER_PAIRING_CAPABILITY, enabled: () => true })
+      const custody = pairingsFor(record.origin, record.workspaceId, teamLog)
+      registerOperation(tables, COMPUTER_PAIRING_OPERATION, async (params) => {
+        const input = typeof params === "object" && params !== null ? (params as { input?: unknown }).input : undefined
+        try {
+          await custody.accept(input)
+        } catch (error) {
+          if (error instanceof PairingRefusal) throw new HostRefusal(error.code, error.message)
+          throw error
+        }
+        teamLog.info(`ahp-host: team ${label} accepted a pair; the new team starts once Hightea registers it`)
+        return { status: "accepted" }
+      })
       /** The members the last proof aliased, and the differing set already redialed for: one redial per change. */
       let proven: string | undefined
       let redialedFor: string | undefined
@@ -724,6 +762,32 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
   }
 
   /** Condition 6: the migrated team has linked from its new folder, so the root's old files move into left/. */
+  /** The pairing custody for `origin`, made (and its pending pairs restored) on first use. */
+  function pairingsFor(origin: string, receivingWorkspaceId: string, teamLog: { info(line: string): void; error(line: string): void }): Pairings {
+    const held = pairings.get(origin)
+    if (held !== undefined) return held
+    const custody = new Pairings({
+      origin,
+      receivingWorkspaceId,
+      joinedWorkspaceIds: () => plugin.joinedWorkspaceIds(),
+      installation: plugin.installation(),
+      teamsDir: teamsDir(root),
+      hostName: options.pairing?.hostName ?? tribeHostName()?.name ?? "This host",
+      pluginVersion: TRIBE_HOST_SERVER_INFO.version,
+      ahpdVersion: TRIBE_HOST_SERVER_INFO.version,
+      ...(options.pairing?.fetch === undefined ? {} : { fetch: options.pairing.fetch }),
+      ...(options.pairing?.now === undefined ? {} : { now: options.pairing.now }),
+      ...(options.pairing?.sleep === undefined ? {} : { sleep: options.pairing.sleep }),
+      log: { info: (line) => teamLog.info(line), warn: (line) => teamLog.error(line), error: (line) => teamLog.error(line) },
+      onRegistered: (team) => plugin.teamRegistered(team),
+    })
+    pairings.set(origin, custody)
+    custody.restore().catch((error: unknown) => {
+      teamLog.error(`ahp-host: COMPUTER_PAIRING_REGISTRATION_FAILED: the pending pairs in ${teamsDir(root)} could not be restored: ${describe(error)}`)
+    })
+    return custody
+  }
+
   function retireLegacy(workspaceId: string, teamLog: { info(line: string): void; error(line: string): void }): void {
     try {
       const moved = retireLegacyFiles(root, workspaceId)

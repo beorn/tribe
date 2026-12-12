@@ -363,7 +363,7 @@ const tribe = withRuntime<typeof withSignalsShape>({
         accountlyPlugin,
         hookLatencyPlugin,
         ...ahpHostPlugins({
-          lane: (team) => seatLane({ dir: team.dir, log: seatLog }),
+          lane: (team) => seatLane({ dir: team.dir, log: seatLog, localAgentId: team.localAgentId }),
           socket: partialShape.config.socketPath,
         }),
       ],

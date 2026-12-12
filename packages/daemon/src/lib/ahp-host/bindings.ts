@@ -221,6 +221,21 @@ export interface AgentShareOptions {
    */
   readonly presence: () => readonly string[]
   readonly log: (level: "info" | "error", line: string) => void
+  /**
+   * #44572 (@cto/hightea condition 4): this team's local agents by alias: localAgentId(key, memberId) recomputed for
+   * each of this team's seats that names a memberId, to that seat. A share naming {localAgentId} binds only on an exact
+   * match here; absent, or no match, it is LOCAL_AGENT_UNKNOWN and binds nothing.
+   */
+  readonly localAgents?: () => ReadonlyMap<string, string>
+}
+
+/** The seat a share's local alias names in this team (exact match), or a refusal by name; never a guess. */
+function resolveLocalAgent(localAgentId: string, options: Pick<AgentShareOptions, "localAgents">): string {
+  const seat = options.localAgents?.().get(localAgentId)
+  if (seat === undefined) {
+    throw new HostRefusal("LOCAL_AGENT_UNKNOWN", `this Tribe host has no local agent ${localAgentId} in this team`)
+  }
+  return seat
 }
 
 /**
@@ -233,7 +248,13 @@ export interface AgentShareOptions {
 export function applyAgentShare(input: AgentShareInput, options: AgentShareOptions): { readonly status: "accepted" } {
   const { store, roster, log } = options
   const accepted = { status: "accepted" } as const
-  const native = input.nativeAgentId
+  if (input.localAgentId !== undefined && input.action === "unbind") {
+    // An unbind by alias that names no seat here holds no binding: accepted, nothing changes.
+    const seat = options.localAgents?.().get(input.localAgentId)
+    return seat === undefined ? accepted : applyAgentShare({ action: "unbind", memberId: input.memberId, nativeAgentId: seat }, options)
+  }
+  // #44572 condition 4: a local alias resolves to this team's seat by exact recomputation, or is refused by name.
+  const native = input.localAgentId === undefined ? input.nativeAgentId : resolveLocalAgent(input.localAgentId, options)
   if (input.action === "unbind") {
     if (native !== undefined && store.remove({ memberId: input.memberId, nativeAgentId: native })) {
       log("info", `ahp-host: Hightea unbound member ${input.memberId} from seat ${native}`)
@@ -241,8 +262,7 @@ export function applyAgentShare(input: AgentShareInput, options: AgentShareOptio
     return accepted
   }
   if (native === undefined) {
-    // This host binds by native id only: its aliases prove its seat-file members, never a seat to share (#40107).
-    throw new HostRefusal("LOCAL_AGENT_UNKNOWN", `this Tribe host has no local agent ${String(input.localAgentId)}`)
+    throw new HostRefusal("LOCAL_AGENT_UNKNOWN", "the share names no local agent")
   }
   if (roster.bySeat(native) === undefined) {
     if (options.presence().includes(native)) {

@@ -322,7 +322,7 @@ it("agent-share refuses by Hightea's own codes: unknown native (live session or 
   )
   expect(
     refusedWith(
-      await host.ask("x-ahpd/invokeOperation", { channel: "x-hh-pairing://", operationId: "pair", input: {} }),
+      await host.ask("x-ahpd/invokeOperation", { channel: "x-hh-pairing://", operationId: "unpair", input: {} }),
     ),
   ).toBe("OPERATION_NOT_ALLOWLISTED")
 })
