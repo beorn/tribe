@@ -210,6 +210,35 @@ it("initialize's agentBindings replace the stored set whole: a stale binding sto
   })
 })
 
+it("initialize drops a binding to an absent seat, says it once, and a seat added later does not inherit it", async () => {
+  const host = await sharedHost([{ seat: "@dev/7" }])
+  host.setInstallation({
+    agentBindings: [
+      { memberId: "mem_7", nativeAgentId: "@dev/7" },
+      { memberId: "mem_gone", nativeAgentId: "@dev/8" },
+    ],
+  })
+  await host.start()
+  const dropped = host.logs.filter((line) => line.includes("mem_gone"))
+  expect(dropped).toHaveLength(1)
+  expect(dropped[0]).toContain("mem_gone→@dev/8")
+  expect(JSON.parse(readFileSync(bindingsPath(host.paths.dir), "utf8"))).toEqual({
+    v: 1,
+    bindings: [{ memberId: "mem_7", nativeAgentId: "@dev/7" }],
+  })
+  writeFileSync(
+    joinPath(host.paths.dir, SEAT_FILE_NAME),
+    JSON.stringify({ v: 1, workspaceId: WORKSPACE, seats: [{ seat: "@dev/7" }, { seat: "@dev/8" }] }),
+  )
+  const deadline = Date.now() + 3_000
+  while (!(await host.list()).rows.some((row) => row.id === "@dev/8")) {
+    if (Date.now() > deadline) throw new Error("the seat file re-read never listed @dev/8")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  expect(refusedWith(await host.createSession("mem_gone"))).toBe("AGENT_NOT_MAPPED")
+  expect((await host.createSession("mem_7")).error).toBeUndefined()
+})
+
 it("an initialize challenge with no agentBindings is the empty set: every stored binding is dropped", async () => {
   const host = await sharedHost([{ seat: "@dev/7" }])
   writeFileSync(

@@ -274,7 +274,9 @@ export function registerAgentShare(tables: HostTables, options: () => AgentShare
 /**
  * Replace the store with an initialize's `agentBindings` (absent: the Gateway sent none, the empty set). A list this
  * host cannot read refuses the initialize COMPUTER_AGENT_RECONCILIATION_INVALID, as ahpd-ext-hi does, and changes
- * nothing. A binding to no seat is kept (a seat added later takes it) and said; a local alias binds nothing and is said.
+ * nothing. Only bindings to a seat the seat file lists now are kept (@cto/hightea, as ahpd-ext-hi reconcile drops an
+ * unknown target): the rest are said in one line and never stored, so a seat added later under the same name does not
+ * inherit that member; its owner shares it again. A local alias binds nothing and is said.
  */
 export function reconcileAgentBindings(raw: unknown, options: Omit<AgentShareOptions, "presence">): void {
   const read = parseAgentBindings(raw ?? [])
@@ -285,13 +287,14 @@ export function reconcileAgentBindings(raw: unknown, options: Omit<AgentShareOpt
       `ahp-host: LOCAL_AGENT_UNKNOWN: Hightea binds member ${memberId} to a local agent alias, which this Tribe host never asserts; it wakes nothing here`,
     )
   }
-  for (const binding of read.bindings) {
-    if (options.roster.bySeat(binding.nativeAgentId) !== undefined) continue
+  const kept = read.bindings.filter((binding) => options.roster.bySeat(binding.nativeAgentId) !== undefined)
+  const dropped = read.bindings.filter((binding) => !kept.includes(binding))
+  if (dropped.length > 0) {
     options.log(
       "error",
-      `ahp-host: LOCAL_AGENT_UNKNOWN: Hightea binds member ${binding.memberId} to ${binding.nativeAgentId}, which no seat in the seat file names; it wakes nothing until that seat is listed`,
+      `ahp-host: LOCAL_AGENT_UNKNOWN: dropped ${String(dropped.length)} binding(s) Hightea sent for seats the seat file does not list: ${dropped.map((binding) => `${binding.memberId}→${binding.nativeAgentId}`).join(", ")}; those members are not ready on this host until shared again`,
     )
   }
-  options.store.replace(read.bindings)
-  options.log("info", `ahp-host: Hightea's initialize set ${String(read.bindings.length)} agent binding(s)`)
+  options.store.replace(kept)
+  options.log("info", `ahp-host: Hightea's initialize set ${String(kept.length)} agent binding(s)`)
 }
