@@ -12,12 +12,15 @@
  * The one-team layout kept the team's four files at the root. {@link migrateLegacyLayout} moves them into
  * `teams/<workspaceId>/` on the host's first start, holding the host lock: each file is hard-linked (atomic, same
  * inode, nothing rewritten), then the join record is written there with `home: true`, last, so a crash midway leaves no
- * complete team folder and the next start finishes it. The root names stay until the new layout has linked once
- * ({@link retireLegacyFiles} then renames them into `left/legacy-<ts>/`), so an older Tribe could still be put back.
+ * complete team folder and the next start finishes it. The root names stay until the new layout has linked once, so an
+ * older Tribe could still be put back. Then ({@link retireLegacyFiles}, @cto/hightea 06da4169 on condition 6: after the
+ * move, exactly one name per secret) every root name that is a second name of its team file is unlinked, so host-secret
+ * and every other linked file keeps only its team-folder name; only the root join record (a separate file, no secret) is
+ * renamed into `left/legacy-<ts>/`.
  * `tribe ahp migrate --dry-run` prints {@link planMigration}'s steps and changes nothing.
  */
 import { createHash } from "node:crypto"
-import { existsSync, linkSync, readdirSync, renameSync, statSync } from "node:fs"
+import { existsSync, linkSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import {
   AhpHostFileError,
@@ -39,8 +42,11 @@ export const TEAM_FILES = ["host-secret", "ahp-seats.json", "bindings.json", "ho
 export const ROOT_FILES = ["installation-key", "host.lock.db", "host.lock.json"] as const
 
 export interface LayoutStep {
-  /** link: a second name for the same file; write: the join record with home; keep: stays where it is; retire: renamed into left/. */
-  readonly action: "link" | "write" | "keep" | "skip" | "retire"
+  /**
+   * link: a second name for the same file; write: the join record with home; keep: stays where it is; retire: renamed
+   * into left/; unlink: a root name that is a second name of its team file, removed so the file keeps one name.
+   */
+  readonly action: "link" | "write" | "keep" | "skip" | "retire" | "unlink"
   readonly from?: string
   readonly to: string
   readonly why: string
@@ -103,17 +109,26 @@ export function planMigration(root: string): MigrationPlan {
     why: "stays at the root: one key and one lock for every team",
   }))
   const later = (when: string): LayoutStep[] =>
-    TEAM_FILES.filter((name) => existsSync(join(root, name))).map((name) => ({
-      action: "retire",
-      from: join(root, name),
-      to: join(leftDir(root), "legacy-<ts>", name),
-      why: when,
-    }))
+    TEAM_FILES.filter((name) => existsSync(join(root, name))).map((name) =>
+      name === "host-join.json"
+        ? {
+            action: "retire",
+            from: join(root, name),
+            to: join(leftDir(root), "legacy-<ts>", name),
+            why: `${when}, then renamed into left/ (a separate record, no secret)`,
+          }
+        : {
+            action: "unlink",
+            from: join(root, name),
+            to: join(target.dir, name),
+            why: `${when}, then this second name is removed: the file keeps one name, its team folder's`,
+          },
+    )
   if (existsSync(target.join)) {
     return {
       state: "migrated",
       workspaceId: record.workspaceId,
-      steps: [...keep, ...later("kept until the moved team links once, then renamed into left/")],
+      steps: [...keep, ...later("kept until the moved team links once")],
     }
   }
   const steps: LayoutStep[] = []
@@ -137,7 +152,7 @@ export function planMigration(root: string): MigrationPlan {
   return {
     state: "pending",
     workspaceId: record.workspaceId,
-    steps: [...steps, ...keep, ...later("kept until the moved team links once, then renamed into left/")],
+    steps: [...steps, ...keep, ...later("kept until the moved team links once")],
   }
 }
 
@@ -173,15 +188,19 @@ export function migrateLegacyLayout(root: string): MigrationPlan {
 }
 
 /**
- * #44572 (@cto/hightea condition 6): once the migrated team has linked from its new folder, rename the root's old team
- * files into `left/legacy-<ts>/`. Only when the root record names `workspaceId` and that team's folder is complete; the
- * join record moves last, so a crash midway leaves it to retire the rest next time. Returns each move.
+ * #44572 (@cto/hightea condition 6, 06da4169: after the move, exactly one name per secret): once the migrated team has
+ * linked from its new folder, retire the root's old team files. A root name that is the same file as its team folder's
+ * (same device and inode: the migration's hard link), or a byte-equal copy of it, is unlinked, so the secret keeps
+ * exactly one name; a root file that differs (the join record, or bindings the running team has rewritten since) is
+ * renamed into `left/legacy-<ts>/`, never deleted. Only
+ * when the root record names `workspaceId` and that team's folder is complete; the join record goes last, so a crash
+ * midway leaves it to retire the rest next time. Returns each step taken.
  */
 export function retireLegacyFiles(
   root: string,
   workspaceId: string,
   now: Date = new Date(),
-): readonly { readonly from: string; readonly to: string }[] {
+): readonly { readonly from: string; readonly to: string; readonly action: "unlinked" | "renamed" }[] {
   const legacy = ahpHostPaths(root)
   if (!existsSync(legacy.join) || !existsSync(teamPaths(root, workspaceId).join)) return []
   let named: string
@@ -192,18 +211,48 @@ export function retireLegacyFiles(
     throw error
   }
   if (named !== workspaceId) return []
+  const team = teamPaths(root, workspaceId)
   const dest = join(leftDir(root), `legacy-${folderStamp(now)}`)
-  privateDir(leftDir(root))
-  privateDir(dest)
-  const moved: Array<{ from: string; to: string }> = []
+  const moved: Array<{ from: string; to: string; action: "unlinked" | "renamed" }> = []
   for (const name of TEAM_FILES) {
     const from = join(root, name)
     if (!existsSync(from)) continue
+    const kept = join(team.dir, name)
+    if (sameFile(from, kept) || sameBytes(from, kept)) {
+      // A second name of the team file (or a byte-equal copy), never other data: it keeps its one team-folder name.
+      // raw-delete-allow: a hard link's extra name; the same inode stays named in teams/<ws>/.
+      unlinkSync(from)
+      moved.push({ from, to: kept, action: "unlinked" })
+      continue
+    }
+    privateDir(leftDir(root))
+    privateDir(dest)
     const to = join(dest, name)
     renameSync(from, to)
-    moved.push({ from, to })
+    moved.push({ from, to, action: "renamed" })
   }
   return moved
+}
+
+/** Whether two files hold the same bytes (compared here, never returned or logged); a missing one holds none. */
+function sameBytes(a: string, b: string): boolean {
+  try {
+    return readFileSync(a).equals(readFileSync(b))
+  } catch (error) {
+    if (errnoCode(error) === "ENOENT") return false
+    throw error
+  }
+}
+
+/** Whether two paths name the same file (device and inode); a missing one names none. */
+function sameFile(a: string, b: string): boolean {
+  try {
+    const [one, two] = [statSync(a), statSync(b)]
+    return one.dev === two.dev && one.ino === two.ino
+  } catch (error) {
+    if (errnoCode(error) === "ENOENT") return false
+    throw error
+  }
 }
 
 export interface TeamFolder {

@@ -526,7 +526,10 @@ describe("#44572 one Tribe, two Hightea teams", () => {
     const left = leaveTeam(root, "team-b")
     expect(left).toMatchObject({ workspaceId: b.workspaceId, slug: "team-b", from: teamPaths(root, b.workspaceId).dir })
     expect(left.to).toMatch(/\/left\/ws_team_b-[0-9T:-]+Z$/u)
-    await until(() => b.closes() === 1, "B's link closed")
+    // B's seat file arrived after B linked, so B's link may have redialed once for its new alias set (pmr-1211-J MED 4):
+    // wait for the leave itself, then for B's last socket to close.
+    await until(() => !host.plugin.teams().includes(b.workspaceId), "B stopped by the rescan")
+    await until(() => b.closes() === b.opened.length, "B's link closed")
     expect(host.plugin.teams()).toEqual([a.workspaceId])
     expect(existsSync(teamPaths(root, b.workspaceId).dir)).toBe(false)
     expect(readdirSync(leftDir(root)).filter((name) => name.startsWith("ws_team_b-"))).toHaveLength(1)
@@ -746,7 +749,16 @@ describe("#44572 T6: migrating the one-team folder", () => {
     expect(out).toContain(
       `  keep   ${joinPath(root, "installation-key")}  (stays at the root: one key and one lock for every team)`,
     )
-    expect(out.filter((line) => line.startsWith("  retire "))).toHaveLength(4)
+    // @cto/hightea 06da4169: after the first link-up each linked file keeps one name (the root's is unlinked); only the
+    // root join record, a separate file with no secret, is renamed into left/.
+    for (const name of ["host-secret", SEAT_FILE_NAME, "bindings.json"]) {
+      expect(out).toContain(
+        `  unlink ${joinPath(root, name)} -> ${joinPath(team, name)}  (kept until the moved team links once, then this second name is removed: the file keeps one name, its team folder's)`,
+      )
+    }
+    expect(out.filter((line) => line.startsWith("  retire "))).toEqual([
+      `  retire ${joinPath(root, "host-join.json")} -> ${joinPath(leftDir(root), "legacy-<ts>", "host-join.json")}  (kept until the moved team links once, then renamed into left/ (a separate record, no secret))`,
+    ])
   })
 
   it("keeps the hostId, secret and key; is crash-idempotent; keeps the root files until retired; never migrates back", () => {
@@ -781,14 +793,16 @@ describe("#44572 T6: migrating the one-team folder", () => {
     for (const name of ["host-secret", "host-join.json", SEAT_FILE_NAME, "bindings.json"]) {
       expect(existsSync(joinPath(root, name))).toBe(true)
     }
-    // Retired once the team linked: into left/legacy-<ts>/, and the root stays an all-teams root.
+    // Retired once the team linked (06da4169: exactly one name per secret): each hard-linked root name is unlinked,
+    // never renamed into left/; only the root join record (no secret) is renamed there.
     const moved = retireLegacyFiles(root, "ws_prod", new Date("2026-12-12T08:00:00Z"))
-    expect(moved.map((move) => relative(root, move.to))).toEqual([
-      "left/legacy-2026-12-12T08-00-00Z/host-secret",
-      `left/legacy-2026-12-12T08-00-00Z/${SEAT_FILE_NAME}`,
-      "left/legacy-2026-12-12T08-00-00Z/bindings.json",
-      "left/legacy-2026-12-12T08-00-00Z/host-join.json",
+    expect(moved.map((move) => [move.action, relative(root, move.from), relative(root, move.to)])).toEqual([
+      ["unlinked", "host-secret", "teams/ws_prod/host-secret"],
+      ["unlinked", SEAT_FILE_NAME, `teams/ws_prod/${SEAT_FILE_NAME}`],
+      ["unlinked", "bindings.json", "teams/ws_prod/bindings.json"],
+      ["renamed", "host-join.json", "left/legacy-2026-12-12T08-00-00Z/host-join.json"],
     ])
+    expectOneNamePerSecret(root, "ws_prod")
     expect(planMigration(root).state).toBe("none")
     expect(migrateLegacyLayout(root).state).toBe("none")
     expect(readHostSecret(team)).toBe(secret)
@@ -813,8 +827,34 @@ describe("#44572 T6: migrating the one-team folder", () => {
     await until(() => !existsSync(ahpHostPaths(root).join), "the root's old files retired")
     expect(host.logs.some((line) => line.startsWith("ahp-host: AHP_HOST_LEGACY_RETIRED: "))).toBe(true)
     expect(readdirSync(leftDir(root)).filter((name) => name.startsWith("legacy-"))).toHaveLength(1)
+    // @cto/hightea 06da4169 (condition 6): after migration and the first link-up, exactly one name per secret.
+    expectOneNamePerSecret(root, "ws_prod")
+    expect(readHostSecret(teamPaths(root, "ws_prod"))).toBe(secret)
   })
 })
+
+/**
+ * Condition 6 (06da4169): every file in teams/<ws>/ has exactly one name (nlink 1), no team file is left at the root,
+ * and left/legacy-<ts>/ holds no secret: only records that differ from the team's (the old join record, bindings the
+ * running team rewrote), or nothing.
+ */
+function expectOneNamePerSecret(root: string, workspaceId: string): void {
+  const team = teamPaths(root, workspaceId).dir
+  for (const name of readdirSync(team)) {
+    expect(statSync(joinPath(team, name)).nlink, `${name} has one name`).toBe(1)
+  }
+  for (const name of ["host-secret", "host-join.json", SEAT_FILE_NAME, "bindings.json"]) {
+    expect(existsSync(joinPath(root, name)), `no root ${name}`).toBe(false)
+  }
+  const legacy = existsSync(leftDir(root)) ? readdirSync(leftDir(root)).filter((name) => name.startsWith("legacy-")) : []
+  for (const folder of legacy) {
+    const kept = readdirSync(joinPath(leftDir(root), folder))
+    expect(kept).not.toContain("host-secret")
+    expect(kept.every((name) => ["host-join.json", "bindings.json", SEAT_FILE_NAME].includes(name)), kept.join()).toBe(true)
+  }
+  // The installation key keeps its one root name too.
+  expect(statSync(installationKeyPath({ dir: root })).nlink).toBe(1)
+}
 
 /** A crash midway through the migration: one link made, nothing else. */
 function migrateLegacyLayoutPartially(from: string, to: string): void {
