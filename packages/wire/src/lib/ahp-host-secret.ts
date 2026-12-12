@@ -13,6 +13,9 @@
  *   means pairing this computer again, so a file that cannot be read is refused by name, never replaced.
  *
  * All are 0600 in a 0700 folder. Removing the folder (the rejoin cure) removes all three.
+ *
+ * Each is written through a temp copy `<file>.<pid>.tmp` beside it. A write that did not finish (a crash between the
+ * fsync and the unlink) leaves that copy; {@link removeStrayHostTemps} removes it when the host starts.
  */
 import { createPrivateKey, generateKeyPairSync, type KeyObject, randomBytes } from "node:crypto"
 import {
@@ -21,6 +24,7 @@ import {
   linkSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
@@ -303,4 +307,73 @@ export function ensureInstallationKey(paths: AhpHostPaths): KeyObject {
   }
   // Read back, so two first connects that race both use the one key that landed.
   return readInstallationKey(paths)
+}
+
+/** A host file's temp copy (writePrivate): `<file>.<pid>.tmp`, for the three files this module writes. */
+const HOST_TEMP = /^(?:host-secret|host-join\.json|installation-key)\.(\d+)\.tmp$/u
+
+/** Whether process `pid` runs now. This process has no host file write in flight when it asks (writes are synchronous). */
+function writerRunning(pid: number): boolean {
+  if (pid === process.pid) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM: the process exists under another user.
+    return errnoCode(error) === "EPERM"
+  }
+}
+
+export interface StrayHostTemps {
+  /** Temp copies removed: a write that did not finish left each one. */
+  readonly removed: readonly string[]
+  /** Temp copies kept because the process that writes them is still running (a join in progress). */
+  readonly kept: readonly { readonly path: string; readonly pid: number }[]
+  /** Temp copies (or the folder) that could not be removed or read, and why. */
+  readonly failed: readonly { readonly path: string; readonly why: string }[]
+}
+
+/**
+ * @cto 8782f679 row 10 (pmr-1211-G LOW 10): remove the temp copies of the host secret, join record and installation
+ * key that a write which did not finish left in the host folder. Only those three files' `<file>.<pid>.tmp` names are
+ * touched; one whose writer still runs is kept. The caller says each one by name. A folder that does not exist holds
+ * none.
+ */
+export function removeStrayHostTemps(
+  paths: AhpHostPaths,
+  isRunning: (pid: number) => boolean = writerRunning,
+): StrayHostTemps {
+  const removed: string[] = []
+  const kept: Array<{ path: string; pid: number }> = []
+  const failed: Array<{ path: string; why: string }> = []
+  let names: string[]
+  try {
+    names = readdirSync(paths.dir)
+  } catch (error) {
+    if (errnoCode(error) === "ENOENT") return { removed, kept, failed }
+    return {
+      removed,
+      kept,
+      failed: [{ path: paths.dir, why: `the folder could not be read (${errnoCode(error) ?? "unknown error"})` }],
+    }
+  }
+  for (const name of names.sort()) {
+    const match = HOST_TEMP.exec(name)
+    if (match === null) continue
+    const path = join(paths.dir, name)
+    const pid = Number(match[1])
+    if (isRunning(pid)) {
+      kept.push({ path, pid })
+      continue
+    }
+    try {
+      unlinkSync(path)
+      removed.push(path)
+    } catch (error) {
+      if (errnoCode(error) !== "ENOENT") {
+        failed.push({ path, why: `could not be removed (${errnoCode(error) ?? "unknown error"})` })
+      }
+    }
+  }
+  return { removed, kept, failed }
 }

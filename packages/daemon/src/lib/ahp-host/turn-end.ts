@@ -13,18 +13,20 @@ import { HostRefusal } from "./contract.ts"
 import type { SessionHost, TurnOutcome } from "./sessions.ts"
 
 export type TurnEnder = Pick<SessionHost, "finishTurn">
+/** The running host as the daemon sees it: the seat's turn end, and whether a wake ball is one of its open turns'. */
+export type ActiveHost = Pick<SessionHost, "finishTurn" | "ownsBall">
 
-let active: TurnEnder | undefined
+let active: ActiveHost | undefined
 
 /** The ahp-host plugin's start publishes its session host; its stop withdraws exactly that one. */
-export function publishTurnEnder(host: TurnEnder): () => void {
+export function publishTurnEnder(host: ActiveHost): () => void {
   active = host
   return () => {
     if (active === host) active = undefined
   }
 }
 
-export function activeTurnEnder(): TurnEnder | undefined {
+export function activeTurnEnder(): ActiveHost | undefined {
   return active
 }
 

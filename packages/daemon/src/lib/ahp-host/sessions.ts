@@ -18,8 +18,10 @@
  * can run longer, so while a turn is open this host sends AHP's `auth/required` every {@link TOKEN_RENEW_EVERY_MS}: the
  * Gateway renews the token (which the reply post needs anyway) and counts it as the turn's heartbeat (gateway.ts
  * #onAuthRequired). `x-hh/turnProgress` is the Gateway's report to the workspace, not a host frame, so it is not sent.
- * It asks only while the seat shows life (in Tribe, or a hightea.turn.end call since the last ask); a seat that left
- * ends the turn AHP_SEAT_GONE, and no turn outlives {@link TURN_CEILING_MS} from its start (@cto pmr-1211-D HIGH).
+ * It asks only while the seat shows life (in Tribe, or a hightea.turn.end call since the last ask); a seat still gone
+ * {@link SEAT_GONE_RECHECK_MS} after a missed read ends the turn AHP_SEAT_GONE (@cto pmr-1211-D HIGH, 8782f679 row 8).
+ * No clock caps a turn the seat is still on: one that runs {@link TURN_LONG_MS} pages @chief once and runs on (@cto
+ * 8782f679 row 5).
  */
 import { createHash, randomUUID } from "node:crypto"
 import type {
@@ -60,17 +62,32 @@ export const TOKEN_RENEW_EVERY_MS = 10 * 60_000
  */
 export const TURN_QUIET_DEADLINE_MS = 17 * 60_000
 /**
- * @cto pmr-1211-D (HIGH): the longest one Hightea turn may run on this host, counted from its start and never moved by a
- * renewal. The backstop for a seat that stays in Tribe but never ends its turn (compacted, or lost the wake): the turn
- * then ends AHP_TURN_CEILING. A seat that leaves Tribe ends sooner, at the next renewal ask (AHP_SEAT_GONE).
+ * @cto 8782f679 row 5: a turn that has run this long, counted from its start and never moved by a renewal, pages @chief
+ * once (AHP_TURN_LONG, naming the seat, the turn and its age) and runs on: the operator's direction is no per-feature
+ * caps, so nothing here ends a turn the seat is still on. The page clears when the turn ends. A seat that leaves Tribe
+ * still ends its turn AHP_SEAT_GONE, the liveness backstop.
  */
-export const TURN_CEILING_MS = 2 * 60 * 60_000
+export const TURN_LONG_MS = 2 * 60 * 60_000
+/**
+ * @cto 8782f679 row 8: a seat out of Tribe at a renewal ask is read again this much later before its turn ends
+ * AHP_SEAT_GONE, so a seat reconnecting at that instant (an MCP restart, a compaction, a resume) keeps its turn. Well
+ * inside the turn deadline: the ask still lands before TURN_QUIET_DEADLINE_MS.
+ */
+export const SEAT_GONE_RECHECK_MS = 60_000
 /** Finished deliveries remembered, so a repeat finishTurn answers "already posted" instead of "unknown". */
 const FINISHED_REMEMBERED = 512
 /** The customization id this host names for its one Hightea server; the Gateway echoes it on `authenticate`. */
 export const TRIBE_TOOLS_CUSTOMIZATION_ID = "tribe-ahp-host:/mcp/hightea"
 
 export type TurnOutcome = "done" | "failed"
+/** A turn that reached TURN_LONG_MS, as its page names it. */
+export interface LongTurn {
+  readonly seat: string
+  readonly turnId: string
+  readonly deliveryId: string
+  /** How long the turn had run when the page was raised, or when it ended (resolved). */
+  readonly ageMs: number
+}
 export interface FinishTurnRequest {
   /** The Tribe session name calling: it must be the seat the delivery's wake named. */
   readonly caller: string
@@ -92,6 +109,11 @@ export interface SessionHostOptions {
   readonly log: LinkLog
   readonly timers?: LinkTimers
   readonly now?: () => number
+  /**
+   * Raise (firing) or clear (resolved) the one page for a turn that reached TURN_LONG_MS. Absent: the AHP_TURN_LONG log
+   * line alone. A throw is said AHP_TURN_LONG_FAILED and never ends the turn.
+   */
+  readonly longTurn?: (turn: LongTurn, state: "firing" | "resolved") => void
 }
 
 export interface SessionHost {
@@ -101,6 +123,8 @@ export interface SessionHost {
   linkChanged(up: boolean): void
   /** For tests and the status surface: counts only, never a token. */
   stats(): { sessions: number; turns: number; tokens: number }
+  /** Whether a turn this host runs now holds wake ball `ballId`: only then is a manual close of it refused. */
+  ownsBall(ballId: string): boolean
 }
 
 interface SessionRecord {
@@ -124,10 +148,14 @@ interface OpenTurn {
   renew?: unknown
   /** The turn deadline's timer (TURN_QUIET_DEADLINE_MS from the start or the last answered renewal). */
   deadline?: unknown
-  /** The turn's ceiling timer (TURN_CEILING_MS from its start; never re-armed). */
-  ceiling?: unknown
+  /** The long-turn page's timer (TURN_LONG_MS from its start; never re-armed). */
+  long?: unknown
+  /** The long-turn page was raised: the turn's end clears it. */
+  longPaged?: boolean
   /** The seat called hightea.turn.end for this delivery since the last renewal ask: a sign of life beside presence. */
   touched?: boolean
+  /** This host asked a fresh token (auth/required) and no fresh token has come since. */
+  renewalAsked?: boolean
   /** The wake ball's id, once Tribe has stored it. */
   ballId?: string
   /** Set when the turn ended while its wake was still being stored: the ball settles with it once it exists. */
@@ -273,11 +301,32 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     turn.deadline = undefined
   }
 
-  /** Every clock a turn has, its ceiling too: only an end clears this one. */
+  /** Every clock a turn has, its long-turn page too: only an end clears this one. */
   const clearTimers = (turn: OpenTurn) => {
     clearClocks(turn)
-    if (turn.ceiling !== undefined) timers.clear(turn.ceiling)
-    turn.ceiling = undefined
+    if (turn.long !== undefined) timers.clear(turn.long)
+    turn.long = undefined
+  }
+
+  /** Raise or clear a turn's long-turn page; a throw is said by name and never reaches the turn or a timer. */
+  const pageLong = (turn: OpenTurn, state: "firing" | "resolved") => {
+    try {
+      options.longTurn?.(
+        {
+          seat: turn.seat.seat,
+          turnId: turn.turnId,
+          deliveryId: turn.deliveryId,
+          ageMs: Math.max(0, now() - turn.startedAtMs),
+        },
+        state,
+      )
+    } catch (error) {
+      say(
+        "error",
+        "AHP_TURN_LONG_FAILED",
+        `delivery ${turn.deliveryId}: the long-turn page (${state}) threw: ${describe(error)}`,
+      )
+    }
   }
 
   /**
@@ -293,6 +342,10 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     if (oldest !== undefined) finished.delete(oldest)
     turn.endedAs = outcome
     if (turn.ballId !== undefined) settleBall(turn, turn.ballId, outcome)
+    if (turn.longPaged === true) {
+      turn.longPaged = false
+      pageLong(turn, "resolved")
+    }
   }
 
   /** A running turn whose renewal the Gateway never answered by its deadline: an error by name, one alarm line. */
@@ -323,35 +376,43 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     )
   }
 
-  /** The turn's ceiling, armed once when it starts running; a renewal never moves it. */
-  const armCeiling = (turn: OpenTurn) => {
-    turn.ceiling = timers.set(() => {
+  /**
+   * The long-turn page, armed once when the turn starts running; a renewal never moves it. It ends nothing: the line is
+   * said at error and @chief is paged once (pageLong); the turn's end clears the page.
+   */
+  const armLong = (turn: OpenTurn) => {
+    turn.long = timers.set(() => {
+      turn.long = undefined
       if (turns.get(turn.deliveryId) !== turn) return
-      // #44360 P1: a timer callback never throws into the daemon; the end is said by name instead.
-      try {
-        endWithError(
-          turn,
-          "AHP_TURN_CEILING",
-          "SEAT_DID_NOT_ANSWER",
-          `${turn.seat.seat} did not end the turn within ${String(TURN_CEILING_MS / 60_000)} min of its start`,
-        )
-      } catch (error) {
-        say(
-          "error",
-          "AHP_TURN_CEILING_FAILED",
-          `delivery ${turn.deliveryId}: the turn ceiling threw: ${describe(error)}`,
-        )
-      }
-    }, TURN_CEILING_MS)
+      turn.longPaged = true
+      // #44360 P1: a timer callback never throws into the daemon. say() goes to the logger; pageLong catches its own.
+      say(
+        "error",
+        "AHP_TURN_LONG",
+        `delivery ${turn.deliveryId} turn ${turn.turnId}: ${turn.seat.seat} has run it for ${String(Math.floor(Math.max(0, now() - turn.startedAtMs) / 60_000))} min; @chief is paged once and the turn runs on`,
+      )
+      pageLong(turn, "firing")
+    }, TURN_LONG_MS)
   }
 
   /**
    * The Gateway revoked the turn's token (an empty authenticate). It sends one only once the attempt is already over on
    * its side (gateway.ts #revokeHostToken): a turn it ended, a member removal (before its chat/turnCancelled), or a
-   * renewal it refused. So the turn ends here by that name, at info: no chat/error back (the attempt is over), no alarm.
+   * renewal it refused. So the turn ends here by that name, with no chat/error back (the attempt is over). @cto 8782f679
+   * row 9: one that answers this host's own pending renewal ask is a refused renewal, said at error (an alarm line; the
+   * host log has no warn level); with nothing asked it is said at info.
    */
   const tokenRevoked = (turn: OpenTurn) => {
+    const refusedRenewal = turn.renewalAsked === true
     endTracking(turn, "AHP_TOKEN_REVOKED")
+    if (refusedRenewal) {
+      say(
+        "error",
+        "TOKEN_RENEWAL_REFUSED",
+        `delivery ${turn.deliveryId}: the Gateway answered this host's renewal ask with an empty authenticate (a refused renewal); the turn ends and nothing more is posted`,
+      )
+      return
+    }
     say(
       "info",
       "AHP_TOKEN_REVOKED",
@@ -372,18 +433,27 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     clearClocks(turn)
     // #44360 P1: both clocks fire from timers, outside any caught chain, and the daemon has no uncaughtException
     // handler, so a throw in either would end the message bus for every seat. Each is said by name instead.
-    const renew = () => {
+    const renew = (recheck: boolean) => {
       if (turns.get(turn.deliveryId) !== turn) return
       try {
         // @cto pmr-1211-D (HIGH): a token is asked only for a seat that shows life, or the Gateway would keep a dead
         // seat's turn running for ever. Life is presence in Tribe, or a hightea.turn.end call for this delivery since
-        // the last ask.
+        // the last ask. @cto 8782f679 row 8: two missed reads SEAT_GONE_RECHECK_MS apart end the turn, never one.
         if (!turn.touched && roster.wakeOf(turn.seat, true) === "unwakable") {
-          endWithError(
-            turn,
-            "AHP_SEAT_GONE",
-            "SEAT_UNREACHABLE",
-            `${turn.seat.seat} left Tribe and has not ended the turn`,
+          if (recheck) {
+            endWithError(
+              turn,
+              "AHP_SEAT_GONE",
+              "SEAT_UNREACHABLE",
+              `${turn.seat.seat} left Tribe and has not ended the turn`,
+            )
+            return
+          }
+          turn.renew = timers.set(() => renew(true), SEAT_GONE_RECHECK_MS)
+          say(
+            "info",
+            "AHP_SEAT_ABSENT",
+            `delivery ${turn.deliveryId}: ${turn.seat.seat} is not in Tribe at the renewal ask; read again in ${String(SEAT_GONE_RECHECK_MS / 1_000)} s before the turn ends AHP_SEAT_GONE`,
           )
           return
         }
@@ -394,13 +464,14 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
           `delivery ${turn.deliveryId}: asked a fresh token for session ${turn.session}`,
         )
         turn.notify("auth/required", authRequired(turn.session, server.resource))
+        turn.renewalAsked = true
       } catch (error) {
         say("error", "AHP_TOKEN_RENEW_FAILED", `delivery ${turn.deliveryId}: the renewal ask threw: ${describe(error)}`)
       }
       // The next ask is armed either way; the turn deadline still ends a turn whose renewals never land.
-      turn.renew = timers.set(renew, TOKEN_RENEW_EVERY_MS)
+      turn.renew = timers.set(() => renew(false), TOKEN_RENEW_EVERY_MS)
     }
-    turn.renew = timers.set(renew, TOKEN_RENEW_EVERY_MS)
+    turn.renew = timers.set(() => renew(false), TOKEN_RENEW_EVERY_MS)
     turn.deadline = timers.set(() => {
       if (turns.get(turn.deliveryId) !== turn) return
       try {
@@ -505,6 +576,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       throw new HostRefusal("FOREIGN_SESSION", `session ${session} is not one this host holds now`)
     }
     tokens.set(session, token)
+    if (open !== undefined) open.renewalAsked = false
     // A fresh token for a running turn is its renewal answered: the turn's deadline, and its ball's due, move with it.
     if (open !== undefined && open.state === "running") {
       armClocks(open)
@@ -645,7 +717,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     turn.state = "running"
     armClocks(turn)
-    armCeiling(turn)
+    armLong(turn)
     say("info", "AHP_TURN_STARTED", `delivery ${deliveryId} turn ${turnId}: woke ${seat.seat}`)
     turn.notify("action", turnStartedAction(ids, clientSeq, startedAtMs))
   }
@@ -849,6 +921,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     finishTurn,
     linkChanged,
     stats: () => ({ sessions: sessions.size, turns: turns.size, tokens: tokens.size }),
+    ownsBall: (ballId) => [...turns.values()].some((turn) => turn.ballId === ballId),
   }
 }
 

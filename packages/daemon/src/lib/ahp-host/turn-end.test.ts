@@ -9,7 +9,7 @@
  *           the Gateway (frames driven by hand) and Hightea's door (a recording poster) are fakes.
  */
 import type { Database } from "bun:sqlite"
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -343,6 +343,74 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
     expect(host.stats()).toMatchObject({ turns: 1, tokens: 1 })
   })
 
+  // @cto 8782f679 row 7 (pmr-1211-G MED 7): the refusal holds only while a live AHP host owns the wake. With no host
+  // running (not joined, host lock refused, not started), or a host whose start could not sweep an earlier run's balls,
+  // nobody else could ever settle it, so a manual close goes through and records why.
+  const UNOWNED = "AHP_WAKE_BALL_UNOWNED: no live AHP host owns this Hightea wake"
+  const NO_HOST = "no ahp-host runs in this daemon"
+  const NOT_ITS_TURN = "the running ahp-host holds no open turn for it"
+  const closeEvidenceOf = (ballId: string) =>
+    (
+      db.prepare("SELECT content FROM messages WHERE type = 'event.ball.settled' AND ref = ?").all(ballId) as Array<{
+        content: string
+      }>
+    ).map((row) => JSON.parse(row.content) as { settlement: string; close_evidence?: string })
+
+  it.each(["single", "batch", "prune"] as const)(
+    "with no AHP host running, a manual %s close of a wake ball goes through and records why",
+    async (path) => {
+      const { ballId } = await openTurn()
+      withdraw()
+      expect(activeTurnEnder()).toBeUndefined()
+      if (path === "prune") {
+        db.prepare("UPDATE pending_request SET opened_at = opened_at - 3600000 WHERE request_id = ?").run(ballId)
+      }
+      const args =
+        path === "single"
+          ? { close: ballId }
+          : path === "batch"
+            ? { close: [ballId] }
+            : { prune: true, stale_ms: 60_000 }
+      const answer = json(await handleToolCall(dev30, TRIBE_COORD_METHODS.pending, args, makeOpts()))
+      const note =
+        path === "single"
+          ? answer.note
+          : path === "batch"
+            ? (answer.results as Array<{ note?: string }>)[0]?.note
+            : (answer.unowned_wakes as Array<{ request_id: string; reason: string }>)[0]?.reason
+      if (path === "single") expect(answer).toMatchObject({ request_id: ballId, closed: 1 })
+      if (path === "batch") expect(answer).toMatchObject({ closed: 1, results: [{ request_id: ballId, closed: 1 }] })
+      if (path === "prune") {
+        expect(answer).toMatchObject({ pruned: 1, unowned_wakes: [{ request_id: ballId }] })
+        expect(answer.kept).toBeUndefined()
+      }
+      expect(String(note)).toContain(UNOWNED)
+      expect(String(note)).toContain(NO_HOST)
+      expect(openBalls(ballId)).toEqual([])
+      const facts = closeEvidenceOf(ballId)
+      expect(facts).toHaveLength(1)
+      expect(facts[0]!.close_evidence).toContain(UNOWNED)
+    },
+  )
+
+  it("a running host that does not own the wake (an earlier run's ball its start could not sweep) lets a manual close through", async () => {
+    const { ballId } = await openTurn()
+    // The daemon restarted: a new host runs, holding no turn, and its startup sweep failed (AHP_TURN_BALL_UNSETTLED).
+    withdraw()
+    const nextRun = createSessionHost({
+      roster,
+      waker: tribeSeatWaker({ hostRequests: createHostRequests(daemon) }),
+      toolsResource: DOOR,
+      log: { info: (line) => logs.push(line), error: (line) => logs.push(line) },
+    })
+    withdraw = publishTurnEnder(nextRun)
+    const answer = json(await handleToolCall(dev30, TRIBE_COORD_METHODS.pending, { close: ballId }, makeOpts()))
+    expect(answer).toMatchObject({ request_id: ballId, closed: 1 })
+    expect(String(answer.note)).toContain(UNOWNED)
+    expect(String(answer.note)).toContain(NOT_ITS_TURN)
+    expect(openBalls(ballId)).toEqual([])
+  })
+
   it("the host says AHP_TURN_BALL_GONE by name when the ball it moves or settles is no longer open", async () => {
     const { ballId } = await openTurn()
     // Closed behind the host's back (an older daemon, or a write outside these tools).
@@ -452,6 +520,56 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
       expect(activeTurnEnder()).toBeUndefined()
       expect(closed).toBe(1)
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // @cto 8782f679 row 10 (pmr-1211-G LOW 10): a crash between a host file's temp write and its unlink left a second copy
+  // of the host secret or installation key in the folder, which nothing read or cleaned.
+  it("start removes the host files' temp copies a crashed write left, naming each, and keeps one a live writer holds", () => {
+    const root = mkdtempSync(join(tmpdir(), "44360-plugin-tmp-"))
+    try {
+      const dir = join(root, "ahp-host")
+      const paths = ahpHostPaths(dir)
+      mkdirSync(dir, { recursive: true })
+      ensureHostSecret(paths)
+      writeJoinRecord(paths, {
+        origin: "https://h.example",
+        workspaceId: "ws_a",
+        hostId: "host_a",
+        state: "registered",
+      })
+      const dead = Bun.spawnSync(["true"]).pid
+      const live = process.ppid
+      const stray = [`host-secret.${String(dead)}.tmp`, `installation-key.${String(dead)}.tmp`]
+      const held = `installation-key.${String(live)}.tmp`
+      const other = "notes.tmp"
+      for (const name of [...stray, held, other]) writeFileSync(join(dir, name), "copy", { mode: 0o600 })
+      const logs: string[] = []
+      const socket: LinkSocket = { readyState: 0, send: () => {}, close: () => {}, addEventListener: () => {} }
+      const plugin = createAhpHostPlugin({
+        paths,
+        writeAlert: () => {},
+        sessions: { waker: { wake: async () => "b", redue: () => {}, settle: () => {}, settleLeftover: () => 0 } },
+        link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, dial: () => socket },
+      })
+      const dispose = plugin.start({} as TribeClientApi)
+      try {
+        expect([...stray, held, other].filter((name) => existsSync(join(dir, name)))).toEqual([held, other])
+        for (const name of stray) {
+          expect(logs).toContain(
+            `ahp-host: AHP_HOST_TEMP_REMOVED: removed ${join(dir, name)}, a copy of a host file that a write which did not finish left behind`,
+          )
+        }
+        expect(logs).toContain(
+          `ahp-host: AHP_HOST_TEMP_KEPT: kept ${join(dir, held)}: process ${String(live)}, which writes it, is still running`,
+        )
+        expect(logs.some((line) => line.includes(other))).toBe(false)
+      } finally {
+        dispose?.()
+      }
+    } finally {
+      // raw-delete-allow: this test's own mkdtemp root.
       rmSync(root, { recursive: true, force: true })
     }
   })
