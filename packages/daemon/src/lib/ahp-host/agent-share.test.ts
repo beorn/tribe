@@ -1,0 +1,291 @@
+/**
+ * @failure #40107: a host agent shared from Hightea never wakes (the bind is refused or forgotten), a stale or seat-file member routes to a seat Hightea moved, an unbound seat breaks the agents read, or a bind is lost on a restart.
+ * @level l2
+ * @consumer the ahp-host plugin wired by daemon-run.ts (seat-lane.ts, bindings.ts) and Hightea's Gateway agent share (gateway.ts prepareComputerAgent, removeComputerAgent, initialize agentBindings).
+ * @testonly none
+ *
+ * #40107 agent share: an owner lists a Tribe seat in "Your agents" (a native row, no member), shares it into a team,
+ * and Hightea tells this host the member it made: `x-ahpd/invokeOperation` agent-share bind/unbind, and the whole
+ * active set in every initialize's `_meta["x-hh/computer-installation"].agentBindings`. Hightea is the authority: its
+ * bindings replace the store, win over a seat file's memberId (said once, SEAT_MEMBER_CONFLICT), and persist in
+ * `<stateDir>/bindings.json` across a restart. A createSession for a member no seat holds is refused AGENT_NOT_MAPPED.
+ */
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join as joinPath } from "node:path"
+import { afterEach, expect, it } from "vitest"
+import type { TribeClientApi } from "../plugin-api.ts"
+import { bindingsPath } from "./bindings.ts"
+import { HOST_PING, HOST_PONG } from "./frames.ts"
+import { createAhpHostPlugin } from "./index.ts"
+import { seatLane } from "./seat-lane.ts"
+import { SEAT_FILE_NAME } from "./seats.ts"
+import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
+
+const cleanups: Array<() => void> = []
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+})
+
+async function until(check: () => boolean, what: string, ms = 3_000): Promise<void> {
+  const deadline = Date.now() + ms
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+type Frame = { id?: string; result?: unknown; error?: { code?: number; message?: string; data?: unknown } }
+type Listed = {
+  rows: { id: string; name: string }[]
+  configuredAgents: { kind: string; entries: { memberId: string; nativeAgentId: string }[] }
+}
+
+const WORKSPACE = "ws_share"
+const HOST = "host_share"
+
+/**
+ * A joined Tribe host with the seat lane, linked to an in-process fake Gateway (never staging). `challenge` is what the
+ * Gateway's initialize carries in `_meta["x-hh/computer-installation"]` beside the challenge itself: absent, the
+ * initialize carries no challenge at all (a Gateway without computer approvals).
+ */
+async function sharedHost(seats: readonly Record<string, string>[], options: { root?: string } = {}) {
+  const root = options.root ?? mkdtempSync(joinPath(tmpdir(), "ahp-agent-share-"))
+  if (options.root === undefined) cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const paths = ahpHostPaths(joinPath(root, "ahp-host"))
+  ensureHostSecret(paths)
+  writeFileSync(joinPath(paths.dir, SEAT_FILE_NAME), JSON.stringify({ v: 1, workspaceId: WORKSPACE, seats }))
+  const frames: Frame[] = []
+  let socket: Bun.ServerWebSocket<unknown> | undefined
+  let installation: Record<string, unknown> | undefined = { agentBindings: undefined }
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (request, srv) => (srv.upgrade(request) ? undefined : new Response("no", { status: 400 })),
+    websocket: {
+      open(ws) {
+        socket = ws
+        const meta =
+          installation === undefined
+            ? {}
+            : {
+                "x-hh/computer-installation": {
+                  challenge: "connection-1",
+                  workspaceId: WORKSPACE,
+                  hostId: HOST,
+                  ...Object.fromEntries(Object.entries(installation).filter(([, value]) => value !== undefined)),
+                },
+              }
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: "initialize:1",
+            method: "initialize",
+            params: { protocolVersions: ["1.1.0"], _meta: meta },
+          }),
+        )
+      },
+      message(ws, message) {
+        if (String(message) === HOST_PING) return void ws.send(HOST_PONG)
+        frames.push(JSON.parse(String(message)) as Frame)
+      },
+    },
+  })
+  cleanups.push(() => void server.stop(true))
+  writeJoinRecord(paths, {
+    origin: `http://127.0.0.1:${String(server.port)}`,
+    workspaceId: WORKSPACE,
+    hostId: HOST,
+    state: "registered",
+  })
+  const logs: string[] = []
+  const log = { info: (line: string) => logs.push(line), error: (line: string) => logs.push(line) }
+  const lane = seatLane({ dir: paths.dir, log, pollMs: 20 })
+  const api = {
+    getActiveSessions: () => [
+      { name: "@dev/4", pid: 1, role: "member" },
+      { name: "@dev/7", pid: 2, role: "member" },
+      { name: "@dev/99", pid: 3, role: "member" },
+    ],
+  } satisfies Partial<TribeClientApi> as TribeClientApi
+  const changes: boolean[] = []
+  let dispose: ReturnType<ReturnType<typeof createAhpHostPlugin>["start"]> | undefined
+  let asked = 0
+  const start = async () => {
+    frames.length = 0
+    const ups = changes.filter(Boolean).length
+    const plugin = createAhpHostPlugin({
+      paths,
+      writeAlert: () => {},
+      roster: lane.roster,
+      registrations: lane.registrations,
+      reconcileBindings: lane.reconcileBindings,
+      onLinkChange: (up) => changes.push(up),
+      link: { log, jitter: () => 0.5 },
+    })
+    dispose = plugin.start(api)
+    await until(() => changes.filter(Boolean).length > ups, "link up")
+  }
+  const stop = () => {
+    dispose?.()
+    dispose = undefined
+    lane.current()?.close()
+  }
+  cleanups.push(stop)
+  const ask = async (method: string, params: unknown): Promise<Frame> => {
+    const id = `ask:${String(++asked)}`
+    socket!.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+    await until(() => frames.some((frame) => frame.id === id), `the answer to ${method} ${id}`)
+    return frames.find((frame) => frame.id === id)!
+  }
+  const share = (action: "bind" | "unbind", nativeAgentId: string, memberId: string) =>
+    ask("x-ahpd/invokeOperation", {
+      channel: "x-hh-pairing://",
+      operationId: "agent-share",
+      input: { action, nativeAgentId, memberId },
+    })
+  let sessions = 0
+  const createSession = (memberId: string) =>
+    ask("createSession", {
+      channel: `ahp-session:/s${String(++sessions)}`,
+      _meta: { agentMemberId: memberId, turnId: `turn-${String(sessions)}` },
+    })
+  const list = async () => (await ask("x-hh/agents/list", {})).result as Listed
+  return {
+    paths,
+    root,
+    frames,
+    logs,
+    ask,
+    share,
+    createSession,
+    list,
+    start,
+    stop,
+    /** What the next initialize's installation meta carries beside its challenge; undefined sends no challenge. */
+    setInstallation: (next: Record<string, unknown> | undefined) => (installation = next),
+  }
+}
+
+/** A refusal as the Gateway's hostRequestOutcome reads it: `refused` with the code as its message. */
+const refusedWith = (frame: Frame) => (frame.error === undefined ? undefined : frame.error.message)
+
+it("a bind from the Gateway maps the member: createSession, before refused AGENT_NOT_MAPPED, then opens the session", async () => {
+  const host = await sharedHost([{ seat: "@dev/7", name: "Seven" }])
+  await host.start()
+  expect(refusedWith(await host.createSession("mem_new"))).toBe("AGENT_NOT_MAPPED")
+  const bound = await host.share("bind", "@dev/7", "mem_new")
+  expect(bound.error).toBeUndefined()
+  expect(bound.result).toEqual({ status: "accepted" })
+  const created = await host.createSession("mem_new")
+  expect(created.error).toBeUndefined()
+  const listed = await host.list()
+  expect(listed.configuredAgents.entries).toEqual([{ memberId: "mem_new", nativeAgentId: "@dev/7" }])
+  // A repeated bind (the Gateway's idempotent re-ask) is accepted again.
+  expect((await host.share("bind", "@dev/7", "mem_new")).result).toEqual({ status: "accepted" })
+})
+
+it("an unbind from the Gateway unmaps the member: the next createSession is refused, never routed to another seat", async () => {
+  const host = await sharedHost([{ seat: "@dev/7" }, { seat: "@dev/4", memberId: "mem_dev4" }])
+  await host.start()
+  expect((await host.share("bind", "@dev/7", "mem_new")).result).toEqual({ status: "accepted" })
+  expect((await host.share("unbind", "@dev/7", "mem_new")).result).toEqual({ status: "accepted" })
+  expect(refusedWith(await host.createSession("mem_new"))).toBe("AGENT_NOT_MAPPED")
+  expect((await host.list()).configuredAgents.entries).toEqual([{ memberId: "mem_dev4", nativeAgentId: "@dev/4" }])
+})
+
+it("initialize's agentBindings replace the stored set whole: a stale binding stops routing", async () => {
+  const host = await sharedHost([{ seat: "@dev/7" }])
+  writeFileSync(
+    bindingsPath(host.paths.dir),
+    JSON.stringify({ v: 1, bindings: [{ memberId: "mem_old", nativeAgentId: "@dev/7" }] }),
+  )
+  host.setInstallation({ agentBindings: [{ memberId: "mem_now", nativeAgentId: "@dev/7" }] })
+  await host.start()
+  expect(refusedWith(await host.createSession("mem_old"))).toBe("AGENT_NOT_MAPPED")
+  expect((await host.createSession("mem_now")).error).toBeUndefined()
+  expect(JSON.parse(readFileSync(bindingsPath(host.paths.dir), "utf8"))).toEqual({
+    v: 1,
+    bindings: [{ memberId: "mem_now", nativeAgentId: "@dev/7" }],
+  })
+})
+
+it("an initialize challenge with no agentBindings is the empty set: every stored binding is dropped", async () => {
+  const host = await sharedHost([{ seat: "@dev/7" }])
+  writeFileSync(
+    bindingsPath(host.paths.dir),
+    JSON.stringify({ v: 1, bindings: [{ memberId: "mem_old", nativeAgentId: "@dev/7" }] }),
+  )
+  await host.start()
+  expect(refusedWith(await host.createSession("mem_old"))).toBe("AGENT_NOT_MAPPED")
+})
+
+it("a binding wins over the seat file's memberId, said once as SEAT_MEMBER_CONFLICT naming both", async () => {
+  const host = await sharedHost([{ seat: "@dev/4", memberId: "mem_file" }])
+  host.setInstallation({ agentBindings: [{ memberId: "mem_bound", nativeAgentId: "@dev/4" }] })
+  await host.start()
+  expect((await host.createSession("mem_bound")).error).toBeUndefined()
+  expect(refusedWith(await host.createSession("mem_file"))).toBe("AGENT_NOT_MAPPED")
+  await host.list()
+  await host.list()
+  const conflicts = host.logs.filter((line) => line.includes("SEAT_MEMBER_CONFLICT"))
+  expect(conflicts).toHaveLength(1)
+  expect(conflicts[0]).toContain("@dev/4")
+  expect(conflicts[0]).toContain("mem_file")
+  expect(conflicts[0]).toContain("mem_bound")
+  expect((await host.list()).configuredAgents.entries).toEqual([{ memberId: "mem_bound", nativeAgentId: "@dev/4" }])
+})
+
+it("an unbound seat is a native row with its display name and no configuredAgents entry; a seat-file member still is one", async () => {
+  const host = await sharedHost([
+    { seat: "@dev/7", name: "Seven" },
+    { seat: "@dev/4", memberId: "mem_dev4" },
+  ])
+  await host.start()
+  const listed = await host.list()
+  expect(listed.rows).toEqual([
+    { id: "@dev/4", name: "@dev/4" },
+    { id: "@dev/7", name: "Seven" },
+  ])
+  expect(listed.configuredAgents).toEqual({
+    kind: "ok",
+    entries: [{ memberId: "mem_dev4", nativeAgentId: "@dev/4" }],
+  })
+  // The seat-file member Hightea sent no binding for keeps waking (staging's @dev/4).
+  expect((await host.createSession("mem_dev4")).error).toBeUndefined()
+})
+
+it("agent-share refuses by Hightea's own codes: unknown native, conflict, and a Tribe session the seat file does not list", async () => {
+  const host = await sharedHost([{ seat: "@dev/7" }, { seat: "@dev/4" }])
+  await host.start()
+  const unknown = await host.share("bind", "@dev/nobody", "mem_x")
+  expect(unknown.result).toBeUndefined()
+  expect(unknown.error).toMatchObject({ code: -32000, message: "LOCAL_AGENT_UNKNOWN" })
+  expect(refusedWith(await host.share("bind", "@dev/99", "mem_x"))).toBe("AGENT_SHARE_NOT_LISTED")
+  expect((await host.share("bind", "@dev/7", "mem_a")).result).toEqual({ status: "accepted" })
+  expect(refusedWith(await host.share("bind", "@dev/7", "mem_b")), "seat bound to another member").toBe(
+    "AGENT_SHARE_CONFLICT",
+  )
+  expect(refusedWith(await host.share("bind", "@dev/4", "mem_a")), "member bound to another seat").toBe(
+    "AGENT_SHARE_CONFLICT",
+  )
+  expect(
+    refusedWith(
+      await host.ask("x-ahpd/invokeOperation", { channel: "x-hh-pairing://", operationId: "pair", input: {} }),
+    ),
+  ).toBe("OPERATION_NOT_ALLOWLISTED")
+})
+
+it("a bind persists in <stateDir>/bindings.json (0600) and maps again after a plugin restart", async () => {
+  const host = await sharedHost([{ seat: "@dev/7" }])
+  await host.start()
+  expect((await host.share("bind", "@dev/7", "mem_kept")).result).toEqual({ status: "accepted" })
+  const path = bindingsPath(host.paths.dir)
+  expect(path).toBe(joinPath(host.paths.dir, "bindings.json"))
+  expect(statSync(path).mode & 0o777).toBe(0o600)
+  host.stop()
+  // The next connection carries no installation challenge, so nothing replaces the stored set: it is read back.
+  host.setInstallation(undefined)
+  await host.start()
+  expect((await host.createSession("mem_kept")).error).toBeUndefined()
+})

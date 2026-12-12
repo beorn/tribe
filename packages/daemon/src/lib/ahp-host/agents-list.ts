@@ -3,7 +3,11 @@
  *
  * The answer has the shape Hightea's own host plug-in gives (ahpd-ext-hi listHostAgents): `rows` with one native record
  * per seat, `inventoryCoverage: "all"`, and `configuredAgents` binding each seat's member id to that record. The Gateway
- * refuses a complete answer whose declared member has no native record, so every seat gets both.
+ * refuses a complete answer whose declared member has no native record, so every seat with a member gets both.
+ *
+ * #40107: a seat with no member yet (never shared) is a native row alone, `{id, name}`, so its owner sees it in "Your
+ * agents" and can share it. An entry without a memberId would refuse the whole answer (hi-ahp-ext agent-records.ts),
+ * so it gets none. The row's name is the seat's display label, or the seat name.
  *
  * `wake` is sent only when the read asks for it (`reads: ["wake"]`, agent-wake@1), so an older Gateway never sees it.
  */
@@ -37,15 +41,21 @@ export function agentsListResult(
     left.nativeAgentId < right.nativeAgentId ? -1 : left.nativeAgentId > right.nativeAgentId ? 1 : 0,
   )
   return {
-    rows: sorted.map((seat) => ({ id: seat.nativeAgentId, name: seat.seat })),
+    rows: sorted.map((seat) => ({ id: seat.nativeAgentId, name: seat.name ?? seat.seat })),
     inventoryCoverage: "all",
     configuredAgents: {
       kind: "ok",
-      entries: sorted.map((seat) => ({
-        memberId: seat.memberId,
-        nativeAgentId: seat.nativeAgentId,
-        ...(askedWake ? { wake: options.wakeOf(seat) } : {}),
-      })),
+      entries: sorted.flatMap((seat) =>
+        seat.memberId === undefined
+          ? []
+          : [
+              {
+                memberId: seat.memberId,
+                nativeAgentId: seat.nativeAgentId,
+                ...(askedWake ? { wake: options.wakeOf(seat) } : {}),
+              },
+            ],
+      ),
     },
   }
 }

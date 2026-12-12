@@ -23,7 +23,8 @@ import { join } from "node:path"
 import { afterAll, describe, expect, test } from "vitest"
 import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
 import { HostRefusal, type ReplyPost, type SeatRoster, type SeatWaker } from "./contract.ts"
-import { registerAgentsList } from "./agents-list.ts"
+import { agentsListResult, registerAgentsList } from "./agents-list.ts"
+import { agentShareInput, parseAgentBindings } from "./bindings.ts"
 import { registerLinkRows } from "./index.ts"
 import { type LinkSocket, startHostLink } from "./link.ts"
 import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
@@ -34,6 +35,7 @@ import {
   initializeResult,
   installationProof,
   installationProofBytes,
+  refusalError,
   turnCancelledRefusal,
   turnCompleteAction,
   turnErrorAction,
@@ -58,6 +60,10 @@ const HIGHTEA_SYMBOLS = [
   "ComputerInstallationChallengeSchema",
   "ComputerInstallationProofSchema",
   "computerInstallationProofBytes",
+  "ComputerAgentShareOperationSchema",
+  "COMPUTER_PAIRING_CHANNEL",
+  "COMPUTER_AGENT_SHARE_OPERATION",
+  "hostRequestOutcome",
 ] as const
 
 const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
@@ -111,6 +117,10 @@ type Hightea = {
     workspaceId: string
     hostId: string
   }) => Uint8Array<ArrayBuffer>
+  ComputerAgentShareOperationSchema: { safeParse: (value: unknown) => { success: boolean } }
+  COMPUTER_PAIRING_CHANNEL: string
+  COMPUTER_AGENT_SHARE_OPERATION: string
+  hostRequestOutcome: (frame: { result?: unknown; error?: unknown }) => { kind: string; message?: string }
 }
 const hi = loaded as unknown as Hightea
 
@@ -629,5 +639,50 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
     } finally {
       link.stop()
     }
+  })
+})
+
+describe("#40107: the agent share reads as Hightea's Gateway sends and reads it", () => {
+  test("the share operation Hightea's schema accepts is the one this host reads, under the same channel and name", () => {
+    const frame = {
+      channel: hi.COMPUTER_PAIRING_CHANNEL,
+      operationId: hi.COMPUTER_AGENT_SHARE_OPERATION,
+      input: { action: "bind", nativeAgentId: "@dev/7", memberId: "mem_7" },
+    }
+    expect(hi.ComputerAgentShareOperationSchema.safeParse(frame).success, at("the Gateway's share frame")).toBe(true)
+    expect(agentShareInput(frame)).toEqual({ action: "bind", nativeAgentId: "@dev/7", memberId: "mem_7" })
+  })
+
+  test("each share refusal reads as the Gateway's refused outcome naming Hightea's code", () => {
+    for (const code of ["LOCAL_AGENT_UNKNOWN", "AGENT_SHARE_CONFLICT", "AGENT_SHARE_NOT_LISTED"]) {
+      const outcome = hi.hostRequestOutcome({ error: refusalError(new HostRefusal(code, "why")) })
+      expect(outcome, at(`${code} as prepareComputerAgent reads it`)).toMatchObject({ kind: "refused", message: code })
+    }
+    expect(hi.hostRequestOutcome({ result: { status: "accepted" } })).toMatchObject({ kind: "answered" })
+  })
+
+  test("an initialize challenge's agentBindings that Hightea's schema accepts are read whole", () => {
+    const agentBindings = [
+      { memberId: "mem_7", nativeAgentId: "@dev/7" },
+      { memberId: "mem_4", nativeAgentId: "@dev/4" },
+    ]
+    const challenge = { challenge: "c", workspaceId: "ws", hostId: "host", agentBindings }
+    expect(hi.ComputerInstallationChallengeSchema.safeParse(challenge).success, at("the challenge")).toBe(true)
+    expect(parseAgentBindings(agentBindings)).toEqual({ ok: true, bindings: agentBindings, localAliases: [] })
+  })
+
+  test("an unbound seat is a native row with no entry, and the answer still reads ok under Hightea's reader", () => {
+    const answer = agentsListResult(
+      [
+        { seat: "@dev/7", nativeAgentId: "@dev/7", name: "Seven" },
+        { seat: "@dev/4", nativeAgentId: "@dev/4", memberId: "mem_4" },
+      ],
+      { reads: [], wakeOf: () => "awake" },
+    )
+    expect(answer.rows).toEqual([
+      { id: "@dev/4", name: "@dev/4" },
+      { id: "@dev/7", name: "Seven" },
+    ])
+    expect(hi.readConfiguredAgents(answer.configuredAgents), at("configuredAgents")).toMatchObject({ kind: "ok" })
   })
 })

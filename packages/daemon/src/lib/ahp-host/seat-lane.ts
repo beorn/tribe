@@ -3,9 +3,14 @@
  * (agent-wake@1, x-hh/agents/list, the retired x-ahpd name refused, agents-changed@1 dark until named) as one
  * `registrations` entry, on the same tables and the same link. The seat file sits beside the host secret:
  * `<ahp-host dir>/ahp-seats.json`.
+ *
+ * #40107: Hightea's agent bindings (bindings.ts) are read from `bindingsPath(<ahp-host dir>)` at each start, set by
+ * the Gateway's agent-share operation (a second registration) and replaced whole by each initialize
+ * (`reconcileBindings`, which the plugin hands its link). The roster takes each seat's member from them.
  */
 import type { TribeClientApi } from "../plugin-api.ts"
 import { registerAgentsList } from "./agents-list.ts"
+import { type BindingStore, loadBindingStore, reconcileAgentBindings, registerAgentShare } from "./bindings.ts"
 import type { HostRegistration } from "./index.ts"
 import { type LoadedSeatRoster, loadSeatRoster } from "./seats.ts"
 
@@ -23,17 +28,32 @@ export interface SeatLane {
   readonly registrations: readonly HostRegistration[]
   /** The roster lane 1 started, for the daemon's health issue; undefined before start. */
   readonly current: () => LoadedSeatRoster | undefined
+  /** An initialize's agentBindings replace the store whole (the plugin's link calls it); refuses by name. */
+  readonly reconcileBindings: (raw: unknown) => void
 }
 
 /** One roster per start: the session host and the agents read share it, so both name the same seats. */
 export function seatLane(options: SeatLaneOptions): SeatLane {
   let roster: LoadedSeatRoster | undefined
+  let bindings: BindingStore | undefined
+  let presence: () => readonly string[] = () => []
+  const say = (level: "info" | "error", line: string) => options.log[level](line)
+  const started = (): { store: BindingStore; roster: LoadedSeatRoster } => {
+    // Lane 1 builds the roster before any registration runs or the link dials; without one there is no seat.
+    if (roster === undefined || bindings === undefined) {
+      throw new Error("ahp-host: AHP_SEAT_UNKNOWN: the seat lane was used before its roster was built")
+    }
+    return { store: bindings, roster }
+  }
   return {
     roster(api) {
       roster?.close()
+      presence = () => api.getActiveSessions().map((session) => session.name)
+      bindings = loadBindingStore({ stateDir: options.dir, log: say })
       roster = loadSeatRoster({
+        bindings,
         stateDir: options.dir,
-        presence: () => api.getActiveSessions().map((session) => session.name),
+        presence,
         log: (event, detail) =>
           event === "seat-file-read"
             ? options.log.info(`ahp-host: ${detail}`)
@@ -54,7 +74,9 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
           options.agentsChangedMethod === undefined ? {} : { agentsChangedMethod: options.agentsChangedMethod },
         )
       },
+      (tables) => registerAgentShare(tables, () => ({ ...started(), presence, log: say })),
     ],
     current: () => roster,
+    reconcileBindings: (raw) => reconcileAgentBindings(raw, { ...started(), log: say }),
   }
 }

@@ -1,12 +1,17 @@
 /**
- * #44360 tribe-ahp, lane 2: the seat list. One file maps each seat this host declares to its existing Hightea member
- * id (plan GO condition 4). The file is the list: presence never adds a seat, it only sets the seat's wake.
+ * #44360 tribe-ahp, lane 2: the seat list. One file names each seat this host declares (plan GO condition 4). The
+ * file is the list: presence never adds a seat, it only sets the seat's wake.
+ *
+ * #40107: a seat's Hightea member comes from Hightea's binding (bindings.ts) when Hightea sent one; the file's own
+ * `memberId` is a fallback only for a seat Hightea sent no binding for. A seat with neither is listed with no member,
+ * so its owner can share it. `name` is the seat's display label only: the seat name stays its native agent id.
  *
  * A missing or unreadable file means no seats, said once by name (and again only when the reading changes), never
  * read as an empty fleet without saying so.
  */
 import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
+import type { BindingStore } from "./bindings.ts"
 import type { AhpSeat, SeatRoster, SeatWake } from "./contract.ts"
 
 /** The seat file's name inside Tribe's state folder. */
@@ -15,10 +20,18 @@ export const SEAT_FILE_NAME = "ahp-seats.json"
 /** Hightea's limit on a member id (hi-ahp-ext ConfiguredAgentObservationSchema). */
 const MEMBER_ID_MAX = 128
 
+export interface SeatFileEntry {
+  readonly seat: string
+  /** The seat's display label in Hightea; absent, the seat name. Nothing keys on it. */
+  readonly name?: string
+  /** A member to wake this seat as when Hightea has sent no binding for it. */
+  readonly memberId?: string
+}
+
 export interface SeatFile {
   readonly v: 1
   readonly workspaceId: string
-  readonly seats: readonly { readonly seat: string; readonly memberId: string }[]
+  readonly seats: readonly SeatFileEntry[]
 }
 
 export type SeatFileRead =
@@ -44,22 +57,35 @@ export function parseSeatFile(text: string): SeatFileRead {
     return invalid("workspaceId must be a non-empty string")
   }
   if (!Array.isArray(parsed.seats)) return invalid("seats must be an array")
-  const seats: { seat: string; memberId: string }[] = []
+  const seats: SeatFileEntry[] = []
+  const trimmed = (value: unknown): value is string =>
+    typeof value === "string" && value.trim() !== "" && value === value.trim()
   for (const [index, entry] of parsed.seats.entries()) {
     if (!isRecord(entry)) return invalid(`seats[${index}] is not an object`)
-    const extra = Object.keys(entry).filter((key) => key !== "seat" && key !== "memberId")
+    const extra = Object.keys(entry).filter((key) => key !== "seat" && key !== "memberId" && key !== "name")
     if (extra.length > 0) return invalid(`seats[${index}] has unknown keys: ${extra.join(", ")}`)
-    if (typeof entry.seat !== "string" || entry.seat.trim() === "" || entry.seat !== entry.seat.trim()) {
+    if (!trimmed(entry.seat)) {
       return invalid(`seats[${index}].seat must be a non-empty name with no surrounding space`)
     }
-    if (typeof entry.memberId !== "string" || entry.memberId === "" || entry.memberId.length > MEMBER_ID_MAX) {
+    if (entry.name !== undefined && !trimmed(entry.name)) {
+      return invalid(`seats[${index}].name must be a non-empty label with no surrounding space`)
+    }
+    const memberId = typeof entry.memberId === "string" ? entry.memberId : undefined
+    if (
+      entry.memberId !== undefined &&
+      (memberId === undefined || memberId === "" || memberId.length > MEMBER_ID_MAX)
+    ) {
       return invalid(`seats[${index}].memberId must be a string of 1 to ${MEMBER_ID_MAX} characters`)
     }
     if (seats.some((seen) => seen.seat === entry.seat)) return invalid(`seat ${entry.seat} is listed twice`)
-    if (seats.some((seen) => seen.memberId === entry.memberId)) {
-      return invalid(`member ${entry.memberId} is listed twice`)
+    if (memberId !== undefined && seats.some((seen) => seen.memberId === memberId)) {
+      return invalid(`member ${memberId} is listed twice`)
     }
-    seats.push({ seat: entry.seat, memberId: entry.memberId })
+    seats.push({
+      seat: entry.seat,
+      ...(entry.name === undefined ? {} : { name: entry.name }),
+      ...(memberId === undefined ? {} : { memberId }),
+    })
   }
   return { ok: true, file: { v: 1, workspaceId: parsed.workspaceId, seats } }
 }
@@ -91,9 +117,17 @@ export interface SeatRosterOptions {
    * Said once per reading: the code and message of a missing or invalid file, or the seat count once it reads. A poll
    * that threw (its read, presence, or a roster listener) is said every time, `AHP_SEATS_POLL_FAILED: …`.
    */
-  readonly log: (event: "seat-file-refused" | "seat-file-read" | "seat-poll-failed", detail: string) => void
+  readonly log: (
+    event: "seat-file-refused" | "seat-file-read" | "seat-poll-failed" | "seat-member-conflict",
+    detail: string,
+  ) => void
   /** How often the file and presence are re-read for changes, in ms. Default 5000. */
   readonly pollMs?: number
+  /**
+   * #40107: Hightea's bindings (bindings.ts). A seat's binding is its member; the file's memberId is used only for a
+   * seat with no binding whose member no binding names. Absent, the file's memberIds alone.
+   */
+  readonly bindings?: BindingStore
 }
 
 /**
@@ -197,8 +231,46 @@ export function loadSeatRoster(options: SeatRosterOptions): LoadedSeatRoster {
   }, options.pollMs ?? 5000)
   timer.unref?.()
 
-  const seats = (): readonly AhpSeat[] =>
-    (file?.seats ?? []).map((entry) => ({ seat: entry.seat, memberId: entry.memberId, nativeAgentId: entry.seat }))
+  // A binding moves Hightea's agents read, so it is a roster change like a file edit.
+  const unbound = options.bindings?.onChange(emit)
+  /** Conflicts already said, so each is said once per roster (GO 1), never on every read. */
+  const saidConflicts = new Set<string>()
+  const conflict = (key: string, detail: string) => {
+    if (saidConflicts.has(key)) return
+    saidConflicts.add(key)
+    options.log("seat-member-conflict", `SEAT_MEMBER_CONFLICT: ${detail}`)
+  }
+
+  /** Each seat with its member: Hightea's binding, else the file's memberId unless a binding names it elsewhere. */
+  const seats = (): readonly AhpSeat[] => {
+    const bound = new Map((options.bindings?.all() ?? []).map((binding) => [binding.nativeAgentId, binding.memberId]))
+    const boundMembers = new Map([...bound].map(([seat, memberId]) => [memberId, seat]))
+    return (file?.seats ?? []).map((entry) => {
+      const binding = bound.get(entry.seat)
+      let memberId = binding
+      if (binding !== undefined && entry.memberId !== undefined && entry.memberId !== binding) {
+        conflict(
+          `${entry.seat}\0${entry.memberId}\0${binding}`,
+          `seat ${entry.seat} names member ${entry.memberId} in the seat file, but Hightea bound it to member ${binding}; the binding wins`,
+        )
+      } else if (binding === undefined && entry.memberId !== undefined) {
+        const elsewhere = boundMembers.get(entry.memberId)
+        if (elsewhere === undefined) memberId = entry.memberId
+        else {
+          conflict(
+            `${entry.seat}\0${entry.memberId}\0@${elsewhere}`,
+            `seat ${entry.seat} names member ${entry.memberId} in the seat file, but Hightea bound member ${entry.memberId} to seat ${elsewhere}; the binding wins and ${entry.seat} has no member`,
+          )
+        }
+      }
+      return {
+        seat: entry.seat,
+        nativeAgentId: entry.seat,
+        ...(entry.name === undefined ? {} : { name: entry.name }),
+        ...(memberId === undefined ? {} : { memberId }),
+      }
+    })
+  }
 
   return {
     seats,
@@ -213,6 +285,9 @@ export function loadSeatRoster(options: SeatRosterOptions): LoadedSeatRoster {
     },
     reading: () => reading,
     workspaceId: () => file?.workspaceId,
-    close: () => clearInterval(timer),
+    close: () => {
+      clearInterval(timer)
+      unbound?.()
+    },
   }
 }
