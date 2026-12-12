@@ -84,6 +84,7 @@ export const AHP_WIRE_CODES = [
   // whose agentBindings this host cannot read (ahpd-ext-hi runtime.ts).
   "LOCAL_AGENT_UNKNOWN",
   "AGENT_SHARE_CONFLICT",
+  // pmr-1211-J LOW 2: said in this host's log only; the Gateway is answered LOCAL_AGENT_UNKNOWN.
   "AGENT_SHARE_NOT_LISTED",
   "COMPUTER_AGENT_RECONCILIATION_INVALID",
 ] as const

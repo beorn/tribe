@@ -215,7 +215,10 @@ export function agentShareInput(params: unknown): AgentShareInput {
 export interface AgentShareOptions {
   readonly store: BindingStore
   readonly roster: SeatRoster
-  /** The names of the sessions connected to this Tribe now: one the seat file does not list is NOT_LISTED. */
+  /**
+   * The names of the sessions connected to this Tribe now. A bind of one the seat file does not list is answered
+   * LOCAL_AGENT_UNKNOWN like any unknown name, and only this host's log says it is a live session (pmr-1211-J LOW 2).
+   */
   readonly presence: () => readonly string[]
   readonly log: (level: "info" | "error", line: string) => void
 }
@@ -223,8 +226,9 @@ export interface AgentShareOptions {
 /**
  * The agent-share answer (ahpd-ext-hi computer-agent-mappings.ts apply): a bind of a seat to a member is accepted, an
  * exact repeat too; a seat bound to another member, or a member bound to another seat, is AGENT_SHARE_CONFLICT; an
- * agent that is no seat is LOCAL_AGENT_UNKNOWN, or AGENT_SHARE_NOT_LISTED when it is a Tribe session the seat file does
- * not list for this team. An unbind of a binding not held is accepted and changes nothing.
+ * agent that is no seat is LOCAL_AGENT_UNKNOWN. pmr-1211-J LOW 2: that holds for a live Tribe session the seat file does
+ * not list too, so the Gateway cannot learn which local session names are live; the local log alone names it
+ * (AGENT_SHARE_NOT_LISTED). An unbind of a binding not held is accepted and changes nothing.
  */
 export function applyAgentShare(input: AgentShareInput, options: AgentShareOptions): { readonly status: "accepted" } {
   const { store, roster, log } = options
@@ -242,9 +246,9 @@ export function applyAgentShare(input: AgentShareInput, options: AgentShareOptio
   }
   if (roster.bySeat(native) === undefined) {
     if (options.presence().includes(native)) {
-      throw new HostRefusal(
-        "AGENT_SHARE_NOT_LISTED",
-        `${native} is a Tribe session here, but the seat file does not list it for this team`,
+      log(
+        "info",
+        `ahp-host: AGENT_SHARE_NOT_LISTED: Hightea asked to bind member ${input.memberId} to ${native}, a Tribe session here that the seat file does not list for this team; answered LOCAL_AGENT_UNKNOWN`,
       )
     }
     throw new HostRefusal("LOCAL_AGENT_UNKNOWN", `${native} is no seat of this Tribe host`)

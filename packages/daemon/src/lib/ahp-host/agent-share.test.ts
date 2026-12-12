@@ -297,13 +297,23 @@ it("an unbound seat is a native row with its display name and no configuredAgent
   expect((await host.createSession("mem_dev4")).error).toBeUndefined()
 })
 
-it("agent-share refuses by Hightea's own codes: unknown native, conflict, and a Tribe session the seat file does not list", async () => {
+// pmr-1211-J LOW 2: the answer for an unlisted name never says whether it is a live Tribe session (the Gateway could
+// enumerate @chief, @cto, ...); that detail stays in this host's log.
+it("agent-share refuses by Hightea's own codes: unknown native (live session or not, alike), and conflict", async () => {
   const host = await sharedHost([{ seat: "@dev/7" }, { seat: "@dev/4" }])
   await host.start()
   const unknown = await host.share("bind", "@dev/nobody", "mem_x")
   expect(unknown.result).toBeUndefined()
   expect(unknown.error).toMatchObject({ code: -32000, message: "LOCAL_AGENT_UNKNOWN" })
-  expect(refusedWith(await host.share("bind", "@dev/99", "mem_x"))).toBe("AGENT_SHARE_NOT_LISTED")
+  const live = await host.share("bind", "@dev/99", "mem_x")
+  expect(
+    JSON.stringify(live.error).replaceAll("@dev/99", "@dev/nobody"),
+    "a live but unlisted session reads exactly as an unknown name",
+  ).toBe(JSON.stringify(unknown.error))
+  expect(JSON.stringify(live)).not.toContain("Tribe session")
+  expect(host.logs.filter((line) => line.includes("AGENT_SHARE_NOT_LISTED"))).toEqual([
+    "ahp-host: AGENT_SHARE_NOT_LISTED: Hightea asked to bind member mem_x to @dev/99, a Tribe session here that the seat file does not list for this team; answered LOCAL_AGENT_UNKNOWN",
+  ])
   expect((await host.share("bind", "@dev/7", "mem_a")).result).toEqual({ status: "accepted" })
   expect(refusedWith(await host.share("bind", "@dev/7", "mem_b")), "seat bound to another member").toBe(
     "AGENT_SHARE_CONFLICT",
