@@ -15,7 +15,7 @@ import { addWriter, getLogLevel, setLogLevel, setSuppressConsole } from "loggily
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { addGitHubWatchEntry } from "tribe-wire/lib/github-watchlist"
+import { addGitHubWatchEntry, parseGitHubWatchlistState } from "tribe-wire/lib/github-watchlist"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   createPollHealth,
@@ -284,6 +284,76 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
       "poll-failed:firing",
       "poll-failed:resolved",
     ])
+  })
+
+  it("reads a pollIntervalMs item only when due, and an idle tick neither probes the budget nor pages", async () => {
+    const clock = { now: T0 }
+    const paths: string[] = []
+    let remaining = 60
+    const { poller, watchlistPath } = makePoller((path) => {
+      paths.push(path)
+      return path === "/rate_limit"
+        ? { status: 200, data: { resources: { core: { remaining, limit: 60 } } }, remaining }
+        : { ...openIssue(path), remaining }
+    }, clock)
+    writeFileSync(
+      watchlistPath,
+      JSON.stringify({
+        entries: [
+          {
+            kind: "item",
+            target: "ahpio/ahpd#287",
+            repo: "ahpio/ahpd",
+            number: 287,
+            owner: "@chief/chat",
+            operatorFollows: false,
+            addedAt: "2026-12-10T00:00:00.000Z",
+            pollIntervalMs: 24 * 60 * 60_000,
+          },
+        ],
+      }),
+    )
+
+    // First poll is due (no cursor yet): it seeds the cursor and costs the normal reads.
+    expect((await poller.pollOnce()).skipped).toBe(false)
+    const afterFirst = paths.length
+
+    // Three ticks inside the day: nothing due, so not even the free budget probe is sent and no incident fires.
+    remaining = 0
+    for (let tick = 0; tick < 3; tick++) {
+      clock.now += GITHUB_WATCHLIST_POLL_INTERVAL_MS
+      expect((await poller.pollOnce()).skipped).toBe(true)
+    }
+    expect(paths.length).toBe(afterFirst)
+    expect(incidentLines.filter((line) => line.state === "firing")).toEqual([])
+
+    // Next day it is due again and the starved shared budget is checked once (and the slot skipped, not read).
+    clock.now += 24 * 60 * 60_000
+    expect((await poller.pollOnce()).skipped).toBe(true)
+    expect(paths.slice(afterFirst).filter((path) => path === "/rate_limit")).toHaveLength(1)
+  })
+
+  it("parses a per-item pollIntervalMs and refuses one shorter than a minute", () => {
+    const entry = {
+      kind: "item",
+      target: "ahpio/ahpd#287",
+      repo: "ahpio/ahpd",
+      number: 287,
+      owner: "@chief/chat",
+      operatorFollows: false,
+      addedAt: "2026-12-10T00:00:00.000Z",
+    }
+    const parsed = parseGitHubWatchlistState(
+      JSON.stringify({ entries: [{ ...entry, pollIntervalMs: 86_400_000 }] }),
+      "/tmp/watchlist.json",
+    )
+    expect(parsed.entries[0]?.pollIntervalMs).toBe(86_400_000)
+    expect(() =>
+      parseGitHubWatchlistState(
+        JSON.stringify({ entries: [{ ...entry, pollIntervalMs: 1_000 }] }),
+        "/tmp/watchlist.json",
+      ),
+    ).toThrow(/pollIntervalMs/)
   })
 
   it("raises for a repo-wide entry nothing polls, and keeps it raised while the entry stays", async () => {
