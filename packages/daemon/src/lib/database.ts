@@ -493,6 +493,19 @@ export function openDatabase(path: string): Database {
     ON messages(recipient, rowid, id, ts, sender, type, attention_required, request, ref, is_incident)
     WHERE kind = 'direct' AND (${ATTENTION_PREDICATE_SQL})`),
   )
+  // #44810 (@cto 3bb95697): the broadcast arm of the attention read walks every
+  // `recipient = '*'` row above the seat's broadcast cursor to reach the handful that
+  // are actionable. That cursor falls back to 0 for a principal with no session row,
+  // so the walk covers the whole broadcast history: measured 20.5 MB per call for
+  // habmod, 10.5 for silvercode, 10.0 for yrd-hightea. This partial rowid index holds
+  // only the rows that arm can match (121 today), so the same scan is a rowid range
+  // over that small set. The predicate is the arm's own constant filter; both arms
+  // keep every non-constant predicate (sender, explicit read, cursor, acted-after) in
+  // the query, so the index narrows candidates without changing an answer.
+  db.run(
+    assertSingleStatement(`CREATE INDEX IF NOT EXISTS idx_messages_broadcast_attention ON messages(rowid)
+    WHERE recipient = '*' AND kind = 'broadcast' AND attention_required = 1`),
+  )
   // The archive half of the same retirement lookup. A reply that has already
   // been archived still retires its request, so the journal-sourced predicate
   // probes both tables; without this the archived half stayed a full scan and
@@ -4271,7 +4284,7 @@ export function createStatements(db: Database) {
         UNION
         SELECT id, rowid, type, sender, recipient, content, bead_id, ref, m.reply AS reply, ts, delivery, topic, room_id, summary,
                attention_required, is_incident, sender_authority, session_id, m.request AS request
-        FROM messages AS m
+        FROM messages AS m INDEXED BY idx_messages_broadcast_attention
         WHERE m.recipient = '*'
           AND m.kind = 'broadcast'
           AND m.attention_required = 1
@@ -4306,7 +4319,7 @@ export function createStatements(db: Database) {
           AND m.rowid > COALESCE((SELECT last_actionable_seq FROM mailbox_cursors WHERE recipient = $name), 0)
         UNION
         SELECT m.id
-        FROM messages AS m
+        FROM messages AS m INDEXED BY idx_messages_broadcast_attention
         WHERE m.recipient = '*'
           AND m.kind = 'broadcast'
           AND m.attention_required = 1
