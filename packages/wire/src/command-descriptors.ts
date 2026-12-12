@@ -1021,6 +1021,11 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             description:
               "Optional exact names for unread counts only, independent of sessions. Omit for global unread; [] requests no unread counts. Pending-ball custody remains global.",
           },
+          fresh: {
+            type: "boolean",
+            description:
+              "#43526: recompute cadence's journal-only half (response latency, open balls, 7d growth, optional SLA) and the fleet-wide unread count instead of serving the in-process memo, which is at most 60 s old. inbox_lag is always live.",
+          },
         },
       },
       outputSchema: OBJ(
@@ -1061,7 +1066,8 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           stale_beads: { type: "number", description: "Beads claimed but idle past threshold." },
           unread: {
             type: "array",
-            description: "Actionable direct-message counts per recipient.",
+            description:
+              "Actionable direct-message counts per recipient. unread_computed_at/unread_age_ms beside it name the age of the in-process memo (fresh:true recomputes); a caller naming unread_sessions gets live per-name counts and no age fields.",
             items: { type: "object", additionalProperties: true },
           },
           unread_scope: {
@@ -1077,7 +1083,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           cadence: {
             type: "object",
             description:
-              "24h response latency, open balls, cursor lag and database growth, each with as_of_ms. inbox_lag rows include last_non_event_send_at_ms (latest current messages-table send by exact name excluding events; null for absence, zero observed; archive excluded). Optional inbox_lag_excluded names known service principals with reason service-never-read; these are excluded from lag and warnings until a canonical READ is observed.",
+              "24h response latency, open balls, cursor lag and database growth, each with as_of_ms. cadence_computed_at/cadence_age_ms name the age of the journal-only half (memoized in-process for at most 60 s; fresh:true bypasses); inbox_lag_live says inbox_lag is projected at as_of_ms on every read. inbox_lag rows include last_non_event_send_at_ms (latest current messages-table send by exact name excluding events; null for absence, zero observed; archive excluded). Optional inbox_lag_excluded names known service principals with reason service-never-read; these are excluded from lag and warnings until a canonical READ is observed.",
             additionalProperties: true,
           },
           identity: {

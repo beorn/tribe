@@ -1523,7 +1523,7 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
   return lines
 }
 
-async function cmdHealth(opts?: { json?: boolean; full?: boolean }): Promise<void> {
+async function cmdHealth(opts?: { json?: boolean; full?: boolean; fresh?: boolean }): Promise<void> {
   if (opts?.json && !opts.full) {
     const socketPath = resolveSocketPath()
     let client: DaemonClient
@@ -1576,7 +1576,11 @@ async function cmdHealth(opts?: { json?: boolean; full?: boolean }): Promise<voi
   try {
     // A diagnostic capture shares the human path's restart-retry window. Only the
     // lightweight socket measurement above opts out of it.
-    result = (await callDaemon("cli_health", undefined, opts?.json ? "throw" : "exit")) as typeof result
+    result = (await callDaemon(
+      "cli_health",
+      opts?.fresh === true ? { fresh: true } : undefined,
+      opts?.json ? "throw" : "exit",
+    )) as typeof result
     if (opts?.json) {
       const body = mcpJsonContent(result)
       // The shared unwrap preserves the raw wrapper when its text is not JSON.
@@ -3640,7 +3644,11 @@ export function registerReadCommands(
     .description("Run health diagnostics")
     .option("--json", "Emit the service probe JSON, or diagnostic body JSON with --full")
     .option("--full", "Capture full diagnostics (the default human view); combine with --json for machine output")
-    .action((opts: { json?: boolean; full?: boolean }) => cmdHealth(opts))
+    .option(
+      "--fresh",
+      "Recompute cadence's journal-only half and the fleet-wide unread count instead of serving the in-process memo (at most 60 s old)",
+    )
+    .action((opts: { json?: boolean; full?: boolean; fresh?: boolean }) => cmdHealth(opts))
 
   program
     .command("doctor")
