@@ -27,14 +27,25 @@
  * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
  * alarm; each clears when the state does. A turn that runs TURN_LONG_MS raises one more on the same emitter, one per
  * turn (AHP_TURN_LONG), cleared when that turn ends (@cto 8782f679 row 5).
+ *
+ * pmr-1211-J MED 1: an edge alone is lost with the process that held it (a daemon that dies mid-turn never writes its
+ * long turn's resolve), so the plugin also states its whole open set as a `state: "sync"` row (#42973) at each start
+ * and every ALERT_SYNC_INTERVAL_MS while it runs. Hab clears every tribe-ahp-host alarm such a row leaves out.
  */
 import type { KeyObject } from "node:crypto"
 import { createLogger } from "loggily"
-import { type AlertObservationInput, createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
+import {
+  ALERT_SYNC_INTERVAL_MS,
+  type AlertObservationInput,
+  type AlertSyncOpenEntry,
+  alertObservationKey,
+  createEdgeAlertEmitter,
+  formatAlertSyncLine,
+} from "tribe-wire/lib/alert-observation"
 import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
 import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
 import { type InstallationSigner, installationSigner, resourceNotServed } from "./frames.ts"
-import { type HostLink, type HostLinkOptions, startHostLink, terminalMeaning } from "./link.ts"
+import { type HostLink, type HostLinkOptions, realTimers, startHostLink, terminalMeaning } from "./link.ts"
 import {
   type AhpHostJoinRecord,
   AhpHostFileError,
@@ -84,7 +95,13 @@ export const registerLinkRows: HostRegistration = (tables) => {
 /** The alert observation's labels: one emitter; the host-wide subject, and one subject per team (#44572). */
 export const AHP_HOST_ALERT_EMITTER = "tribe-ahp-host"
 export const AHP_HOST_ALERT_SUBJECT = "ahp-host"
-export const AHP_HOST_ALERT_CONDITIONS = ["AHP_HOST_NOT_JOINED", "AHP_LINK_REVOKED", "AHP_LINK_REFUSED"] as const
+export const AHP_HOST_ALERT_CONDITIONS = [
+  "AHP_HOST_NOT_JOINED",
+  "AHP_LINK_REVOKED",
+  "AHP_LINK_REFUSED",
+  // pmr-1211-J MED 4: Hightea holds an alias set the seats no longer serve, and a redial did not prove the new one.
+  "AHP_ALIASES_STALE",
+] as const
 type AlertCondition = (typeof AHP_HOST_ALERT_CONDITIONS)[number]
 /** @cto 8782f679 row 5: a turn past TURN_LONG_MS; its subject names the turn, so each long turn is its own alert. */
 export const AHP_TURN_LONG = "AHP_TURN_LONG"
@@ -139,9 +156,10 @@ export interface TeamLane {
   readonly reconcileBindings?: (agentBindings: unknown) => void
   /**
    * #40107: the members the installation proof aliases (seat-lane.ts aliasMembers), read by the link after the bindings
-   * on each initialize. Absent: none. A change while linked is said once by name (AHP_ALIASES_STALE): Hightea proves a
-   * share by its own row and reconnects nobody for a bind, so only an unbind or a seat-file edit moves this set, and the
-   * next connect proves it.
+   * on each initialize. Absent: none. Hightea proves a share by its own row and reconnects nobody for a bind, so only an
+   * unbind or a seat-file edit moves this set while linked. pmr-1211-J MED 4: such a change is said once by name
+   * (AHP_ALIASES_STALE) and the link redials once for it, so the next initialize proves the new set; a set the redial
+   * did not prove (or a redial that could not start) raises AHP_ALIASES_STALE on the alert emitter until a proof does.
    */
   readonly aliasMembers?: () => readonly string[]
 }
@@ -241,7 +259,23 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
   const root = options.dir ?? ahpHostStateDir()
   const linkLog = options.link?.log ?? daemonLog
   const owner = options.alertOwner ?? "@chief"
-  const alerts = createEdgeAlertEmitter(options.writeAlert ?? ((line) => process.stdout.write(line)))
+  const writeAlert = options.writeAlert ?? ((line: string) => void process.stdout.write(line))
+  const edges = createEdgeAlertEmitter(writeAlert)
+  /**
+   * pmr-1211-J MED 1: what this run holds firing, by edge key, across every team's subjects: the open set each sync
+   * row states (one emitter for the whole host, so one sync row covers every team).
+   */
+  const firing = new Map<string, AlertSyncOpenEntry>()
+  const alerts = {
+    emit(input: AlertObservationInput) {
+      if (input.state === "firing") {
+        firing.set(alertObservationKey(input), [input.subject, input.condition, input.owner ?? "@chief"])
+      } else firing.delete(alertObservationKey(input))
+      return edges.emit(input)
+    },
+  }
+  const syncAlerts = () =>
+    writeAlert(formatAlertSyncLine({ emitter: AHP_HOST_ALERT_EMITTER, open: [...firing.values()] }))
   const alert = (subject: string, condition: AlertCondition, state: "firing" | "resolved", summary: string) => {
     alerts.emit({ emitter: AHP_HOST_ALERT_EMITTER, subject, condition, state, owner, summary })
   }
@@ -375,6 +409,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
   let api: TribeClientApi | undefined
   let waker: SeatWaker | undefined
   let rescanTimer: ReturnType<typeof setInterval> | undefined
+  let alertSyncTimer: unknown
   const runningSessions = (workspaceId?: string): SessionHost | undefined => {
     if (workspaceId !== undefined) return teams.get(workspaceId)?.host
     if (teams.size !== 1) return undefined
@@ -426,6 +461,19 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       )
     }
     sync()
+    // pmr-1211-J MED 1: the whole open set (every team's subjects) at start and every ALERT_SYNC_INTERVAL_MS. At start
+    // nothing this run knows of is a long turn, so a page a dead run left is cleared here.
+    const syncTimers = options.link?.timers ?? realTimers
+    const syncNow = () => {
+      alertSyncTimer = undefined
+      try {
+        syncAlerts()
+      } catch (error) {
+        linkLog.error(`ahp-host: AHP_ALERT_SYNC_FAILED: the alert sync row could not be written: ${describe(error)}`)
+      }
+      alertSyncTimer = syncTimers.set(syncNow, ALERT_SYNC_INTERVAL_MS)
+    }
+    syncNow()
     rescanTimer = setInterval(() => {
       try {
         sync()
@@ -438,6 +486,8 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     return () => {
       if (rescanTimer !== undefined) clearInterval(rescanTimer)
       rescanTimer = undefined
+      if (alertSyncTimer !== undefined) syncTimers.clear(alertSyncTimer)
+      alertSyncTimer = undefined
       for (const workspaceId of teams.keys()) stopTeam(workspaceId, "the host stopped")
       api = undefined
       waker = undefined
@@ -577,9 +627,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       registerHostLists(tables, record.workspaceId)
       for (const register of options.registrations ?? []) register(tables)
       for (const register of lane?.registrations ?? []) register(tables)
-      /** The members the last proof aliased, and the differing set already said, so each change is said once. */
+      /** The members the last proof aliased, and the differing set already redialed for: one redial per change. */
       let proven: string | undefined
-      let saidStale: string | undefined
+      let redialedFor: string | undefined
       let retired = false
       const aliasMembers = () => [...(lane?.aliasMembers?.() ?? [])]
       const teamLink = startHostLink({
@@ -599,7 +649,6 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         agentAliasMembers: () => {
           const members = aliasMembers()
           proven = JSON.stringify(members)
-          saidStale = undefined
           return members
         },
         onLinkChange: (up) => {
@@ -611,6 +660,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
               retired = true
               retireLegacy(record.workspaceId, teamLog)
             }
+            checkAliases()
           }
           options.onLinkChange?.(up, record.workspaceId)
         },
@@ -629,16 +679,40 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
       })
       link = teamLink
-      unwatchAliases = roster?.onChange(() => {
+      unwatchAliases = roster?.onChange(() => checkAliases())
+      /**
+       * pmr-1211-J MED 4, per team: compare the members this team's seats serve now with this link's last proof, while
+       * linked. Equal: this team's stale alert clears. A new set: said once and this team's link redials once (no other
+       * team's link moves). A set already redialed for and still unproven: an alert on this team's subject, never another
+       * redial.
+       */
+      function checkAliases(): void {
         if (proven === undefined || !teamLink.linkUp()) return
-        const now = aliasMembers()
-        const seen = JSON.stringify(now)
-        if (seen === proven || seen === saidStale) return
-        saidStale = seen
-        teamLog.error(
-          `ahp-host: AHP_ALIASES_STALE: this host's proof aliased members ${proven} when it connected, and its seats now serve ${seen} from the seat file; Hightea reads the new set from the next connect's proof (a Tribe daemon restart reconnects now)`,
-        )
-      })
+        const seen = JSON.stringify(aliasMembers())
+        if (seen === proven) {
+          alert(subject, "AHP_ALIASES_STALE", "resolved", `team ${label}: host ${record.hostId}'s proof aliases the members its seats serve`)
+          return
+        }
+        const stale = `team ${label}: this host's proof aliased members ${proven}, and its seats now serve ${seen} from the seat file`
+        const raise = (why: string) =>
+          alert(
+            subject,
+            "AHP_ALIASES_STALE",
+            "firing",
+            `AHP_ALIASES_STALE: ${stale}; ${why}, so Hightea reads the computer as incomplete in this team until a connect proves the new set (a Tribe daemon restart reconnects now)`,
+          )
+        if (seen === redialedFor) {
+          raise("the redial for that set did not prove it")
+          return
+        }
+        redialedFor = seen
+        teamLog.info(`ahp-host: AHP_ALIASES_STALE: ${stale}; redialing this team's link once so the next initialize proves it`)
+        try {
+          if (!teamLink.redial(`the alias set changed to ${seen}`)) raise("the link could not redial")
+        } catch (error) {
+          raise(`the redial threw: ${describe(error)}`)
+        }
+      }
     } catch (error) {
       cleanup()
       throw error
@@ -655,12 +729,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       const moved = retireLegacyFiles(root, workspaceId)
       if (moved.length > 0) {
         teamLog.info(
-          `ahp-host: AHP_HOST_LEGACY_RETIRED: the team linked from its own folder, so the one-team layout's old files moved: ${moved.map((move) => `${move.from} -> ${move.to}`).join("; ")}`,
+          `ahp-host: AHP_HOST_LEGACY_RETIRED: the team linked from its own folder, so the one-team layout's old names are gone (one name per secret): ${moved.map((move) => (move.action === "unlinked" ? `${move.from} unlinked (its file keeps one name, ${move.to})` : `${move.from} -> ${move.to}`)).join("; ")}`,
         )
       }
     } catch (error) {
       teamLog.error(
-        `ahp-host: AHP_HOST_MIGRATION_FAILED: the one-team layout's old files could not be moved into left/: ${describe(error)}; they stay at the root, and the team runs from its own folder`,
+        `ahp-host: AHP_HOST_MIGRATION_FAILED: the one-team layout's old names could not be retired: ${describe(error)}; they stay at the root, and the team runs from its own folder`,
       )
     }
   }

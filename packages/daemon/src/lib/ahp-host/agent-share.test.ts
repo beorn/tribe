@@ -111,6 +111,7 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
     ],
   } satisfies Partial<TribeClientApi> as TribeClientApi
   const changes: boolean[] = []
+  const alerts: Array<{ condition?: string; state: string; owner?: string; summary?: string }> = []
   let dispose: ReturnType<ReturnType<typeof createAhpHostPlugin>["start"]> | undefined
   let asked = 0
   const start = async () => {
@@ -118,7 +119,7 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
     const ups = changes.filter(Boolean).length
     const plugin = createAhpHostPlugin({
       dir: joinPath(root, "ahp-host"),
-      writeAlert: () => {},
+      writeAlert: (line) => void alerts.push(JSON.parse(line) as (typeof alerts)[number]),
       lane: () => lane,
       onLinkChange: (up) => changes.push(up),
       link: { log, jitter: () => 0.5 },
@@ -166,6 +167,7 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
     root,
     frames,
     logs,
+    alerts,
     ask,
     share,
     createSession,
@@ -294,13 +296,23 @@ it("an unbound seat is a native row with its display name and no configuredAgent
   expect((await host.createSession("mem_dev4")).error).toBeUndefined()
 })
 
-it("agent-share refuses by Hightea's own codes: unknown native, conflict, and a Tribe session the seat file does not list", async () => {
+// pmr-1211-J LOW 2: the answer for an unlisted name never says whether it is a live Tribe session (the Gateway could
+// enumerate @chief, @cto, ...); that detail stays in this host's log.
+it("agent-share refuses by Hightea's own codes: unknown native (live session or not, alike), and conflict", async () => {
   const host = await sharedHost([{ seat: "@dev/7" }, { seat: "@dev/4" }])
   await host.start()
   const unknown = await host.share("bind", "@dev/nobody", "mem_x")
   expect(unknown.result).toBeUndefined()
   expect(unknown.error).toMatchObject({ code: -32000, message: "LOCAL_AGENT_UNKNOWN" })
-  expect(refusedWith(await host.share("bind", "@dev/99", "mem_x"))).toBe("AGENT_SHARE_NOT_LISTED")
+  const live = await host.share("bind", "@dev/99", "mem_x")
+  expect(
+    JSON.stringify(live.error).replaceAll("@dev/99", "@dev/nobody"),
+    "a live but unlisted session reads exactly as an unknown name",
+  ).toBe(JSON.stringify(unknown.error))
+  expect(JSON.stringify(live)).not.toContain("Tribe session")
+  expect(host.logs.filter((line) => line.includes("AGENT_SHARE_NOT_LISTED"))).toEqual([
+    "ahp-host: AGENT_SHARE_NOT_LISTED: Hightea asked to bind member mem_x to @dev/99, a Tribe session here that the seat file does not list for this team; answered LOCAL_AGENT_UNKNOWN",
+  ])
   expect((await host.share("bind", "@dev/7", "mem_a")).result).toEqual({ status: "accepted" })
   expect(refusedWith(await host.share("bind", "@dev/7", "mem_b")), "seat bound to another member").toBe(
     "AGENT_SHARE_CONFLICT",
@@ -313,6 +325,31 @@ it("agent-share refuses by Hightea's own codes: unknown native, conflict, and a 
       await host.ask("x-ahpd/invokeOperation", { channel: "x-hh-pairing://", operationId: "pair", input: {} }),
     ),
   ).toBe("OPERATION_NOT_ALLOWLISTED")
+})
+
+// pmr-1211-J LOW 1: a daemon that started with the seat file missing or invalid filtered every binding against no seats
+// and persisted [], so each shared seat read AGENT_NOT_MAPPED until the next reconnect.
+it("an initialize while the seat file cannot be read keeps its bindings whole, and filters them on the next good read", async () => {
+  const host = await sharedHost([{ seat: "@dev/7" }])
+  const seatFile = joinPath(host.paths.dir, SEAT_FILE_NAME)
+  writeFileSync(seatFile, "{ not json")
+  host.setInstallation({
+    agentBindings: [
+      { memberId: "mem_7", nativeAgentId: "@dev/7" },
+      { memberId: "mem_gone", nativeAgentId: "@dev/gone" },
+    ],
+  })
+  await host.start()
+  const stored = () =>
+    (JSON.parse(readFileSync(bindingsPath(host.paths.dir), "utf8")) as { bindings: { memberId: string }[] }).bindings
+      .map((binding) => binding.memberId)
+      .sort()
+  expect(stored()).toEqual(["mem_7", "mem_gone"])
+  writeFileSync(seatFile, JSON.stringify({ v: 1, workspaceId: WORKSPACE, seats: [{ seat: "@dev/7" }] }))
+  await until(() => stored().length === 1, "the bindings filtered on the good read")
+  expect(stored()).toEqual(["mem_7"])
+  expect((await host.createSession("mem_7")).error).toBeUndefined()
+  expect(host.logs.some((line) => line.includes("mem_gone→@dev/gone"))).toBe(true)
 })
 
 it("a bind persists in <stateDir>/bindings.json (0600) and maps again after a plugin restart", async () => {
@@ -362,15 +399,43 @@ it("#40107: a mid-connection bind needs no new proof (Hightea proves a share by 
   expect(host.logs.some((line) => line.includes("AHP_ALIASES_STALE"))).toBe(false)
 })
 
-it("#40107: an unbind that hands a seat back its seat-file member says once, by name, that the alias waits for the next connect", async () => {
+const initializes = (host: { frames: readonly Frame[] }) => host.frames.filter((frame) => frame.id === "initialize:1")
+
+// pmr-1211-J MED 4: a stale alias set left the computer AGENT_IDENTITY_UNREAD until someone restarted the daemon.
+it("#40107: an unbind that hands a seat back its seat-file member redials once, and the next proof aliases it", async () => {
   const host = await sharedHost([{ seat: "@dev/7", memberId: "mem_file7" }])
   host.setInstallation({ agentBindings: [{ memberId: "mem_bound", nativeAgentId: "@dev/7" }] })
   await host.start()
   expect((await host.proof()).agentAliases).toEqual([])
+  // The Gateway's next initialize re-sends the active set, which no longer holds the share.
+  host.setInstallation({ agentBindings: [] })
   expect((await host.share("unbind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
-  await until(() => host.logs.some((line) => line.includes("AHP_ALIASES_STALE")), "the stale-alias line")
-  await host.list()
+  await until(() => initializes(host).length === 2, "the redial's initialize answer")
+  expect((await host.proof()).agentAliases?.map((alias) => alias.memberId)).toEqual(["mem_file7"])
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(initializes(host), "one redial per change of the alias set").toHaveLength(2)
   const stale = host.logs.filter((line) => line.includes("AHP_ALIASES_STALE"))
   expect(stale).toHaveLength(1)
   expect(stale[0]).toContain("mem_file7")
+  expect(host.alerts.filter((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "firing")).toEqual([])
+})
+
+it("#40107: a redial that does not cure the stale aliases raises AHP_ALIASES_STALE on the alert emitter and redials no more", async () => {
+  const host = await sharedHost([{ seat: "@dev/7", memberId: "mem_file7" }])
+  host.setInstallation({ agentBindings: [{ memberId: "mem_bound", nativeAgentId: "@dev/7" }] })
+  await host.start()
+  // The redial's initialize asks no proof, so Hightea still holds the old set.
+  host.setInstallation(undefined)
+  expect((await host.share("unbind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
+  await until(
+    () => host.alerts.some((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "firing"),
+    "the stale-alias alert",
+  )
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  expect(initializes(host)).toHaveLength(2)
+  // The first link up clears any stale-alias alarm a previous run left (an edge from absent to resolved).
+  const raised = host.alerts.filter((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "firing")
+  expect(raised).toHaveLength(1)
+  expect(raised[0]).toMatchObject({ state: "firing", owner: "@chief" })
+  expect(raised[0]!.summary).toContain("mem_file7")
 })

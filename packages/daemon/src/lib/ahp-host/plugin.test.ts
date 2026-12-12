@@ -15,8 +15,21 @@ import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it } from "vitest"
 import type { TribeClientApi } from "../plugin-api.ts"
 import { HOST_PONG, HOST_PING } from "./frames.ts"
-import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
-import { AHP_HOST_ALERT_EMITTER, AHP_TURN_LONG, ahpHostPlugins, createAhpHostPlugin, longTurnAlert } from "./index.ts"
+import {
+  ALERT_SYNC_INTERVAL_MS,
+  alertSyncBucketKey,
+  createEdgeAlertEmitter,
+  parseAlertSyncOpenKeys,
+} from "tribe-wire/lib/alert-observation"
+import type { LinkTimers } from "./link.ts"
+import {
+  AHP_HOST_ALERT_EMITTER,
+  AHP_TURN_LONG,
+  ahpHostPlugins,
+  createAhpHostPlugin,
+  longTurnAlert,
+  teamAlertSubject,
+} from "./index.ts"
 import { ensureHostSecret, teamPaths, teamsDir, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
 
 const cleanups: Array<() => void> = []
@@ -35,11 +48,20 @@ function freshPaths() {
 const api = {} as TribeClientApi
 
 function alertsOf(lines: readonly string[]) {
-  return lines.map(
+  return edgesOf(lines).map(
     (line) =>
       JSON.parse(line) as { emitter: string; condition: string; state: string; owner?: string; summary?: string },
   )
 }
+
+/** The edge lines alone: the periodic sync rows (state "sync") carry no condition. */
+const edgesOf = (lines: readonly string[]) => lines.filter((line) => !line.includes('"state":"sync"'))
+/** The sync rows, each as the open-set keys Hab's log rules read from it. */
+const syncsOf = (lines: readonly string[]) =>
+  lines
+    .map((line) => JSON.parse(line) as { state: string; emitter: string; open: unknown })
+    .filter((row) => row.state === "sync")
+    .map((row) => [...(parseAlertSyncOpenKeys(row.emitter, row.open) ?? new Set(["(malformed)"]))])
 
 async function until(check: () => boolean, what: string, ms = 3_000): Promise<void> {
   const deadline = Date.now() + ms
@@ -179,16 +201,19 @@ describe("ahp-host plugin", () => {
   }
 
   /** A joined plugin linked to an in-process fake Gateway (never staging), with a temp state folder. */
-  async function joinedPlugin(gateway = fakeGateway(), socket?: string) {
+  async function joinedPlugin(gateway = fakeGateway(), socket?: string, lines: string[] = [], timers?: LinkTimers) {
     const { paths, secret, opened, upgrades } = gateway
-    const lines: string[] = []
     const logs: string[] = []
     const changes: boolean[] = []
     const plugin = createAhpHostPlugin({
       dir: paths.root,
       writeAlert: (line) => lines.push(line),
       onLinkChange: (up) => changes.push(up),
-      link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, jitter: () => 0.5 },
+      link: {
+        log: { info: (line) => logs.push(line), error: (line) => logs.push(line) },
+        jitter: () => 0.5,
+        ...(timers === undefined ? {} : { timers }),
+      },
       ...(socket === undefined ? {} : { socket }),
     })
     expect(plugin.available()).toBe(true)
@@ -233,6 +258,48 @@ describe("ahp-host plugin", () => {
       "the Gateway refused this host's installation proof: COMPUTER_INSTALLATION_KEY_UNREADABLE",
     )
     expect(refused[0]!.summary).not.toContain("version")
+  })
+
+  // pmr-1211-J MED 1: a long-turn page is cleared only by its own turn's end, so a daemon that died mid-turn left it (and
+  // @chief's ball) owed for good. The plugin states its whole open set at start and every ALERT_SYNC_INTERVAL_MS; Hab's
+  // log rules clear every tribe-ahp-host bucket a sync row leaves out.
+  it("page, kill, restart: the next start's sync row leaves the dead run's long-turn page out, so Hab clears it", async () => {
+    const lines: string[] = []
+    // The run that died: it paged a long turn and never wrote the resolve.
+    createEdgeAlertEmitter((line) => lines.push(line)).emit(
+      longTurnAlert({ seat: "@dev/30", turnId: "turn-dead", deliveryId: "d-dead", ageMs: 2 * 60 * 60_000 }, "firing"),
+    )
+    const syncs: Array<() => void> = []
+    const realSet = (fn: () => void, ms: number) => setTimeout(fn, ms)
+    const timers: LinkTimers = {
+      set: (fn, ms) => (ms === ALERT_SYNC_INTERVAL_MS ? syncs.push(fn) : realSet(fn, ms)),
+      clear: (handle) =>
+        typeof handle === "number" ? undefined : clearTimeout(handle as ReturnType<typeof setTimeout>),
+    }
+    const { opened, changes } = await joinedPlugin(fakeGateway(), undefined, lines, timers)
+    const dead = alertSyncBucketKey({
+      emitter: AHP_HOST_ALERT_EMITTER,
+      subject: "turn turn-dead",
+      condition: AHP_TURN_LONG,
+      owner: "@chief",
+    })
+    expect(syncsOf(lines), "one sync row at start, stating nothing open").toEqual([[]])
+    expect(syncsOf(lines).flat()).not.toContain(dead)
+    // While running, each interval's row states what this run holds open (here a revoked link), and is re-armed.
+    opened[0]!.close(4003, "HOST_REVOKED")
+    await until(() => changes.length === 2, "link down")
+    expect(syncs).toHaveLength(1)
+    syncs.shift()!()
+    expect(syncsOf(lines).at(-1)).toEqual([
+      alertSyncBucketKey({
+        emitter: AHP_HOST_ALERT_EMITTER,
+        // #44572: one emitter, a subject per team.
+        subject: teamAlertSubject({ workspaceId: "ws_plugin" }),
+        condition: "AHP_LINK_REVOKED",
+        owner: "@chief",
+      }),
+    ])
+    expect(syncs, "the next sync is armed").toHaveLength(1)
   })
 
   // #44360 host lock: one Tribe per host identity. A second daemon reading the same state folder (a test daemon on the
