@@ -42,6 +42,12 @@ export function openDatabase(path: string): Database {
   const db = new Database(path, { create: true })
   db.run("PRAGMA busy_timeout = 5000")
   db.run("PRAGMA journal_mode = WAL")
+  // #43526 (@cto 93a33334): health's journal reads (unread, growth, response
+  // latency) touch a ~60 MB working set; at SQLite's 2 MiB default every 60 s
+  // memo recompute re-reads it. Measured on a 2.83 GB live copy with roster and
+  // churn: expiry 60.63 -> 0.77 MB and 614 -> 86 ms, at ~65 MB peak RSS; 96 MiB
+  // gave no further gain. Per-connection, so it is restated at every open.
+  db.run("PRAGMA cache_size = -65536")
 
   // Acquire the writer lock before reading the version. A second opener must
   // see the committed version, not choose migrations from a stale read.
