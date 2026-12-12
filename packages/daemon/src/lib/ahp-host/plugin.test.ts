@@ -22,18 +22,27 @@ import {
   parseAlertSyncOpenKeys,
 } from "tribe-wire/lib/alert-observation"
 import type { LinkTimers } from "./link.ts"
-import { AHP_HOST_ALERT_EMITTER, AHP_TURN_LONG, ahpHostPlugins, createAhpHostPlugin, longTurnAlert } from "./index.ts"
-import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
+import {
+  AHP_HOST_ALERT_EMITTER,
+  AHP_TURN_LONG,
+  ahpHostPlugins,
+  createAhpHostPlugin,
+  longTurnAlert,
+  teamAlertSubject,
+} from "./index.ts"
+import { ensureHostSecret, teamPaths, teamsDir, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup()
 })
 
+/** #44572: one team's folder (`teams/ws_plugin/`) under a fresh host root (`root`). */
 function freshPaths() {
-  const root = mkdtempSync(joinPath(tmpdir(), "ahp-plugin-"))
-  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
-  return ahpHostPaths(joinPath(root, "tribe", "ahp-host"))
+  const base = mkdtempSync(joinPath(tmpdir(), "ahp-plugin-"))
+  cleanups.push(() => rmSync(base, { recursive: true, force: true }))
+  const root = joinPath(base, "tribe", "ahp-host")
+  return { ...teamPaths(root, "ws_plugin"), root }
 }
 
 const api = {} as TribeClientApi
@@ -66,11 +75,13 @@ describe("ahp-host plugin", () => {
   it("is unavailable until joined, naming the missing file, and raises AHP_HOST_NOT_JOINED once", () => {
     const paths = freshPaths()
     const lines: string[] = []
-    const plugin = createAhpHostPlugin({ paths, writeAlert: (line) => lines.push(line) })
+    const plugin = createAhpHostPlugin({ dir: paths.root, writeAlert: (line) => lines.push(line) })
     expect(plugin.name).toBe("ahp-host")
     expect(plugin.available()).toBe(false)
-    expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_SECRET_MISSING: .*host-secret/u)
-    expect(plugin.unavailableReason?.()).toContain(paths.secret)
+    expect(plugin.unavailableReason?.()).toMatch(
+      /^AHP_HOST_JOIN_MISSING: .*teams: this Tribe has joined no Hightea team/u,
+    )
+    expect(plugin.unavailableReason?.()).toContain(teamsDir(paths.root))
     const alerts = alertsOf(lines)
     expect(alerts).toHaveLength(1)
     expect(alerts[0]).toMatchObject({
@@ -79,7 +90,7 @@ describe("ahp-host plugin", () => {
       state: "firing",
       owner: "@chief",
     })
-    // A secret alone is still not joined.
+    // A secret alone is still not joined: an incomplete team folder.
     ensureHostSecret(paths)
     expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_JOIN_MISSING: /u)
   })
@@ -122,10 +133,15 @@ describe("ahp-host plugin", () => {
 
   it("the daemon list holds no plugin for a Tribe that never joined, and the plugin once it has", () => {
     const paths = freshPaths()
-    expect(ahpHostPlugins({ paths, writeAlert: () => {} })).toEqual([])
+    expect(ahpHostPlugins({ dir: paths.root, writeAlert: () => {} })).toEqual([])
     ensureHostSecret(paths)
-    writeJoinRecord(paths, { origin: "https://h.example", workspaceId: "ws_a", hostId: "host_a", state: "registered" })
-    const plugins = ahpHostPlugins({ paths, writeAlert: () => {} })
+    writeJoinRecord(paths, {
+      origin: "https://h.example",
+      workspaceId: "ws_plugin",
+      hostId: "host_a",
+      state: "registered",
+    })
+    const plugins = ahpHostPlugins({ dir: paths.root, writeAlert: () => {} })
     expect(plugins.map((plugin) => plugin.name)).toEqual(["ahp-host"])
     expect(plugins[0]?.available()).toBe(true)
   })
@@ -133,9 +149,14 @@ describe("ahp-host plugin", () => {
   it("names a secret file wider than 0600", () => {
     const paths = freshPaths()
     ensureHostSecret(paths)
-    writeJoinRecord(paths, { origin: "https://h.example", workspaceId: "ws_a", hostId: "host_a", state: "registered" })
+    writeJoinRecord(paths, {
+      origin: "https://h.example",
+      workspaceId: "ws_plugin",
+      hostId: "host_a",
+      state: "registered",
+    })
     chmodSync(paths.secret, 0o640)
-    const plugin = createAhpHostPlugin({ paths, writeAlert: () => {} })
+    const plugin = createAhpHostPlugin({ dir: paths.root, writeAlert: () => {} })
     expect(plugin.available()).toBe(false)
     expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_SECRET_EXPOSED: /u)
   })
@@ -185,7 +206,7 @@ describe("ahp-host plugin", () => {
     const logs: string[] = []
     const changes: boolean[] = []
     const plugin = createAhpHostPlugin({
-      paths,
+      dir: paths.root,
       writeAlert: (line) => lines.push(line),
       onLinkChange: (up) => changes.push(up),
       link: {
@@ -215,6 +236,8 @@ describe("ahp-host plugin", () => {
     expect(opened).toHaveLength(1)
     const alerts = alertsOf(lines).map((alert) => `${alert.condition}:${alert.state}`)
     expect(alerts).toEqual([
+      "AHP_HOST_NOT_JOINED:resolved",
+      // #44572: the team's own subject clears too, as the team starts.
       "AHP_HOST_NOT_JOINED:resolved",
       "AHP_LINK_REVOKED:resolved",
       "AHP_LINK_REFUSED:resolved",
@@ -270,7 +293,8 @@ describe("ahp-host plugin", () => {
     expect(syncsOf(lines).at(-1)).toEqual([
       alertSyncBucketKey({
         emitter: AHP_HOST_ALERT_EMITTER,
-        subject: "ahp-host",
+        // #44572: one emitter, a subject per team.
+        subject: teamAlertSubject({ workspaceId: "ws_plugin" }),
         condition: "AHP_LINK_REVOKED",
         owner: "@chief",
       }),
@@ -287,7 +311,7 @@ describe("ahp-host plugin", () => {
       const errors: string[] = []
       const dials: string[] = []
       const plugin = createAhpHostPlugin({
-        paths,
+        dir: paths.root,
         writeAlert: () => {},
         link: {
           log: { info: (line) => logs.push(line), error: (line) => errors.push(line) },
@@ -328,9 +352,8 @@ describe("ahp-host plugin", () => {
     const CHILD = `
       const dir = process.env.AHP_TEST_DIR
       const { createAhpHostPlugin } = await import(process.env.AHP_TEST_INDEX)
-      const paths = { dir, secret: dir + "/host-secret", join: dir + "/host-join.json" }
       const say = (line) => process.stderr.write(line + "\\n")
-      const plugin = createAhpHostPlugin({ paths, socket: process.env.AHP_TEST_SOCKET, writeAlert: () => {}, link: { log: { info: say, error: say } } })
+      const plugin = createAhpHostPlugin({ dir, socket: process.env.AHP_TEST_SOCKET, writeAlert: () => {}, link: { log: { info: say, error: say } } })
       if (plugin.available()) {
         plugin.start({})
         process.stdout.write("ACTIVE\\n")
@@ -341,7 +364,7 @@ describe("ahp-host plugin", () => {
     /** A real daemon-like process running the plugin on `paths`; resolves with its first stdout line. */
     function childPlugin(paths: ReturnType<typeof freshPaths>, socket: string) {
       const child: ChildProcess = spawn(BUN_BIN, ["-e", CHILD], {
-        env: { ...process.env, AHP_TEST_DIR: paths.dir, AHP_TEST_INDEX: PLUGIN_INDEX, AHP_TEST_SOCKET: socket },
+        env: { ...process.env, AHP_TEST_DIR: paths.root, AHP_TEST_INDEX: PLUGIN_INDEX, AHP_TEST_SOCKET: socket },
         stdio: ["ignore", "pipe", "pipe"],
       })
       const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()))

@@ -20,7 +20,7 @@ import { HOST_PING, HOST_PONG } from "./frames.ts"
 import { createAhpHostPlugin } from "./index.ts"
 import { seatLane } from "./seat-lane.ts"
 import { SEAT_FILE_NAME } from "./seats.ts"
-import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
+import { ensureHostSecret, teamPaths, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -52,7 +52,8 @@ const HOST = "host_share"
 async function sharedHost(seats: readonly Record<string, string>[], options: { root?: string } = {}) {
   const root = options.root ?? mkdtempSync(joinPath(tmpdir(), "ahp-agent-share-"))
   if (options.root === undefined) cleanups.push(() => rmSync(root, { recursive: true, force: true }))
-  const paths = ahpHostPaths(joinPath(root, "ahp-host"))
+  // #44572: the team's own folder, teams/<workspaceId>/, under the host root.
+  const paths = teamPaths(joinPath(root, "ahp-host"), WORKSPACE)
   ensureHostSecret(paths)
   writeFileSync(joinPath(paths.dir, SEAT_FILE_NAME), JSON.stringify({ v: 1, workspaceId: WORKSPACE, seats }))
   const frames: Frame[] = []
@@ -97,6 +98,7 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
     workspaceId: WORKSPACE,
     hostId: HOST,
     state: "registered",
+    home: true,
   })
   const logs: string[] = []
   const log = { info: (line: string) => logs.push(line), error: (line: string) => logs.push(line) }
@@ -116,12 +118,9 @@ async function sharedHost(seats: readonly Record<string, string>[], options: { r
     frames.length = 0
     const ups = changes.filter(Boolean).length
     const plugin = createAhpHostPlugin({
-      paths,
+      dir: joinPath(root, "ahp-host"),
       writeAlert: (line) => void alerts.push(JSON.parse(line) as (typeof alerts)[number]),
-      roster: lane.roster,
-      registrations: lane.registrations,
-      reconcileBindings: lane.reconcileBindings,
-      aliasMembers: lane.aliasMembers,
+      lane: () => lane,
       onLinkChange: (up) => changes.push(up),
       link: { log, jitter: () => 0.5 },
     })
@@ -323,7 +322,7 @@ it("agent-share refuses by Hightea's own codes: unknown native (live session or 
   )
   expect(
     refusedWith(
-      await host.ask("x-ahpd/invokeOperation", { channel: "x-hh-pairing://", operationId: "pair", input: {} }),
+      await host.ask("x-ahpd/invokeOperation", { channel: "x-hh-pairing://", operationId: "unpair", input: {} }),
     ),
   ).toBe("OPERATION_NOT_ALLOWLISTED")
 })

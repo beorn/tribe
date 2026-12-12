@@ -131,6 +131,11 @@ export interface SessionHost {
   stats(): { sessions: number; turns: number; tokens: number }
   /** Whether a turn this host runs now holds wake ball `ballId`: only then is a manual close of it refused. */
   ownsBall(ballId: string): boolean
+  /**
+   * #44572: whether this host knows delivery `deliveryId`: "open" while its turn runs here, "ended" once it ended here
+   * (remembered), undefined when it never ran here. The turn-end registry routes a seat's call by this alone.
+   */
+  holds(deliveryId: string): "open" | "ended" | undefined
 }
 
 interface SessionRecord {
@@ -989,6 +994,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     linkChanged,
     stats: () => ({ sessions: sessions.size, turns: turns.size, tokens: tokens.size }),
     ownsBall: (ballId) => [...turns.values()].some((turn) => turn.ballId === ballId),
+    holds: (deliveryId) => (turns.has(deliveryId) ? "open" : finished.has(deliveryId) ? "ended" : undefined),
   }
 }
 

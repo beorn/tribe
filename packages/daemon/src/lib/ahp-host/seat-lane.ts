@@ -33,6 +33,12 @@ export interface SeatLaneOptions {
   /** Set once the Gateway's agents-changed notice name is settled; until then the capability stays dark. */
   readonly agentsChangedMethod?: string
   readonly pollMs?: number
+  /**
+   * #44572 (@cto/hightea condition 4): this installation's alias for a member (frames.ts localAgentId with the one key),
+   * so a share naming {localAgentId} resolves to one of this team's seats by exact match. Absent: every alias share is
+   * LOCAL_AGENT_UNKNOWN.
+   */
+  readonly localAgentId?: (memberId: string) => string
 }
 
 export interface SeatLane {
@@ -54,6 +60,16 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
   /** pmr-1211-J LOW 1: the last initialize's set was kept whole while the seat file did not read. */
   let unfiltered = false
   const say = (level: "info" | "error", line: string) => options.log[level](line)
+  /** This team's seats by alias, recomputed per read (no cache to go stale with the seat file). */
+  const localAgents = (): ReadonlyMap<string, string> => {
+    const alias = options.localAgentId
+    const out = new Map<string, string>()
+    if (alias === undefined || roster === undefined) return out
+    for (const seat of roster.seats()) {
+      if (seat.memberId !== undefined) out.set(alias(seat.memberId), seat.seat)
+    }
+    return out
+  }
   const started = (): { store: BindingStore; roster: LoadedSeatRoster } => {
     // Lane 1 builds the roster before any registration runs or the link dials; without one there is no seat.
     if (roster === undefined || bindings === undefined) {
@@ -98,7 +114,7 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
           options.agentsChangedMethod === undefined ? {} : { agentsChangedMethod: options.agentsChangedMethod },
         )
       },
-      (tables) => registerAgentShare(tables, () => ({ ...started(), presence, log: say })),
+      (tables) => registerAgentShare(tables, () => ({ ...started(), presence, log: say, localAgents })),
     ],
     current: () => roster,
     reconcileBindings: (raw) => {
