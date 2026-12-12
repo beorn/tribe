@@ -1536,7 +1536,25 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
         "{ ended, posted, code? } once the turn ended; { error, code } when it was refused and the turn is unchanged.",
       ),
     },
-    cli: hidden("MCP-only: a seat ends its own Hightea turn on its live Tribe connection."),
+    // #40107: the same handler as a one-shot CLI for a seat whose adapter lacks the tool. The caller is the CLI
+    // connection's token-verified seat (registered as the launch's seat before the call), never an argument.
+    cli: available({
+      name: "ahp turn-end",
+      description: "End this seat's Hightea turn: post the reply from --text-file <path|->, or --failed with none.",
+      lifetime: "one-shot",
+      mapsToMcp: "hightea.turn.end",
+      arguments: [{ name: "deliveryId", description: "The delivery id your Hightea wake named." }],
+      options: [
+        {
+          name: "text-file",
+          flags: "--text-file <path|->",
+          description: "Your reply, from a file or stdin (-)",
+          mapsTo: "text",
+        },
+        { name: "failed", flags: "--failed", description: "End the turn failed, with no reply", mapsTo: "outcome" },
+        { name: "json", flags: "--json", description: "Emit machine-readable JSON", default: false },
+      ],
+    }),
   },
 ] satisfies readonly TribeCommandDescriptor[]
 

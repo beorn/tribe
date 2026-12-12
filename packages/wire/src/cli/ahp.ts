@@ -9,7 +9,15 @@
  */
 import type { Command } from "@silvery/commander"
 import { AhpHostFileError, AhpJoinError, ahpHostPaths, type AhpHostPaths, join } from "../lib/ahp-host-join.ts"
+import { readFileSync } from "node:fs"
+import { oneShotRegisterParams, readLaunchInboxTargetFromEnvironment, resolveLaunchSeat } from "../launch-seat.ts"
+import { readUnverifiedTokenClaims } from "../lib/identity-token.ts"
+import { withCliDaemonClient } from "./daemon-client.ts"
 import { writeJsonStdout } from "./json-output.ts"
+import { mcpJsonContent } from "./mcp-json-content.ts"
+
+/** The daemon handler `tribe ahp turn-end` calls (handlers.ts TRIBE_COORD_METHODS.highteaTurnEnd). */
+const TURN_END_METHOD = "tribe.hightea.turn.end"
 
 export interface AhpJoinIo {
   out(line: string): void
@@ -79,6 +87,129 @@ export async function runAhpJoin(
   }
 }
 
+/**
+ * #40107 / #44360 (@cto/hightea): `tribe ahp turn-end <deliveryId> --text-file <path|-> [--failed] [--json]` ends this
+ * seat's Hightea turn through the daemon's existing `tribe.hightea.turn.end` handler, for a seat whose MCP adapter lacks
+ * the hightea.turn.end tool. The caller is never an argument: the one connection registers as the seat its identity
+ * token names (the daemon verifies the token and fans it into the live seat of that launch, as a tracked
+ * `tribe send --reply` does), and the handler reads the caller from that connection. The token never enters the
+ * handler's arguments or any output.
+ *
+ * stdout carries the daemon's answer ({ ended, posted, code? }); a refusal goes to stderr with its code (or
+ * `{ok:false}` with --json), exit 1; bad input exits 2 before any daemon call.
+ */
+export interface AhpTurnEndArgs {
+  readonly deliveryId?: string
+  readonly textFile?: string
+  readonly failed?: boolean
+  readonly json?: boolean
+}
+
+const TURN_END_USAGE = "usage: tribe ahp turn-end <deliveryId> --text-file <path|-> [--failed] [--json]"
+
+class TurnEndRefusal extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+/** The connection as the token's seat, then the handler on it. Returns the handler's unwrapped answer. */
+async function callTurnEndAsSeat(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const target = readLaunchInboxTargetFromEnvironment(process.env)
+  if (!target.ok) throw new TurnEndRefusal("AHP_CALLER_NOT_JOINED", target.reason)
+  return withCliDaemonClient(async (client) => {
+    const call = (method: string, p: Record<string, unknown>) => client.call(method, p)
+    const seat = await resolveLaunchSeat(call, {
+      launchId: target.launchId,
+      idToken: target.idToken,
+      persona: target.persona ?? null,
+    })
+    // A runtime rename changes the live session name while the token still names its spawn-time actor: register
+    // under that actor so the daemon verifies it and reapplies the rename from the launch tuple (as send.ts does).
+    const registered = mcpJsonContent(
+      await call(
+        "register",
+        oneShotRegisterParams({
+          name: readUnverifiedTokenClaims(target.idToken).actor,
+          idToken: target.idToken,
+          launchId: seat.launchId,
+          launchParentPid: seat.launchParentPid,
+        }),
+      ),
+    ) as { name?: string } | null
+    if (registered?.name !== seat.session) {
+      throw new TurnEndRefusal(
+        "AHP_CALLER_NOT_JOINED",
+        `could not take identity ${seat.session} (assigned ${registered?.name ?? "an anonymous session"}); nothing was ended`,
+      )
+    }
+    return mcpJsonContent(await call(TURN_END_METHOD, params)) as Record<string, unknown>
+  }, "throw")
+}
+
+/** Returns the exit code. */
+export async function runAhpTurnEnd(
+  args: AhpTurnEndArgs,
+  io: AhpJoinIo,
+  options: {
+    readonly call?: (params: Record<string, unknown>) => Promise<Record<string, unknown>>
+    readonly readText?: (path: string) => Promise<string>
+  } = {},
+): Promise<number> {
+  const refuse = async (code: string, message: string, exit: number): Promise<number> => {
+    if (args.json) await io.json({ ok: false, code, error: message })
+    else io.err(`tribe ahp turn-end: ${message}`)
+    return exit
+  }
+  const deliveryId = args.deliveryId?.trim() ?? ""
+  if (deliveryId === "") return refuse("AHP_TURN_END_INVALID", `<deliveryId> is required; ${TURN_END_USAGE}`, 2)
+  if (args.failed && args.textFile !== undefined) {
+    return refuse("AHP_TURN_END_INVALID", `--failed sends no reply; drop --text-file. ${TURN_END_USAGE}`, 2)
+  }
+  if (!args.failed && args.textFile === undefined) {
+    return refuse(
+      "AHP_TURN_END_INVALID",
+      `--text-file <path|-> is required (your reply), or --failed if you cannot answer; ${TURN_END_USAGE}`,
+      2,
+    )
+  }
+  let text: string | undefined
+  if (args.textFile !== undefined) {
+    const read = options.readText ?? ((path: string) => Promise.resolve(readFileSync(path === "-" ? 0 : path, "utf8")))
+    try {
+      text = await read(args.textFile)
+    } catch (error) {
+      return refuse(
+        "AHP_TURN_END_INVALID",
+        `cannot read --text-file ${args.textFile}: ${error instanceof Error ? error.message : String(error)}`,
+        2,
+      )
+    }
+    if (text.trim() === "") return refuse("AHP_TURN_END_INVALID", `--text-file ${args.textFile} is empty`, 2)
+  }
+  const params = { deliveryId, outcome: args.failed ? "failed" : "done", ...(text === undefined ? {} : { text }) }
+  let answer: Record<string, unknown>
+  try {
+    answer = await (options.call ?? callTurnEndAsSeat)(params)
+  } catch (error) {
+    const code = error instanceof TurnEndRefusal ? error.code : "AHP_TURN_END_FAILED"
+    return refuse(code, `${code}: ${error instanceof Error ? error.message : String(error)}`, 1)
+  }
+  if (typeof answer.error === "string") {
+    const code = typeof answer.code === "string" ? answer.code : "AHP_TURN_END_FAILED"
+    return refuse(code, answer.error, 1)
+  }
+  if (args.json) await io.json(answer)
+  else {
+    io.out(
+      `ended: ${String(answer.ended)}, posted: ${String(answer.posted)}${answer.code ? `, code: ${String(answer.code)}` : ""}`,
+    )
+  }
+  return 0
+}
 export function registerAhpCommands(program: Command): void {
   const ahp = program.command("ahp").description("This Tribe as an AHP host for a Hightea team")
   ahp
@@ -91,6 +222,26 @@ export function registerAhpCommands(program: Command): void {
     .action(async (code: string | undefined, opts: { origin?: string; team?: string; json?: boolean }) => {
       process.exitCode = await runAhpJoin(
         { code, origin: opts.origin, team: opts.team, json: Boolean(opts.json) },
+        {
+          out: (line) => process.stdout.write(`${line}\n`),
+          err: (line) => process.stderr.write(`${line}\n`),
+          json: (value) => writeJsonStdout(value),
+        },
+      )
+    })
+  ahp
+    .command("turn-end")
+    .description(
+      "End this seat's Hightea turn: post the reply and finish the turn (for a seat without the hightea.turn.end tool). " +
+        "The caller is this seat's own Tribe identity, never an argument.",
+    )
+    .argument("<deliveryId>", "the delivery id your Hightea wake named")
+    .option("--text-file <path|->", "your reply, from a file or stdin (-); posted in the Hightea thread")
+    .option("--failed", "you cannot answer: end the turn failed, with no reply", false)
+    .option("--json", "Emit machine-readable JSON", false)
+    .action(async (deliveryId: string, opts: { textFile?: string; failed?: boolean; json?: boolean }) => {
+      process.exitCode = await runAhpTurnEnd(
+        { deliveryId, textFile: opts.textFile, failed: Boolean(opts.failed), json: Boolean(opts.json) },
         {
           out: (line) => process.stdout.write(`${line}\n`),
           err: (line) => process.stderr.write(`${line}\n`),

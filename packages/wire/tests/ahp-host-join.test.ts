@@ -357,6 +357,6 @@ describe("tribe ahp join", () => {
     const program = new Command("tribe")
     registerAhpCommands(program)
     const ahp = program.commands.find((command) => command.name() === "ahp")
-    expect(ahp?.commands.map((command) => command.name())).toEqual(["join"])
+    expect(ahp?.commands.map((command) => command.name())).toEqual(["join", "turn-end"])
   })
 })
