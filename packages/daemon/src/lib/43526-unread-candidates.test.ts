@@ -116,7 +116,7 @@ describe("the fleet unread read counts through the partial candidate index (#435
         "CO-ROUTINE (subquery-17)",
         "MERGE (UNION)",
         "LEFT",
-        "SEARCH m USING INDEX idx_messages_unread_candidates (recipient=? AND rowid>?)",
+        "SEARCH m USING COVERING INDEX idx_messages_unread_counts (recipient=? AND rowid>?)",
         "CORRELATED SCALAR SUBQUERY 9",
         "SEARCH mailbox_cursors USING INDEX sqlite_autoindex_mailbox_cursors_1 (recipient=?)",
         "CORRELATED SCALAR SUBQUERY 3",
