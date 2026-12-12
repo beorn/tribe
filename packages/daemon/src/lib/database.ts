@@ -564,6 +564,12 @@ function optionalCursorMax(db: Database, table: string, column: string): number 
   return row.value
 }
 
+/**
+ * The one line a store that no longer has launch_renames answers. Folding nothing has nothing to say, so migration
+ * 57 treats this no-op as silence rather than a console warning (#43676).
+ */
+const LAUNCH_RENAMES_ALREADY_GONE = "launch_renames converge: table already gone, nothing to fold"
+
 const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -1946,7 +1952,13 @@ const MIGRATIONS: readonly Migration[] = [
     name: "launch-renames-converge",
     /** #43635 (@cto d1742978): sessions.name is the one label, so the second store converges once and goes. */
     up(db) {
-      for (const line of convergeLaunchRenames(db)) console.warn(`tribe:database: ${line}`)
+      for (const line of convergeLaunchRenames(db)) {
+        // A store that never had launch_renames (or already folded it) has nothing to fold, and a no-op is not a
+        // warning: warning on it failed every legacy-schema test under the root console guard. Only a line naming an
+        // applied, kept or dropped rename is said out loud (#43676).
+        if (line === LAUNCH_RENAMES_ALREADY_GONE) continue
+        console.warn(`tribe:database: ${line}`)
+      }
     },
   },
 ]
@@ -1960,7 +1972,7 @@ const MIGRATIONS: readonly Migration[] = [
  */
 export function convergeLaunchRenames(db: Database): string[] {
   const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'launch_renames'").get()
-  if (exists === null) return ["launch_renames converge: table already gone, nothing to fold"]
+  if (exists === null) return [LAUNCH_RENAMES_ALREADY_GONE]
   const lines: string[] = []
   const saved = db
     .prepare("SELECT launch_id, launch_parent_pid, name FROM launch_renames ORDER BY launch_id, launch_parent_pid")

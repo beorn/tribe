@@ -1570,6 +1570,7 @@ describe("dispatcher bounded mailbox drain", () => {
     const harness = createDispatcherHarness({ identityVerifier: managedVerifier })
     cleanup = harness.dispose
     const launchId = "retained-dead-launch"
+    const logs = captureDispatcherLogs()
 
     for (const index of [1, 2, 3]) {
       const { connId } = harness.connectClient()
@@ -1607,6 +1608,12 @@ describe("dispatcher bounded mailbox drain", () => {
     )
 
     expect(status).toMatchObject({ session: "@chief", unread_count: 0 })
+
+    const reclaimed = logs.filter(
+      (event) => event.level === "warn" && event.message.includes("was reclaimed by another session"),
+    )
+    expect(reclaimed[0]?.message).toContain(`stored label "@chief-dead-00000001" for launch`)
+    expect(reclaimed[0]?.message).toContain(`registering as "@chief-dead-00000002"`)
   })
 
   it("projects the latest actionable cursor structurally without exposing message content", async () => {
