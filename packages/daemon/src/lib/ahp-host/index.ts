@@ -782,9 +782,11 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       onRegistered: (team) => plugin.teamRegistered(team),
     })
     pairings.set(origin, custody)
-    custody.restore().catch((error: unknown) => {
+    try {
+      custody.restore()
+    } catch (error) {
       teamLog.error(`ahp-host: COMPUTER_PAIRING_REGISTRATION_FAILED: the pending pairs in ${teamsDir(root)} could not be restored: ${describe(error)}`)
-    })
+    }
     return custody
   }
 

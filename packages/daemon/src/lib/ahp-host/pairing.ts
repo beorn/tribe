@@ -346,8 +346,11 @@ export class Pairings {
     return "accepted"
   }
 
-  /** On plugin start: finish or drop every teams/<workspaceId>/pairing.json that is not a registered team yet. */
-  async restore(): Promise<void> {
+  /**
+   * On plugin start: finish or drop every teams/<workspaceId>/pairing.json that is not a registered team yet. The
+   * resumed pairs run in the background; this returns once each is started or dropped.
+   */
+  restore(): void {
     let names: string[]
     try {
       names = readdirSync(this.#deps.teamsDir)
