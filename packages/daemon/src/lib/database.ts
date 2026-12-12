@@ -466,8 +466,10 @@ export function openDatabase(path: string): Database {
   // keyed (recipient, rowid) so the mailbox cursor is an index range. Enumerating
   // recipients from it is exact for the unread list: a count above zero implies
   // this predicate, and tracked-ball recipients come from pending_request below.
-  db.run(`CREATE INDEX IF NOT EXISTS idx_messages_unread_candidates ON messages(recipient, rowid)
-    WHERE kind = 'direct' AND (${ATTENTION_PREDICATE_SQL})`)
+  db.run(
+    assertSingleStatement(`CREATE INDEX IF NOT EXISTS idx_messages_unread_candidates ON messages(recipient, rowid)
+    WHERE kind = 'direct' AND (${ATTENTION_PREDICATE_SQL})`),
+  )
   // #43526 (@cto f992c278): the per-mailbox count walked idx_messages_unread_candidates
   // and then read one message page per candidate row just to fetch sender/ts/id and
   // re-check type — 19.96 MB across 78 mailboxes on the 2.83 GB copy, 8.05 MB for
@@ -475,9 +477,11 @@ export function openDatabase(path: string): Database {
   // count reads, so the same scan is index-only (2.85 MB, measured). The small
   // (recipient, rowid) index above stays: the fleet recipients enumeration scans it
   // and a wider entry would only make that scan read more.
-  db.run(`CREATE INDEX IF NOT EXISTS idx_messages_unread_counts
+  db.run(
+    assertSingleStatement(`CREATE INDEX IF NOT EXISTS idx_messages_unread_counts
     ON messages(recipient, rowid, id, ts, sender, type, attention_required, request, ref, is_incident)
-    WHERE kind = 'direct' AND (${ATTENTION_PREDICATE_SQL})`)
+    WHERE kind = 'direct' AND (${ATTENTION_PREDICATE_SQL})`),
+  )
   // The archive half of the same retirement lookup. A reply that has already
   // been archived still retires its request, so the journal-sourced predicate
   // probes both tables; without this the archived half stayed a full scan and
@@ -1951,8 +1955,9 @@ const MIGRATIONS: readonly Migration[] = [
       for (const table of ["messages", "messages_archive"]) {
         const columns = tableColumnNames(db, table)
         if (columns.size === 0) continue
-        if (!columns.has("delivered_at"))
+        if (!columns.has("delivered_at")) {
           db.run(assertSingleStatement(`ALTER TABLE ${table} ADD COLUMN delivered_at INTEGER`))
+        }
         db.run(
           assertSingleStatement(
             `CREATE INDEX IF NOT EXISTS idx_${table}_answer_ref_read ON ${table}(sender, recipient, ref) WHERE ${ANSWER_REF_READ_WHERE_SQL}`,
@@ -2028,8 +2033,9 @@ export function convergeLaunchRenames(db: Database): string[] {
   db.run("DROP TABLE launch_renames")
   // @cto 42d1b1cc (#43676): a fresh store creates the table empty (migration 21), so folding nothing has
   // nothing to say; only a non-empty fold reports its count. Row-level lines above are unaffected.
-  if (saved.length > 0)
+  if (saved.length > 0) {
     lines.push(`launch_renames converge: folded ${saved.length} saved renames and dropped the table`)
+  }
   return lines
 }
 
@@ -2974,14 +2980,14 @@ export function createStatements(db: Database) {
      *  at or after the row's own `updated_at`; an older fact means the row
      *  kept changing (re-registered) after some earlier departure, which
      *  must stay `missing-transport`, never `finished`. */
-    selectNewestSessionLeftFactLive: db.prepare(NEWEST_SESSION_LEFT_FACT_LIVE_SQL),
+    selectNewestSessionLeftFactLive: db.prepare(assertSingleStatement(NEWEST_SESSION_LEFT_FACT_LIVE_SQL)),
 
     /** The archived half of the same read. Split from one UNION so each tier is
      *  one index descent with LIMIT 1 and no temp b-tree over both sides;
      *  #43526 measured 17x the time and 7% more bytes for the merged form
      *  across 90,896 per-member calls. `readSessionLeftFact` takes the later of
      *  the two and prefers the live tier on an equal `ts`. */
-    selectNewestSessionLeftFactArchived: db.prepare(NEWEST_SESSION_LEFT_FACT_ARCHIVED_SQL),
+    selectNewestSessionLeftFactArchived: db.prepare(assertSingleStatement(NEWEST_SESSION_LEFT_FACT_ARCHIVED_SQL)),
 
     /** Answers are already durable message facts. Keep responder identity so
      *  fanout=all closes only that owner's outcome while fanout=first closes

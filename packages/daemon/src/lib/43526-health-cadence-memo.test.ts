@@ -7,6 +7,7 @@
  * @consumer handleHealth -> createHealthCadenceMemo (tribe.health cadence, tribe health --full --fresh)
  * @testonly none: real SQLite, real sendMessage rows, the real projections; plans pinned with EXPLAIN QUERY PLAN.
  */
+import { assertSingleStatement } from "@bearly/sqlite"
 import type { Database } from "bun:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -129,9 +130,11 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
     // (type, ref, ts DESC) with LIMIT 1. A plan that re-adds an index scan or a
     // temp b-tree is the 17x regression this pin exists to catch.
     const plan = (sql: string) =>
-      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all({ $member_id: "member-pin" }) as Array<{ detail: string }>).map(
-        (row) => row.detail,
-      )
+      (
+        db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all({ $member_id: "member-pin" }) as Array<{
+          detail: string
+        }>
+      ).map((row) => row.detail)
     expect(plan(NEWEST_SESSION_LEFT_FACT_LIVE_SQL)).toEqual([
       "SEARCH messages USING INDEX idx_messages_event_type_ref_ts (type=? AND ref=?)",
     ])
@@ -208,9 +211,9 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
 
     const plan = (sql: string) =>
       (
-        db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all({ $cutoff: now - 7 * 24 * 60 * MINUTE, $now: now }) as Array<{
-          detail: string
-        }>
+        db
+          .prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`))
+          .all({ $cutoff: now - 7 * 24 * 60 * MINUTE, $now: now }) as Array<{ detail: string }>
       ).map((row) => row.detail)
     expect(plan(latencySql)).toMatchInlineSnapshot(`
       [

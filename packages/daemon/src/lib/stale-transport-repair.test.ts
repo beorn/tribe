@@ -70,8 +70,8 @@ function addSession(
 
 function insertSessionLeftFact(db: Database, fact: { id: string; member: string; ts: number; reason: string }): void {
   db.prepare(
-    "INSERT INTO messages (id, type, sender, recipient, kind, content, ref, ts, delivery) " +
-      "VALUES (?, 'event.session.left', 'daemon', '*', 'event', ?, ?, ?, 'push')",
+    `INSERT INTO messages (id, type, sender, recipient, kind, content, ref, ts, delivery)
+     VALUES (?, 'event.session.left', 'daemon', '*', 'event', ?, ?, ?, 'push')`,
   ).run(fact.id, JSON.stringify({ member_id: fact.member, reason: fact.reason }), fact.member, fact.ts)
 }
 
@@ -80,8 +80,8 @@ function insertArchivedSessionLeftFact(
   fact: { id: string; member: string; ts: number; reason: string },
 ): void {
   db.prepare(
-    "INSERT INTO messages_archive (seq, id, type, sender, recipient, kind, content, ref, ts, delivery, archived_at) " +
-      "VALUES (?, ?, 'event.session.left', 'daemon', '*', 'event', ?, ?, ?, 'push', ?)",
+    `INSERT INTO messages_archive (seq, id, type, sender, recipient, kind, content, ref, ts, delivery, archived_at)
+     VALUES (?, ?, 'event.session.left', 'daemon', '*', 'event', ?, ?, ?, 'push', ?)`,
   ).run(
     Date.now(),
     fact.id,
