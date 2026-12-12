@@ -17,7 +17,7 @@
  * @reach    fs-walk <fixture-only: lists Hightea's recorded host-frames*.json under HIGHTEA_ROOT, outside this repo>
  */
 import { execFileSync } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { generateKeyPairSync, randomUUID } from "node:crypto"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { afterAll, describe, expect, test } from "vitest"
@@ -30,7 +30,10 @@ import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from 
 import { createHostTables } from "./tables.ts"
 import {
   AHP_PROTOCOL_VERSION,
+  COMPUTER_INSTALLATION_META,
   initializeResult,
+  installationProof,
+  installationProofBytes,
   turnCancelledRefusal,
   turnCompleteAction,
   turnErrorAction,
@@ -51,6 +54,10 @@ const HIGHTEA_SYMBOLS = [
   "readConfiguredAgents",
   "WakeMetaSchema",
   "WakeRemovalAnswerSchema",
+  "COMPUTER_INSTALLATION_META",
+  "ComputerInstallationChallengeSchema",
+  "ComputerInstallationProofSchema",
+  "computerInstallationProofBytes",
 ] as const
 
 const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
@@ -96,6 +103,14 @@ type Hightea = {
   readConfiguredAgents: (value: unknown) => { kind: string; reason?: string }
   WakeMetaSchema: { safeParse: (value: unknown) => { success: boolean } }
   WakeRemovalAnswerSchema: { safeParse: (value: unknown) => { success: boolean; data?: unknown } }
+  COMPUTER_INSTALLATION_META: string
+  ComputerInstallationChallengeSchema: { safeParse: (value: unknown) => { success: boolean } }
+  ComputerInstallationProofSchema: { safeParse: (value: unknown) => { success: boolean } }
+  computerInstallationProofBytes: (fields: {
+    challenge: string
+    workspaceId: string
+    hostId: string
+  }) => Uint8Array<ArrayBuffer>
 }
 const hi = loaded as unknown as Hightea
 
@@ -334,6 +349,47 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
  * host (the chat its snapshot named, the tools server listSessions reported) and the placeholders are filled in; every
  * other field is the recorded one. Each answer and each action the host sends back is read with Hightea's own reader.
  */
+describe("#44360: the installation proof is what Hightea's Gateway attests", () => {
+  // The Gateway's challenge as gateway.ts sends it on initialize: the connection id, its workspace and the host.
+  const challenge = { challenge: "conn-7f3a", workspaceId: "ws_contract", hostId: "host_contract" }
+
+  test("Tribe's signed bytes are Hightea's computerInstallationProofBytes, byte for byte", () => {
+    expect(hi.ComputerInstallationChallengeSchema.safeParse(challenge).success, at("challenge shape")).toBe(true)
+    expect(COMPUTER_INSTALLATION_META, at("the _meta key")).toBe(hi.COMPUTER_INSTALLATION_META)
+    expect(Buffer.from(installationProofBytes(challenge)).toString("hex"), at("proof bytes")).toBe(
+      Buffer.from(hi.computerInstallationProofBytes(challenge)).toString("hex"),
+    )
+  })
+
+  test("the proof in Tribe's initialize answer parses as Hightea's proof and verifies over Hightea's own bytes", async () => {
+    const { privateKey } = generateKeyPairSync("ed25519")
+    const answer = initializeResult({
+      name: "tribe",
+      version: "0.1.0",
+      capabilities: [],
+      installation: installationProof(privateKey, challenge),
+    })
+    const proof = (answer._meta as Record<string, unknown>)[hi.COMPUTER_INSTALLATION_META] as {
+      publicKey: string
+      signature: string
+    }
+    expect(hi.ComputerInstallationProofSchema.safeParse(proof).success, at("proof shape")).toBe(true)
+    // computer-approvals.ts attestInstallation → member-ask-token.ts verifyMemberAskSignature, as Hightea runs it.
+    const key = await crypto.subtle.importKey(
+      "raw",
+      Buffer.from(proof.publicKey, "base64url"),
+      { name: "Ed25519" },
+      false,
+      ["verify"],
+    )
+    const bytes = hi.computerInstallationProofBytes(challenge)
+    expect(
+      await crypto.subtle.verify({ name: "Ed25519" }, key, Buffer.from(proof.signature, "base64url"), bytes),
+      at("signature over Hightea's bytes"),
+    ).toBe(true)
+  })
+})
+
 describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded Gateway frame", () => {
   const TOKEN = "tok-contract-AAAABBBBCCCCDDDD"
   const UUID = "7d1c2f8e-0000-4000-8000-000000000044"

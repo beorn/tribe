@@ -8,17 +8,23 @@
  * - `host-join.json`: what the join answered (`origin`, `workspaceId`, `hostId`, `state`, and `agentMemberId` when
  *   the join created one), no secret in it.
  *
- * Both are 0600 in a 0700 folder.
+ * - `installation-key`: #44360 the host's Ed25519 installation key (PKCS#8 PEM), minted on the first initialize that
+ *   asks for proof and reused on every connect. Its public half is the computer Hightea pairs; losing or replacing it
+ *   means pairing this computer again, so a file that cannot be read is refused by name, never replaced.
+ *
+ * All are 0600 in a 0700 folder. Removing the folder (the rejoin cure) removes all three.
  */
-import { randomBytes } from "node:crypto"
+import { createPrivateKey, generateKeyPairSync, type KeyObject, randomBytes } from "node:crypto"
 import {
   closeSync,
   fsyncSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeSync,
   chmodSync,
 } from "node:fs"
@@ -52,6 +58,9 @@ export const AHP_HOST_FILE_CODES = [
   "AHP_HOST_JOIN_EXPOSED",
   "AHP_HOST_JOIN_INVALID",
   "AHP_HOST_FILE_UNREADABLE",
+  "AHP_HOST_INSTALLATION_KEY_MISSING",
+  "AHP_HOST_INSTALLATION_KEY_EXPOSED",
+  "AHP_HOST_INSTALLATION_KEY_INVALID",
 ] as const
 export type AhpHostFileCode = (typeof AHP_HOST_FILE_CODES)[number]
 
@@ -77,7 +86,9 @@ function errnoCode(error: unknown): string | undefined {
 }
 
 /** Refuse a file whose mode lets anyone but its owner read or write it. */
-function requirePrivateMode(path: string, code: "AHP_HOST_SECRET_EXPOSED" | "AHP_HOST_JOIN_EXPOSED"): void {
+type ExposedCode = "AHP_HOST_SECRET_EXPOSED" | "AHP_HOST_JOIN_EXPOSED" | "AHP_HOST_INSTALLATION_KEY_EXPOSED"
+
+function requirePrivateMode(path: string, code: ExposedCode): void {
   const mode = statSync(path).mode & 0o777
   if ((mode & 0o077) !== 0) {
     throw new AhpHostFileError(
@@ -88,12 +99,7 @@ function requirePrivateMode(path: string, code: "AHP_HOST_SECRET_EXPOSED" | "AHP
   }
 }
 
-function readPrivate(
-  path: string,
-  missing: AhpHostFileCode,
-  tooWide: "AHP_HOST_SECRET_EXPOSED" | "AHP_HOST_JOIN_EXPOSED",
-  cure: string,
-): string {
+function readPrivate(path: string, missing: AhpHostFileCode, tooWide: ExposedCode, cure: string): string {
   try {
     requirePrivateMode(path, tooWide)
     return readFileSync(path, "utf8")
@@ -130,10 +136,14 @@ function privateDir(dir: string): void {
   chmodSync(dir, 0o700)
 }
 
-/** Write a file 0600 by temp + rename, so a reader never sees half of it and the mode never starts wider. */
+/**
+ * Write a file 0600 by temp + rename, so a reader never sees half of it and the mode never starts wider. Exclusive
+ * publishes the temp by hard link instead, which fails EEXIST when the file is already there, so a first write never
+ * replaces one and a crash never leaves half a file at the path.
+ */
 function writePrivate(path: string, text: string, exclusive: boolean): void {
-  const target = exclusive ? path : `${path}.${process.pid}.tmp`
-  const fd = openSync(target, exclusive ? "wx" : "w", 0o600)
+  const target = `${path}.${process.pid}.tmp`
+  const fd = openSync(target, "w", 0o600)
   try {
     writeSync(fd, text)
     fsyncSync(fd)
@@ -141,7 +151,15 @@ function writePrivate(path: string, text: string, exclusive: boolean): void {
     closeSync(fd)
   }
   chmodSync(target, 0o600)
-  if (!exclusive) renameSync(target, path)
+  if (!exclusive) {
+    renameSync(target, path)
+    return
+  }
+  try {
+    linkSync(target, path)
+  } finally {
+    unlinkSync(target)
+  }
 }
 
 /**
@@ -225,4 +243,64 @@ export function pickJoinRecord(record: AhpHostJoinRecord): AhpHostJoinRecord {
 export function writeJoinRecord(paths: AhpHostPaths, record: AhpHostJoinRecord): void {
   privateDir(paths.dir)
   writePrivate(paths.join, `${JSON.stringify(pickJoinRecord(record), null, 2)}\n`, false)
+}
+
+/** Where the installation key lives: beside the secret, in the folder a rejoin removes. */
+export function installationKeyPath(paths: AhpHostPaths): string {
+  return join(paths.dir, "installation-key")
+}
+
+const KEY_CURE =
+  "Tribe will not replace it, because a new key is a new computer that must be paired again; restore the file, or remove it and pair this computer again in Hightea"
+
+/**
+ * #44360: the host's Ed25519 installation key. Throws by name when it is missing, wider than 0600, or not an Ed25519
+ * private key; the message names the file, never its content.
+ */
+export function readInstallationKey(paths: AhpHostPaths): KeyObject {
+  const path = installationKeyPath(paths)
+  const text = readPrivate(
+    path,
+    "AHP_HOST_INSTALLATION_KEY_MISSING",
+    "AHP_HOST_INSTALLATION_KEY_EXPOSED",
+    "this host has no installation key yet; the next initialize that asks for proof mints it",
+  )
+  let key: KeyObject
+  try {
+    key = createPrivateKey({ key: text, format: "pem" })
+  } catch {
+    throw new AhpHostFileError("AHP_HOST_INSTALLATION_KEY_INVALID", path, `is not a private key; ${KEY_CURE}`)
+  }
+  if (key.asymmetricKeyType !== "ed25519") {
+    throw new AhpHostFileError("AHP_HOST_INSTALLATION_KEY_INVALID", path, `is not an Ed25519 key; ${KEY_CURE}`)
+  }
+  return key
+}
+
+/**
+ * The installation key, minted now (0600, published atomically) only when the file does not exist. An existing file is
+ * read with every check of readInstallationKey, so a wide, empty or foreign file is refused by name, never replaced.
+ */
+export function ensureInstallationKey(paths: AhpHostPaths): KeyObject {
+  try {
+    return readInstallationKey(paths)
+  } catch (error) {
+    if (!(error instanceof AhpHostFileError && error.code === "AHP_HOST_INSTALLATION_KEY_MISSING")) throw error
+  }
+  privateDir(paths.dir)
+  const path = installationKeyPath(paths)
+  const { privateKey } = generateKeyPairSync("ed25519")
+  try {
+    writePrivate(path, privateKey.export({ type: "pkcs8", format: "pem" }).toString(), true)
+  } catch (error) {
+    if (errnoCode(error) !== "EEXIST") {
+      throw new AhpHostFileError(
+        "AHP_HOST_FILE_UNREADABLE",
+        path,
+        `could not be created (${errnoCode(error) ?? "unknown error"})`,
+      )
+    }
+  }
+  // Read back, so two first connects that race both use the one key that landed.
+  return readInstallationKey(paths)
 }

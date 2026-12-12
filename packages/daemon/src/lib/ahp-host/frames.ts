@@ -3,6 +3,7 @@
  * Shapes follow Hightea's Gateway (gateway.ts initialize checks ~6001-6062) and its reference host plugin
  * (ahpd-ext-hi runtime.ts ~300-330 turn actions).
  */
+import { createPublicKey, type KeyObject, sign } from "node:crypto"
 import { HostRefusal } from "./contract.ts"
 
 /** The only AHP version this host speaks; the Gateway closes 4004 on anything else. */
@@ -10,12 +11,67 @@ export const AHP_PROTOCOL_VERSION = "1.1.0"
 /** AHP's error for a protocol version the host does not speak. */
 export const UNSUPPORTED_PROTOCOL_VERSION = -32005
 
+/**
+ * The `_meta` key of the Gateway's installation challenge (initialize params) and of this host's proof (its answer):
+ * hi-ahp-ext COMPUTER_INSTALLATION_META. The proof is what makes Hightea record this host's verified computer
+ * (gateway.ts #attestComputer), without which every agent on it reads AGENT_IDENTITY_UNREAD.
+ */
+export const COMPUTER_INSTALLATION_META = "x-hh/computer-installation"
+
+/** The challenge's fields this host signs (hi-ahp-ext ComputerInstallationChallengeSchema; agentBindings is not signed). */
+export interface InstallationChallenge {
+  readonly challenge: string
+  readonly workspaceId: string
+  readonly hostId: string
+}
+
+/** hi-ahp-ext ComputerInstallationProof without agentAliases/originWorkspaceId, which this host does not assert. */
+export interface InstallationProof {
+  /** The raw 32-byte Ed25519 public key, base64url (43 characters). */
+  readonly publicKey: string
+  /** Ed25519 over {@link installationProofBytes}, base64url (86 characters). */
+  readonly signature: string
+}
+
+/**
+ * The exact bytes Hightea verifies: UTF-8 of the JSON 4-tuple hi-ahp-ext computerInstallationProofBytes builds when no
+ * agent aliases and no origin workspace are asserted. Tribe cannot depend on @hi/ahp-ext (a private workspace package),
+ * so tribe-ahp-contract.hightea.test.ts pins these bytes against that function, byte for byte.
+ */
+export function installationProofBytes(challenge: InstallationChallenge): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode(
+    JSON.stringify(["hightea/computer-installation/v1", challenge.challenge, challenge.workspaceId, challenge.hostId]),
+  )
+}
+
+/** Sign a challenge with the host's installation key (ahpd-ext-hi plugin.ts proveInstallation). */
+export function installationProof(key: KeyObject, challenge: InstallationChallenge): InstallationProof {
+  const jwk = createPublicKey(key).export({ format: "jwk" })
+  if (typeof jwk.x !== "string") throw new Error("the installation key has no Ed25519 public half")
+  return { publicKey: jwk.x, signature: sign(null, installationProofBytes(challenge), key).toString("base64url") }
+}
+
 /** The answer to the Gateway's initialize. `_meta` is always present: the Gateway reads a missing one as unreported. */
-export function initializeResult(opts: { name: string; version: string; capabilities: readonly string[] }) {
+export function initializeResult(opts: {
+  name: string
+  version: string
+  capabilities: readonly string[]
+  installation?: InstallationProof
+}) {
   return {
     protocolVersion: AHP_PROTOCOL_VERSION,
     serverInfo: { name: opts.name, version: opts.version },
-    _meta: { capabilities: [...opts.capabilities] },
+    _meta: {
+      capabilities: [...opts.capabilities],
+      ...(opts.installation === undefined
+        ? {}
+        : {
+            [COMPUTER_INSTALLATION_META]: {
+              publicKey: opts.installation.publicKey,
+              signature: opts.installation.signature,
+            },
+          }),
+    },
   }
 }
 

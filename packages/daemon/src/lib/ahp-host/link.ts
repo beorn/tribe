@@ -9,15 +9,23 @@
  *
  * Every log line is `ahp-host: <CODE>: …` with a code from contract.ts. A loss is an error line when the link changes
  * state (up → down, or the first failed dial); further failed dials while down are info lines. Nothing here throws into
- * the daemon, and nothing logs a frame, a header or the secret.
+ * the daemon, and nothing logs a frame, a header, the secret or the installation key.
+ *
+ * An initialize that carries Hightea's installation challenge (`_meta["x-hh/computer-installation"]`) is answered with
+ * this host's proof beside its capabilities; a challenge for another workspace or host, or one this host cannot sign
+ * because its key file is unusable, is refused by name instead (the Gateway then closes 4004 naming the code).
  */
+import type { KeyObject } from "node:crypto"
 import type { AhpLinkCode, HostContext } from "./contract.ts"
 import { HostRefusal } from "./contract.ts"
 import {
   AHP_PROTOCOL_VERSION,
+  COMPUTER_INSTALLATION_META,
   HOST_PING,
   HOST_PONG,
   initializeResult,
+  type InstallationProof,
+  installationProof,
   internalError,
   methodNotFoundError,
   notInitializedError,
@@ -65,6 +73,11 @@ export interface HostLinkOptions {
   readonly workspaceId: string
   readonly hostId: string
   readonly secret: string
+  /**
+   * The host's Ed25519 installation key, read (or minted) on the first initialize that asks for proof. Absent, or
+   * throwing, a challenge is refused by name: never answered without proof, never with a fresh key.
+   */
+  readonly installationKey?: () => KeyObject
   readonly serverInfo: { readonly name: string; readonly version: string }
   /** Fires on every up/down: up once initialize is answered, down on any loss. Seats read unwakable while down. */
   readonly onLinkChange?: (up: boolean) => void
@@ -281,6 +294,50 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     }
   }
 
+  /** The proof for an initialize's installation challenge, or the named refusal that answers it instead. */
+  const proveInstallation = (
+    raw: unknown,
+  ): InstallationProof | { readonly code: AhpLinkCode; readonly refusal: HostRefusal } => {
+    const field = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 128
+    if (!isRecord(raw) || !field(raw.challenge) || !field(raw.workspaceId) || !field(raw.hostId)) {
+      return {
+        code: "AHP_INSTALLATION_CHALLENGE_INVALID",
+        refusal: new HostRefusal(
+          "COMPUTER_INSTALLATION_CHALLENGE_INVALID",
+          "the installation challenge needs a challenge, workspaceId and hostId (1-128 characters each)",
+        ),
+      }
+    }
+    const challenge = {
+      challenge: String(raw.challenge),
+      workspaceId: String(raw.workspaceId),
+      hostId: String(raw.hostId),
+    }
+    if (challenge.workspaceId !== options.workspaceId || challenge.hostId !== options.hostId) {
+      return {
+        code: "AHP_INSTALLATION_MISMATCH",
+        refusal: new HostRefusal(
+          "COMPUTER_INSTALLATION_MISMATCH",
+          `the challenge names workspace ${challenge.workspaceId} host ${challenge.hostId}; this host joined workspace ${options.workspaceId} as host ${options.hostId}`,
+        ),
+      }
+    }
+    const unreadable = (why: string) => ({
+      code: "AHP_INSTALLATION_KEY_UNREADABLE" as const,
+      refusal: new HostRefusal(
+        "COMPUTER_INSTALLATION_KEY_UNREADABLE",
+        `this host cannot sign with its installation key (${why})`,
+      ),
+    })
+    if (options.installationKey === undefined) return unreadable("no installation key is wired")
+    try {
+      return installationProof(options.installationKey(), challenge)
+    } catch (error) {
+      // The key store's errors name the file and the cure, never its content.
+      return unreadable(describe(error))
+    }
+  }
+
   const initialize = (connection: Connection, id: RequestId, params: unknown) => {
     const offered =
       isRecord(params) && Array.isArray(params.protocolVersions)
@@ -295,10 +352,22 @@ export function startHostLink(options: HostLinkOptions): HostLink {
       answer(connection, id, { error: unsupportedProtocolVersionError() }, "initialize")
       return
     }
+    const challenge = isRecord(params) && isRecord(params._meta) ? params._meta[COMPUTER_INSTALLATION_META] : undefined
+    let installation: InstallationProof | undefined
+    if (challenge !== undefined) {
+      const proved = proveInstallation(challenge)
+      if ("refusal" in proved) {
+        say("error", proved.code, `initialize refused ${proved.refusal.code}: ${proved.refusal.message}`)
+        answer(connection, id, { error: refusalError(proved.refusal) }, "initialize")
+        return
+      }
+      installation = proved
+    }
     const result = initializeResult({
       name: options.serverInfo.name,
       version: options.serverInfo.version,
       capabilities: tables.capabilities(),
+      ...(installation === undefined ? {} : { installation }),
     })
     if (!sendOn(connection, { jsonrpc: "2.0", id, result })) {
       say("error", "AHP_ANSWER_DROPPED", "the link closed before the initialize answer could be sent")
@@ -309,7 +378,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     say(
       "info",
       "AHP_LINK_UP",
-      `host ${options.hostId} answered initialize (${result._meta.capabilities.join(", ") || "no capabilities"})`,
+      `host ${options.hostId} answered initialize (${result._meta.capabilities.join(", ") || "no capabilities"})${installation === undefined ? "" : " with its installation proof"}`,
     )
     setUp(true)
   }

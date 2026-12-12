@@ -75,6 +75,10 @@ export const AHP_WIRE_CODES = [
   // sessions.ts: a running turn whose token renewal the Gateway refused (an empty authenticate) or left unanswered to
   // the turn deadline ends with this error class.
   "TOKEN_RENEWAL_REFUSED",
+  // link.ts: an initialize installation challenge this host will not sign (the Gateway closes 4004 naming it).
+  "COMPUTER_INSTALLATION_CHALLENGE_INVALID",
+  "COMPUTER_INSTALLATION_MISMATCH",
+  "COMPUTER_INSTALLATION_KEY_UNREADABLE",
 ] as const
 /** The session host's own codes (sessions.ts): log lines, refusals to the seat, and a turn error's class. */
 export const AHP_SESSION_CODES = [
@@ -149,6 +153,10 @@ export const AHP_LINK_CODES = [
   "AHP_LINK_KEEPALIVE_FAILED",
   "AHP_LINK_EVENT_FAILED",
   "AHP_HOST_NOT_JOINED",
+  // #44360: the installation proof an initialize asked for could not be given (link.ts proveInstallation).
+  "AHP_INSTALLATION_CHALLENGE_INVALID",
+  "AHP_INSTALLATION_MISMATCH",
+  "AHP_INSTALLATION_KEY_UNREADABLE",
 ] as const
 /** Lane 2's codes (seats.ts, agents-list.ts). */
 export const AHP_SEAT_CODES = [

@@ -10,6 +10,7 @@
  * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
  * alarm; each clears when the state does.
  */
+import type { KeyObject } from "node:crypto"
 import { existsSync } from "node:fs"
 import { createLogger } from "loggily"
 import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
@@ -21,6 +22,7 @@ import {
   type AhpHostPaths,
   AhpHostFileError,
   ahpHostPaths,
+  ensureInstallationKey,
   readHostSecret,
   readJoinRecord,
   TRIBE_HOST_SERVER_INFO,
@@ -150,6 +152,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       const secret = readHostSecret(paths)
       const joined = readJoinRecord(paths)
       const tables = createHostTables()
+      let installationKey: KeyObject | undefined
       registerLinkRows(tables)
       if (options.roster === undefined) {
         linkLog.error(
@@ -192,6 +195,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         workspaceId: joined.workspaceId,
         hostId: joined.hostId,
         secret,
+        // Minted on the first initialize that asks, then held: every connect proves with the same key. A file that
+        // cannot be read throws by name each time, so the link refuses that initialize and never mints a second key.
+        installationKey: () => (installationKey ??= ensureInstallationKey(paths)),
         serverInfo: TRIBE_HOST_SERVER_INFO,
         onLinkChange: (up) => {
           host.linkChanged(up)
