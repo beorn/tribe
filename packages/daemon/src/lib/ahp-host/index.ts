@@ -387,12 +387,16 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         }
       }
       if (usable === 0) {
+        const problem =
+          scan.incomplete.length === 0
+            ? "this Tribe has joined no Hightea team"
+            : scan.incomplete.map(({ name, why }) => `${name} ${why}`).join(", ")
         const why =
           first ??
           new AhpHostFileError(
             "AHP_HOST_JOIN_MISSING",
             teamsDir(root),
-            "this Tribe has joined no Hightea team; run `tribe ahp join <code> --origin <url> --team <slug>` once",
+            `${problem}; run \`tribe ahp join <code> --origin <url> --team <slug>\` once`,
           ).message
         alert(AHP_HOST_ALERT_SUBJECT, "AHP_HOST_NOT_JOINED", "firing", `AHP_HOST_NOT_JOINED: ${why}`)
         return why
