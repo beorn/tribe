@@ -101,9 +101,12 @@ export const AHP_SESSION_CODES = [
   "AHP_TOKEN_REVOKED",
   // A member-removal read of a session or chat this host forgot (link loss or restart ended every turn on it).
   "AHP_SESSION_FORGOTTEN",
-  // A running turn the host ends itself: its seat left Tribe, or it reached its ceiling (sessions.ts armClocks).
+  // A running turn the host ends itself: its seat left Tribe, read twice SEAT_GONE_RECHECK_MS apart (sessions.ts
+  // armClocks); the first missed read is AHP_SEAT_ABSENT and ends nothing (@cto 8782f679 row 8).
+  "AHP_SEAT_ABSENT",
   "AHP_SEAT_GONE",
-  "AHP_TURN_CEILING",
+  // @cto 8782f679 row 5: a turn that ran TURN_LONG_MS pages @chief once and runs on; nothing caps it.
+  "AHP_TURN_LONG",
   "AHP_TURN_FAILED",
   "AHP_TURN_UNKNOWN",
   "AHP_TURN_NOT_YOURS",
@@ -111,7 +114,7 @@ export const AHP_SESSION_CODES = [
   // #44360 P1: a turn clock's callback threw; caught and said by name (the daemon has no uncaughtException handler).
   "AHP_TOKEN_RENEW_FAILED",
   "AHP_TURN_DEADLINE_FAILED",
-  "AHP_TURN_CEILING_FAILED",
+  "AHP_TURN_LONG_FAILED",
   "AHP_SESSIONS_DROPPED",
   "AHP_REPLY_POST_UNWIRED",
   "AHP_REPLY_ALREADY_POSTED",
@@ -162,6 +165,10 @@ export const AHP_LINK_CODES = [
   // #44360: another daemon holds this host's lock (host-lock.ts), or the lock could not be taken: no host here.
   "AHP_HOST_HELD",
   "AHP_HOST_LOCK_FAILED",
+  // @cto 8782f679 row 10: at start, a host file's temp copy a write that did not finish left behind (ahp-host-secret.ts).
+  "AHP_HOST_TEMP_REMOVED",
+  "AHP_HOST_TEMP_KEPT",
+  "AHP_HOST_TEMP_UNREMOVED",
   // #44360: the installation proof an initialize asked for could not be given (link.ts proveInstallation).
   "AHP_INSTALLATION_CHALLENGE_INVALID",
   "AHP_INSTALLATION_MISMATCH",

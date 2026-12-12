@@ -92,7 +92,7 @@ import { bothDeclaredUnrun, type DeclaredRoster } from "./membership-declared-ro
 import { isUnidentifiedSessionName } from "./resolve-name.ts"
 import { readActedAfterBind } from "./acted-after.ts"
 import { WAKE_TOPIC as HIGHTEA_WAKE_TOPIC } from "./ahp-host/sessions.ts"
-import { endHighteaTurn } from "./ahp-host/turn-end.ts"
+import { activeTurnEnder, endHighteaTurn } from "./ahp-host/turn-end.ts"
 
 // ---------------------------------------------------------------------------
 // Canonical tribe-coordination daemon RPC method names.
@@ -945,10 +945,16 @@ function highteaWakeReplyRefusal(ctx: TribeContext, sender: string, replyId: str
  * @cto pmr-1211-D MED 1: `tribe pending` close (single or batch) and prune refuse a Hightea wake ball by name, as
  * `tribe send` refuses a reply to one. Closing it would end the seat's obligation while the Hightea turn runs on with
  * nothing posted; the host settles it itself when the turn ends.
+ *
+ * @cto 8782f679 row 7: only while a live AHP host owns it (one of the running host's open turns holds the ball). With no
+ * host running (not joined, host lock refused, not started), or a host that does not hold it (an earlier run's ball its
+ * start could not sweep, AHP_TURN_BALL_UNSETTLED), nobody else could ever settle it: the close goes through, and the
+ * reason is recorded as the settlement's close evidence and said in the answer.
  */
 const HIGHTEA_CLOSE_REFUSAL =
   "hightea.turn.end is the only way to end a Hightea turn (the host's finishTurn settles this ball); a manual close or prune posts nothing to Hightea"
-function highteaWakeCloseRefusal(ctx: TribeContext, row: PendingSettlementRow): string | null {
+type HighteaWakeClose = { readonly refused: string } | { readonly unowned: string } | null
+function highteaWakeClose(ctx: TribeContext, row: PendingSettlementRow): HighteaWakeClose {
   const hit = ctx.db
     .prepare(
       assertSingleStatement(
@@ -956,9 +962,18 @@ function highteaWakeCloseRefusal(ctx: TribeContext, row: PendingSettlementRow): 
       ),
     )
     .get({ $id: row.message_id, $topic: HIGHTEA_WAKE_TOPIC }) as { hit: number } | null
-  return hit === null
-    ? null
-    : `AHP_WAKE_BALL_CLOSE_REFUSED: ${row.request_id} is a Hightea wake: ${HIGHTEA_CLOSE_REFUSAL}`
+  if (hit === null) return null
+  const host = activeTurnEnder()
+  if (host?.ownsBall(row.request_id) === true) {
+    return { refused: `AHP_WAKE_BALL_CLOSE_REFUSED: ${row.request_id} is a Hightea wake: ${HIGHTEA_CLOSE_REFUSAL}` }
+  }
+  const why =
+    host === undefined
+      ? "no ahp-host runs in this daemon: not joined, host lock refused, or not started"
+      : "the running ahp-host holds no open turn for it: an earlier run left it, or its turn ended without settling it"
+  return {
+    unowned: `AHP_WAKE_BALL_UNOWNED: no live AHP host owns this Hightea wake ${row.request_id} (${why}); closed by hand, and nothing is posted to Hightea`,
+  }
 }
 
 /** #44360 S2: the seat's own Hightea turn end. The caller is this connection's session name, never an argument. */
@@ -2760,6 +2775,8 @@ function closeOneBall(
   reason?: string
   /** Refused by name (a Hightea wake ball), not missed: the single close answers it as an error. */
   refused?: true
+  /** Why a Hightea wake ball was closed by hand: no live AHP host owns it (@cto 8782f679 row 7). */
+  note?: string
   senderNotice?: OfflineOwnerCloseNotice
 } {
   const requestId = pendingRequestIdForOwner(ctx, owner, attemptedId)
@@ -2771,14 +2788,19 @@ function closeOneBall(
     const reason = formatPendingCloseCause(pendingCloseCause(ctx, requestId, owner), requestId, owner)
     return { request_id: requestId, closed: 0, reason }
   }
-  const wakeRefusal = highteaWakeCloseRefusal(ctx, row)
-  if (wakeRefusal !== null) return { request_id: requestId, closed: 0, reason: wakeRefusal, refused: true }
+  const wake = highteaWakeClose(ctx, row)
+  if (wake !== null && "refused" in wake) {
+    return { request_id: requestId, closed: 0, reason: wake.refused, refused: true }
+  }
+  const note = wake?.unowned
+  // An unowned wake's close records why as its evidence, beside any the caller gave.
+  const evidence = note === undefined ? closeEvidence : closeEvidence === undefined ? note : `${note}; ${closeEvidence}`
   const offlineOwner =
-    closeEvidence === undefined && ctx.getName() !== owner && ctx.getName() !== row.sender
+    evidence === undefined && ctx.getName() !== owner && ctx.getName() !== row.sender
       ? offlineOwnerCloseFact(ctx, row, now, transport)
       : undefined
   const settlement =
-    closeEvidence !== undefined
+    evidence !== undefined
       ? "manual-close"
       : offlineOwner !== undefined
         ? "offline-owner-close"
@@ -2795,10 +2817,11 @@ function closeOneBall(
     row.fanout === "first"
       ? (ctx.stmts.selectPendingSettlementsForRequest.all({ $request_id: requestId }) as PendingSettlementRow[])
       : [row]
-  const closed = settlePendingRows(ctx, closedRows, settlement, ctx.getName(), now, closeEvidence, offlineOwner)
+  const closed = settlePendingRows(ctx, closedRows, settlement, ctx.getName(), now, evidence, offlineOwner)
   return {
     request_id: requestId,
     closed,
+    ...(note === undefined ? {} : { note }),
     ...(settlement === "offline-owner-close" && closed > 0
       ? { senderNotice: { to: row.sender, requestId, summary: row.summary } }
       : {}),
@@ -3467,27 +3490,36 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
     if (staleMs === null) {
       return jsonResult({ error: "prune requires stale_ms (the minimum ball age, in ms, to GC)." })
     }
-    const { pruned, kept } = ctx.db.transaction(() => {
+    const { pruned, kept, unowned } = ctx.db.transaction(() => {
       const rows = ctx.stmts.selectPendingSettlementsForRecipientBefore.all({
         $recipient: owner,
         $cutoff: now - staleMs,
       }) as PendingSettlementRow[]
-      // A Hightea wake ball is never pruned: kept, and each one named in the answer (@cto pmr-1211-D MED 1).
-      const kept = rows.flatMap((row) => {
-        const reason = highteaWakeCloseRefusal(ctx, row)
-        return reason === null ? [] : [{ request_id: row.request_id, reason }]
-      })
-      const keptIds = new Set(kept.map((row) => row.request_id))
-      const prunable = rows.filter((row) => !keptIds.has(row.request_id))
-      return { pruned: settlePendingRows(ctx, prunable, "gc-expired", ctx.getName(), now), kept }
+      // A Hightea wake ball a live AHP host owns is never pruned: kept, and each one named in the answer (@cto
+      // pmr-1211-D MED 1). One no live host owns is pruned with its reason as evidence (@cto 8782f679 row 7).
+      const kept: Array<{ request_id: string; reason: string }> = []
+      const unowned: Array<{ row: PendingSettlementRow; reason: string }> = []
+      const plain: PendingSettlementRow[] = []
+      for (const row of rows) {
+        const wake = highteaWakeClose(ctx, row)
+        if (wake === null) plain.push(row)
+        else if ("refused" in wake) kept.push({ request_id: row.request_id, reason: wake.refused })
+        else unowned.push({ row, reason: wake.unowned })
+      }
+      let pruned = settlePendingRows(ctx, plain, "gc-expired", ctx.getName(), now)
+      for (const { row, reason } of unowned) {
+        pruned += settlePendingRows(ctx, [row], "gc-expired", ctx.getName(), now, reason)
+      }
+      return { pruned, kept, unowned: unowned.map(({ row, reason }) => ({ request_id: row.request_id, reason })) }
     })()
-    if (kept.length === 0) return jsonResult({ owner, pruned, stale_ms: staleMs })
     return jsonResult({
       owner,
       pruned,
       stale_ms: staleMs,
-      kept,
-      warning: `prune kept ${String(kept.length)} Hightea wake ball(s): ${HIGHTEA_CLOSE_REFUSAL}`,
+      ...(unowned.length === 0 ? {} : { unowned_wakes: unowned }),
+      ...(kept.length === 0
+        ? {}
+        : { kept, warning: `prune kept ${String(kept.length)} Hightea wake ball(s): ${HIGHTEA_CLOSE_REFUSAL}` }),
     })
   }
 
@@ -3579,6 +3611,7 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
       owner,
       request_id: outcome.request_id,
       closed: outcome.closed,
+      ...(outcome.note === undefined ? {} : { note: outcome.note }),
       ...(warning ? { warning } : {}),
       ...(conflict === undefined ? {} : { settlement_conflict: pendingSettlementConflict(conflict) }),
     })

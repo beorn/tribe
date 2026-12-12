@@ -15,7 +15,8 @@ import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it } from "vitest"
 import type { TribeClientApi } from "../plugin-api.ts"
 import { HOST_PONG, HOST_PING } from "./frames.ts"
-import { AHP_HOST_ALERT_EMITTER, ahpHostPlugins, createAhpHostPlugin } from "./index.ts"
+import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
+import { AHP_HOST_ALERT_EMITTER, AHP_TURN_LONG, ahpHostPlugins, createAhpHostPlugin, longTurnAlert } from "./index.ts"
 import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
 
 const cleanups: Array<() => void> = []
@@ -66,6 +67,42 @@ describe("ahp-host plugin", () => {
     // A secret alone is still not joined.
     ensureHostSecret(paths)
     expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_JOIN_MISSING: /u)
+  })
+
+  // @cto 8782f679 row 5: a turn past TURN_LONG_MS pages @chief once through the plugin's edge-alert emitter, naming the
+  // seat, the turn and its age, one alert per turn, resolved when that turn ends.
+  it("a long turn's page is one edge alert per turn, owned by @chief, naming seat, turn and age, cleared at its end", () => {
+    const lines: string[] = []
+    const alerts = createEdgeAlertEmitter((line) => lines.push(line))
+    const first = { seat: "@dev/30", turnId: "turn-1", deliveryId: "d1", ageMs: 2 * 60 * 60_000 }
+    const second = { seat: "@dev/31", turnId: "turn-2", deliveryId: "d2", ageMs: 2 * 60 * 60_000 + 30_000 }
+    alerts.emit(longTurnAlert(first, "firing"))
+    alerts.emit(longTurnAlert(first, "firing"))
+    alerts.emit(longTurnAlert(second, "firing"))
+    alerts.emit(longTurnAlert({ ...first, ageMs: first.ageMs + 600_000 }, "resolved"))
+    const rows = lines.map((line) => JSON.parse(line) as Record<string, unknown>)
+    expect(rows.map((row) => [row.subject, row.state])).toEqual([
+      ["turn turn-1", "firing"],
+      ["turn turn-2", "firing"],
+      ["turn turn-1", "resolved"],
+    ])
+    expect(rows[0]).toMatchObject({
+      emitter: AHP_HOST_ALERT_EMITTER,
+      condition: AHP_TURN_LONG,
+      owner: "@chief",
+      level: "error",
+      seat: "@dev/30",
+      turn_id: "turn-1",
+      delivery_id: "d1",
+      age_ms: 7_200_000,
+      summary:
+        "AHP_TURN_LONG: @dev/30 has run Hightea turn turn-1 (delivery d1) for 120 min; the turn runs on (no cap ends it). Check the seat's pane",
+    })
+    expect(rows[2]).toMatchObject({
+      level: "info",
+      summary: "AHP_TURN_LONG: @dev/30 ended Hightea turn turn-1 after 130 min",
+    })
+    expect(longTurnAlert(first, "firing", "@cto").owner).toBe("@cto")
   })
 
   it("the daemon list holds no plugin for a Tribe that never joined, and the plugin once it has", () => {

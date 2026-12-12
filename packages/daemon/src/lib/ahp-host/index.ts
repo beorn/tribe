@@ -12,12 +12,13 @@
  *
  * The three terminal states (not joined, revoked 4003, refused 4004) are raised as alert observations through the
  * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
- * alarm; each clears when the state does.
+ * alarm; each clears when the state does. A turn that runs TURN_LONG_MS raises one more on the same emitter, one per
+ * turn (AHP_TURN_LONG), cleared when that turn ends (@cto 8782f679 row 5).
  */
 import type { KeyObject } from "node:crypto"
 import { existsSync } from "node:fs"
 import { createLogger } from "loggily"
-import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
+import { type AlertObservationInput, createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
 import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
 import { resourceNotServed } from "./frames.ts"
@@ -29,10 +30,11 @@ import {
   ensureInstallationKey,
   readHostSecret,
   readJoinRecord,
+  removeStrayHostTemps,
   TRIBE_HOST_SERVER_INFO,
 } from "tribe-wire/lib/ahp-host-join"
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
-import { createSessionHost, type SessionHost, tribeSeatWaker } from "./sessions.ts"
+import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
 import { publishTurnEnder } from "./turn-end.ts"
@@ -63,6 +65,25 @@ export const AHP_HOST_ALERT_EMITTER = "tribe-ahp-host"
 export const AHP_HOST_ALERT_SUBJECT = "ahp-host"
 export const AHP_HOST_ALERT_CONDITIONS = ["AHP_HOST_NOT_JOINED", "AHP_LINK_REVOKED", "AHP_LINK_REFUSED"] as const
 type AlertCondition = (typeof AHP_HOST_ALERT_CONDITIONS)[number]
+/** @cto 8782f679 row 5: a turn past TURN_LONG_MS; its subject names the turn, so each long turn is its own alert. */
+export const AHP_TURN_LONG = "AHP_TURN_LONG"
+
+/** The long-turn page for one turn: owned by @chief by default, naming the seat, the turn and its age. */
+export function longTurnAlert(turn: LongTurn, state: "firing" | "resolved", owner = "@chief"): AlertObservationInput {
+  const minutes = String(Math.floor(turn.ageMs / 60_000))
+  return {
+    emitter: AHP_HOST_ALERT_EMITTER,
+    subject: `turn ${turn.turnId}`,
+    condition: AHP_TURN_LONG,
+    state,
+    owner,
+    summary:
+      state === "firing"
+        ? `${AHP_TURN_LONG}: ${turn.seat} has run Hightea turn ${turn.turnId} (delivery ${turn.deliveryId}) for ${minutes} min; the turn runs on (no cap ends it). Check the seat's pane`
+        : `${AHP_TURN_LONG}: ${turn.seat} ended Hightea turn ${turn.turnId} after ${minutes} min`,
+    extra: { seat: turn.seat, turn_id: turn.turnId, delivery_id: turn.deliveryId, age_ms: turn.ageMs },
+  }
+}
 
 export interface AhpHostPluginOptions {
   readonly paths?: AhpHostPaths
@@ -205,7 +226,25 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       }
     },
   }
+  /** @cto 8782f679 row 10: the host files' temp copies a write that did not finish left, each said by name. */
+  function sweepStrayTemps(): void {
+    const stray = removeStrayHostTemps(paths)
+    for (const path of stray.removed) {
+      linkLog.info(
+        `ahp-host: AHP_HOST_TEMP_REMOVED: removed ${path}, a copy of a host file that a write which did not finish left behind`,
+      )
+    }
+    for (const { path, pid } of stray.kept) {
+      linkLog.info(
+        `ahp-host: AHP_HOST_TEMP_KEPT: kept ${path}: process ${String(pid)}, which writes it, is still running`,
+      )
+    }
+    for (const { path, why } of stray.failed) {
+      linkLog.error(`ahp-host: AHP_HOST_TEMP_UNREMOVED: ${path} ${why}; it may hold a copy of the host secret or key`)
+    }
+  }
   function startHost(api: TribeClientApi): () => void {
+    sweepStrayTemps()
     const secret = readHostSecret(paths)
     const joined = readJoinRecord(paths)
     const tables = createHostTables()
@@ -241,6 +280,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       toolsResource: mcpDoorUrl(joined.origin, joined.workspaceId),
       log: linkLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
+      longTurn: (turn, state) => void alerts.emit(longTurnAlert(turn, state, options.alertOwner ?? "@chief")),
     })
     sessions = host
     const withdraw = publishTurnEnder(host)
