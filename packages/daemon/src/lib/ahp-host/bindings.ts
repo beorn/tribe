@@ -251,7 +251,9 @@ export function applyAgentShare(input: AgentShareInput, options: AgentShareOptio
   if (input.localAgentId !== undefined && input.action === "unbind") {
     // An unbind by alias that names no seat here holds no binding: accepted, nothing changes.
     const seat = options.localAgents?.().get(input.localAgentId)
-    return seat === undefined ? accepted : applyAgentShare({ action: "unbind", memberId: input.memberId, nativeAgentId: seat }, options)
+    return seat === undefined
+      ? accepted
+      : applyAgentShare({ action: "unbind", memberId: input.memberId, nativeAgentId: seat }, options)
   }
   // #44572 condition 4: a local alias resolves to this team's seat by exact recomputation, or is refused by name.
   const native = input.localAgentId === undefined ? input.nativeAgentId : resolveLocalAgent(input.localAgentId, options)

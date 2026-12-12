@@ -20,7 +20,9 @@ afterEach(() => {
 })
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
-const keyId = createHash("sha256").update(publicKey.export({ format: "der", type: "spki" })).digest("base64url")
+const keyId = createHash("sha256")
+  .update(publicKey.export({ format: "der", type: "spki" }))
+  .digest("base64url")
 const ACCOUNT = "acct_01M9MBBA"
 const APPROVAL = `csa_${"A".repeat(32)}`
 const WORKSPACE = "ws_01M9PAIR"
@@ -53,18 +55,31 @@ function fakeHightea(options: { readonly reverts?: readonly RouteAnswer[]; reado
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
     calls.push({ path, body })
     if (path === "/api/computer-approvals") {
-      return Response.json({ requestId: "car_AAAAAAAAAAAAAAAAAAAAAAAA", deviceSecret: "D".repeat(43), expiresAt: new Date(Date.now() + 60_000).toISOString() })
+      return Response.json({
+        requestId: "car_AAAAAAAAAAAAAAAAAAAAAAAA",
+        deviceSecret: "D".repeat(43),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      })
     }
     if (path === "/api/computer-approvals/share") {
       const answer = options.share ?? { status: 200 }
-      return answer.json === undefined ? new Response(null, { status: answer.status }) : Response.json(answer.json, { status: answer.status })
+      return answer.json === undefined
+        ? new Response(null, { status: answer.status })
+        : Response.json(answer.json, { status: answer.status })
     }
     if (path === "/api/computer-approvals/register") {
       const queued = registerAnswers.shift()
       if (queued !== undefined) {
-        return queued.json === undefined ? new Response(null, { status: queued.status }) : Response.json(queued.json, { status: queued.status })
+        return queued.json === undefined
+          ? new Response(null, { status: queued.status })
+          : Response.json(queued.json, { status: queued.status })
       }
-      return Response.json({ workspaceId: WORKSPACE, workspaceSlug: SLUG, hostId: "host_paired_1", state: "registered" })
+      return Response.json({
+        workspaceId: WORKSPACE,
+        workspaceSlug: SLUG,
+        hostId: "host_paired_1",
+        state: "registered",
+      })
     }
     return new Response("no such route", { status: 404 })
   }
@@ -92,7 +107,13 @@ function deps(teamsDir: string, send: typeof fetch, overrides: Partial<PairingDe
   return { deps: base, registered, lines }
 }
 
-const input = { approvalRef: APPROVAL, accountId: ACCOUNT, computerId: keyId, workspaceId: WORKSPACE, workspaceSlug: SLUG }
+const input = {
+  approvalRef: APPROVAL,
+  accountId: ACCOUNT,
+  computerId: keyId,
+  workspaceId: WORKSPACE,
+  workspaceSlug: SLUG,
+}
 const mode = (path: string) => statSync(path).mode & 0o777
 const waitFor = async (check: () => boolean) => {
   for (let i = 0; i < 200; i += 1) {
@@ -140,7 +161,9 @@ describe("pairing a second team", () => {
     const fake = fakeHightea()
     const made = deps(teamsDir, fake.fetch)
     const pairings = new Pairings(made.deps)
-    const error = await pairings.accept({ ...input, computerId: `${"B".repeat(42)}g` }).catch((thrown: unknown) => thrown)
+    const error = await pairings
+      .accept({ ...input, computerId: `${"B".repeat(42)}g` })
+      .catch((thrown: unknown) => thrown)
     expect(error).toBeInstanceOf(PairingRefusal)
     expect((error as PairingRefusal).code).toBe("COMPUTER_PAIRING_SCOPE_MISMATCH")
     expect(existsSync(teamsDir)).toBe(false)
@@ -153,7 +176,9 @@ describe("pairing a second team", () => {
     const fake = fakeHightea()
     const made = deps(teamsDir, fake.fetch)
     const pairings = new Pairings(made.deps)
-    await expect(pairings.accept({ ...input, workspaceId: "ws_01M9HOME" })).rejects.toMatchObject({ code: "COMPUTER_PAIRING_OWN_WORKSPACE" })
+    await expect(pairings.accept({ ...input, workspaceId: "ws_01M9HOME" })).rejects.toMatchObject({
+      code: "COMPUTER_PAIRING_OWN_WORKSPACE",
+    })
     const joined = deps(teamsDir, fake.fetch, { joinedWorkspaceIds: () => new Set(["ws_01M9HOME", WORKSPACE]) })
     const second = new Pairings(joined.deps)
     await expect(second.accept(input)).rejects.toMatchObject({ code: "COMPUTER_PAIRING_OWN_WORKSPACE" })
@@ -179,10 +204,20 @@ describe("pairing a second team", () => {
 
   it("expires the pair, drops the pending file, and starts nothing", async () => {
     const teamsDir = freshTeamsDir()
-    const fake = fakeHightea({ reverts: [{ status: 200, json: { workspaceId: WORKSPACE, workspaceSlug: SLUG, hostId: "host_p1", state: "pending" } }] })
+    const fake = fakeHightea({
+      reverts: [
+        { status: 200, json: { workspaceId: WORKSPACE, workspaceSlug: SLUG, hostId: "host_p1", state: "pending" } },
+      ],
+    })
     const made = deps(teamsDir, fake.fetch)
     let clock = Date.now()
-    const pairings = new Pairings({ ...made.deps, now: () => clock, sleep: async () => { clock += 120_000 } })
+    const pairings = new Pairings({
+      ...made.deps,
+      now: () => clock,
+      sleep: async () => {
+        clock += 120_000
+      },
+    })
     await pairings.accept(input)
     await waitFor(() => made.lines.some((line) => line.includes("COMPUTER_PAIRING_EXPIRED")))
     expect(made.registered).toEqual([])
@@ -193,7 +228,12 @@ describe("pairing a second team", () => {
 
   it("treats a repeat accept while pending as accepted and asks for one device request", async () => {
     const teamsDir = freshTeamsDir()
-    const fake = fakeHightea({ reverts: [{ status: 503, json: { error: { code: "HOST_REGISTRATION_UNSETTLED" } } }, { status: 503, json: { error: { code: "HOST_REGISTRATION_UNSETTLED" } } }] })
+    const fake = fakeHightea({
+      reverts: [
+        { status: 503, json: { error: { code: "HOST_REGISTRATION_UNSETTLED" } } },
+        { status: 503, json: { error: { code: "HOST_REGISTRATION_UNSETTLED" } } },
+      ],
+    })
     const made = deps(teamsDir, fake.fetch)
     const pairings = new Pairings(made.deps)
     await expect(pairings.accept(input)).resolves.toBe("accepted")

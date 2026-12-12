@@ -63,14 +63,23 @@ afterEach(() => {
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
 /** computerId = sha256(publicKey), as computer-approvals.ts:888 computes it. */
-const computerId = createHash("sha256").update(publicKey.export({ format: "der", type: "spki" })).digest("base64url")
+const computerId = createHash("sha256")
+  .update(publicKey.export({ format: "der", type: "spki" }))
+  .digest("base64url")
 const APPROVAL = `csa_${"A".repeat(32)}`
 const WORKSPACE = "ws_01M9PAIR"
 const SLUG = "bearlymade"
 const ORIGIN = "https://hightea.example"
 const REQUEST_ID = "car_AAAAAAAAAAAAAAAAAAAAAAAA"
 const DEVICE_SECRET = "D".repeat(43)
-const fields = { accountId: "acct_01M9MBBA", computerId, workspaceId: WORKSPACE, approvalRef: APPROVAL, requestId: REQUEST_ID, credentialDigest: credentialDigest("e".repeat(43)) }
+const fields = {
+  accountId: "acct_01M9MBBA",
+  computerId,
+  workspaceId: WORKSPACE,
+  approvalRef: APPROVAL,
+  requestId: REQUEST_ID,
+  credentialDigest: credentialDigest("e".repeat(43)),
+}
 
 describe("the pair's signed tuple and share body are Hightea's", () => {
   test("computerShareProofBytes signs the same bytes as @hi/ahp-ext", () => {
@@ -85,13 +94,22 @@ describe("the pair's signed tuple and share body are Hightea's", () => {
       const path = new URL(String(input)).pathname
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
       if (path === "/api/computer-approvals") {
-        return Response.json({ requestId: REQUEST_ID, deviceSecret: DEVICE_SECRET, expiresAt: new Date(Date.now() + 60_000).toISOString() })
+        return Response.json({
+          requestId: REQUEST_ID,
+          deviceSecret: DEVICE_SECRET,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        })
       }
       if (path === "/api/computer-approvals/share") {
         shareBody = body
         return new Response(null, { status: 200 })
       }
-      return Response.json({ workspaceId: WORKSPACE, workspaceSlug: SLUG, hostId: "host_contract_1", state: "registered" })
+      return Response.json({
+        workspaceId: WORKSPACE,
+        workspaceSlug: SLUG,
+        hostId: "host_contract_1",
+        state: "registered",
+      })
     }
     let registered = false
     const deps: PairingDeps = {
@@ -111,12 +129,21 @@ describe("the pair's signed tuple and share body are Hightea's", () => {
       },
     }
     const pairings = new Pairings(deps)
-    await pairings.accept({ approvalRef: APPROVAL, accountId: fields.accountId, computerId, workspaceId: WORKSPACE, workspaceSlug: SLUG })
+    await pairings.accept({
+      approvalRef: APPROVAL,
+      accountId: fields.accountId,
+      computerId,
+      workspaceId: WORKSPACE,
+      workspaceSlug: SLUG,
+    })
     for (let i = 0; i < 200 && !registered; i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
     expect(registered, `no registration at Hightea ${HEAD}`).toBe(true)
     expect(shareBody, `no share body at Hightea ${HEAD}`).toBeDefined()
     const body = shareBody ?? {}
-    expect(hightea.ComputerShareProofSchema.safeParse(body).success, `the share body at Hightea ${HEAD}: ${JSON.stringify(Object.keys(body))}`).toBe(true)
+    expect(
+      hightea.ComputerShareProofSchema.safeParse(body).success,
+      `the share body at Hightea ${HEAD}: ${JSON.stringify(Object.keys(body))}`,
+    ).toBe(true)
     const signature = Buffer.from(String(body.signature), "base64url")
     const bytes = hightea.computerShareProofBytes({
       accountId: String(body.accountId),

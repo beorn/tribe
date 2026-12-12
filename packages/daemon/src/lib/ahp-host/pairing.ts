@@ -179,7 +179,10 @@ export function parsePairingInput(raw: unknown): ComputerPairingInput {
     throw new PairingRefusal("COMPUTER_PAIRING_INPUT_INVALID", "workspaceId is not 1 to 128 characters")
   }
   if (typeof workspaceSlug !== "string" || workspaceSlug.length > 40 || !WORKSPACE_SLUG.test(workspaceSlug)) {
-    throw new PairingRefusal("COMPUTER_PAIRING_INPUT_INVALID", "workspaceSlug is not a lowercase slug of at most 40 characters")
+    throw new PairingRefusal(
+      "COMPUTER_PAIRING_INPUT_INVALID",
+      "workspaceSlug is not a lowercase slug of at most 40 characters",
+    )
   }
   return { approvalRef, accountId, computerId, workspaceId, workspaceSlug }
 }
@@ -192,13 +195,18 @@ interface DeviceStarted {
 }
 
 function parseDeviceStarted(value: unknown): DeviceStarted {
-  if (!isRecord(value)) throw new PairingRefusal("COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED", "the device request answered no object")
+  if (!isRecord(value)) {
+    throw new PairingRefusal("COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED", "the device request answered no object")
+  }
   const { requestId, deviceSecret, expiresAt } = value
   if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) {
     throw new PairingRefusal("COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED", "the device request answered no car_ requestId")
   }
   if (typeof deviceSecret !== "string" || !DEVICE_SECRET.test(deviceSecret)) {
-    throw new PairingRefusal("COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED", "the device request answered no 43-character deviceSecret")
+    throw new PairingRefusal(
+      "COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED",
+      "the device request answered no 43-character deviceSecret",
+    )
   }
   const deadline = typeof expiresAt === "string" && ISO_INSTANT.test(expiresAt) ? Date.parse(expiresAt) : Number.NaN
   if (!Number.isFinite(deadline)) {
@@ -216,7 +224,8 @@ const sameScope = (a: ComputerPairingInput, b: ComputerPairingInput): boolean =>
 
 function parsePending(value: unknown): PendingPairing | undefined {
   if (!isRecord(value) || value.v !== 1) return undefined
-  const text = (key: string): string | undefined => (typeof value[key] === "string" ? (value[key] as string) : undefined)
+  const text = (key: string): string | undefined =>
+    typeof value[key] === "string" ? (value[key] as string) : undefined
   const approvalRef = text("approvalRef")
   const accountId = text("accountId")
   const computerId = text("computerId")
@@ -252,7 +261,19 @@ function parsePending(value: unknown): PendingPairing | undefined {
   ) {
     return undefined
   }
-  return { v: 1, origin, approvalRef, accountId, computerId, workspaceId, workspaceSlug, requestId, deviceSecret, expiresAt, credential }
+  return {
+    v: 1,
+    origin,
+    approvalRef,
+    accountId,
+    computerId,
+    workspaceId,
+    workspaceSlug,
+    requestId,
+    deviceSecret,
+    expiresAt,
+    credential,
+  }
 }
 
 function privateDir(dir: string): void {
@@ -304,7 +325,10 @@ export class Pairings {
     if (this.#closed) throw new PairingRefusal("COMPUTER_PAIRING_CLOSED", "this host is closing")
     const input = parsePairingInput(raw)
     this.#check(input)
-    if (input.workspaceId === this.#deps.receivingWorkspaceId || this.#deps.joinedWorkspaceIds().has(input.workspaceId)) {
+    if (
+      input.workspaceId === this.#deps.receivingWorkspaceId ||
+      this.#deps.joinedWorkspaceIds().has(input.workspaceId)
+    ) {
       throw new PairingRefusal(
         "COMPUTER_PAIRING_OWN_WORKSPACE",
         `team ${input.workspaceId} is already served by this host; a pair is for another team`,
@@ -369,12 +393,16 @@ export class Pairings {
       // Another origin's pair (a host serving staging and production): that origin's Pairings resumes it.
       if (pending !== undefined && pending.origin !== this.#deps.origin) continue
       if (pending === undefined) {
-        this.#deps.log.error(`ahp-host: COMPUTER_PAIRING_DEVICE_PROOF_LOST: ${pairingPath(teamDir)} is not a usable pending pair; pair the team again`)
+        this.#deps.log.error(
+          `ahp-host: COMPUTER_PAIRING_DEVICE_PROOF_LOST: ${pairingPath(teamDir)} is not a usable pending pair; pair the team again`,
+        )
         continue
       }
       if (Date.parse(pending.expiresAt) <= this.#now()) {
         this.#remove(pairingPath(teamDir))
-        this.#deps.log.error(`ahp-host: COMPUTER_PAIRING_EXPIRED: team ${pending.workspaceId}'s device approval expired before it registered; pair the team again`)
+        this.#deps.log.error(
+          `ahp-host: COMPUTER_PAIRING_EXPIRED: team ${pending.workspaceId}'s device approval expired before it registered; pair the team again`,
+        )
         continue
       }
       this.#resume(pending)
@@ -409,7 +437,7 @@ export class Pairings {
     try {
       return parsePending(JSON.parse(readFileSync(path, "utf8")))
     } catch {
-      return undefined
+      return undefined // silent-fallback-allow: restore() names an unusable pairing.json COMPUTER_PAIRING_DEVICE_PROOF_LOST, and accept() replaces it with a fresh pair
     }
   }
 
@@ -439,7 +467,9 @@ export class Pairings {
       requestId: pending.requestId,
       credentialDigest: digest,
     }
-    if (!CREDENTIAL_DIGEST.test(digest)) throw new PairingRefusal("COMPUTER_PAIRING_INPUT_INVALID", "the credential digest is malformed")
+    if (!CREDENTIAL_DIGEST.test(digest)) {
+      throw new PairingRefusal("COMPUTER_PAIRING_INPUT_INVALID", "the credential digest is malformed")
+    }
     const signature = Buffer.from(this.#deps.installation.sign(computerShareProofBytes(tuple))).toString("base64url")
     const shared = await this.#post("/share", {
       accountId: tuple.accountId,
@@ -504,7 +534,10 @@ export class Pairings {
     if (response === undefined) return undefined
     if (response.status === 410) {
       this.#remove(pairingPath(this.#teamDir(pending.workspaceId)))
-      throw new PairingRefusal("COMPUTER_PAIRING_EXPIRED", "the approval was cancelled or is spent; pair the team again")
+      throw new PairingRefusal(
+        "COMPUTER_PAIRING_EXPIRED",
+        "the approval was cancelled or is spent; pair the team again",
+      )
     }
     if (response.status === 429) return undefined
     if (response.status === 503) {
@@ -514,7 +547,10 @@ export class Pairings {
       throw new PairingRefusal("COMPUTER_PAIRING_REGISTRATION_FAILED", "the registration is unavailable (HTTP 503)")
     }
     if (!response.ok) {
-      throw new PairingRefusal("COMPUTER_PAIRING_REGISTRATION_FAILED", `the registration answered HTTP ${String(response.status)}`)
+      throw new PairingRefusal(
+        "COMPUTER_PAIRING_REGISTRATION_FAILED",
+        `the registration answered HTTP ${String(response.status)}`,
+      )
     }
     const body: unknown = await response.json().catch(() => undefined)
     if (!isRecord(body)) {
@@ -590,10 +626,17 @@ export class Pairings {
   }
 
   async #requestDevice(): Promise<DeviceStarted> {
-    const label = this.#deps.hostName.replace(/\p{Cc}/gu, "").trim().slice(0, 64) || "This host"
+    const label =
+      this.#deps.hostName
+        .replace(/\p{Cc}/gu, "")
+        .trim()
+        .slice(0, 64) || "This host"
     const response = await this.#post("", { machineLabel: label, detectedAgents: [] })
     if (!response.ok) {
-      throw new PairingRefusal("COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED", `the device request answered HTTP ${String(response.status)}`)
+      throw new PairingRefusal(
+        "COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED",
+        `the device request answered HTTP ${String(response.status)}`,
+      )
     }
     const body: unknown = await response.json().catch(() => undefined)
     return parseDeviceStarted(body)
@@ -611,7 +654,11 @@ export class Pairings {
       })
     } catch {
       throw new PairingRefusal(
-        step === "" ? "COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED" : step === "/share" ? "COMPUTER_PAIRING_SHARE_REFUSED" : "COMPUTER_PAIRING_REGISTRATION_FAILED",
+        step === ""
+          ? "COMPUTER_PAIRING_DEVICE_REQUEST_REFUSED"
+          : step === "/share"
+            ? "COMPUTER_PAIRING_SHARE_REFUSED"
+            : "COMPUTER_PAIRING_REGISTRATION_FAILED",
         `could not reach ${this.#deps.origin}; the pair is unfinished`,
       )
     }

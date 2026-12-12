@@ -44,7 +44,13 @@ import {
 } from "tribe-wire/lib/alert-observation"
 import { type HostTables, HostRefusal, type ReplyPoster, type SeatRoster, type SeatWaker } from "./contract.ts"
 import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
-import { type InstallationSigner, installationSigner, localAgentId, resourceNotServed, tribeHostName } from "./frames.ts"
+import {
+  type InstallationSigner,
+  installationSigner,
+  localAgentId,
+  resourceNotServed,
+  tribeHostName,
+} from "./frames.ts"
 import { registerOperation } from "./operations.ts"
 import { type PairingDeps, PairingRefusal, Pairings } from "./pairing.ts"
 import { type HostLink, type HostLinkOptions, realTimers, startHostLink, terminalMeaning } from "./link.ts"
@@ -728,7 +734,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         if (proven === undefined || !teamLink.linkUp()) return
         const seen = JSON.stringify(aliasMembers())
         if (seen === proven) {
-          alert(subject, "AHP_ALIASES_STALE", "resolved", `team ${label}: host ${record.hostId}'s proof aliases the members its seats serve`)
+          alert(
+            subject,
+            "AHP_ALIASES_STALE",
+            "resolved",
+            `team ${label}: host ${record.hostId}'s proof aliases the members its seats serve`,
+          )
           return
         }
         const stale = `team ${label}: this host's proof aliased members ${proven}, and its seats now serve ${seen} from the seat file`
@@ -744,7 +755,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
           return
         }
         redialedFor = seen
-        teamLog.info(`ahp-host: AHP_ALIASES_STALE: ${stale}; redialing this team's link once so the next initialize proves it`)
+        teamLog.info(
+          `ahp-host: AHP_ALIASES_STALE: ${stale}; redialing this team's link once so the next initialize proves it`,
+        )
         try {
           if (!teamLink.redial(`the alias set changed to ${seen}`)) raise("the link could not redial")
         } catch (error) {
@@ -761,9 +774,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     )
   }
 
-  /** Condition 6: the migrated team has linked from its new folder, so the root's old files move into left/. */
   /** The pairing custody for `origin`, made (and its pending pairs restored) on first use. */
-  function pairingsFor(origin: string, receivingWorkspaceId: string, teamLog: { info(line: string): void; error(line: string): void }): Pairings {
+  function pairingsFor(
+    origin: string,
+    receivingWorkspaceId: string,
+    teamLog: { info(line: string): void; error(line: string): void },
+  ): Pairings {
     const held = pairings.get(origin)
     if (held !== undefined) return held
     const custody = new Pairings({
@@ -778,18 +794,25 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       ...(options.pairing?.fetch === undefined ? {} : { fetch: options.pairing.fetch }),
       ...(options.pairing?.now === undefined ? {} : { now: options.pairing.now }),
       ...(options.pairing?.sleep === undefined ? {} : { sleep: options.pairing.sleep }),
-      log: { info: (line) => teamLog.info(line), warn: (line) => teamLog.error(line), error: (line) => teamLog.error(line) },
+      log: {
+        info: (line) => teamLog.info(line),
+        warn: (line) => teamLog.error(line),
+        error: (line) => teamLog.error(line),
+      },
       onRegistered: (team) => plugin.teamRegistered(team),
     })
     pairings.set(origin, custody)
     try {
       custody.restore()
     } catch (error) {
-      teamLog.error(`ahp-host: COMPUTER_PAIRING_REGISTRATION_FAILED: the pending pairs in ${teamsDir(root)} could not be restored: ${describe(error)}`)
+      teamLog.error(
+        `ahp-host: COMPUTER_PAIRING_REGISTRATION_FAILED: the pending pairs in ${teamsDir(root)} could not be restored: ${describe(error)}`,
+      )
     }
     return custody
   }
 
+  /** Condition 6: the migrated team has linked from its new folder, so the root's old files move into left/. */
   function retireLegacy(workspaceId: string, teamLog: { info(line: string): void; error(line: string): void }): void {
     try {
       const moved = retireLegacyFiles(root, workspaceId)

@@ -855,11 +855,16 @@ function expectOneNamePerSecret(root: string, workspaceId: string): void {
   for (const name of ["host-secret", "host-join.json", SEAT_FILE_NAME, "bindings.json"]) {
     expect(existsSync(joinPath(root, name)), `no root ${name}`).toBe(false)
   }
-  const legacy = existsSync(leftDir(root)) ? readdirSync(leftDir(root)).filter((name) => name.startsWith("legacy-")) : []
+  const legacy = existsSync(leftDir(root))
+    ? readdirSync(leftDir(root)).filter((name) => name.startsWith("legacy-"))
+    : []
   for (const folder of legacy) {
     const kept = readdirSync(joinPath(leftDir(root), folder))
     expect(kept).not.toContain("host-secret")
-    expect(kept.every((name) => ["host-join.json", "bindings.json", SEAT_FILE_NAME].includes(name)), kept.join()).toBe(true)
+    expect(
+      kept.every((name) => ["host-join.json", "bindings.json", SEAT_FILE_NAME].includes(name)),
+      kept.join(),
+    ).toBe(true)
   }
   // The installation key keeps its one root name too.
   expect(statSync(installationKeyPath({ dir: root })).nlink).toBe(1)
@@ -875,7 +880,10 @@ function migrateLegacyLayoutPartially(from: string, to: string): void {
  * T5's one fake Hightea origin: the Gateway for every workspace at /gateway/<ws>/host (each challenges for its own
  * workspace and host), and the computer-approvals routes (device request, share, register) a pair runs against.
  */
-function fakeHighteaOrigin(hosts: Record<string, string>, registered: { workspaceId: string; workspaceSlug: string; hostId: string }) {
+function fakeHighteaOrigin(
+  hosts: Record<string, string>,
+  registered: { workspaceId: string; workspaceSlug: string; hostId: string },
+) {
   const sockets = new Map<string, Array<Bun.ServerWebSocket<{ workspaceId: string }>>>()
   const frames = new Map<string, Frame[]>()
   const authorizations = new Map<string, Array<string | null>>()
@@ -891,7 +899,10 @@ function fakeHighteaOrigin(hosts: Record<string, string>, registered: { workspac
       if (gateway !== null) {
         const workspaceId = decodeURIComponent(gateway[1]!)
         if (hosts[workspaceId] === undefined) return new Response("no such workspace", { status: 404 })
-        authorizations.set(workspaceId, [...(authorizations.get(workspaceId) ?? []), request.headers.get("authorization")])
+        authorizations.set(workspaceId, [
+          ...(authorizations.get(workspaceId) ?? []),
+          request.headers.get("authorization"),
+        ])
         return srv.upgrade(request, { data: { workspaceId } }) ? undefined : new Response("no", { status: 400 })
       }
       const body = (await request.json()) as Record<string, unknown>
@@ -1015,7 +1026,10 @@ describe("#44572 S3: pairing a second team from the first team's link", () => {
     expect(statSync(b.secret).mode & 0o777).toBe(0o600)
     expect(hightea.authorizations.get("ws_team_b")).toEqual([credential])
     // B proves with the same key and asserts no origin (A is home); A's link never moved.
-    await until(() => hightea.framesOf("ws_team_b").some((frame) => frame.id === "initialize:1"), "B's initialize answer")
+    await until(
+      () => hightea.framesOf("ws_team_b").some((frame) => frame.id === "initialize:1"),
+      "B's initialize answer",
+    )
     const proofB = hightea.framesOf("ws_team_b").find((frame) => frame.id === "initialize:1")
     const installation = (proofB?.result as { _meta: Record<string, Proof> })._meta["x-hh/computer-installation"]!
     expect(installation.publicKey).toBe(signer.publicKey)
@@ -1031,7 +1045,12 @@ describe("#44572 S3: pairing a second team from the first team's link", () => {
   it("condition 7 end to end: a pair naming another computer, the receiving team, or a joined team is refused by name; nothing is asked or written", async () => {
     const { root, a, b, host } = await twoTeams()
     const signer = host.plugin.installation()
-    const base = { approvalRef: APPROVAL_REF, accountId: "acct_owner", computerId: signer.keyId, workspaceSlug: "team-c" }
+    const base = {
+      approvalRef: APPROVAL_REF,
+      accountId: "acct_owner",
+      computerId: signer.keyId,
+      workspaceSlug: "team-c",
+    }
     const foreign = await a.ask(
       "x-ahpd/invokeOperation",
       pairOp({ ...base, computerId: `${"B".repeat(42)}A`, workspaceId: "ws_team_c" }),
