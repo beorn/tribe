@@ -634,6 +634,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         createMcpReplyPoster({
           origin: record.origin,
           workspaceId: record.workspaceId,
+          installation: plugin.installation,
           ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
         }),
       // #40107: the room read at wake, at this team's door with the same fetch seam as the reply post.

@@ -239,7 +239,14 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
     expect((result as { isError?: boolean }).isError).toBeUndefined()
     // finishTurn ran with the caller from the connection's identity, and the token from the host's memory.
     expect(posts).toEqual([
-      { roomId: "room-1", rootMessageId: "msg-1", deliveryId: "d1", text: "Fixed in a3088f0b.", token: TOKEN },
+      {
+        authorMemberId: SEAT.memberId,
+        roomId: "room-1",
+        rootMessageId: "msg-1",
+        deliveryId: "d1",
+        text: "Fixed in a3088f0b.",
+        token: TOKEN,
+      },
     ])
     expect(sent.at(-1)).toMatchObject({ params: { channel: chat, action: { type: "chat/turnComplete" } } })
     // The ball is settled, answered by the seat, and its wake row counts as read (#43321 rule a).
