@@ -170,9 +170,7 @@ describe("tribe ahp turn-end reads the daemon's structured answer", () => {
   const reply = { deliveryId: DELIVERY, textFile: "reply.md", failed: false }
   const run = (answer: Record<string, unknown>, args: { json: boolean; failed?: boolean }) => {
     const sink = io()
-    const ask = args.failed
-      ? { deliveryId: DELIVERY, failed: true, json: args.json }
-      : { ...reply, json: args.json }
+    const ask = args.failed ? { deliveryId: DELIVERY, failed: true, json: args.json } : { ...reply, json: args.json }
     return runAhpTurnEnd(ask, sink.io, {
       call: async () => answer,
       readText: async () => "my answer\n",
