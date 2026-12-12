@@ -8,12 +8,8 @@
  * Cross-repo by path, as tribe-ahp-contract.hightea.test.ts does: the Hightea checkout at HIGHTEA_ROOT (default
  * /hh/hightea). A missing checkout or module fails by name with the cure; it never skips.
  *
- * FINDING (2026-12-11, Hightea 669e842684): attestInstallation does NOT refuse such a proof. It checks the proof's
- * shape, that an asserted origin is the socket's own team, and the signature, and never reads the aliased members; the
- * Gateway then stores the alias catalog as sent (gateway.ts `agent_aliases_json`). The alias resolves to nothing only
- * because the readers look members up in the alias's own team (computer-sharing-routes.ts source team listMembers;
- * workspace-object.ts host.agentAliases by member id). The test below pins that finding, so the day Hightea adds the
- * Gateway check @cto/hightea named, it fails here by name and its expectation flips to refused.
+ * The Gateway supplies the active agent members of the socket's workspace (#44692). The two fixtures below each
+ * have one active member. A refusal must identify the foreign member even in a correctly signed mixed proof.
  *
  * @failure  team B's Tribe link aliases a team-A member and Hightea attests it, so a member of one team could be read
  *           as an agent of a computer in another
@@ -52,7 +48,14 @@ const HEAD = highteaHead()
 const at = (what: string) => `${what} (Hightea ${HEAD})`
 
 type Attestation = { accountId: string; challenge: string; workspaceId: string; hostId: string }
-type Approvals = { attestInstallation(registration: Attestation, proof: unknown): Promise<string | null> }
+type Refusal = { code: string; memberId: string }
+type Membership = {
+  activeAgentMemberIds(ids: readonly string[]): Promise<readonly string[]>
+  onRefusal?(refusal: Refusal): void
+}
+type Approvals = {
+  attestInstallation(registration: Attestation, proof: unknown, membership: Membership): Promise<string | null>
+}
 const { ComputerApprovals } = (await import(MODULES.approvals)) as {
   ComputerApprovals: new (members: unknown, now?: () => number) => Approvals
 }
@@ -93,6 +96,9 @@ describe("#44572 condition 3: team B's link aliasing a team-A member, against Hi
   const teamB = { accountId: "acct_owner", challenge: "conn-b", workspaceId: "ws_team_b", hostId: "host_b" }
   const memberOfA = "mem_team_a_agent"
   const memberOfB = "mem_team_b_agent"
+  const agents = (member: string): Membership => ({
+    activeAgentMemberIds: (ids) => Promise.resolve(ids.filter((id) => id === member)),
+  })
 
   test("Tribe's own proofs: home team A asserts its origin and its member; team B asserts no origin and only its member", async () => {
     const { privateKey } = generateKeyPairSync("ed25519")
@@ -100,8 +106,10 @@ describe("#44572 condition 3: team B's link aliasing a team-A member, against Hi
     // Exactly what each team's link signs (link.ts: assertOrigin only for home; members from that team's seat lane).
     const proofA = installationProof(privateKey, teamA, { members: [memberOfA], originWorkspaceId: teamA.workspaceId })
     const proofB = installationProof(privateKey, teamB, { members: [memberOfB] })
-    expect(await approvals.attestInstallation(teamA, proofA), at("home team A attests")).toBe(computerId)
-    expect(await approvals.attestInstallation(teamB, proofB), at("team B attests")).toBe(computerId)
+    expect(await approvals.attestInstallation(teamA, proofA, agents(memberOfA)), at("home team A attests")).toBe(
+      computerId,
+    )
+    expect(await approvals.attestInstallation(teamB, proofB, agents(memberOfB)), at("team B attests")).toBe(computerId)
     expect(proofB.originWorkspaceId).toBeUndefined()
     // The S3 signer's keyId is the computerId Hightea derives for this key (a pairing's input.computerId must equal it).
     expect(installationSigner(privateKey).keyId, at("signer keyId = Hightea computerId")).toBe(computerId)
@@ -115,18 +123,19 @@ describe("#44572 condition 3: team B's link aliasing a team-A member, against Hi
       },
     )
     expect(
-      await approvals.attestInstallation({ ...teamB, challenge: "conn-b2" }, wrongOrigin),
+      await approvals.attestInstallation({ ...teamB, challenge: "conn-b2" }, wrongOrigin, agents(memberOfB)),
       at("origin of another team"),
     ).toBeNull()
   })
 
-  test("FINDING: Hightea's attestation accepts a team-B proof that aliases a team-A member (no refusal; it never resolves only because readers scope members by team)", async () => {
+  test("Hightea refuses the entire team-B proof and identifies the foreign team-A member", async () => {
     const { privateKey } = generateKeyPairSync("ed25519")
     const { approvals, computerId } = await hightea(privateKey)
     expect(
       await approvals.attestInstallation(
         teamA,
         installationProof(privateKey, teamA, { members: [memberOfA], originWorkspaceId: teamA.workspaceId }),
+        agents(memberOfA),
       ),
     ).toBe(computerId)
     const crossTeam = installationProof(privateKey, teamB, { members: [memberOfA, memberOfB] })
@@ -134,14 +143,12 @@ describe("#44572 condition 3: team B's link aliasing a team-A member, against Hi
       { memberId: memberOfA, localAgentId: localAgentId(privateKey, memberOfA) },
       { memberId: memberOfB, localAgentId: localAgentId(privateKey, memberOfB) },
     ])
-    const attested = await approvals.attestInstallation(teamB, crossTeam)
-    // If this fails because attested is null, Hightea now refuses the cross-team alias at attestation (the Gateway check
-    // @cto/hightea named for condition 3): flip this to toBeNull() and drop the FINDING note above.
-    expect(
-      attested,
-      at(
-        "FINDING #44572 condition 3: attestInstallation accepted team B's proof aliasing team-A member mem_team_a_agent; Hightea does not refuse it",
-      ),
-    ).toBe(computerId)
+    const refusals: Refusal[] = []
+    const attested = await approvals.attestInstallation(teamB, crossTeam, {
+      ...agents(memberOfB),
+      onRefusal: (refusal) => refusals.push(refusal),
+    })
+    expect(attested, at("mixed alias proof")).toBeNull()
+    expect(refusals, at("foreign agent named")).toEqual([{ code: "ALIAS_MEMBER_FOREIGN", memberId: memberOfA }])
   })
 })
