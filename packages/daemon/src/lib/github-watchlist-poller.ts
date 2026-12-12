@@ -141,6 +141,16 @@ export function watchItemDue(
   return !Number.isFinite(lastMs) || nowMs - lastMs >= interval
 }
 
+/**
+ * A due item's order in a budget-limited slot: the instant of its last successful poll, so the item that
+ * has waited longest goes first. Never polled, or an unreadable instant, sorts before every dated one.
+ */
+function watchItemPollAge(entry: GitHubWatchEntry, cursors: Readonly<Record<string, WatchedItemCursor>>): number {
+  const last = cursors[watchEntryKey(entry)]?.lastPollAt
+  const lastMs = last === undefined ? Number.NaN : Date.parse(last)
+  return Number.isFinite(lastMs) ? lastMs : Number.NEGATIVE_INFINITY
+}
+
 export function createWatchlistPoller(options: WatchlistPollerOptions): WatchlistPoller {
   const now = options.now ?? Date.now
   const expiryMs = options.expiryMs ?? GITHUB_WATCHLIST_EXPIRY_MS
@@ -259,8 +269,9 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       }
 
       // the shared-budget follow-up: the anonymous budget is per public IP and shared with every other unauthenticated
-      // caller on it, so read the free /rate_limit probe first and skip a pass the budget cannot
-      // carry. Skipping is not a mute: three skipped slots raise one incident that names the budget.
+      // caller on it, so read the free /rate_limit probe first. The probe decides how much of the due set this slot
+      // can carry — never an all-or-nothing gate: poll the items that have waited longest and leave the rest due.
+      // Starvation is not a mute: three slots that could carry nothing raise one incident that names the budget.
       const needed = dueItems.length * GITHUB_WATCHLIST_CALLS_PER_ITEM
       let budgetRemaining: number | undefined
       let budgetTotal: number | undefined
@@ -278,7 +289,14 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
             `github watchlist: budget probe failed: ${err instanceof Error ? err.message : String(err)}`,
           )
       }
-      if (budgetRemaining !== undefined && budgetRemaining < needed) {
+      let toPoll = [...dueItems].sort(
+        (left, right) =>
+          watchItemPollAge(left, options.cursorStore.state.items) -
+          watchItemPollAge(right, options.cursorStore.state.items),
+      )
+      const capacity =
+        budgetRemaining === undefined ? toPoll.length : Math.floor(budgetRemaining / GITHUB_WATCHLIST_CALLS_PER_ITEM)
+      if (capacity < 1) {
         if (probeLimit !== null) {
           const pauseUntilMs = probeLimit.resetAtMs ?? nowMs + GITHUB_RATE_LIMIT_FALLBACK_PAUSE_MS
           if (pauseUntilMs > nextAllowedPollAtMs) nextAllowedPollAtMs = pauseUntilMs
@@ -316,6 +334,8 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
         }
         return { skipped: true, polledItems: 0, notificationsSent: 0, expiredTargets: [], errors: [] }
       }
+      const carried = Math.max(0, toPoll.length - capacity)
+      if (carried > 0) toPoll = toPoll.slice(0, capacity)
       budgetSkips = 0
 
       const errors: PollError[] = []
@@ -343,7 +363,7 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       }
 
       let polledItems = 0
-      for (const entry of dueItems) {
+      for (const entry of toPoll) {
         const number = entry.number
         if (number === undefined) continue
         const key = watchEntryKey(entry)
@@ -489,6 +509,12 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
           if (rateLimit) break
         }
       }
+      if (carried > 0) {
+        options.log?.info?.(
+          `github watchlist: polled ${polledItems} of ${dueItems.length} due items this slot, ` +
+            `shared anonymous budget ${budgetRemaining}/${budgetTotal ?? "?"} left; ${carried} stay due`,
+        )
+      }
 
       if (expiredKeys.size > 0) {
         removeGitHubWatchEntriesByKey(options.watchlistPath, expiredKeys)
@@ -526,7 +552,7 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
 
       const report = options.pollHealth.report("watchlist", {
         errors,
-        repoCount: items.length,
+        repoCount: toPoll.length,
         rateLimit,
         rateLimitRemaining: minRemaining,
         rateLimitTotal: observedTotal,
