@@ -19,6 +19,10 @@
  * the whole active set Hightea holds is this host's before the Gateway sends its first createSession. The proof is
  * signed after that, over the members `agentAliasMembers` names then (each under its signed local alias) and this
  * host's home team (the workspace it joined): key read, bindings applied, aliases read, signed, in that order.
+ *
+ * #44572: one link per team. Only the home team's link asserts `originWorkspaceId` (`assertOrigin`); every other
+ * team's proof carries none, as Hightea's own host does for a paired team (ahpd-ext-hi plugin.ts), since Hightea pins
+ * one origin per installation and refuses a proof whose origin is not its own socket's team.
  */
 import type { KeyObject } from "node:crypto"
 import type { AhpLinkCode, HostContext } from "./contract.ts"
@@ -109,6 +113,11 @@ export interface HostLinkOptions {
    * proof still asserts the empty list.
    */
   readonly agentAliasMembers?: () => readonly string[]
+  /**
+   * #44572: whether this link's proof asserts `originWorkspaceId` (its own workspace): true only for the home team's
+   * link (one home per origin). Default true, the one-team host.
+   */
+  readonly assertOrigin?: boolean
   /** Fires on every up/down: up once initialize is answered, down on any loss. Seats read unwakable while down. */
   readonly onLinkChange?: (up: boolean) => void
   /** Fires once when the Gateway closes this host for good (4003/4004); the link stays down after it. */
@@ -408,7 +417,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
         options.reconcileBindings?.((challenge as Record<string, unknown>).agentBindings)
         installation = installationProof(ready.key, ready.challenge, {
           members: options.agentAliasMembers?.() ?? [],
-          originWorkspaceId: options.workspaceId,
+          ...(options.assertOrigin === false ? {} : { originWorkspaceId: options.workspaceId }),
         })
       } catch (error) {
         if (error instanceof HostRefusal) {
@@ -440,7 +449,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     say(
       "info",
       "AHP_LINK_UP",
-      `host ${options.hostId} answered initialize (${result._meta.capabilities.join(", ") || "no capabilities"})${installation === undefined ? "" : ` with its installation proof (home team ${options.workspaceId}; aliased members: ${aliased})`}`,
+      `host ${options.hostId} answered initialize (${result._meta.capabilities.join(", ") || "no capabilities"})${installation === undefined ? "" : ` with its installation proof (${options.assertOrigin === false ? "not the home team: no origin asserted" : `home team ${options.workspaceId}`}; aliased members: ${aliased})`}`,
     )
     setUp(true)
   }

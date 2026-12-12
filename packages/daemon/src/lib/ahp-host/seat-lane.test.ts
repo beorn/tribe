@@ -17,7 +17,7 @@ import { HOST_PING, HOST_PONG } from "./frames.ts"
 import { createAhpHostPlugin } from "./index.ts"
 import { seatLane } from "./seat-lane.ts"
 import { SEAT_FILE_NAME } from "./seats.ts"
-import { ahpHostPaths, ensureHostSecret, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
+import { ensureHostSecret, teamPaths, writeJoinRecord } from "tribe-wire/lib/ahp-host-join"
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -37,7 +37,8 @@ type Frame = { id?: string; result?: unknown; error?: { code?: number; message?:
 async function joinedHost(seatFile: string | undefined) {
   const root = mkdtempSync(joinPath(tmpdir(), "ahp-seat-lane-"))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
-  const paths = ahpHostPaths(joinPath(root, "ahp-host"))
+  // #44572: the team's own folder, teams/<workspaceId>/, under the host root.
+  const paths = teamPaths(joinPath(root, "ahp-host"), "ws_hh")
   ensureHostSecret(paths)
   if (seatFile !== undefined) writeFileSync(joinPath(paths.dir, SEAT_FILE_NAME), seatFile)
   const frames: Frame[] = []
@@ -79,10 +80,9 @@ async function joinedHost(seatFile: string | undefined) {
   } satisfies Partial<TribeClientApi> as TribeClientApi
   const changes: boolean[] = []
   const plugin = createAhpHostPlugin({
-    paths,
+    dir: joinPath(root, "ahp-host"),
     writeAlert: () => {},
-    roster: lane.roster,
-    registrations: lane.registrations,
+    lane: () => lane,
     onLinkChange: (up) => changes.push(up),
     link: { log, jitter: () => 0.5 },
   })
@@ -92,6 +92,8 @@ async function joinedHost(seatFile: string | undefined) {
     lane.current()?.close()
   })
   await until(() => changes.includes(true), "link up")
+  // The host is up once it sent its initialize answer; the fake Gateway may read that frame a moment later.
+  await until(() => frames.some((frame) => frame.id === "initialize:1"), "the initialize answer at the Gateway")
   const ask = async (id: string, method: string, params: unknown) => {
     socket!.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
     await until(() => frames.some((frame) => frame.id === id), `the answer to ${id}`)

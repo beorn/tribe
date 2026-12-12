@@ -12,7 +12,12 @@
  *   asks for proof and reused on every connect. Its public half is the computer Hightea pairs; losing or replacing it
  *   means pairing this computer again, so a file that cannot be read is refused by name, never replaced.
  *
- * All are 0600 in a 0700 folder. Removing the folder (the rejoin cure) removes all three.
+ * All are 0600 in a 0700 folder.
+ *
+ * #44572: one Tribe serves several teams. The folder above is the host's root: it keeps `installation-key` (one key,
+ * one computer, for every team) and the host lock. Each team's secret, join record, seat file and bindings live in
+ * `teams/<workspaceId>/` ({@link teamPaths}); a team that was left is kept in `left/<workspaceId>-<ts>/`. An
+ * {@link AhpHostPaths} names one such folder: a team's, or (for the key and the lock) the root.
  *
  * Each is written through a temp copy `<file>.<pid>.tmp` beside it. A write that did not finish (a crash between the
  * fsync and the unlink) leaves that copy; {@link removeStrayHostTemps} removes it when the host starts.
@@ -51,6 +56,21 @@ export function ahpHostStateDir(env: Env = process.env): string {
 
 export function ahpHostPaths(dir: string = ahpHostStateDir()): AhpHostPaths {
   return { dir, secret: join(dir, "host-secret"), join: join(dir, "host-join.json") }
+}
+
+/** #44572: the folder that holds one folder per joined team. */
+export function teamsDir(root: string): string {
+  return join(root, "teams")
+}
+
+/** #44572: where a left team's folder is kept, never deleted. */
+export function leftDir(root: string): string {
+  return join(root, "left")
+}
+
+/** #44572: one team's files: `<root>/teams/<workspaceId>/`. */
+export function teamPaths(root: string, workspaceId: string): AhpHostPaths {
+  return ahpHostPaths(join(teamsDir(root), workspaceId))
 }
 
 /** Every code a host file refusal carries (the daemon's AHP_HOST_CODES includes these). */
@@ -135,7 +155,7 @@ export function readHostSecret(paths: AhpHostPaths): string {
   return secret
 }
 
-function privateDir(dir: string): void {
+export function privateDir(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
 }
@@ -194,10 +214,24 @@ export interface AhpHostJoinRecord {
   readonly state: "pending" | "registered"
   /** The agent the join created for this host, when the receipt named one (the seat file maps seats to members). */
   readonly agentMemberId?: string
+  /**
+   * #44572: this team is the installation's home team, so its link alone asserts `originWorkspaceId` (Hightea pins it
+   * once). One home per origin: the first team joined at an origin, or the folder migrated from the one-team layout.
+   */
+  readonly home?: boolean
+  /** #44572: the team slug the join was made with; absent for a record migrated from the one-team layout. */
+  readonly slug?: string
 }
 
 const WORKSPACE_ID = /^ws_[A-Za-z0-9_-]{1,64}$/u
 const HOST_ID = /^[A-Za-z0-9_.:-]{1,128}$/u
+/** A team slug as given to `tribe ahp join --team`: any printable text up to 128 characters, no path separator. */
+const SLUG = /^[^/\\\u0000-\u001f]{1,128}$/u
+
+/** #44572: a workspace id as Hightea mints it; a team folder is named by one. */
+export function isWorkspaceId(value: string): boolean {
+  return WORKSPACE_ID.test(value)
+}
 
 export function isJoinRecord(value: unknown): value is AhpHostJoinRecord {
   if (typeof value !== "object" || value === null) return false
@@ -211,7 +245,9 @@ export function isJoinRecord(value: unknown): value is AhpHostJoinRecord {
     HOST_ID.test(record.hostId) &&
     (record.state === "pending" || record.state === "registered") &&
     (record.agentMemberId === undefined ||
-      (typeof record.agentMemberId === "string" && HOST_ID.test(record.agentMemberId)))
+      (typeof record.agentMemberId === "string" && HOST_ID.test(record.agentMemberId))) &&
+    (record.home === undefined || typeof record.home === "boolean") &&
+    (record.slug === undefined || (typeof record.slug === "string" && SLUG.test(record.slug)))
   )
 }
 
@@ -227,7 +263,7 @@ export function readJoinRecord(paths: AhpHostPaths): AhpHostJoinRecord {
     throw new AhpHostFileError(
       "AHP_HOST_JOIN_INVALID",
       paths.join,
-      "does not hold {origin, workspaceId, hostId, state, agentMemberId?}; remove the folder and join again",
+      "does not hold {origin, workspaceId, hostId, state, agentMemberId?, home?, slug?}; remove the folder and join again",
     )
   }
   return pickJoinRecord(parsed)
@@ -241,6 +277,8 @@ export function pickJoinRecord(record: AhpHostJoinRecord): AhpHostJoinRecord {
     hostId: record.hostId,
     state: record.state,
     ...(record.agentMemberId === undefined ? {} : { agentMemberId: record.agentMemberId }),
+    ...(record.home === undefined ? {} : { home: record.home }),
+    ...(record.slug === undefined ? {} : { slug: record.slug }),
   }
 }
 
@@ -249,9 +287,13 @@ export function writeJoinRecord(paths: AhpHostPaths, record: AhpHostJoinRecord):
   writePrivate(paths.join, `${JSON.stringify(pickJoinRecord(record), null, 2)}\n`, false)
 }
 
-/** Where the installation key lives: beside the secret, in the folder a rejoin removes. */
-export function installationKeyPath(paths: AhpHostPaths): string {
-  return join(paths.dir, "installation-key")
+/**
+ * Where the installation key lives: at the host's root (#44572), one key for every team, never in a team folder (a team
+ * folder is moved to `left/` when the team is left, and its files may be read by whoever joins it). `root.dir` is the
+ * ahp-host folder.
+ */
+export function installationKeyPath(root: { readonly dir: string }): string {
+  return join(root.dir, "installation-key")
 }
 
 const KEY_CURE =
@@ -261,7 +303,7 @@ const KEY_CURE =
  * #44360: the host's Ed25519 installation key. Throws by name when it is missing, wider than 0600, or not an Ed25519
  * private key; the message names the file, never its content.
  */
-export function readInstallationKey(paths: AhpHostPaths): KeyObject {
+export function readInstallationKey(paths: { readonly dir: string }): KeyObject {
   const path = installationKeyPath(paths)
   const text = readPrivate(
     path,
@@ -285,7 +327,7 @@ export function readInstallationKey(paths: AhpHostPaths): KeyObject {
  * The installation key, minted now (0600, published atomically) only when the file does not exist. An existing file is
  * read with every check of readInstallationKey, so a wide, empty or foreign file is refused by name, never replaced.
  */
-export function ensureInstallationKey(paths: AhpHostPaths): KeyObject {
+export function ensureInstallationKey(paths: { readonly dir: string }): KeyObject {
   try {
     return readInstallationKey(paths)
   } catch (error) {
@@ -340,7 +382,7 @@ export interface StrayHostTemps {
  * none.
  */
 export function removeStrayHostTemps(
-  paths: AhpHostPaths,
+  paths: { readonly dir: string },
   isRunning: (pid: number) => boolean = writerRunning,
 ): StrayHostTemps {
   const removed: string[] = []
