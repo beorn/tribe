@@ -31,6 +31,7 @@ export const TRIBE_HOST_SERVER_INFO: { readonly name: string; readonly version: 
 export const AHP_JOIN_CODES = [
   "AHP_JOIN_INPUT_MISSING",
   "AHP_JOIN_INPUT_INVALID",
+  "AHP_JOIN_ORIGIN_CLEARTEXT",
   "AHP_JOIN_ALREADY_JOINED",
   "AHP_JOIN_CODE_UNKNOWN",
   "AHP_JOIN_CODE_EXPIRED",
@@ -84,7 +85,14 @@ function normalizeOrigin(raw: string): string {
       `origin ${JSON.stringify(raw)} is not a URL; give the team's Hightea address, e.g. https://hightea.example`,
     )
   }
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.has(url.hostname))) {
+  // @cto pmr-1211-D: the join posts the host secret, so http is refused by its own name unless it stays on this machine.
+  if (url.protocol === "http:" && !LOOPBACK.has(url.hostname)) {
+    throw new AhpJoinError(
+      "AHP_JOIN_ORIGIN_CLEARTEXT",
+      `origin ${url.origin} is http: the host secret would cross the network in cleartext; use https (http only for localhost, 127.0.0.1 or [::1])`,
+    )
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
     throw new AhpJoinError(
       "AHP_JOIN_INPUT_INVALID",
       `origin ${url.origin} must be https (http only for a loopback address)`,

@@ -71,7 +71,11 @@ export async function runAhpJoin(
     const message = named ? error.message : `AHP_JOIN_FAILED: ${error instanceof Error ? error.message : String(error)}`
     if (args.json) await io.json({ ok: false, code, error: message })
     else io.err(`tribe ahp join: ${message}`)
-    return code === "AHP_JOIN_INPUT_MISSING" || code === "AHP_JOIN_INPUT_INVALID" ? 2 : 1
+    return code === "AHP_JOIN_INPUT_MISSING" ||
+      code === "AHP_JOIN_INPUT_INVALID" ||
+      code === "AHP_JOIN_ORIGIN_CLEARTEXT"
+      ? 2
+      : 1
   }
 }
 
