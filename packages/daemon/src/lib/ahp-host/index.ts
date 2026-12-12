@@ -386,6 +386,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       if (proven === undefined || !link.linkUp()) return
       const seen = JSON.stringify(aliasMembers())
       if (seen === proven) {
+        // @cto dcca4452: back on the proven set ends the mismatch, so a later move to any set (the one redialed for
+        // before included) gets its one fresh redial; the latch only holds within one continuous mismatch.
+        redialedFor = undefined
         alert("AHP_ALIASES_STALE", "resolved", `host ${joined.hostId}'s proof aliases the members its seats serve`)
         return
       }
