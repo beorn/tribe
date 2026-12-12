@@ -46,6 +46,18 @@ export const FINAL_CLOSE_CODES: Readonly<Record<number, TerminalCode>> = {
   4004: "AHP_LINK_REFUSED",
 }
 
+/**
+ * What a final close means, in words. A 4004 whose reason names a COMPUTER_INSTALLATION_* code (the Gateway's "Host
+ * initialize failed: <code>" after this host refused its installation challenge) is the proof, not the version.
+ */
+export function terminalMeaning(closeCode: number, reason: string, hostId: string): string {
+  if (closeCode === 4003) return `the team revoked host ${hostId}`
+  const proof = /\bCOMPUTER_INSTALLATION_[A-Z_]+\b/u.exec(reason)?.[0]
+  return proof === undefined
+    ? "the Gateway refused this host's version"
+    : `the Gateway refused this host's installation proof: ${proof}`
+}
+
 /** Only the socket operations the link uses: a browser-style WebSocket (Bun's and Node's globals both fit). */
 export interface LinkSocket {
   readonly readyState: number
@@ -253,8 +265,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     retry = undefined
     setUp(false)
     const said = reason === "" ? "" : `: ${reason}`
-    const what =
-      closeCode === 4003 ? `the team revoked host ${options.hostId}` : `the Gateway refused this host's version`
+    const what = terminalMeaning(closeCode, reason, options.hostId)
     say(
       "error",
       code,
@@ -297,7 +308,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
   /** The proof for an initialize's installation challenge, or the named refusal that answers it instead. */
   const proveInstallation = (
     raw: unknown,
-  ): InstallationProof | { readonly code: AhpLinkCode; readonly refusal: HostRefusal } => {
+  ): InstallationProof | { readonly code: AhpLinkCode; readonly refusal: HostRefusal; readonly local?: string } => {
     const field = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 128
     if (!isRecord(raw) || !field(raw.challenge) || !field(raw.workspaceId) || !field(raw.hostId)) {
       return {
@@ -322,12 +333,14 @@ export function startHostLink(options: HostLinkOptions): HostLink {
         ),
       }
     }
+    // The refusal crosses the wire, so it names no path; the file and its cure go to this host's log only.
     const unreadable = (why: string) => ({
       code: "AHP_INSTALLATION_KEY_UNREADABLE" as const,
       refusal: new HostRefusal(
         "COMPUTER_INSTALLATION_KEY_UNREADABLE",
-        `this host cannot sign with its installation key (${why})`,
+        "the installation key file is unreadable; this host's Tribe log names it and the cure",
       ),
+      local: `this host cannot sign with its installation key (${why})`,
     })
     if (options.installationKey === undefined) return unreadable("no installation key is wired")
     try {
@@ -357,7 +370,11 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     if (challenge !== undefined) {
       const proved = proveInstallation(challenge)
       if ("refusal" in proved) {
-        say("error", proved.code, `initialize refused ${proved.refusal.code}: ${proved.refusal.message}`)
+        say(
+          "error",
+          proved.code,
+          `initialize refused ${proved.refusal.code}: ${proved.local ?? proved.refusal.message}`,
+        )
         answer(connection, id, { error: refusalError(proved.refusal) }, "initialize")
         return
       }

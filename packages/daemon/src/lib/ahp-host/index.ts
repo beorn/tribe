@@ -17,7 +17,7 @@ import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { HostTables, ReplyPoster, SeatRoster, SeatWaker } from "./contract.ts"
 import type { TribeClientApi, TribePluginApi } from "../plugin-api.ts"
 import { resourceNotServed } from "./frames.ts"
-import { type HostLinkOptions, startHostLink } from "./link.ts"
+import { type HostLinkOptions, startHostLink, terminalMeaning } from "./link.ts"
 import {
   type AhpHostPaths,
   AhpHostFileError,
@@ -212,7 +212,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
           alert(
             code,
             "firing",
-            `${code}: the Gateway closed host ${joined.hostId} with ${String(closeCode)}${said}; Tribe will not redial`,
+            `${code}: ${terminalMeaning(closeCode, reason, joined.hostId)} (the Gateway closed host ${joined.hostId} with ${String(closeCode)}${said}); Tribe will not redial`,
           )
         },
         log: linkLog,

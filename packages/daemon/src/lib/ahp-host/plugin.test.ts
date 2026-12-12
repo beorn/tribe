@@ -86,7 +86,8 @@ describe("ahp-host plugin", () => {
     expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_SECRET_EXPOSED: /u)
   })
 
-  it("joined: clears not-joined, links up, and raises AHP_LINK_REVOKED on 4003 without redialing", async () => {
+  /** A joined plugin linked to an in-process fake Gateway (never staging), with a temp state folder. */
+  async function joinedPlugin() {
     const paths = freshPaths()
     const secret = ensureHostSecret(paths)
     const opened: Array<Bun.ServerWebSocket<unknown>> = []
@@ -135,6 +136,11 @@ describe("ahp-host plugin", () => {
     const dispose = plugin.start(api)
     cleanups.push(() => dispose?.())
     await until(() => changes.includes(true), "link up")
+    return { secret, opened, upgrades, lines, logs, changes }
+  }
+
+  it("joined: clears not-joined, links up, and raises AHP_LINK_REVOKED on 4003 without redialing", async () => {
+    const { secret, opened, upgrades, lines, logs, changes } = await joinedPlugin()
     expect(upgrades).toEqual([`Bearer ${secret}`])
     opened[0]!.close(4003, "HOST_REVOKED")
     await until(() => changes.length === 2, "link down")
@@ -148,5 +154,19 @@ describe("ahp-host plugin", () => {
       "AHP_LINK_REVOKED:firing",
     ])
     for (const line of [...lines, ...logs]) expect(line).not.toContain(secret)
+  })
+
+  it("a 4004 naming a COMPUTER_INSTALLATION_* code raises AHP_LINK_REFUSED saying the proof was refused", async () => {
+    const { opened, lines, changes } = await joinedPlugin()
+    opened[0]!.close(4004, "Host initialize failed: COMPUTER_INSTALLATION_KEY_UNREADABLE")
+    await until(() => changes.length === 2, "link down")
+    const refused = alertsOf(lines).filter(
+      (alert) => alert.condition === "AHP_LINK_REFUSED" && alert.state === "firing",
+    )
+    expect(refused).toHaveLength(1)
+    expect(refused[0]!.summary).toContain(
+      "the Gateway refused this host's installation proof: COMPUTER_INSTALLATION_KEY_UNREADABLE",
+    )
+    expect(refused[0]!.summary).not.toContain("version")
   })
 })

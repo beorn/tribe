@@ -418,6 +418,17 @@ describe("ahp-host link: keepalive and redial", () => {
     expect(changes).toEqual([true, false, true])
   })
 
+  it("names a 4004 for a refused installation proof as the proof, never as the version", async () => {
+    const { gateway, link, terminals } = start()
+    await until(() => link.linkUp(), "link up")
+    gateway.sockets[0]!.close(4004, "Host initialize failed: COMPUTER_INSTALLATION_MISMATCH")
+    await until(() => terminals.length === 1, "the final close")
+    const finals = logLines.filter((line) => line.includes("AHP_LINK_REFUSED"))
+    expect(finals).toHaveLength(1)
+    expect(finals[0]).toContain("the Gateway refused this host's installation proof: COMPUTER_INSTALLATION_MISMATCH")
+    expect(finals[0]).not.toContain("version")
+  })
+
   for (const [code, name] of [
     [4003, "AHP_LINK_REVOKED"],
     [4004, "AHP_LINK_REFUSED"],
@@ -683,18 +694,24 @@ describe("ahp-host link: installation proof", () => {
       installationKey: () => ensureInstallationKey(paths),
     })
     await until(() => (gateway.received[0]?.length ?? 0) > 0, "the refusal")
-    const [frame] = answers(gateway.received[0]!)
-    expect(frame!.error).toMatchObject({ code: -32000, message: "COMPUTER_INSTALLATION_KEY_UNREADABLE" })
-    expect(String((frame!.error as { data: { detail: string } }).data.detail)).toContain(
-      "AHP_HOST_INSTALLATION_KEY_INVALID",
-    )
-    expect(
-      logLines.some((line) =>
-        line.startsWith(
-          "ahp-host: AHP_INSTALLATION_KEY_UNREADABLE: initialize refused COMPUTER_INSTALLATION_KEY_UNREADABLE",
-        ),
-      ),
-    ).toBe(true)
+    // The answer crosses the wire: it names the code and no path; the file and its cure stay in this host's log.
+    expect(gateway.received[0]).toHaveLength(1)
+    expect(gateway.received[0]![0]).not.toContain("/")
+    expect(answers(gateway.received[0]!)).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: "initialize:c0",
+        error: {
+          code: -32000,
+          message: "COMPUTER_INSTALLATION_KEY_UNREADABLE",
+          data: { detail: "the installation key file is unreadable; this host's Tribe log names it and the cure" },
+        },
+      },
+    ])
+    const said = logLines.filter((line) => line.startsWith("ahp-host: AHP_INSTALLATION_KEY_UNREADABLE: "))
+    expect(said).toHaveLength(1)
+    expect(said[0]).toContain("AHP_HOST_INSTALLATION_KEY_INVALID")
+    expect(said[0]).toContain(keyFile)
     expect(readFileSync(keyFile, "utf8")).toBe("not a key\n")
     expect(link.linkUp()).toBe(false)
     expect(changes).toEqual([])
