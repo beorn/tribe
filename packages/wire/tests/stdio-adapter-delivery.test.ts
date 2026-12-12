@@ -56,6 +56,9 @@ function spawnFakeDaemon(
     fetchEvents?: Array<Record<string, unknown>>
     /** #44722 — rows a `tribe.fetch { ids }` lookup answers, kept apart from the default drain's window. */
     idsRows?: Array<Record<string, unknown>>
+    /** #44739 — make the id lookup FAIL: an RPC error, or a text answer that does not parse. */
+    idsError?: { code: number; message: string }
+    idsText?: string
     fetchAttention?: {
       actionable_unread?: Array<Record<string, unknown>>
       pending_balls?: Array<Record<string, unknown>>
@@ -188,6 +191,14 @@ function spawnFakeDaemon(
             Array.isArray(params?.ids) && params.ids.every((value) => typeof value === "string")
               ? new Set(params.ids as string[])
               : null
+          if (requested !== null && opts.idsError !== undefined) {
+            socket.write(makeError(msg.id, opts.idsError.code, opts.idsError.message))
+            return
+          }
+          if (requested !== null && opts.idsText !== undefined) {
+            socket.write(makeResponse(msg.id, { content: [{ type: "text", text: opts.idsText }] }))
+            return
+          }
           socket.write(
             makeResponse(msg.id, {
               content: [
@@ -734,6 +745,99 @@ writeFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3) }));
       argv: ["--input", id, "@agent/test", "--", `read your tribe inbox now: ${id}`],
     })
   }, 20_000)
+
+  // @failure 44739: a hosted seat can miss a direct verdict when its inbox window has moved past the row and the
+  //          announced-id lookup fails. The adapter printed a THROWN read only to stderr (a hosted launch reads none
+  //          of it) and a malformed answer returned null with no warning; neither reached the delivery report, so a
+  //          lost verdict looked like a row that simply did not qualify.
+  // @level l2 @consumer real stdio adapter, `tribe.fetch { ids }` failure injection, per-pane delivery ledger.
+  it("44739 a failed or unreadable announced-row lookup reaches the delivery ledger, and a readable skip stays silent", async () => {
+    const id = "11111111-2222-4333-8444-555555555555"
+    const cases: Array<{
+      readonly label: string
+      readonly opts: Parameters<typeof spawnFakeDaemon>[1]
+      readonly expected: string | null
+    }> = [
+      {
+        label: "RPC error",
+        opts: { idsError: { code: -32603, message: "fixture lookup unavailable" } },
+        expected: "fixture lookup unavailable",
+      },
+      {
+        label: "malformed answer",
+        opts: { idsText: "not json" },
+        expected: "not a readable tribe.fetch result",
+      },
+      // The same daemon answering cleanly with no row for this id is an ordinary skip: not this seat's, settled, or
+      // never woke it. It must record nothing and say nothing, or every clean lookup would read as a failure.
+      { label: "clean skip", opts: { idsRows: [] }, expected: null },
+    ]
+    for (const { label, opts, expected } of cases) {
+      const socketPath = join(tmpDir, `tribe-${label.replace(/\s+/gu, "-")}.sock`)
+      const capture = join(tmpDir, `wake-${label.replace(/\s+/gu, "-")}.json`)
+      const ledgerDir = join(tmpDir, `kpi-${label.replace(/\s+/gu, "-")}`)
+      const wakeScript = join(tmpDir, "wake.mjs")
+      writeFileSync(
+        wakeScript,
+        `import { writeFileSync } from 'node:fs';
+writeFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3) }));\n`,
+      )
+      daemon = await spawnFakeDaemon(socketPath, { fetchEvents: [], ...opts })
+      child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+        cwd: tmpDir,
+        env: {
+          ...fixtureEnv(),
+          ...launchEnvironment(""),
+          TRIBE_DELIVERY: "push",
+          TRIBE_NO_AUTOSTART: "1",
+          TRIBE_DELIVERY_LEDGER_DIR: ledgerDir,
+          TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      })
+      const stderr = collectStderrText(child)
+      await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+      writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+      await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+      const ledgerPath = deliveryLedgerPath({ pane: "@agent/test", env: { TRIBE_DELIVERY_LEDGER_DIR: ledgerDir } })
+      expect(ledgerPath).not.toBeNull()
+      daemon.clients[0]?.write(makeNotification("wakeup", { message_id: id, latest_seq: 1, count: 1 }))
+      // The lookup is made with receipt:false in every case, so the read acknowledges nothing either way.
+      await waitForCondition(
+        () => daemon!.requests.some((row) => row.method === "tribe.fetch"),
+        `${label}: announced-row lookup made`,
+      )
+      expect(
+        daemon.requests
+          .filter((row) => row.method === "tribe.fetch")
+          .every((row) => (row.params as { receipt?: boolean }).receipt === false),
+      ).toBe(true)
+      if (expected === null) {
+        await new Promise((resolveTick) => setTimeout(resolveTick, 300))
+        expect(loadDeliveryLedger(ledgerPath!).state?.wakeFailures ?? []).toHaveLength(0)
+        expect(stderr()).not.toContain("could not read announced row")
+      } else {
+        await waitForCondition(
+          () => (loadDeliveryLedger(ledgerPath!).state?.wakeFailures?.length ?? 0) > 0,
+          `${label}: lookup failure recorded in the delivery ledger`,
+          { timeoutMs: 5_000 },
+        )
+        const failure = loadDeliveryLedger(ledgerPath!).state?.wakeFailures?.[0]
+        expect(failure).toMatchObject({ rowId: id })
+        expect(failure?.cause).toContain("announced-row lookup failed")
+        expect(failure?.cause).toContain(expected)
+        expect(failure?.cause).not.toContain("\n")
+        // A lookup that failed cannot wake; the stderr line stays for an attached terminal (NO SILENT ERRORS).
+        expect(existsSync(capture)).toBe(false)
+        expect(stderr()).toContain(`could not read announced row ${id}`)
+      }
+      child?.kill("SIGTERM")
+      child = undefined
+      for (const socket of daemon?.clients ?? []) socket.destroy()
+      await new Promise<void>((resolveClose) => daemon!.server.close(() => resolveClose()))
+      daemon = undefined
+    }
+  }, 40_000)
 
   // @failure 33127: malformed optional wake config must be loud without losing the recipient's MCP tools.
   // @failure 44722: a verdict the daemon already marked delivered (`acted-after.ts` deliveredAnswer) is retired

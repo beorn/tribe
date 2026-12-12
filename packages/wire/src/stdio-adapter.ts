@@ -252,15 +252,25 @@ async function wakeHostedSeatById(id: string | undefined): Promise<void> {
   if (!isWakeReadDirectiveId(id) || hostedWoken.has(id)) return
   const client = daemon
   if (client === undefined) return
+  // #44739: a hosted seat's MCP launch reads no stderr, so the line below reaches nobody. The same row id and a
+  // bounded cause go to the delivery ledger the report reads, where a FAILED lookup is told apart from a readable
+  // answer whose row merely did not qualify (absent, not this seat's, or already settled).
+  const failed = (why: string): void => {
+    const cause = `announced-row lookup failed: ${boundedWakeCause(why)}`
+    process.stderr.write(`tribe hosted wake: could not read announced row ${id} for ${myName}: ${cause}\n`)
+    recordHostedWakeFailure(id, cause)
+  }
   try {
     const result = parseToolText<TribeFetchResult>(await client.call("tribe.fetch", { ids: [id], receipt: false }))
-    const row = result?.events?.find((event) => event.id === id)
+    if (result === null || !Array.isArray(result.events)) {
+      failed("the answer was not a readable tribe.fetch result")
+      return
+    }
+    const row = result.events.find((event) => event.id === id)
     if (row !== undefined && row.to === myName) wakeHostedSeat(row)
   } catch (error) {
     // The wakeup's row stays durable and fetchable; say why this wake could not be checked (NO SILENT ERRORS).
-    process.stderr.write(
-      `tribe hosted wake: could not read announced row ${id} for ${myName}: ${error instanceof Error ? error.message : String(error)}\n`,
-    )
+    failed(error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -2040,6 +2050,12 @@ function recordHostedWakeFailure(rowId: string, cause: string, atMs = Date.now()
   if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
   deliveryLedgerState = recordDeliveryWakeFailure(deliveryLedgerState, { rowId, cause, atMs })
   persistDeliveryLedger(atMs)
+}
+
+/** #44739 — one bounded, single-line cause, so a ledger row stays readable and a daemon message cannot flood it. */
+function boundedWakeCause(text: string): string {
+  const oneLine = text.replace(/\s+/g, " ").trim()
+  return oneLine.length > 300 ? `${oneLine.slice(0, 297)}...` : oneLine
 }
 
 /** #41281 - a webhook wake that landed clears its rows' webhook failures; argv failures stay. */
