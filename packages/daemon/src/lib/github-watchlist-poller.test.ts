@@ -54,7 +54,7 @@ afterEach(() => {
 
 type Answer = { status: number; data?: unknown; remaining?: number }
 
-function makePoller(answer: (path: string) => Answer, clock: { now: number }) {
+function makePoller(answer: (path: string) => Answer, clock: { now: number }, onLog?: (line: string) => void) {
   const watchlistPath = join(dir, "github-watchlist.json")
   const sent: Array<{ to: string; content: string }> = []
   const poller = createWatchlistPoller({
@@ -69,6 +69,7 @@ function makePoller(answer: (path: string) => Answer, clock: { now: number }) {
       return { data: res.data as T, rateLimitRemaining: res.remaining ?? 50, rateLimitTotal: 60 }
     },
     incidentOwner: "@chief",
+    ...(onLog === undefined ? {} : { log: { info: onLog, warn: onLog, debug: onLog } }),
   })
   return { poller, watchlistPath, sent }
 }
@@ -369,6 +370,71 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
         "/tmp/watchlist.json",
       ),
     ).toThrow(/pollIntervalMs/)
+  })
+
+  it("spends a small shared budget on the oldest-due items and carries the rest to the next slot", async () => {
+    const clock = { now: T0 }
+    const paths: string[] = []
+    const said: string[] = []
+    let remaining = 8
+    const { poller, watchlistPath } = makePoller(
+      (path) => {
+        paths.push(path)
+        return path === "/rate_limit"
+          ? { status: 200, data: { resources: { core: { remaining, limit: 60 } } }, remaining }
+          : { ...openIssue(path), remaining }
+      },
+      clock,
+      (line) => said.push(line),
+    )
+    writeFileSync(
+      watchlistPath,
+      JSON.stringify({
+        entries: [1, 2, 3].map((number) => ({
+          kind: "item",
+          target: `ahpio/ahpd#${number}`,
+          repo: "ahpio/ahpd",
+          number,
+          owner: "@chief/chat",
+          operatorFollows: false,
+          addedAt: "2026-12-10T00:00:00.000Z",
+        })),
+      }),
+    )
+    const cursor = (lastPollAt: string) => ({
+      state: "open",
+      merged: false,
+      closedAt: null,
+      lastCommentId: 0,
+      lastReviewId: 0,
+      lastReviewCommentId: 0,
+      lastPollAt,
+    })
+    writeFileSync(
+      join(dir, "github-watchlist-cursor.json"),
+      JSON.stringify({
+        items: {
+          "ahpio/ahpd#1": cursor("2026-12-10T13:00:00.000Z"),
+          "ahpio/ahpd#2": cursor("2026-12-10T14:00:00.000Z"),
+          "ahpio/ahpd#3": cursor("2026-12-10T15:00:00.000Z"),
+        },
+      }),
+    )
+
+    // 8 left / a worst-case 4 calls per item = 2: the two that waited longest (#1, #2) are read and #3 is carried.
+    expect((await poller.pollOnce()).skipped).toBe(false)
+    expect(paths.filter((path) => path === "/repos/ahpio/ahpd/issues/1")).toHaveLength(1)
+    expect(paths.filter((path) => path === "/repos/ahpio/ahpd/issues/2")).toHaveLength(1)
+    expect(paths.filter((path) => path === "/repos/ahpio/ahpd/issues/3")).toHaveLength(0)
+    expect(said.join("\n")).toMatch(
+      /polled 2 of 3 due items this slot, shared anonymous budget 8\/60 left; 1 stay due/u,
+    )
+
+    // The next slot, budget back, reads the carried item.
+    remaining = 60
+    clock.now += GITHUB_WATCHLIST_POLL_INTERVAL_MS
+    expect((await poller.pollOnce()).skipped).toBe(false)
+    expect(paths.filter((path) => path === "/repos/ahpio/ahpd/issues/3")).toHaveLength(1)
   })
 
   it("raises for a repo-wide entry nothing polls, and keeps it raised while the entry stays", async () => {
