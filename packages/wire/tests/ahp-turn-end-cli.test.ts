@@ -18,6 +18,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { runAhpTurnEnd, TURN_END_POSTED_THEN_FAILED } from "../src/cli/ahp.ts"
 import { tribeAmbientEnvironmentNames } from "../src/daemon-environment.ts"
 import { TRIBE_PROTOCOL_VERSION } from "../src/lib/socket.ts"
 import { launchToken } from "./launch-token.ts"
@@ -143,5 +144,70 @@ describe("tribe ahp turn-end (#40107)", () => {
     expect(run.stdout).toMatch(/turn-end .*<deliveryId>/)
     expect(run.stdout).toMatch(/--text-file <path\|->/)
     expect(run.stdout).toMatch(/--failed/)
+  })
+})
+
+// @cto dcca4452: the daemon answers a turn that did not go as asked with {ended, posted, code} and no error string;
+// these runs inject that answer (no daemon, no network), the shapes /hh/var/@cto/inbox.E2JFThMf/turn-probe.log printed.
+describe("tribe ahp turn-end reads the daemon's structured answer", () => {
+  const io = () => {
+    const out: string[] = []
+    const err: string[] = []
+    const json: unknown[] = []
+    return {
+      out,
+      err,
+      json,
+      io: {
+        out: (line: string) => out.push(line),
+        err: (line: string) => err.push(line),
+        json: async (value: unknown) => {
+          json.push(value)
+        },
+      },
+    }
+  }
+  const reply = { deliveryId: DELIVERY, textFile: "reply.md", failed: false }
+  const run = (answer: Record<string, unknown>, args: { json: boolean; failed?: boolean }) => {
+    const sink = io()
+    const ask = args.failed
+      ? { deliveryId: DELIVERY, failed: true, json: args.json }
+      : { ...reply, json: args.json }
+    return runAhpTurnEnd(ask, sink.io, {
+      call: async () => answer,
+      readText: async () => "my answer\n",
+    }).then((code) => ({ code, ...sink }))
+  }
+
+  it("a reply asked for and not posted fails in human and JSON modes, keeping the code and the answer", async () => {
+    const answer = { ended: "error", posted: false, code: "AHP_THREAD_REF_INVALID" }
+    const human = await run(answer, { json: false })
+    expect(human.code).toBe(1)
+    expect(human.out).toEqual([])
+    expect(human.err.join("\n")).toMatch(/AHP_THREAD_REF_INVALID: the reply was NOT posted/)
+    const machine = await run(answer, { json: true })
+    expect(machine.code).toBe(1)
+    expect(machine.json).toEqual([
+      { ...answer, ok: false, code: "AHP_THREAD_REF_INVALID", error: expect.stringMatching(/NOT posted/) },
+    ])
+  })
+
+  it("a reply posted and then a turn error exits 3 and says not to post it again", async () => {
+    const answer = { ended: "error", posted: true, code: "AHP_TOKEN_REVOKED" }
+    const human = await run(answer, { json: false })
+    expect(human.code).toBe(TURN_END_POSTED_THEN_FAILED)
+    expect(human.err.join("\n")).toMatch(/AHP_TOKEN_REVOKED: the reply IS posted .*do not post it again/)
+    const machine = await run(answer, { json: true })
+    expect(machine.code).toBe(TURN_END_POSTED_THEN_FAILED)
+    expect(machine.json).toEqual([{ ...answer, ok: false, error: expect.stringMatching(/IS posted/) }])
+  })
+
+  it("a reply posted and the turn complete succeeds; --failed with no reply still succeeds", async () => {
+    const done = await run({ ended: "complete", posted: true }, { json: true })
+    expect(done.code).toBe(0)
+    expect(done.json).toEqual([{ ended: "complete", posted: true }])
+    const failed = await run({ ended: "error", posted: false }, { json: false, failed: true })
+    expect(failed.code).toBe(0)
+    expect(failed.out).toEqual(["ended: error, posted: false"])
   })
 })

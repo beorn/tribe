@@ -108,7 +108,9 @@ export interface AhpTurnEndArgs {
   readonly json?: boolean
 }
 
-const TURN_END_USAGE = "usage: tribe ahp turn-end <deliveryId> --text-file <path|-> [--failed] [--json]"
+const TURN_END_USAGE =
+  "usage: tribe ahp turn-end <deliveryId> --text-file <path|-> [--failed] [--json]; exit 0 ended as asked, " +
+  "1 refused or reply NOT posted, 2 bad input, 3 reply posted then the turn failed (do not post it again)"
 
 class TurnEndRefusal extends Error {
   constructor(
@@ -205,14 +207,34 @@ export async function runAhpTurnEnd(
     const code = typeof answer.code === "string" ? answer.code : "AHP_TURN_END_FAILED"
     return refuse(code, answer.error, 1)
   }
-  if (args.json) await io.json(answer)
-  else {
-    io.out(
-      `ended: ${String(answer.ended)}, posted: ${String(answer.posted)}${answer.code ? `, code: ${String(answer.code)}` : ""}`,
-    )
+  // @cto dcca4452: the daemon answers a turn that did not go as asked with a structured {ended, posted, code} and no
+  // error string, so the answer itself is read. A reply asked for and not posted fails (exit 1, nothing reached the
+  // room, posting again is safe). A reply posted and then a turn error (link lost, token revoked mid-post) fails with
+  // its own exit 3 and says the reply is in the room, so nobody posts it twice. --failed with no reply ends as "error"
+  // by design and succeeds.
+  const code = typeof answer.code === "string" ? answer.code : undefined
+  const asked = text !== undefined
+  const posted = answer.posted === true
+  if (asked && !posted) {
+    const why = code ?? "AHP_REPLY_NOT_POSTED"
+    const message = `${why}: the reply was NOT posted (the turn ended ${String(answer.ended)}); nothing reached the room`
+    if (args.json) await io.json({ ...answer, ok: false, code: why, error: message })
+    else io.err(`tribe ahp turn-end: ${message}`)
+    return 1
   }
+  if (asked && answer.ended !== "complete") {
+    const why = code ?? "AHP_TURN_END_FAILED"
+    const message = `${why}: the reply IS posted in the room, then the turn ended ${String(answer.ended)}; do not post it again`
+    if (args.json) await io.json({ ...answer, ok: false, code: why, error: message })
+    else io.err(`tribe ahp turn-end: ${message}`)
+    return TURN_END_POSTED_THEN_FAILED
+  }
+  if (args.json) await io.json(answer)
+  else io.out(`ended: ${String(answer.ended)}, posted: ${String(answer.posted)}${code ? `, code: ${code}` : ""}`)
   return 0
 }
+/** `tribe ahp turn-end` exit status when the reply reached the room but the turn then ended in an error. */
+export const TURN_END_POSTED_THEN_FAILED = 3
 export function registerAhpCommands(program: Command): void {
   const ahp = program.command("ahp").description("This Tribe as an AHP host for a Hightea team")
   ahp
