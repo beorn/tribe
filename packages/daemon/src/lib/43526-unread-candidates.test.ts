@@ -8,9 +8,10 @@
  * @testonly none: real SQLite, real sendMessage rows, the real projections; the plan is pinned with EXPLAIN QUERY PLAN.
  */
 import type { Database } from "bun:sqlite"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { safeRemoveSync } from "removely"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import { createTribeContext, type TribeContext } from "./context.ts"
@@ -31,7 +32,7 @@ describe("the fleet unread read counts through the partial candidate index (#435
 
   afterEach(() => {
     db.close()
-    rmSync(tmpDir, { recursive: true, force: true })
+    safeRemoveSync(tmpDir, { within: realpathSync(tmpdir()), allowMissing: true })
   })
 
   function makeSeat(id: string, name: string): TribeContext {

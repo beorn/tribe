@@ -17,9 +17,10 @@
  */
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync, sign, verify } from "node:crypto"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { safeRemoveSync } from "removely"
 import { afterEach, describe, expect, test } from "vitest"
 import { computerShareProofBytes, credentialDigest, parsePairingInput, Pairings, type PairingDeps } from "./pairing.ts"
 
@@ -58,7 +59,7 @@ const hightea = loaded as unknown as {
 
 const dirs: string[] = []
 afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs.splice(0)) safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
 })
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")

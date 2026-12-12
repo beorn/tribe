@@ -1381,7 +1381,7 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
     const launchId = "self-transport-launch"
     const seatName = "@agent/7"
     const derivedLaunchId = `${launchId}::${encodeURIComponent(seatName)}`
-    const warning = "this seat's tribe transport is disconnected"
+    const warning = "this seat's push transport is disconnected"
 
     daemonProc = spawnDaemon(socketPath, dbPath, { identityVerifier: launchVerifier() })
     await waitForDaemonSocket(daemonProc, socketPath)
@@ -1424,8 +1424,8 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
     })
     expect(dead.stderr).toContain(warning)
     expect(dead.stderr).toContain(derivedLaunchId)
-    expect(dead.stderr).toContain("counts may be stale")
-    expect(dead.stderr).toContain("relaunch")
+    expect(dead.stderr).toContain("Run a canonical inbox read")
+    expect(dead.stderr).toContain("If this seat should receive pushes")
 
     // tribe send resolves its caller through the same launch read, so it warns too.
     const send = await runCli(["send", "@chief", "still here", "--type", "notify"], cliEnv, { throughParent: true })

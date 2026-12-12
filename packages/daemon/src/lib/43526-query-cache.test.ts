@@ -8,9 +8,10 @@
  * @testonly none: real SQLite files, reopened through the real opener.
  */
 import type { Database } from "bun:sqlite"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { safeRemoveSync } from "removely"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import { openDatabase } from "./database.ts"
@@ -25,7 +26,7 @@ describe("the daemon connection keeps the 64 MiB page cache (#43526, @cto 93a333
   })
 
   afterEach(() => {
-    rmSync(tmpDir, { recursive: true, force: true })
+    safeRemoveSync(tmpDir, { within: realpathSync(tmpdir()), allowMissing: true })
   })
 
   const cacheSize = (db: Database) => (db.prepare("PRAGMA cache_size").get() as { cache_size: number }).cache_size

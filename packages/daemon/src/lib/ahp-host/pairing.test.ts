@@ -9,15 +9,25 @@
  * #44572 S3: the pairing module against fake Hightea routes, mirroring the Hightea host tests for computer-pairings.ts.
  */
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { safeRemoveSync } from "removely"
 import { afterEach, describe, expect, it } from "vitest"
 import { PairingRefusal, Pairings, credentialDigest, type PairingDeps, type PairingTeam } from "./pairing.ts"
 
 const dirs: string[] = []
 afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs.splice(0)) safeRemoveSync(dir, { within: realpathSync(tmpdir()), allowMissing: true })
 })
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
@@ -290,7 +300,7 @@ describe("pairing a second team", () => {
     await pairings.accept(input)
     await waitFor(() => made.registered.length === 1)
     pairings.close()
-    rmSync(join(teamsDir, WORKSPACE), { recursive: true, force: true })
+    safeRemoveSync(join(teamsDir, WORKSPACE), { within: realpathSync(teamsDir), allowMissing: true })
     const pending = {
       v: 1,
       origin: ORIGIN,
