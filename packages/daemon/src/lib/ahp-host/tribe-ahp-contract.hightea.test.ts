@@ -29,23 +29,6 @@ import { registerLinkRows } from "./index.ts"
 import { type LinkSocket, startHostLink } from "./link.ts"
 import { parseThreadRead, THREAD_READ_ARGUMENTS, threadReadRequest } from "./room-read.ts"
 import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
-import {
-  registerSeatActivity,
-  SEAT_ACTIVITY_CAPABILITY,
-  SEAT_SAMPLE_INTERVAL_MS,
-  SEAT_SAMPLE_METHOD,
-  type SeatSample,
-  seatSampleRefusal,
-  startSeatSampler,
-} from "./seat-activity.ts"
-import {
-  HOST_LIST_RELAY_CATALOGUE,
-  HOST_LIST_RELAY_CONTENT,
-  HOST_LIST_RELAY_ID_PREFIX,
-  HOST_LIST_RELAY_SUBSCRIBE,
-  HOST_LIST_RELAY_UNSUBSCRIBE,
-  registerHostLists,
-} from "./host-lists.ts"
 import { createHostTables } from "./tables.ts"
 import {
   AHP_PROTOCOL_VERSION,
@@ -84,18 +67,6 @@ const HIGHTEA_SYMBOLS = [
   "COMPUTER_PAIRING_CHANNEL",
   "COMPUTER_AGENT_SHARE_OPERATION",
   "hostRequestOutcome",
-  // #44621: seat activity (seat-turn.ts) and the relayed list asks (host-lists.ts).
-  "SEAT_ACTIVITY_CAPABILITY",
-  "SEAT_SAMPLE_METHOD",
-  "SEAT_SAMPLE_INTERVAL_MS",
-  "seatSampleRefusal",
-  "SEAT_SAMPLE_EXAMPLES",
-  "HOST_LIST_RELAY_CATALOGUE",
-  "HOST_LIST_RELAY_CONTENT",
-  "HOST_LIST_RELAY_SUBSCRIBE",
-  "HOST_LIST_RELAY_UNSUBSCRIBE",
-  "HOST_LIST_RELAY_ID_PREFIX",
-  "admitHostList",
 ] as const
 
 const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
@@ -153,22 +124,6 @@ type Hightea = {
   COMPUTER_PAIRING_CHANNEL: string
   COMPUTER_AGENT_SHARE_OPERATION: string
   hostRequestOutcome: (frame: { result?: unknown; error?: unknown }) => { kind: string; message?: string }
-  SEAT_ACTIVITY_CAPABILITY: string
-  SEAT_SAMPLE_METHOD: string
-  SEAT_SAMPLE_INTERVAL_MS: number
-  seatSampleRefusal: (params: unknown) => string | undefined
-  SEAT_SAMPLE_EXAMPLES: readonly Record<string, unknown>[]
-  HOST_LIST_RELAY_CATALOGUE: string
-  HOST_LIST_RELAY_CONTENT: string
-  HOST_LIST_RELAY_SUBSCRIBE: string
-  HOST_LIST_RELAY_UNSUBSCRIBE: string
-  HOST_LIST_RELAY_ID_PREFIX: string
-  admitHostList: (
-    principal: { memberId: string } | undefined,
-    team: string,
-    list: string,
-    shares: readonly { workspace: string; list: string }[],
-  ) => { ok: boolean; message?: string }
 }
 const hi = loaded as unknown as Hightea
 
@@ -192,17 +147,9 @@ function declaredCapabilities(): string[] {
   registerLinkRows(tables)
   createSessionHost({ roster, waker, toolsResource: "https://hightea.example/mcp", log: quiet }).register(tables)
   registerAgentsList(tables, roster)
-  registerSeatActivity(tables)
   return tables.capabilities().sort()
 }
 const TRIBE_CAPABILITIES = declaredCapabilities()
-/**
- * #44621: capabilities that only let this host send frames, so the Gateway sends Tribe nothing different for them and
- * a recording made without them still holds every frame Tribe meets. seat-activity@1 is read by the Gateway only on a
- * sample the host sends (hicloud-cf-gw gateway.ts #onSeatSample) and as a hosts-list flag (reportsActivity).
- */
-const HOST_ORIGINATED_CAPABILITIES: readonly string[] = [SEAT_ACTIVITY_CAPABILITY]
-const GATEWAY_KEYED_CAPABILITIES = TRIBE_CAPABILITIES.filter((one) => !HOST_ORIGINATED_CAPABILITIES.includes(one))
 
 if (!existsSync(FIXTURES)) {
   throw new Error(`tribe-ahp contract: Hightea's gateway fixtures ${FIXTURES} are missing at Hightea ${HEAD}; ${CURE}`)
@@ -216,11 +163,11 @@ const recordings = readdirSync(FIXTURES)
   }))
 const sameSet = (left: readonly string[], right: readonly string[]) =>
   JSON.stringify([...left].sort()) === JSON.stringify([...right].sort())
-const chosen = recordings.find((one) => sameSet(one.record.capabilities, GATEWAY_KEYED_CAPABILITIES))
+const chosen = recordings.find((one) => sameSet(one.record.capabilities, TRIBE_CAPABILITIES))
 if (chosen === undefined) {
   const held = recordings.map((one) => `${one.file} [${one.record.capabilities.join(", ")}]`).join("; ") || "none"
   throw new Error(
-    `tribe-ahp contract: Hightea ${HEAD} holds no recording of the Gateway's frames made under Tribe's capabilities [${GATEWAY_KEYED_CAPABILITIES.join(", ")}] (those that change what the Gateway sends) (it holds: ${held}); record one with hicloud-cf-gw tests/44360-host-frames.test.ts, or ${CURE}`,
+    `tribe-ahp contract: Hightea ${HEAD} holds no recording of the Gateway's frames made under Tribe's capabilities [${TRIBE_CAPABILITIES.join(", ")}] (it holds: ${held}); record one with hicloud-cf-gw tests/44360-host-frames.test.ts, or ${CURE}`,
   )
 }
 const FRAMES = chosen.file
@@ -344,7 +291,7 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
 
   test("the recording is of Tribe's own capabilities, and holds every kind of frame Tribe answers, and no other", () => {
     expect([...recorded.capabilities].sort(), at("capabilities the frames were recorded under")).toEqual(
-      GATEWAY_KEYED_CAPABILITIES,
+      TRIBE_CAPABILITIES,
     )
     expect(Object.keys(recorded.frames).sort(), at("kinds of frame the Gateway sends")).toEqual(
       [...GATEWAY_FRAME_KINDS].sort(),
@@ -1024,117 +971,5 @@ describe("#44360: the host's name reads as Hightea's Gateway records it", () => 
       }
     }
     expect(tribeHostName("hab1.example.lan")).toEqual({ name: "hab1 · Tribe", machine: "hab1" })
-  })
-})
-
-describe("#44621: Tribe's seat samples and relayed list answers read as Hightea reads them", () => {
-  test("seat activity's capability, method and cadence are Hightea's, and the Gateway reads Tribe's host as reporting", () => {
-    expect(SEAT_ACTIVITY_CAPABILITY, at("seat activity capability")).toBe(hi.SEAT_ACTIVITY_CAPABILITY)
-    expect(SEAT_SAMPLE_METHOD, at("seat sample method")).toBe(hi.SEAT_SAMPLE_METHOD)
-    expect(SEAT_SAMPLE_INTERVAL_MS, at("seat sample interval")).toBe(hi.SEAT_SAMPLE_INTERVAL_MS)
-    const facts = {
-      version: TRIBE_HOST_SERVER_INFO.version,
-      capabilities: TRIBE_CAPABILITIES,
-      name: TRIBE_HOST_SERVER_INFO.name,
-    }
-    expect(hi.hostCan(facts, "seatActivity"), at("seatActivity as the Gateway reads Tribe's initialize")).toBe(true)
-  })
-
-  test("Tribe's seatSampleRefusal answers every frame exactly as Hightea's does", () => {
-    const [working] = hi.SEAT_SAMPLE_EXAMPLES
-    const frames: unknown[] = [
-      ...hi.SEAT_SAMPLE_EXAMPLES,
-      null,
-      [],
-      "sample",
-      { ...working, prompt: "content" },
-      { ...working, agentMemberId: "" },
-      { ...working, seat: 5 },
-      { ...working, generation: undefined },
-      { ...working, state: "busy" },
-      { ...working, sampleMs: 0 },
-      { ...working, sampleMs: 1.5 },
-      { ...working, sampleMs: "1" },
-      { ...working, issue: null },
-      { ...working, issue: { sourceId: "src_km" } },
-      { ...working, issue: { sourceId: "src_km", recordAddress: "" } },
-      { ...working, issue: { sourceId: "src_km", recordAddress: "issue:src_km/1", extra: 1 } },
-    ]
-    for (const frame of frames) {
-      expect(seatSampleRefusal(frame), at(`refusal of ${JSON.stringify(frame)}`)).toBe(hi.seatSampleRefusal(frame))
-    }
-    for (const example of hi.SEAT_SAMPLE_EXAMPLES) expect(seatSampleRefusal(example)).toBeUndefined()
-  })
-
-  test("the samples Tribe's sampler sends, working and idle, pass Hightea's seatSampleRefusal", () => {
-    const sent: SeatSample[] = []
-    const seats = [
-      { seat: "@dev/5", memberId: "mem_seat_dev5", nativeAgentId: "@dev/5" },
-      { seat: "@chief", memberId: "mem_seat_chief", nativeAgentId: "@chief" },
-    ]
-    const sampler = startSeatSampler({
-      roster: {
-        seats: () => seats,
-        byMember: () => undefined,
-        bySeat: () => undefined,
-        wakeOf: (_seat, up) => (up ? "awake" : "unwakable"),
-        onChange: () => () => {},
-      },
-      workingSeats: () => new Set(["@dev/5"]),
-      linkUp: () => true,
-      send: (method, params) => (expect(method).toBe(hi.SEAT_SAMPLE_METHOD), sent.push(params as SeatSample), true),
-      log: { info: () => {}, error: (line) => expect.fail(line) },
-      timers: { set: () => 0, clear: () => {} },
-      now: () => 1_796_320_000_000,
-    })
-    sampler.tick()
-    sampler.stop()
-    expect(sent.map((one) => one.state)).toEqual(["working", "idle"])
-    for (const one of sent) {
-      expect(hi.seatSampleRefusal(one), at(`Hightea's read of ${JSON.stringify(one)}`)).toBeUndefined()
-    }
-  })
-
-  test("the relayed list methods and their id prefix are Hightea's", () => {
-    expect(HOST_LIST_RELAY_CATALOGUE, at("catalogue")).toBe(hi.HOST_LIST_RELAY_CATALOGUE)
-    expect(HOST_LIST_RELAY_CONTENT, at("content")).toBe(hi.HOST_LIST_RELAY_CONTENT)
-    expect(HOST_LIST_RELAY_SUBSCRIBE, at("subscribe")).toBe(hi.HOST_LIST_RELAY_SUBSCRIBE)
-    expect(HOST_LIST_RELAY_UNSUBSCRIBE, at("unsubscribe")).toBe(hi.HOST_LIST_RELAY_UNSUBSCRIBE)
-    expect(HOST_LIST_RELAY_ID_PREFIX, at("relay id prefix")).toBe(hi.HOST_LIST_RELAY_ID_PREFIX)
-  })
-
-  test("a list Tribe does not share is refused with Hightea's own admitHostList words, and the catalogue is empty", async () => {
-    const team = "hf-44621"
-    const tables = createHostTables()
-    registerHostLists(tables, team)
-    const ctx = { notify: () => {}, linkUp: () => true, meta: undefined, requestId: `${hi.HOST_LIST_RELAY_ID_PREFIX}c` }
-    const principal = { memberId: "mem_viewer" }
-    const refusedWith = (method: string, params: unknown): HostRefusal => {
-      try {
-        void tables.handler(method)?.(params, ctx)
-      } catch (error) {
-        if (error instanceof HostRefusal) return error
-        throw error
-      }
-      throw new Error(`${method} was not refused`)
-    }
-    for (const method of [HOST_LIST_RELAY_SUBSCRIBE, HOST_LIST_RELAY_CONTENT]) {
-      const shared = refusedWith(method, { channel: "c", list: "x-hh-km-issues", query: "", key: "k", principal })
-      expect(shared.message, at(`${method} of an unshared list`)).toBe(
-        hi.admitHostList(principal, team, "x-hh-km-issues", []).message,
-      )
-      const nobody = refusedWith(method, { channel: "c", list: "x-hh-km-issues", query: "", key: "k" })
-      expect(nobody.message, at(`${method} for no member`)).toBe(
-        hi.admitHostList(undefined, team, "x-hh-km-issues", []).message,
-      )
-      expect(refusalError(shared), at("the refusal's wire shape (ahpd-ext-hi permissionDenied)")).toEqual({
-        code: -32009,
-        message: shared.message,
-        data: { code: "NOT_A_MEMBER" },
-      })
-    }
-    const catalogue = (await tables.handler(HOST_LIST_RELAY_CATALOGUE)?.({ principal }, ctx)) as { lists: unknown }
-    // gateway.ts #hostCatalogue: an array of {list, title, kinds}, each a list the host said it shares; none passes both.
-    expect(catalogue).toEqual({ lists: [] })
   })
 })

@@ -201,10 +201,6 @@ export const AHP_SEAT_CODES = [
   "AHP_BINDINGS_UNREADABLE",
   "AHP_BINDINGS_WRITE_FAILED",
   "SEAT_MEMBER_CONFLICT",
-  // #44621 seat-activity.ts: a seat sample Hightea would refuse (never sent), one the link closed on, a tick that threw.
-  "AHP_SEAT_SAMPLE_REFUSED",
-  "AHP_SEAT_SAMPLE_DROPPED",
-  "AHP_SEAT_SAMPLE_FAILED",
 ] as const
 /** The host files and the join live in tribe-wire (the `tribe ahp join` verb); their codes are listed there. */
 export { AHP_HOST_FILE_CODES, AHP_JOIN_CODES }

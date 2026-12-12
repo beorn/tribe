@@ -122,8 +122,6 @@ export interface HostLinkOptions {
 
 export interface HostLink {
   linkUp(): boolean
-  /** #44621: send a host-originated notification (a seat sample) on the live link; false when it is down. */
-  notify(method: string, params: unknown): boolean
   stop(): void
 }
 
@@ -601,7 +599,6 @@ export function startHostLink(options: HostLinkOptions): HostLink {
   connect()
   return {
     linkUp: () => up,
-    notify: (method, params) => up && current !== undefined && sendOn(current, { jsonrpc: "2.0", method, params }),
     stop: () => {
       const connection = current
       stopped = true

@@ -600,16 +600,6 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     })
   })
 
-  // #44621: what seat-activity.ts samples as working: the seat holds an open Hightea turn, from the wake to its end.
-  it("names a seat as working while it holds an open Hightea turn, and not before or after", async () => {
-    const h = harness()
-    expect([...h.host.workingSeats()]).toEqual([])
-    await h.openTurn()
-    expect([...h.host.workingSeats()]).toEqual([SEAT.seat])
-    await h.host.finishTurn({ caller: "dev/30", deliveryId: "d1" }, "done")
-    expect([...h.host.workingSeats()]).toEqual([])
-  })
-
   it("refuses reply text by name with no poster wired, past the room's limit, or before the token arrived", async () => {
     const unwired = harness({ poster: null })
     await unwired.openTurn()

@@ -36,7 +36,6 @@ import {
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
-import { registerSeatActivity, startSeatSampler } from "./seat-activity.ts"
 import { registerHostLists } from "./host-lists.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
@@ -301,8 +300,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     sessions = host
     const withdraw = publishTurnEnder(host)
     host.register(tables)
-    // #44621: seat samples (Hightea's Agents page reads each seat working or idle) and the relayed list asks.
-    registerSeatActivity(tables)
+    // #44621: the relayed list asks (a Tribe host shares no lists).
     registerHostLists(tables, joined.workspaceId)
     for (const register of options.registrations ?? []) register(tables)
     /** The members the last proof aliased, and the differing set already said, so each change is said once. */
@@ -347,14 +345,6 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       ...(options.link?.jitter === undefined ? {} : { jitter: options.link.jitter }),
       ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
     })
-    const sampler = startSeatSampler({
-      roster: roster ?? NO_SEATS,
-      workingSeats: () => host.workingSeats(),
-      linkUp: () => link.linkUp(),
-      send: (method, params) => link.notify(method, params),
-      log: linkLog,
-      ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
-    })
     const unwatchAliases = roster?.onChange(() => {
       if (proven === undefined || !link.linkUp()) return
       const now = aliasMembers()
@@ -367,7 +357,6 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     })
     return () => {
       unwatchAliases?.()
-      sampler.stop()
       withdraw()
       link.stop()
       host.linkChanged(false)
