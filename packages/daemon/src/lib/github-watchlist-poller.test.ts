@@ -326,10 +326,25 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
     expect(paths.length).toBe(afterFirst)
     expect(incidentLines.filter((line) => line.state === "firing")).toEqual([])
 
-    // Next day it is due again and the starved shared budget is checked once (and the slot skipped, not read).
+    // Next day it is due again: with budget back it is read even though nothing changed, and
+    // that poll instant is persisted, so an immediately following tick is idle again. This is the
+    // MED (post-merge review) found: a quiet item whose lastPollAt was saved only on change re-polled every tick
+    // once the interval had elapsed.
+    remaining = 60
+    clock.now += 24 * 60 * 60_000
+    expect((await poller.pollOnce()).skipped).toBe(false)
+    const afterDayPoll = paths.length
+    expect(afterDayPoll).toBeGreaterThan(afterFirst)
+    clock.now += GITHUB_WATCHLIST_POLL_INTERVAL_MS
+    expect((await poller.pollOnce()).skipped).toBe(true)
+    expect(paths.length).toBe(afterDayPoll)
+
+    // The day after that it is due again; a starved shared budget is probed exactly once and reads nothing.
+    remaining = 0
     clock.now += 24 * 60 * 60_000
     expect((await poller.pollOnce()).skipped).toBe(true)
-    expect(paths.slice(afterFirst).filter((path) => path === "/rate_limit")).toHaveLength(1)
+    expect(paths.slice(afterDayPoll).filter((path) => path === "/rate_limit")).toHaveLength(1)
+    expect(paths.slice(afterDayPoll).filter((path) => path !== "/rate_limit")).toHaveLength(0)
   })
 
   it("parses a per-item pollIntervalMs and refuses one shorter than a minute", () => {
