@@ -7,9 +7,11 @@
  * #44360 lane 1: the "ahp-host" daemon plugin. Unavailable by name until joined; joined, it links to the Gateway;
  * the terminal states (not joined, 4003, 4004) raise an alert observation and clear when the state does.
  */
+import { spawn, type ChildProcess } from "node:child_process"
 import { chmodSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join as joinPath } from "node:path"
+import { dirname, join as joinPath } from "node:path"
+import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it } from "vitest"
 import type { TribeClientApi } from "../plugin-api.ts"
 import { HOST_PONG, HOST_PING } from "./frames.ts"
@@ -86,9 +88,8 @@ describe("ahp-host plugin", () => {
     expect(plugin.unavailableReason?.()).toMatch(/^AHP_HOST_SECRET_EXPOSED: /u)
   })
 
-  /** A joined plugin linked to an in-process fake Gateway (never staging), with a temp state folder. */
-  async function joinedPlugin() {
-    const paths = freshPaths()
+  /** An in-process fake Gateway (never staging) that a temp state folder is joined to. */
+  function fakeGateway(paths = freshPaths()) {
     const secret = ensureHostSecret(paths)
     const opened: Array<Bun.ServerWebSocket<unknown>> = []
     const upgrades: Array<string | null> = []
@@ -123,6 +124,12 @@ describe("ahp-host plugin", () => {
       hostId: "host_plugin",
       state: "registered",
     })
+    return { paths, secret, opened, upgrades }
+  }
+
+  /** A joined plugin linked to an in-process fake Gateway (never staging), with a temp state folder. */
+  async function joinedPlugin(gateway = fakeGateway(), socket?: string) {
+    const { paths, secret, opened, upgrades } = gateway
     const lines: string[] = []
     const logs: string[] = []
     const changes: boolean[] = []
@@ -131,12 +138,17 @@ describe("ahp-host plugin", () => {
       writeAlert: (line) => lines.push(line),
       onLinkChange: (up) => changes.push(up),
       link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, jitter: () => 0.5 },
+      ...(socket === undefined ? {} : { socket }),
     })
     expect(plugin.available()).toBe(true)
-    const dispose = plugin.start(api)
-    cleanups.push(() => dispose?.())
+    let dispose = plugin.start(api)
+    const stop = () => {
+      dispose?.()
+      dispose = undefined
+    }
+    cleanups.push(stop)
     await until(() => changes.includes(true), "link up")
-    return { secret, opened, upgrades, lines, logs, changes }
+    return { paths, secret, opened, upgrades, lines, logs, changes, stop }
   }
 
   it("joined: clears not-joined, links up, and raises AHP_LINK_REVOKED on 4003 without redialing", async () => {
@@ -168,5 +180,118 @@ describe("ahp-host plugin", () => {
       "the Gateway refused this host's installation proof: COMPUTER_INSTALLATION_KEY_UNREADABLE",
     )
     expect(refused[0]!.summary).not.toContain("version")
+  })
+
+  // #44360 host lock: one Tribe per host identity. A second daemon reading the same state folder (a test daemon on the
+  // runner's real HOME) dialed as the same host and the Gateway closed the first link 4000 "replaced".
+  describe("host lock", () => {
+    /** A plugin on `paths` whose every log line and dial is recorded; nothing here should dial. */
+    function secondPlugin(paths: ReturnType<typeof freshPaths>) {
+      const logs: string[] = []
+      const errors: string[] = []
+      const dials: string[] = []
+      const plugin = createAhpHostPlugin({
+        paths,
+        writeAlert: () => {},
+        link: {
+          log: { info: (line) => logs.push(line), error: (line) => errors.push(line) },
+          dial: (url) => {
+            dials.push(url)
+            throw new Error("the refused plugin dialed")
+          },
+        },
+      })
+      return { plugin, logs, errors, dials }
+    }
+
+    it("a second plugin on a held state folder refuses AHP_HOST_HELD, naming the holder, before reading any host file", async () => {
+      const first = await joinedPlugin(fakeGateway(), "/run/first/tribe.sock")
+      // A secret read would now refuse SECRET_EXPOSED: the refusal below proves the lock is taken before any read.
+      chmodSync(first.paths.secret, 0o640)
+      const { plugin, errors, dials } = secondPlugin(first.paths)
+      expect(plugin.available()).toBe(false)
+      const held = `AHP_HOST_HELD: another Tribe (pid ${String(process.pid)}, socket /run/first/tribe.sock) is this host; this daemon serves no Hightea host`
+      expect(plugin.unavailableReason?.()).toBe(held)
+      expect(errors).toEqual([`ahp-host: ${held}`])
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(dials).toEqual([])
+      expect(first.opened).toHaveLength(1)
+    })
+
+    it("stop releases the lock: the next plugin on the folder links", async () => {
+      const gateway = fakeGateway()
+      const first = await joinedPlugin(gateway)
+      expect(secondPlugin(first.paths).plugin.available()).toBe(false)
+      first.stop()
+      const next = await joinedPlugin(gateway)
+      expect(next.opened).toHaveLength(2)
+    })
+
+    const PLUGIN_INDEX = joinPath(dirname(fileURLToPath(import.meta.url)), "index.ts")
+    const BUN_BIN = process.env.BUN_EXECUTABLE ?? "bun"
+    const CHILD = `
+      const dir = process.env.AHP_TEST_DIR
+      const { createAhpHostPlugin } = await import(process.env.AHP_TEST_INDEX)
+      const paths = { dir, secret: dir + "/host-secret", join: dir + "/host-join.json" }
+      const say = (line) => process.stderr.write(line + "\\n")
+      const plugin = createAhpHostPlugin({ paths, socket: process.env.AHP_TEST_SOCKET, writeAlert: () => {}, link: { log: { info: say, error: say } } })
+      if (plugin.available()) {
+        plugin.start({})
+        process.stdout.write("ACTIVE\\n")
+      } else process.stdout.write("REFUSED " + plugin.unavailableReason() + "\\n")
+      setInterval(() => {}, 1000)
+    `
+
+    /** A real daemon-like process running the plugin on `paths`; resolves with its first stdout line. */
+    function childPlugin(paths: ReturnType<typeof freshPaths>, socket: string) {
+      const child: ChildProcess = spawn(BUN_BIN, ["-e", CHILD], {
+        env: { ...process.env, AHP_TEST_DIR: paths.dir, AHP_TEST_INDEX: PLUGIN_INDEX, AHP_TEST_SOCKET: socket },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()))
+      cleanups.push(() => void child.kill("SIGKILL"))
+      let stderr = ""
+      child.stderr?.on("data", (chunk) => (stderr += String(chunk)))
+      const said = new Promise<string>((resolve, reject) => {
+        let stdout = ""
+        child.stdout?.on("data", (chunk) => {
+          stdout += String(chunk)
+          const end = stdout.indexOf("\n")
+          if (end >= 0) resolve(stdout.slice(0, end))
+        })
+        child.once("exit", (code) =>
+          reject(new Error(`child exited ${String(code)} before saying anything: ${stderr}`)),
+        )
+      })
+      return { child, said, exited }
+    }
+
+    it("a holder killed with SIGKILL frees the lock: the next plugin takes it and links", async () => {
+      const gateway = fakeGateway()
+      const holder = childPlugin(gateway.paths, "/run/holder/tribe.sock")
+      expect(await holder.said).toBe("ACTIVE")
+      await until(() => gateway.opened.length === 1, "the holder's link")
+      const refused = secondPlugin(gateway.paths)
+      expect(refused.plugin.available()).toBe(false)
+      expect(refused.plugin.unavailableReason?.()).toContain(
+        `AHP_HOST_HELD: another Tribe (pid ${String(holder.child.pid)}, socket /run/holder/tribe.sock)`,
+      )
+      holder.child.kill("SIGKILL")
+      await holder.exited
+      const next = await joinedPlugin(gateway)
+      expect(next.opened).toHaveLength(2)
+    })
+
+    it("two started at once: exactly one takes the host and dials", async () => {
+      const gateway = fakeGateway()
+      const [a, b] = [childPlugin(gateway.paths, "/run/a/tribe.sock"), childPlugin(gateway.paths, "/run/b/tribe.sock")]
+      const said = (await Promise.all([a.said, b.said])).toSorted()
+      expect(said[0]).toBe("ACTIVE")
+      // The loser may refuse before the winner names itself in host.lock.json, so only the code is pinned here.
+      expect(said[1]).toMatch(/^REFUSED AHP_HOST_HELD: another Tribe \(/u)
+      await until(() => gateway.opened.length >= 1, "the winner's link")
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      expect(gateway.opened).toHaveLength(1)
+    })
   })
 })

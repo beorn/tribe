@@ -6,6 +6,10 @@
  * the rows below; a later lane passes its own registration (e.g. agent-wake@1 and x-hh/agents/list) in
  * `registrations`, on the same tables and the same connection, never a second host.
  *
+ * One Tribe per host identity (host-lock.ts): availability takes the host lock in the state folder before it reads any
+ * host file, and a daemon that finds it held reads nothing, dials nothing and is inactive, saying AHP_HOST_HELD once.
+ * The lock is held while the plugin runs and released on stop (or by the OS when the daemon dies).
+ *
  * The three terminal states (not joined, revoked 4003, refused 4004) are raised as alert observations through the
  * daemon's existing edge-alert emitter (the path the health and GitHub watchlist plugins use), which Hab turns into an
  * alarm; each clears when the state does.
@@ -29,6 +33,7 @@ import {
 } from "tribe-wire/lib/ahp-host-join"
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createSessionHost, type SessionHost, tribeSeatWaker } from "./sessions.ts"
+import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
 import { publishTurnEnder } from "./turn-end.ts"
 
@@ -61,6 +66,8 @@ type AlertCondition = (typeof AHP_HOST_ALERT_CONDITIONS)[number]
 
 export interface AhpHostPluginOptions {
   readonly paths?: AhpHostPaths
+  /** This daemon's socket, written beside the host lock so a refused daemon names who holds the host. */
+  readonly socket?: string
   /** Rows to register after lane 1's, in order. */
   readonly registrations?: readonly HostRegistration[]
   readonly onLinkChange?: (up: boolean) => void
@@ -131,6 +138,43 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       summary,
     })
   }
+  let lock: HostLock | undefined
+  let refusal: string | undefined
+  /** Take the host lock (unless held already); a refusal is logged once per refused streak and returned. */
+  const lockHost = (): string | undefined => {
+    if (lock !== undefined) return undefined
+    const taken = takeHostLock(paths.dir, options.socket === undefined ? {} : { socket: options.socket })
+    if (!taken.ok) {
+      if (refusal !== taken.reason) linkLog.error(`ahp-host: ${taken.reason}`)
+      refusal = taken.reason
+      return taken.reason
+    }
+    refusal = undefined
+    lock = taken.lock
+    return undefined
+  }
+  const unlockHost = () => {
+    const held = lock
+    lock = undefined
+    try {
+      held?.release()
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error)
+      linkLog.error(`ahp-host: AHP_HOST_LOCK_FAILED: the host lock's info file could not be removed: ${why}`)
+    }
+  }
+  /**
+   * Lock first, then the host files. `keep` holds a lock this call took only when the host is usable (available(),
+   * which start() follows); unavailableReason() never keeps one, since no start (and no stop) follows it.
+   */
+  const check = (keep: boolean): string | undefined => {
+    const heldBefore = lock !== undefined
+    const held = lockHost()
+    if (held !== undefined) return held
+    const why = missing()
+    if (!heldBefore && (why !== undefined || !keep)) unlockHost()
+    return why
+  }
   const missing = (): string | undefined => {
     try {
       readHostSecret(paths)
@@ -145,88 +189,99 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
   }
   return {
     name: "ahp-host",
-    available: () => missing() === undefined,
-    unavailableReason: missing,
+    available: () => check(true) === undefined,
+    unavailableReason: () => check(false),
     sessions: () => sessions,
     start(api) {
-      const secret = readHostSecret(paths)
-      const joined = readJoinRecord(paths)
-      const tables = createHostTables()
-      let installationKey: KeyObject | undefined
-      registerLinkRows(tables)
-      if (options.roster === undefined) {
-        linkLog.error(
-          "ahp-host: AHP_SEAT_UNKNOWN: no seat roster is wired, so every createSession is refused AGENT_NOT_MAPPED",
-        )
-      }
-      const waker = options.sessions?.waker ?? tribeSeatWaker(api)
-      // A daemon restart forgot every turn: no ball it left open outlives that (@cto 1cc8d6ae (c)).
+      const held = lockHost()
+      if (held !== undefined) throw new Error(held)
       try {
-        const left = waker.settleLeftover("AHP_HOST_RESTARTED")
-        if (left > 0) {
-          linkLog.info(`ahp-host: AHP_HOST_RESTARTED: settled ${String(left)} wake balls a previous run left open`)
-        }
+        return startHost(api)
       } catch (error) {
-        const why = error instanceof Error ? error.message : String(error)
-        linkLog.error(`ahp-host: AHP_TURN_BALL_UNSETTLED: the wake balls a previous run left could not be read: ${why}`)
-      }
-      const roster = options.roster?.(api)
-      const host = createSessionHost({
-        roster: roster ?? NO_SEATS,
-        waker,
-        poster:
-          options.sessions?.poster ??
-          createMcpReplyPoster({
-            origin: joined.origin,
-            workspaceId: joined.workspaceId,
-            ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
-          }),
-        toolsResource: mcpDoorUrl(joined.origin, joined.workspaceId),
-        log: linkLog,
-        ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
-      })
-      sessions = host
-      const withdraw = publishTurnEnder(host)
-      host.register(tables)
-      for (const register of options.registrations ?? []) register(tables)
-      const link = startHostLink({
-        tables,
-        origin: joined.origin,
-        workspaceId: joined.workspaceId,
-        hostId: joined.hostId,
-        secret,
-        // Minted on the first initialize that asks, then held: every connect proves with the same key. A file that
-        // cannot be read throws by name each time, so the link refuses that initialize and never mints a second key.
-        installationKey: () => (installationKey ??= ensureInstallationKey(paths)),
-        serverInfo: TRIBE_HOST_SERVER_INFO,
-        onLinkChange: (up) => {
-          host.linkChanged(up)
-          if (up) {
-            alert("AHP_LINK_REVOKED", "resolved", `host ${joined.hostId} is linked`)
-            alert("AHP_LINK_REFUSED", "resolved", `host ${joined.hostId} is linked`)
-          }
-          options.onLinkChange?.(up)
-        },
-        onTerminal: (code, closeCode, reason) => {
-          const said = reason === "" ? "" : `: ${reason}`
-          alert(
-            code,
-            "firing",
-            `${code}: ${terminalMeaning(closeCode, reason, joined.hostId)} (the Gateway closed host ${joined.hostId} with ${String(closeCode)}${said}); Tribe will not redial`,
-          )
-        },
-        log: linkLog,
-        ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
-        ...(options.link?.jitter === undefined ? {} : { jitter: options.link.jitter }),
-        ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
-      })
-      return () => {
-        withdraw()
-        link.stop()
-        host.linkChanged(false)
-        roster?.close?.()
-        sessions = undefined
+        unlockHost()
+        throw error
       }
     },
+  }
+  function startHost(api: TribeClientApi): () => void {
+    const secret = readHostSecret(paths)
+    const joined = readJoinRecord(paths)
+    const tables = createHostTables()
+    let installationKey: KeyObject | undefined
+    registerLinkRows(tables)
+    if (options.roster === undefined) {
+      linkLog.error(
+        "ahp-host: AHP_SEAT_UNKNOWN: no seat roster is wired, so every createSession is refused AGENT_NOT_MAPPED",
+      )
+    }
+    const waker = options.sessions?.waker ?? tribeSeatWaker(api)
+    // A daemon restart forgot every turn: no ball it left open outlives that (@cto 1cc8d6ae (c)).
+    try {
+      const left = waker.settleLeftover("AHP_HOST_RESTARTED")
+      if (left > 0) {
+        linkLog.info(`ahp-host: AHP_HOST_RESTARTED: settled ${String(left)} wake balls a previous run left open`)
+      }
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error)
+      linkLog.error(`ahp-host: AHP_TURN_BALL_UNSETTLED: the wake balls a previous run left could not be read: ${why}`)
+    }
+    const roster = options.roster?.(api)
+    const host = createSessionHost({
+      roster: roster ?? NO_SEATS,
+      waker,
+      poster:
+        options.sessions?.poster ??
+        createMcpReplyPoster({
+          origin: joined.origin,
+          workspaceId: joined.workspaceId,
+          ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
+        }),
+      toolsResource: mcpDoorUrl(joined.origin, joined.workspaceId),
+      log: linkLog,
+      ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
+    })
+    sessions = host
+    const withdraw = publishTurnEnder(host)
+    host.register(tables)
+    for (const register of options.registrations ?? []) register(tables)
+    const link = startHostLink({
+      tables,
+      origin: joined.origin,
+      workspaceId: joined.workspaceId,
+      hostId: joined.hostId,
+      secret,
+      // Minted on the first initialize that asks, then held: every connect proves with the same key. A file that
+      // cannot be read throws by name each time, so the link refuses that initialize and never mints a second key.
+      installationKey: () => (installationKey ??= ensureInstallationKey(paths)),
+      serverInfo: TRIBE_HOST_SERVER_INFO,
+      onLinkChange: (up) => {
+        host.linkChanged(up)
+        if (up) {
+          alert("AHP_LINK_REVOKED", "resolved", `host ${joined.hostId} is linked`)
+          alert("AHP_LINK_REFUSED", "resolved", `host ${joined.hostId} is linked`)
+        }
+        options.onLinkChange?.(up)
+      },
+      onTerminal: (code, closeCode, reason) => {
+        const said = reason === "" ? "" : `: ${reason}`
+        alert(
+          code,
+          "firing",
+          `${code}: ${terminalMeaning(closeCode, reason, joined.hostId)} (the Gateway closed host ${joined.hostId} with ${String(closeCode)}${said}); Tribe will not redial`,
+        )
+      },
+      log: linkLog,
+      ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
+      ...(options.link?.jitter === undefined ? {} : { jitter: options.link.jitter }),
+      ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
+    })
+    return () => {
+      withdraw()
+      link.stop()
+      host.linkChanged(false)
+      roster?.close?.()
+      sessions = undefined
+      unlockHost()
+    }
   }
 }

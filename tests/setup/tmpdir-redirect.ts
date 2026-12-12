@@ -69,6 +69,16 @@ const TRIBE_GUARD_DIR = join(TEST_TMP_BASE, "tribe-guard", randomUUID())
 mkdirSync(TRIBE_GUARD_DIR, { recursive: true })
 process.env.TRIBE_SOCKET = join(TRIBE_GUARD_DIR, "tribe.sock")
 
+// Data-home guard (#44360), the same hazard for Tribe's data folder: ahpHostStateDir() resolves XDG_DATA_HOME, else
+// ~/.local/share, and its ahp-host folder holds the host's secret and join record. A test daemon that resolved the real
+// one loaded them and dialed Hightea as the runner's real host, replacing its link. Pinned when unset or when it names
+// the real per-user data folder; a test that wants its own still sets XDG_DATA_HOME itself. (The hh root `vendor`
+// projects pin the same in their env, since they do not load this file.)
+const declaredDataHome = process.env.XDG_DATA_HOME?.trim()
+if (!declaredDataHome || declaredDataHome.startsWith(join(homedir(), ".local", "share"))) {
+  process.env.XDG_DATA_HOME = join(TRIBE_GUARD_DIR, "data")
+}
+
 // Injection-record guard — the identical hazard, a fourth time: the record writer
 // (packages/injection-envelope/src/debug.ts, ensureFileWriter) falls back to
 // ~/.local/share/bearly/injection.jsonl whenever INJECTION_DEBUG_LOG and

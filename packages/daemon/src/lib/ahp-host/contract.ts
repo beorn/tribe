@@ -153,6 +153,9 @@ export const AHP_LINK_CODES = [
   "AHP_LINK_KEEPALIVE_FAILED",
   "AHP_LINK_EVENT_FAILED",
   "AHP_HOST_NOT_JOINED",
+  // #44360: another daemon holds this host's lock (host-lock.ts), or the lock could not be taken: no host here.
+  "AHP_HOST_HELD",
+  "AHP_HOST_LOCK_FAILED",
   // #44360: the installation proof an initialize asked for could not be given (link.ts proveInstallation).
   "AHP_INSTALLATION_CHALLENGE_INVALID",
   "AHP_INSTALLATION_MISMATCH",
