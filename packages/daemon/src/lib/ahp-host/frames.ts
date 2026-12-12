@@ -4,7 +4,6 @@
  * (ahpd-ext-hi runtime.ts ~300-330 turn actions).
  */
 import { createHash, createPublicKey, type KeyObject, sign } from "node:crypto"
-import { hostname } from "node:os"
 import { HostRefusal } from "./contract.ts"
 
 /** The only AHP version this host speaks; the Gateway closes 4004 on anything else. */
@@ -114,15 +113,8 @@ export function installationProof(
  * while the host's row has none or still reads `machine`, so a name a person chose stays. `machine` is the short host
  * name (`hab1` of `hab1.example.lan`); a machine with no usable name sends none.
  */
-export const HOST_NAME_SUFFIX = " · Tribe"
-export function tribeHostName(machineName: string = hostname()): { name: string; machine: string } | undefined {
-  const machine = (machineName.split(".")[0] ?? "")
-    .replace(/[\u0000-\u001f\u007f]/gu, "")
-    .trim()
-    .slice(0, 64 - HOST_NAME_SUFFIX.length)
-    .trim()
-  return machine === "" ? undefined : { name: `${machine}${HOST_NAME_SUFFIX}`, machine }
-}
+// #44621: one helper for both names, so the join (`tribe ahp join`) and initialize say the same thing.
+export { HOST_NAME_SUFFIX, tribeHostName } from "tribe-wire/lib/ahp-host-join"
 
 /** The answer to the Gateway's initialize. `_meta` is always present: the Gateway reads a missing one as unreported. */
 export function initializeResult(opts: {

@@ -1,5 +1,5 @@
 /**
- * #44360: `tribe ahp join <code> --origin <url> --team <slug> [--json]` joins this Tribe to a Hightea team as its AHP
+ * #44360: `tribe ahp join <code> --origin <url> --team <slug> [--name <text>] [--json]` joins this Tribe to a Hightea team as its AHP
  * host, once. It mints the host secret (never printed), redeems the code, and stores the answer beside the secret in
  * Tribe's state folder; the daemon's ahp-host plugin starts the link at its next start.
  *
@@ -29,6 +29,8 @@ export interface AhpJoinArgs {
   readonly code?: string
   readonly origin?: string
   readonly team?: string
+  /** #44621: the host's name in Hightea; absent, `<short machine name> · Tribe`. */
+  readonly name?: string
   readonly json?: boolean
 }
 
@@ -56,6 +58,7 @@ export async function runAhpJoin(
       origin,
       teamSlug: team,
       code,
+      ...(args.name === undefined ? {} : { name: args.name }),
       paths,
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     })
@@ -218,17 +221,26 @@ export function registerAhpCommands(program: Command): void {
     .argument("[code]", "the one-use host code (lives 10 minutes)")
     .option("--origin <url>", "the team's Hightea address, e.g. https://hightea.example")
     .option("--team <slug>", "the team's slug")
+    .option("--name <text>", "this host's name in Hightea (default: `<short machine name> · Tribe`; 1-64 characters)")
     .option("--json", "Emit machine-readable JSON", false)
-    .action(async (code: string | undefined, opts: { origin?: string; team?: string; json?: boolean }) => {
-      process.exitCode = await runAhpJoin(
-        { code, origin: opts.origin, team: opts.team, json: Boolean(opts.json) },
-        {
-          out: (line) => process.stdout.write(`${line}\n`),
-          err: (line) => process.stderr.write(`${line}\n`),
-          json: (value) => writeJsonStdout(value),
-        },
-      )
-    })
+    .action(
+      async (code: string | undefined, opts: { origin?: string; team?: string; name?: string; json?: boolean }) => {
+        process.exitCode = await runAhpJoin(
+          {
+            code,
+            origin: opts.origin,
+            team: opts.team,
+            ...(opts.name === undefined ? {} : { name: opts.name }),
+            json: Boolean(opts.json),
+          },
+          {
+            out: (line) => process.stdout.write(`${line}\n`),
+            err: (line) => process.stderr.write(`${line}\n`),
+            json: (value) => writeJsonStdout(value),
+          },
+        )
+      },
+    )
   ahp
     .command("turn-end")
     .description(
