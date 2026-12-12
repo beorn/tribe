@@ -131,7 +131,7 @@ describe("seat file", () => {
     ]
     expect(() => execFileSync("bun", args, { stdio: "pipe" })).toThrow(/ambiguous/)
     execFileSync("bun", [...args, "--origin", "https://stage.example"])
-    expect(JSON.parse(readFileSync(join(root, "teams/ws_stage/ahp-seats.json"), "utf8")).workspaceId).toBe("ws_stage")
+    expect(parseSeatFile(JSON.parse(readFileSync(join(root, "teams/ws_stage/ahp-seats.json"), "utf8"))).workspaceId).toBe("ws_stage")
     expect(existsSync(join(root, "teams/ws_prod/ahp-seats.json"))).toBe(false)
     expect(existsSync(join(root, "ahp-seats.json"))).toBe(false)
     execFileSync("bun", [args[0]!, "rollback", "--state-dir", root, "--team", "ws_stage"])
