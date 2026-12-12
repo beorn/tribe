@@ -54,6 +54,8 @@ function spawnFakeDaemon(
   socketPath: string,
   opts: {
     fetchEvents?: Array<Record<string, unknown>>
+    /** #44722 — rows a `tribe.fetch { ids }` lookup answers, kept apart from the default drain's window. */
+    idsRows?: Array<Record<string, unknown>>
     fetchAttention?: {
       actionable_unread?: Array<Record<string, unknown>>
       pending_balls?: Array<Record<string, unknown>>
@@ -181,12 +183,21 @@ function spawnFakeDaemon(
           return
         }
         if (msg.method === "tribe.fetch") {
+          const params = msg.params as { ids?: unknown } | undefined
+          const requested =
+            Array.isArray(params?.ids) && params.ids.every((value) => typeof value === "string")
+              ? new Set(params.ids as string[])
+              : null
           socket.write(
             makeResponse(msg.id, {
               content: [
                 {
                   type: "text",
-                  text: JSON.stringify({ attention: opts.fetchAttention, events: opts.fetchEvents ?? [] }),
+                  text: JSON.stringify(
+                    requested === null
+                      ? { attention: opts.fetchAttention, events: opts.fetchEvents ?? [] }
+                      : { events: (opts.idsRows ?? []).filter((row) => requested.has(String(row.id))) },
+                  ),
                 },
               ],
             }),
@@ -683,6 +694,124 @@ console.log('HOSTED_WAKE_STDOUT_IS_NOT_MCP');\n`,
       ).toBe(true)
     },
   )
+
+  // @failure 33127: malformed optional wake config must be loud without losing the recipient's MCP tools.
+  // @failure 44722: the mailbox cursor can already be past a delivered answer when its `wakeup` arrives (a
+  //          receipted read acked an empty attention projection first). The wakeup names the row, so the wake
+  //          must be decided from that id — a read that returned nothing, or an advanced cursor, cannot pass.
+  // @level l2 @consumer real stdio adapter, `tribe.fetch { ids }` row lookup, fixed-argv wake child.
+  it("hosted wake follows the id a wakeup announced even when no window carries the row", async () => {
+    const socketPath = join(tmpDir, "tribe.sock")
+    const capture = join(tmpDir, "wake.json")
+    const wakeScript = join(tmpDir, "wake.mjs")
+    writeFileSync(
+      wakeScript,
+      `import { writeFileSync } from 'node:fs';
+writeFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3) }));\n`,
+    )
+    const id = "88888888-2222-4333-8444-555555555555"
+    daemon = await spawnFakeDaemon(socketPath, {
+      fetchEvents: [],
+      idsRows: [{ id, type: "verdict", from: "@cto", to: "@agent/test", content: "DELIVERED_ANSWER" }],
+    })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+    await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+    daemon.clients[0]?.write(makeNotification("wakeup", { message_id: id, latest_seq: 1, count: 1 }))
+    await waitForCondition(() => existsSync(capture), "hosted wake named by the wakeup")
+    expect(JSON.parse(readFileSync(capture, "utf8"))).toEqual({
+      argv: ["--input", id, "@agent/test", "--", `read your tribe inbox now: ${id}`],
+    })
+  }, 20_000)
+
+  // @failure 33127: malformed optional wake config must be loud without losing the recipient's MCP tools.
+  // @failure 44722: a verdict the daemon already marked delivered (`acted-after.ts` deliveredAnswer) is retired
+  //          from attention before this drain sees it, so the ambient `events` window is its only surviving rail.
+  //          A hosted seat's model is reached by the wake argv alone (its Claude channel is not rendered); without
+  //          a wake here the row is acknowledged to the transport and never surfaces, which is silent loss.
+  // @level l2 @consumer real stdio adapter, ambient event window, fixed-argv wake child.
+  it("hosted wake fires for this seat's delivered answer in the ambient window, and only for it", async () => {
+    const socketPath = join(tmpDir, "tribe.sock")
+    const capture = join(tmpDir, "wake-calls.jsonl")
+    const wakeScript = join(tmpDir, "wake.mjs")
+    writeFileSync(
+      wakeScript,
+      `import { appendFileSync } from 'node:fs';
+appendFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3) }) + '\\n');\n`,
+    )
+    const id = "44444444-2222-4333-8444-555555555555"
+    daemon = await spawnFakeDaemon(socketPath, {
+      fetchAttention: { actionable_unread: [] },
+      fetchEvents: [
+        {
+          id: "55555555-2222-4333-8444-555555555555",
+          type: "notify",
+          from: "@cto",
+          to: "@agent/test",
+          content: "AMBIENT_ONLY",
+        },
+        {
+          id: "66666666-2222-4333-8444-555555555555",
+          type: "verdict",
+          from: "@cto",
+          to: "@dev/other",
+          content: "NOT_YOURS",
+        },
+        {
+          id: "77777777-2222-4333-8444-555555555555",
+          type: "verdict",
+          from: "@cto",
+          to: "@agent/test",
+          settled: true,
+          content: "SETTLED",
+        },
+        { id: "not-a-uuid", type: "request", from: "@cto", to: "@agent/test", content: "UNNAMEABLE_ID" },
+        {
+          id,
+          type: "verdict",
+          from: "@cto",
+          to: "@agent/test",
+          content: "NEVER_PASS_THIS_BODY",
+          ts: new Date().toISOString(),
+        },
+      ],
+    })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+    await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+    daemon.clients[0]?.write(makeNotification("wakeup", {}))
+    await waitForCondition(() => existsSync(capture), "hosted wake for an ambient delivered answer")
+    // Let a second (wrong) wake land if one was issued, so the assertion is about the whole drain, not a race.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(
+      readFileSync(capture, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { argv: string[] }),
+    ).toEqual([{ argv: ["--input", id, "@agent/test", "--", `read your tribe inbox now: ${id}`] }])
+  }, 20_000)
 
   // @failure 33127: malformed optional wake config must be loud without losing the recipient's MCP tools.
   // @level l2 @consumer adapter initialization and tools/list with invalid launch configuration.

@@ -187,6 +187,10 @@ const hostedWakeArgv = (() => {
 // states it). The same row is never queued twice.
 const hostedWakePending: string[] = []
 let hostedWakeInFlight: string | undefined
+// #44722: one wake per row per adapter process. The same row can be reached by two rails (the attention
+// projection and the daemon's announced message id); a second turn on traffic already carried is the
+// duplicate this record exists to stop (`hostedWakePending` only holds CONCURRENT repeats).
+const hostedWoken = new Set<string>()
 
 // #41281 - the hosted seat's wake as ONE signed webhook POST per drain, beside
 // (never instead of) the argv wake above. Misconfiguration throws here, at
@@ -230,9 +234,34 @@ function wakeHostedSeat(row: NonNullable<TribeFetchResult["events"]>[number]): v
   if (!hostedWakeArgv) return
   const id = hostedWakeRowId(row)
   if (id === undefined) return
-  if (hostedWakeInFlight === id || hostedWakePending.includes(id)) return
+  if (hostedWoken.has(id) || hostedWakeInFlight === id || hostedWakePending.includes(id)) return
+  hostedWoken.add(id)
   hostedWakePending.push(id)
   deliverHostedWake()
+}
+
+/**
+ * #44722 — wake on the row a `wakeup` ANNOUNCED, by id. A delivered answer (verdict/response) is retired
+ * from attention by `deliveredAnswer` before the drain that follows the wakeup, and the mailbox cursor can
+ * already be past it, so neither attention nor the ambient window is a reliable carrier. The daemon names
+ * the row it wrote (`params.message_id`); reading that one id back (receipt:false, so it acknowledges
+ * nothing) answers "is this my unsettled actionable row" without depending on either cursor.
+ */
+async function wakeHostedSeatById(id: string | undefined): Promise<void> {
+  if (id === undefined || hostedWakeArgv === undefined || !joined || proxyAc.signal.aborted) return
+  if (!isWakeReadDirectiveId(id) || hostedWoken.has(id)) return
+  const client = daemon
+  if (client === undefined) return
+  try {
+    const result = parseToolText<TribeFetchResult>(await client.call("tribe.fetch", { ids: [id], receipt: false }))
+    const row = result?.events?.find((event) => event.id === id)
+    if (row !== undefined && row.to === myName) wakeHostedSeat(row)
+  } catch (error) {
+    // The wakeup's row stays durable and fetchable; say why this wake could not be checked (NO SILENT ERRORS).
+    process.stderr.write(
+      `tribe hosted wake: could not read announced row ${id} for ${myName}: ${error instanceof Error ? error.message : String(error)}\n`,
+    )
+  }
 }
 
 function deliverHostedWake(): void {
@@ -640,6 +669,8 @@ type TribeFetchResultRow = {
   id?: string
   type?: string
   from?: string
+  /** The row's recipient: only this seat's own mail may start a hosted turn. */
+  to?: string
   content?: string
   bead?: string | null
   topic?: string | null
@@ -2211,6 +2242,15 @@ function drainDaemonInbox(): void {
         const { forward, skippedOld, capped } = selectReplayEvents(freshEvents, { now: Date.now() })
         for (const event of forward) {
           const eventId = event.id ? String(event.id) : undefined
+          // #44722: a delivered answer (verdict/response) is retired from attention by `deliveredAnswer`
+          // (acted-after.ts) before this drain sees it, so the ambient window is its only surviving rail.
+          // A hosted seat's model is reached by the wake argv alone (its Claude channel is not rendered), so
+          // without this the row is acknowledged to the transport and never surfacing is silent. Only this
+          // recipient's authenticated mail may start a turn; `hostedWakeRowId` keeps the type/id/settled guards.
+          if (event.to === myName) {
+            wakeHostedSeat(event)
+            collectHostedWebhookRow(event, webhookRowIds)
+          }
           try {
             if (!(await forwardFetchedEvent(event))) continue
           } catch (error) {
@@ -2253,6 +2293,10 @@ const loggedUnknownDaemonMethods = new Set<string>()
 function handleDaemonNotification(method: string, params?: Record<string, unknown>): void {
   if (method === "wakeup") {
     drainDaemonInbox()
+    // #44722: the wakeup names the row the daemon wrote (`singleEventNotification`/`batchedNotification`).
+    // Waking on that id is what keeps an answer that `deliveredAnswer` already retired, and a mailbox cursor
+    // already advanced past it, from being an announcement no model ever sees.
+    void wakeHostedSeatById(typeof params?.message_id === "string" ? params.message_id : undefined)
     return
   }
   // 29327 row 5 (@cto 1eb4c66c requirement 4): the body-pushing `channel`
