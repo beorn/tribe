@@ -38,6 +38,7 @@ import {
   installationProofBytes,
   localAgentId,
   refusalError,
+  tribeHostName,
   turnCancelledRefusal,
   turnCompleteAction,
   turnErrorAction,
@@ -935,5 +936,40 @@ describe("#40107: the room read at wake is the thread_read Hightea answers for t
     // The text form alone (a door that drops structuredContent) reads the same.
     const { structuredContent: _dropped, ...textOnly } = answer
     expect(parseThreadRead({ jsonrpc: "2.0", id: 1, result: textOnly })).toMatchObject({ ok: true })
+  })
+})
+
+/**
+ * #44360: the initialize answer names the computer in `_meta.hostName` ({ name, machine }), which the Gateway records only
+ * when both pass HostNameSchema (hicloud-cf-gw gateway.ts #recordHostName). The schema lives in @hicloud-cf/team
+ * (host-join-types.ts), imported here by path.
+ */
+const HOST_JOIN_TYPES = join(HIGHTEA_ROOT, "packages/hicloud-cf-team/src/host-join-types.ts")
+if (!existsSync(HOST_JOIN_TYPES)) {
+  throw new Error(`tribe-ahp contract: Hightea's ${HOST_JOIN_TYPES} is missing; ${CURE}`)
+}
+const hostJoinTypes = (await import(HOST_JOIN_TYPES)) as {
+  HostNameSchema?: { safeParse: (value: unknown) => { success: boolean; data?: unknown } }
+}
+describe("#44360: the host's name reads as Hightea's Gateway records it", () => {
+  test("initialize's _meta.hostName name and machine each pass Hightea's HostNameSchema, unchanged", () => {
+    const schema = hostJoinTypes.HostNameSchema
+    if (schema === undefined) throw new Error(at(`${HOST_JOIN_TYPES} no longer exports HostNameSchema`))
+    for (const machineName of ["hab1.example.lan", "m".repeat(100), " box\t7 "]) {
+      const meta = initializeResult({
+        name: "tribe-wire",
+        version: "0",
+        capabilities: [],
+        ...(tribeHostName(machineName) === undefined ? {} : { hostName: tribeHostName(machineName)! }),
+      })._meta as { hostName?: { name: string; machine: string } }
+      expect(meta.hostName, at(machineName)).toBeDefined()
+      for (const field of ["name", "machine"] as const) {
+        const parsed = schema.safeParse(meta.hostName?.[field])
+        expect(parsed.success, at(`${field} of ${machineName}`)).toBe(true)
+        // The Gateway compares the parsed (trimmed) value with the row's name, so Tribe sends it already trimmed.
+        expect(parsed.data, at(`${field} of ${machineName}`)).toBe(meta.hostName?.[field])
+      }
+    }
+    expect(tribeHostName("hab1.example.lan")).toEqual({ name: "hab1 · Tribe", machine: "hab1" })
   })
 })

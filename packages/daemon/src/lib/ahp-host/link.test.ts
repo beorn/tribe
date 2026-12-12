@@ -23,7 +23,7 @@ import {
   TRIBE_HOST_SERVER_INFO,
 } from "tribe-wire/lib/ahp-host-join"
 import { HostRefusal } from "./contract.ts"
-import { HOST_PING, HOST_PONG } from "./frames.ts"
+import { HOST_PING, HOST_PONG, tribeHostName } from "./frames.ts"
 import { registerLinkRows } from "./index.ts"
 import {
   HOST_PING_INTERVAL_MS,
@@ -235,7 +235,7 @@ describe("ahp-host link: initialize", () => {
         result: {
           protocolVersion: "1.1.0",
           serverInfo: { name: "tribe-wire", version: TRIBE_HOST_SERVER_INFO.version },
-          _meta: { capabilities: ["meta-routing-ids@1", "wake-notification@1"] },
+          _meta: { capabilities: ["meta-routing-ids@1", "wake-notification@1"], hostName: tribeHostName() },
         },
       },
     ])
@@ -624,7 +624,10 @@ describe("ahp-host link: installation proof", () => {
     await until(() => link.linkUp() && (gateway.received[0]?.length ?? 0) > 0, "link up and the answer received")
     const [frame] = answers(gateway.received[0]!)
     const meta = (frame!.result as { _meta: Record<string, unknown> })._meta
-    expect(Object.keys(meta).sort()).toEqual(["capabilities", "x-hh/computer-installation"])
+    expect(Object.keys(meta).sort()).toEqual(["capabilities", "hostName", "x-hh/computer-installation"])
+    // #44360: the computer is named beside the proof, so Hightea stops showing "This agent host".
+    expect(meta.hostName).toEqual(tribeHostName())
+    expect(meta.hostName).toBeDefined()
     expect(meta.capabilities).toEqual(["meta-routing-ids@1", "wake-notification@1"])
     const proof = proofOf(frame!)!
     // hi-ahp-ext ComputerInstallationProofSchema (strict): canonical base64url of 32 and 64 bytes, the aliases (none
@@ -860,10 +863,23 @@ describe("ahp-host link: installation proof", () => {
         result: {
           protocolVersion: "1.1.0",
           serverInfo: { name: "tribe-wire", version: TRIBE_HOST_SERVER_INFO.version },
-          _meta: { capabilities: ["meta-routing-ids@1", "wake-notification@1"] },
+          _meta: { capabilities: ["meta-routing-ids@1", "wake-notification@1"], hostName: tribeHostName() },
         },
       },
     ])
     expect(reads).toBe(0)
+  })
+})
+
+describe("ahp-host link: the host's name (#44360)", () => {
+  it("names the computer `<machine> · Tribe` with the short machine name, and none when it has no usable name", () => {
+    expect(tribeHostName("hab1.example.lan")).toEqual({ name: "hab1 · Tribe", machine: "hab1" })
+    expect(tribeHostName("hab1")).toEqual({ name: "hab1 · Tribe", machine: "hab1" })
+    expect(tribeHostName(" box\t7 ")).toEqual({ name: "box7 · Tribe", machine: "box7" })
+    const long = tribeHostName("m".repeat(100))
+    expect(long?.name.length).toBe(64)
+    expect(long?.name.endsWith(" · Tribe")).toBe(true)
+    expect(tribeHostName("")).toBeUndefined()
+    expect(tribeHostName(".lan")).toBeUndefined()
   })
 })
