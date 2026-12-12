@@ -215,10 +215,23 @@ describe("ahp-host join", () => {
     expect(await codeFor({ origin: "https://h.example", teamSlug: " ", code: "c", paths, fetch: fetcher })).toBe(
       "AHP_JOIN_INPUT_MISSING",
     )
-    expect(await codeFor({ origin: "http://h.example", teamSlug: "t", code: "c", paths, fetch: fetcher })).toBe(
-      "AHP_JOIN_INPUT_INVALID",
-    )
+    // @cto pmr-1211-D: the join posts the host secret, so http to anything but this machine is refused by its own name.
+    const cleartext = (await join({
+      origin: "http://h.example",
+      teamSlug: "t",
+      code: "c",
+      paths,
+      fetch: fetcher,
+    }).catch((caught: unknown) => caught)) as AhpJoinError
+    expect(cleartext.code).toBe("AHP_JOIN_ORIGIN_CLEARTEXT")
+    expect(cleartext.message).toContain("the host secret would cross the network in cleartext")
     expect(calls).toHaveLength(0)
+    // This machine's own addresses are allowed over http (a local Hightea, and tests).
+    for (const local of ["http://localhost:8787", "http://127.0.0.1:8787", "http://[::1]:8787"]) {
+      const loopback = fakeFetch({ status: 200, body: RECEIPT })
+      await join({ origin: local, teamSlug: "t", code: "c", paths: freshPaths(), fetch: loopback.fetcher })
+      expect(loopback.calls).toHaveLength(1)
+    }
     await join({ origin: "https://h.example", teamSlug: "t", code: "c", paths, fetch: fetcher })
     expect(await codeFor({ origin: "https://h.example", teamSlug: "t", code: "c2", paths, fetch: fetcher })).toBe(
       "AHP_JOIN_ALREADY_JOINED",

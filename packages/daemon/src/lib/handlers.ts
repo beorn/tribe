@@ -941,6 +941,26 @@ function highteaWakeReplyRefusal(ctx: TribeContext, sender: string, replyId: str
   )
 }
 
+/**
+ * @cto pmr-1211-D MED 1: `tribe pending` close (single or batch) and prune refuse a Hightea wake ball by name, as
+ * `tribe send` refuses a reply to one. Closing it would end the seat's obligation while the Hightea turn runs on with
+ * nothing posted; the host settles it itself when the turn ends.
+ */
+const HIGHTEA_CLOSE_REFUSAL =
+  "hightea.turn.end is the only way to end a Hightea turn (the host's finishTurn settles this ball); a manual close or prune posts nothing to Hightea"
+function highteaWakeCloseRefusal(ctx: TribeContext, row: PendingSettlementRow): string | null {
+  const hit = ctx.db
+    .prepare(
+      assertSingleStatement(
+        "SELECT 1 AS hit FROM messages WHERE id = $id AND topic = $topic UNION ALL SELECT 1 AS hit FROM messages_archive WHERE id = $id AND topic = $topic LIMIT 1",
+      ),
+    )
+    .get({ $id: row.message_id, $topic: HIGHTEA_WAKE_TOPIC }) as { hit: number } | null
+  return hit === null
+    ? null
+    : `AHP_WAKE_BALL_CLOSE_REFUSED: ${row.request_id} is a Hightea wake: ${HIGHTEA_CLOSE_REFUSAL}`
+}
+
 /** #44360 S2: the seat's own Hightea turn end. The caller is this connection's session name, never an argument. */
 async function handleHighteaTurnEnd(ctx: TribeContext, a: ToolArgs): Promise<ToolResult> {
   const role = ctx.getRole()
@@ -2734,7 +2754,14 @@ function closeOneBall(
   now: number,
   transport: OwnerTransportProjector,
   closeEvidence?: string,
-): { request_id: string; closed: number; reason?: string; senderNotice?: OfflineOwnerCloseNotice } {
+): {
+  request_id: string
+  closed: number
+  reason?: string
+  /** Refused by name (a Hightea wake ball), not missed: the single close answers it as an error. */
+  refused?: true
+  senderNotice?: OfflineOwnerCloseNotice
+} {
   const requestId = pendingRequestIdForOwner(ctx, owner, attemptedId)
   const row = ctx.stmts.selectPendingSettlementForRecipient.get({
     $request_id: requestId,
@@ -2744,6 +2771,8 @@ function closeOneBall(
     const reason = formatPendingCloseCause(pendingCloseCause(ctx, requestId, owner), requestId, owner)
     return { request_id: requestId, closed: 0, reason }
   }
+  const wakeRefusal = highteaWakeCloseRefusal(ctx, row)
+  if (wakeRefusal !== null) return { request_id: requestId, closed: 0, reason: wakeRefusal, refused: true }
   const offlineOwner =
     closeEvidence === undefined && ctx.getName() !== owner && ctx.getName() !== row.sender
       ? offlineOwnerCloseFact(ctx, row, now, transport)
@@ -3438,14 +3467,28 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
     if (staleMs === null) {
       return jsonResult({ error: "prune requires stale_ms (the minimum ball age, in ms, to GC)." })
     }
-    const pruned = ctx.db.transaction(() => {
+    const { pruned, kept } = ctx.db.transaction(() => {
       const rows = ctx.stmts.selectPendingSettlementsForRecipientBefore.all({
         $recipient: owner,
         $cutoff: now - staleMs,
       }) as PendingSettlementRow[]
-      return settlePendingRows(ctx, rows, "gc-expired", ctx.getName(), now)
+      // A Hightea wake ball is never pruned: kept, and each one named in the answer (@cto pmr-1211-D MED 1).
+      const kept = rows.flatMap((row) => {
+        const reason = highteaWakeCloseRefusal(ctx, row)
+        return reason === null ? [] : [{ request_id: row.request_id, reason }]
+      })
+      const keptIds = new Set(kept.map((row) => row.request_id))
+      const prunable = rows.filter((row) => !keptIds.has(row.request_id))
+      return { pruned: settlePendingRows(ctx, prunable, "gc-expired", ctx.getName(), now), kept }
     })()
-    return jsonResult({ owner, pruned, stale_ms: staleMs })
+    if (kept.length === 0) return jsonResult({ owner, pruned, stale_ms: staleMs })
+    return jsonResult({
+      owner,
+      pruned,
+      stale_ms: staleMs,
+      kept,
+      warning: `prune kept ${String(kept.length)} Hightea wake ball(s): ${HIGHTEA_CLOSE_REFUSAL}`,
+    })
   }
 
   // A backlog drain used to cost one round trip per ball, so a standing
@@ -3490,7 +3533,7 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
     // `results` array. That is deliberate: on error, no ball was closed.
     const outcomes = ctx.db.transaction(() => ids.map((id) => closeOneBall(ctx, owner, id, now, transport)))()
     deliverOfflineOwnerCloseNotices(ctx, outcomes)
-    const results = outcomes.map(({ senderNotice: _notice, ...row }) => row)
+    const results = outcomes.map(({ senderNotice: _notice, refused: _refused, ...row }) => row)
     const closed = results.reduce((total, row) => total + row.closed, 0)
     // The batch composes its OWN summary and never borrows the single-id miss
     // template. That template's text hardcodes "closed 0 rows" and expects a
@@ -3524,6 +3567,7 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
     const refusal = incidentCloseRefusal(ctx, owner, [closeId], closeEvidence)
     if (refusal !== undefined) return jsonResult({ error: refusal })
     const outcome = ctx.db.transaction(() => closeOneBall(ctx, owner, closeId, now, transport, closeEvidence))()
+    if (outcome.refused === true) return jsonResult({ error: `tribe.pending: close refused - ${outcome.reason}` })
     deliverOfflineOwnerCloseNotices(ctx, [outcome])
     const warning = outcome.closed === 0 ? pendingCloseMissWarning(ctx, owner, undefined, closeId) : undefined
     // The one query that ASKS ABOUT a ball: a close aimed at a conflicted id
