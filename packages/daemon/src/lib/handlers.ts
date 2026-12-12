@@ -70,7 +70,12 @@ import {
   type TransportRowClassifyContext,
 } from "./session.ts"
 import { gatherCodePin } from "./code-pin.ts"
-import { CONNECTED_PULL_READ_CEILING_MS, parseDbGrowthWarningBytes, projectHealthCadence } from "./health-cadence.ts"
+import {
+  CONNECTED_PULL_READ_CEILING_MS,
+  createHealthCadenceMemo,
+  createJournalMemo,
+  parseDbGrowthWarningBytes,
+} from "./health-cadence.ts"
 import { registeredTrustTierForTopic, senderMayUseRegisteredTrustTopic, type SessionRoster } from "./trust.ts"
 import type { LifecycleStore, LifecycleSnapshotRecord } from "./lifecycle-store.ts"
 import {
@@ -127,6 +132,16 @@ export const TRIBE_COORD_METHODS = {
  * visibility, so chief/deck SEE an agent's force-settle / restart / rotation
  * instead of it rendering only in the agent's own pane.
  */
+/** #43526: the daemon's one in-process memo of cadence's journal-only half. */
+const healthCadenceMemo = createHealthCadenceMemo()
+/**
+ * #43526: the fleet-wide unread count (getAllUnreadDms) enumerates every direct
+ * recipient in the journal and measured about 59 MB of page reads per health
+ * call. It reads the stored journal only, so it shares the same in-process
+ * memo; the document carries unread_computed_at/unread_age_ms beside `unread`.
+ * A caller naming unread_sessions gets its live per-name counts instead.
+ */
+const globalUnreadMemo = createJournalMemo<Array<{ recipient: string; count: number }>>()
 const HEALTH_RECOVERY_TOPIC = "health:recovery"
 
 export type TribeCoordMethod = (typeof TRIBE_COORD_METHODS)[keyof typeof TRIBE_COORD_METHODS]
@@ -5022,6 +5037,10 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
     throw new Error("tribe.health unread_sessions must be an array of nonempty exact session names")
   }
   const unreadNames = a.unread_sessions === undefined ? undefined : [...new Set(a.unread_sessions as string[])]
+  if (a.fresh !== undefined && typeof a.fresh !== "boolean") {
+    throw new Error("tribe.health fresh must be a boolean")
+  }
+  const fresh = a.fresh === true
   const now = Date.now()
   const silentThreshold = now - 300_000 // 5 minutes
 
@@ -5181,13 +5200,26 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
   // Default-wake/stop-line count is the same projection inbox status/fetch use:
   // unread direct actionables plus untaken tracked direct/broadcast actionables.
   // Pending-only incidents remain visible below without inflating this count.
-  const unread =
+  // #43526: the global unread list reads every direct recipient in the journal
+  // (about 59 MB on the live copy), so it shares the in-process memo and names
+  // its age; a caller naming unread_sessions gets live per-name counts.
+  const globalUnread =
     unreadNames === undefined
-      ? (ctx.stmts.getAllUnreadDms.all() as Array<{ recipient: string; count: number }>)
-      : unreadNames.flatMap((recipient) => {
-          const { count } = ctx.stmts.getUnreadDms.get({ $name: recipient }) as { count: number }
-          return count > 0 ? [{ recipient, count }] : []
-        })
+      ? globalUnreadMemo.read(
+          ctx.db,
+          { now, key: "all", fresh },
+          () => ctx.stmts.getAllUnreadDms.all() as Array<{ recipient: string; count: number }>,
+        )
+      : null
+  const unread =
+    globalUnread !== null
+      ? globalUnread.value
+      : unreadNames === undefined
+        ? []
+        : unreadNames.flatMap((recipient) => {
+            const { count } = ctx.stmts.getUnreadDms.get({ $name: recipient }) as { count: number }
+            return count > 0 ? [{ recipient, count }] : []
+          })
 
   // 20876 / 17199: fleet-wide open-ball attention is derived from the one
   // existing pending_request authority. A per-owner sample can be empty while
@@ -5241,12 +5273,16 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
   const retiredMemberIssues = [...new Set(liveSessions.map((session) => session.name))]
     .filter((name) => retiredNames.has(name))
     .map((name) => `retired member connected ${name}`)
-  const cadence = projectHealthCadence(ctx.db, {
-    now,
-    connectedSessionNames: liveSessions.map((session) => session.name),
-    ...(a.sessions === undefined ? {} : { requestedSessionNames: a.sessions as string[] }),
-    dbGrowthWarning: parseDbGrowthWarningBytes(process.env.TRIBE_HEALTH_DB_GROWTH_WARN_BYTES),
-  })
+  const cadence = healthCadenceMemo.project(
+    ctx.db,
+    {
+      now,
+      connectedSessionNames: liveSessions.map((session) => session.name),
+      ...(a.sessions === undefined ? {} : { requestedSessionNames: a.sessions as string[] }),
+      dbGrowthWarning: parseDbGrowthWarningBytes(process.env.TRIBE_HEALTH_DB_GROWTH_WARN_BYTES),
+    },
+    fresh,
+  )
   const mailboxReadIssues = projectMailboxReadIssues(liveSessions)
   const identityVerifierFault = opts.getIdentityVerifierFault?.()
 
@@ -5257,6 +5293,12 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
   const result: Record<string, unknown> = {
     members,
     unread,
+    ...(globalUnread === null
+      ? {}
+      : {
+          unread_computed_at: new Date(globalUnread.computedAtMs).toISOString(),
+          unread_age_ms: Math.max(0, now - globalUnread.computedAtMs),
+        }),
     ...(unreadNames === undefined ? {} : { unread_scope: { kind: "sessions", names: unreadNames } }),
     pending_balls: {
       count: pending.length,
