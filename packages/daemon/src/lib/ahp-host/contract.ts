@@ -73,8 +73,8 @@ export const AHP_WIRE_CODES = [
   "WAKE_NOT_SENT",
   "OPERATION_SHAPE_INVALID",
   "OPERATION_NOT_ALLOWLISTED",
-  // sessions.ts: a running turn whose token renewal the Gateway refused (an empty authenticate) or left unanswered to
-  // the turn deadline ends with this error class.
+  // sessions.ts: a running turn whose token renewal the Gateway left unanswered to the turn deadline ends with this
+  // error class (an empty authenticate while a renewal is pending ends AHP_TOKEN_REVOKED: pmr-1211-J LOW 3).
   "TOKEN_RENEWAL_REFUSED",
   // link.ts: an initialize installation challenge this host will not sign (the Gateway closes 4004 naming it).
   "COMPUTER_INSTALLATION_CHALLENGE_INVALID",
