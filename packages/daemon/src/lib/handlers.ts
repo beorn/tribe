@@ -6336,6 +6336,48 @@ export function readAttentionProjection(
   }
 }
 
+/**
+ * 44817 — the SQL side of a topic-filtered snapshot read. `matchesGlob` used to
+ * run only in JS after paging `messages` by rowid, so a topic with no rows
+ * walked every non-event row (~690 ms warm on a copy of the live database) and
+ * the live call passed the 10 s client timeout. Each literal topic becomes
+ * `topic = ?`; each glob its literal prefix as `topic GLOB '<prefix>*'`, which
+ * `idx_messages_topic_rowid_nonevent` seeks. Both are supersets of what
+ * `matchesGlob` accepts (the JS check still runs on the returned rows), so an
+ * interior wildcard or an escaped metachar only widens the seek. A multi-topic
+ * read composes them into an OR; SQLite's OR optimization skips partial
+ * indexes, so it seeks the older non-partial (topic, ts) index instead — still
+ * bounded per topic, never a table scan.
+ */
+export function topicPreFilter(topics: string[]): { conditions: string[]; params: Record<string, string> } | null {
+  if (topics.includes("*")) return null
+  const literals: string[] = []
+  const prefixes: string[] = []
+  for (const topic of topics) {
+    const star = topic.indexOf("*")
+    if (star === -1) literals.push(topic)
+    else if (star === 0) return null
+    else prefixes.push(topic.slice(0, star))
+  }
+  const conditions: string[] = []
+  const params: Record<string, string> = {}
+  if (literals.length === 1) {
+    conditions.push("topic = $topic0")
+    params.$topic0 = literals[0]!
+  } else if (literals.length > 1) {
+    conditions.push(`topic IN (${literals.map((_, i) => `$topic${i}`).join(", ")})`)
+    literals.forEach((literal, i) => {
+      params[`$topic${i}`] = literal
+    })
+  }
+  prefixes.forEach((prefix, i) => {
+    conditions.push(`topic GLOB $topicGlob${i}`)
+    // GLOB reads `?` and `[` as metachars even on the literal part.
+    params[`$topicGlob${i}`] = `${prefix.replace(/[?[]/g, (c) => (c === "?" ? "[?]" : "[[]"))}*`
+  })
+  return conditions.length === 0 ? null : { conditions, params }
+}
+
 function querySnapshotRows(
   ctx: TribeContext,
   filters: SnapshotFilters,
@@ -6377,6 +6419,14 @@ function querySnapshotRows(
   if (filters.to !== null) {
     conditions.push("recipient = $to")
     params.$to = filters.to
+  }
+  // 44817 — topics are a SQL pre-filter, not a post-scan. The glob itself
+  // stays in JS below; what goes into SQL is a SUPERSET of its matches, so no
+  // matching row is dropped and an unsupported glob only costs a wider seek.
+  const topicFilter = filters.topics.length > 0 ? topicPreFilter(filters.topics) : null
+  if (topicFilter !== null) {
+    conditions.push(`(${topicFilter.conditions.join(" OR ")})`)
+    Object.assign(params, topicFilter.params)
   }
 
   const order = filters.since !== null ? "ASC" : "DESC"
@@ -7050,7 +7100,7 @@ function resolveMessageIdPrefix(ctx: TribeContext, prefix: string): MessageIdPre
   }
 }
 
-function matchesGlob(globs: string[], value: string | null): boolean {
+export function matchesGlob(globs: string[], value: string | null): boolean {
   if (!value) return false
   for (const g of globs) {
     if (g === "*") return true

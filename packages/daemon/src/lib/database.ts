@@ -370,6 +370,11 @@ export function openDatabase(path: string): Database {
   db.run("CREATE INDEX IF NOT EXISTS idx_coordination_project ON coordination(project_id)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_delivery_ts ON messages(delivery, ts)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_topic_ts ON messages(topic, ts)")
+  // 44817: a topic-filtered `tribe fetch` paged every non-event row (rowid DESC, 500 at a time) and ran the glob
+  // in JS, so a topic with no rows walked all of `messages` (~690 ms warm on a copy; past the 10 s client timeout
+  // live). The handler now pushes `topic = ?`, `topic IN (...)` and glob literal-prefix GLOB seeks into SQL; this
+  // partial index (kind != 'event', the same predicate the handler repeats) serves them newest-first, no temp sort.
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_topic_rowid_nonevent ON messages(topic, rowid) WHERE kind != 'event'")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_room_ts ON messages(room_id, ts)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_archive_ts ON messages_archive(ts)")
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_archive_seq ON messages_archive(seq)")
