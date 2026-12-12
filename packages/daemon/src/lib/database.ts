@@ -2905,11 +2905,20 @@ export function createStatements(db: Database) {
      *  at or after the row's own `updated_at`; an older fact means the row
      *  kept changing (re-registered) after some earlier departure, which
      *  must stay `missing-transport`, never `finished`. */
-    selectLatestSessionLeftFactForMember: db.prepare(`
-		SELECT ts, content FROM messages
+    selectNewestSessionLeftFactLive: db.prepare(`
+		SELECT ts, content FROM messages INDEXED BY idx_messages_event_type_ref_ts
 		WHERE kind = 'event' AND type = 'event.session.left' AND ref = $member_id
-		UNION
-		SELECT ts, content FROM messages_archive
+		ORDER BY ts DESC
+		LIMIT 1
+	`),
+
+    /** The archived half of the same read. Split from one UNION so each tier is
+     *  one index descent with LIMIT 1 and no temp b-tree over both sides;
+     *  #43526 measured 17x the time and 7% more bytes for the merged form
+     *  across 90,896 per-member calls. `readSessionLeftFact` takes the later of
+     *  the two and prefers the live tier on an equal `ts`. */
+    selectNewestSessionLeftFactArchived: db.prepare(`
+		SELECT ts, content FROM messages_archive INDEXED BY idx_messages_archive_event_type_ref_ts
 		WHERE kind = 'event' AND type = 'event.session.left' AND ref = $member_id
 		ORDER BY ts DESC
 		LIMIT 1
