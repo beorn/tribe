@@ -142,6 +142,8 @@ export interface CodexIndexOptions {
   agBin?: string
   catalog?: CodexCatalog
   signal?: AbortSignal
+  /** #41637: wall-clock deadline (Date.now() ms); stop cleanly between export batches once reached. */
+  deadlineMs?: number
   skipCodex?: boolean
   cutoffTime?: number
   onProgress?: (progress: { sessionsProcessed: number; messagesIndexed: number; currentSession?: string }) => void
@@ -178,6 +180,8 @@ export interface CodexIndexResult {
   reasonCounts: Record<string, number>
   indexedSessionIds: string[]
   retainedSessionIds?: string[]
+  /** #41637: set when provider transcript indexing stopped cleanly at `deadlineMs`. */
+  stoppedAtBudget?: { readonly sessionsRemaining: number }
 }
 
 interface TranscriptCatalogSession {
@@ -721,22 +725,29 @@ export async function indexCodexTranscripts(
   // An oversized session goes alone, retaining the existing loud OS spawn limit.
   // Count UTF-8 arguments and NULs, leaving ample kernel/environment headroom.
   const argvBudget = 64 * 1024
+  const maxGroupsPerBatch = options.deadlineMs !== undefined ? 16 : Infinity
   const fixedArgs = ["transcript", "export", "--provider", "all", "--json"]
   const fixedBytes = [agBin, ...fixedArgs].reduce((bytes, arg) => bytes + Buffer.byteLength(arg) + 1, 0)
-  const exportBatches: string[][] = []
+  const exportBatches: Array<{ args: string[]; groupCount: number }> = []
   let exportArgs = [...fixedArgs]
+  let exportGroupCount = 0
   let argvBytes = fixedBytes
   for (const group of pathsToExport) {
     const groupBytes = group.reduce((bytes, p) => bytes + Buffer.byteLength(p) + 1 + 7, 0)
-    if (exportArgs.length > fixedArgs.length && (options.signal !== undefined || argvBytes + groupBytes > argvBudget)) {
-      exportBatches.push(exportArgs)
+    if (
+      exportArgs.length > fixedArgs.length &&
+      (options.signal !== undefined || exportGroupCount >= maxGroupsPerBatch || argvBytes + groupBytes > argvBudget)
+    ) {
+      exportBatches.push({ args: exportArgs, groupCount: exportGroupCount })
       exportArgs = [...fixedArgs]
+      exportGroupCount = 0
       argvBytes = fixedBytes
     }
     for (const p of group) exportArgs.push("--path", p)
+    exportGroupCount++
     argvBytes += groupBytes
   }
-  exportBatches.push(exportArgs)
+  exportBatches.push({ args: exportArgs, groupCount: exportGroupCount })
 
   const batchResult = {
     sessions: 0,
@@ -1393,9 +1404,18 @@ export async function indexCodexTranscripts(
       })
     })
 
-  for (const args of exportBatches) {
+  let stoppedAtBudget: CodexIndexResult["stoppedAtBudget"]
+  for (let batchIndex = 0; batchIndex < exportBatches.length; batchIndex++) {
     options.signal?.throwIfAborted()
-    const result = await exportBatch(args)
+    if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+      let sessionsRemaining = 0
+      for (let rest = batchIndex; rest < exportBatches.length; rest++) {
+        sessionsRemaining += exportBatches[rest]!.groupCount
+      }
+      stoppedAtBudget = { sessionsRemaining }
+      break
+    }
+    const result = await exportBatch(exportBatches[batchIndex]!.args)
     batchResult.sessions += result.sessions
     batchResult.rows += result.rows
     batchResult.tools += result.tools
@@ -1420,5 +1440,6 @@ export async function indexCodexTranscripts(
     reasonCounts: batchResult.reasonCounts,
     indexedSessionIds: [...skippedSessionIds, ...batchResult.indexedSessionIds],
     retainedSessionIds: [...protectedSessionIds, ...batchResult.retainedSessionIds],
+    ...(stoppedAtBudget === undefined ? {} : { stoppedAtBudget }),
   }
 }

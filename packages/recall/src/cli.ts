@@ -153,7 +153,7 @@ program
   )
   .option(
     "--run-budget-ms <ms>",
-    "The caller's wall-clock budget for this whole run; the vault embed phase then spends only the time the transcript phase left (default: a fresh 240s embed window)",
+    "The caller's wall-clock budget for this whole run (lock wait, transcript phase, and vault embed phase); stops cleanly with a partial summary on budget expiry",
     uint,
   )
   .action(
