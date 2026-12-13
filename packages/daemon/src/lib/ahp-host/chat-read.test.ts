@@ -61,7 +61,7 @@ class FakeTimers implements LinkTimers {
 class FakeSocket implements LinkSocket {
   readyState = 1
   readonly sent: string[] = []
-  private listeners = new Map<string, Array<(event: { data?: unknown; code?: number; reason?: string }) => void>>()
+  private listeners = new Map<string, Array<(event: never) => void>>()
   send(data: string): void {
     this.sent.push(data)
   }
@@ -70,14 +70,17 @@ class FakeSocket implements LinkSocket {
     this.readyState = 3
     this.emit("close", { code, reason })
   }
-  addEventListener(event: string, listener: (e: { data?: unknown; code?: number; reason?: string }) => void): void {
-    const list = this.listeners.get(event) ?? []
+  addEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void
+  addEventListener(type: "close", listener: (event: { readonly code: number; readonly reason: string }) => void): void
+  addEventListener(type: "error" | "open", listener: () => void): void
+  addEventListener(type: string, listener: (event: never) => void): void {
+    const list = this.listeners.get(type) ?? []
     list.push(listener)
-    this.listeners.set(event, list)
+    this.listeners.set(type, list)
   }
-  emit(event: string, payload: { data?: unknown; code?: number; reason?: string } = {}): void {
+  emit(event: string, payload: unknown = {}): void {
     const snapshot = (this.listeners.get(event) ?? []).slice()
-    for (const listener of snapshot) listener(payload)
+    for (const listener of snapshot) listener(payload as never)
   }
 }
 
@@ -133,7 +136,7 @@ function makeRoster(entries: Array<{ seat: string; memberId: string }>): SeatRos
     seats: () => rows,
     byMember: (memberId) => rows.find((r) => r.memberId === memberId),
     bySeat: (seat) => rows.find((r) => r.seat === seat),
-    wakeOf: () => "live",
+    wakeOf: () => "awake",
     onChange: () => () => {},
   }
 }
