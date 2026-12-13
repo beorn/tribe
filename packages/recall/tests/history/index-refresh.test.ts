@@ -151,6 +151,108 @@ describe("Recall refresh completion", () => {
     },
   )
 
+  /** @failure #41637: transcript phase ignored --run-budget-ms and was killed by wrapper timeout (exit 124) instead of stopping cleanly, committing progress, and printing a loud partial line. */
+  test("transcript phase stops at a tiny run budget, commits indexed files, prints loud partial line with exit 0, and resumes next run", async () => {
+    const projectDir = join(corpus.projects, "budget-proj")
+    mkdirSync(projectDir, { recursive: true })
+    const prior = "2026-01-01T00:00:00.000Z"
+    setIndexMeta(db, "last_rebuild", prior)
+    const base = Date.now()
+    for (const id of ["sess-budget-1", "sess-budget-2", "sess-budget-3"]) {
+      const content =
+        JSON.stringify({
+          sessionId: id,
+          type: "user",
+          message: { content: `hello from ${id}` },
+          timestamp: new Date(base).toISOString(),
+        }) + "\n"
+      writeFileSync(join(projectDir, `${id}.jsonl`), content)
+    }
+
+    // Advance the clock past the 100 ms budget as soon as the first file enters indexSessionFile (savepoint creation).
+    let nowCalls = 0
+    vi.spyOn(Date, "now").mockImplementation(() => {
+      nowCalls++
+      return nowCalls <= 7 ? base : base + 500
+    })
+
+    await cmdIndex({ incremental: true, runBudgetMs: 100 })
+    expect(process.exitCode).toBe(0)
+
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n")
+    expect(output).toContain(
+      "PARTIAL (stopped at run budget in claude phase): 1 files, 1 messages indexed; 2 files left; resumes next run",
+    )
+    expect(output).not.toContain("✓ Indexed content:")
+
+    // The 1 file indexed before budget expiry is durably committed, while last_rebuild stays at prior until complete.
+    const committedSessions = db.prepare("SELECT id FROM sessions ORDER BY id").all() as Array<{ id: string }>
+    expect(committedSessions).toHaveLength(1)
+    expect(getIndexMeta(db, "last_rebuild")).toBe(prior)
+
+    // Next incremental run with normal clock resumes, skips the already-committed file, and finishes the remaining 2.
+    vi.restoreAllMocks()
+    vi.spyOn(console, "log").mockImplementation(() => {})
+    await cmdIndex({ incremental: true })
+    expect(process.exitCode).toBe(0)
+    const allSessions = db.prepare("SELECT id FROM sessions ORDER BY id").all() as Array<{ id: string }>
+    expect(allSessions).toHaveLength(3)
+    expect(getIndexMeta(db, "last_rebuild")).not.toBe(prior)
+    const resumedOutput = vi.mocked(console.log).mock.calls.flat().join("\n")
+    expect(resumedOutput).toContain("✓ Indexed content:")
+  })
+
+  /** @failure #41637: a budgeted timer run failed immediately on transient index lock contention instead of waiting within its budget. */
+  test("budgeted index waits for a transient active writer within its run budget and succeeds", async () => {
+    const projectDir = join(corpus.projects, "wait-proj")
+    mkdirSync(projectDir, { recursive: true })
+    writeFileSync(
+      join(projectDir, "sess-wait-1.jsonl"),
+      JSON.stringify({
+        sessionId: "sess-wait-1",
+        type: "user",
+        message: { content: "indexed after waiting for active writer" },
+        timestamp: new Date().toISOString(),
+      }) + "\n",
+    )
+    const lock = tryAcquireFlock(`${realpathSync(dbPath)}.rebuild.lock`, {
+      body: JSON.stringify({ startedAt: Date.now() }),
+    })
+    expect(lock).not.toBeNull()
+    const timer = setTimeout(() => {
+      lock![Symbol.dispose]()
+    }, 30)
+    try {
+      await cmdIndex({ incremental: true, runBudgetMs: 5_000, lockWaitPollMs: 10 })
+    } finally {
+      clearTimeout(timer)
+      lock![Symbol.dispose]()
+    }
+    expect(process.exitCode).toBe(0)
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n")
+    expect(output).toContain("Waited")
+    expect(output).toContain("✓ Indexed content:")
+    expect((db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>).map((r) => r.id)).toEqual([
+      "sess-wait-1",
+    ])
+  })
+
+  /** @failure #41637: a concurrent busy refusal past budget was not labeled skipped-because-busy distinctly from an index failure. */
+  test("busy writer past the run budget reports skipped-because-busy with exit 4 without mutating last_rebuild", async () => {
+    const marker = getIndexMeta(db, "last_rebuild")
+    using lock = tryAcquireFlock(`${realpathSync(dbPath)}.rebuild.lock`, {
+      body: JSON.stringify({ startedAt: Date.now() }),
+    })
+    expect(lock).not.toBeNull()
+    const err = vi.spyOn(console, "error").mockImplementation(() => {})
+    await cmdIndex({ incremental: true, runBudgetMs: 25, lockWaitPollMs: 10 })
+    expect(process.exitCode).toBe(RECALL_INDEX_BUSY_EXIT)
+    const stderrText = err.mock.calls.flat().join(" ")
+    expect(stderrText).toContain("skipped-because-busy")
+    expect(stderrText).toContain("already active")
+    expect(getIndexMeta(db, "last_rebuild")).toBe(marker)
+  })
+
   /** @failure Diagnostic metadata failed after publishing a fresh success marker. */
   test.each(["last_codex_failures", "last_codex_reason_counts"])(
     "%s write failure preserves the prior successful rebuild marker",
