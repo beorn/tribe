@@ -113,11 +113,12 @@ export async function registerWireCommands(program: Command, options: WireCliOpt
   const { registerReadCommands } = await import("./cli/read.ts")
   const { registerSendCommands } = await import("./cli/send.ts")
   const { registerWatchCommands } = await import("./cli/watch.ts")
-  const { registerAhpCommands } = await import("./cli/ahp.ts")
+  const { registerAhpCommands, registerHighteaCommands } = await import("./cli/ahp.ts")
   registerReadCommands(program, options.doctorSections, options.clock)
   registerSendCommands(program)
   registerWatchCommands(program)
   registerAhpCommands(program)
+  registerHighteaCommands(program)
 }
 
 /** The Commander-routed verb families, run under `main`'s health-probe guarantee. */

@@ -24,7 +24,7 @@
  * team's proof carries none, as Hightea's own host does for a paired team (ahpd-ext-hi plugin.ts), since Hightea pins
  * one origin per installation and refuses a proof whose origin is not its own socket's team.
  */
-import type { KeyObject } from "node:crypto"
+import { randomUUID, type KeyObject } from "node:crypto"
 import type { AhpLinkCode, HostContext } from "./contract.ts"
 import { HostRefusal } from "./contract.ts"
 import {
@@ -49,6 +49,8 @@ export const HOST_PING_INTERVAL_MS = 30_000
 export const HOST_SILENCE_MS = 90_000
 export const REDIAL_BASE_MS = 1_000
 export const REDIAL_CAP_MS = 60_000
+/** Default timeout for host-originated JSON-RPC requests to the Gateway (e.g. x-hh/ownTurn). */
+export const HOST_REQUEST_TIMEOUT_MS = 10_000
 
 /** Closes the Gateway means for good: redialing cannot cure them. */
 export type TerminalCode = "AHP_LINK_REVOKED" | "AHP_LINK_REFUSED"
@@ -134,6 +136,12 @@ export interface HostLink {
   /** Send a host-originated JSON-RPC notification while the link is up; false when down or stopped. */
   notify(method: string, params: unknown): boolean
   /**
+   * #44921 (@cto ec92988d): send a host-originated JSON-RPC request to the Gateway (e.g. `x-hh/ownTurn`) and await its
+   * id-matched answer. Rejects loudly with `HostRefusal` on link down, link loss while waiting, timeout, or a Gateway
+   * JSON-RPC error. Never logs `params` or `result` so credentials like `authenticateToken` stay in memory only.
+   */
+  request(method: string, params: unknown, timeoutMs?: number): Promise<unknown>
+  /**
    * pmr-1211-J MED 4: drop the live connection and dial again at once, so the next initialize proves what the host
    * serves now. Deferred to the next timer turn, so an answer the caller's own frame owes still goes out first. False,
    * and nothing done, when the link is not up (a link that is down proves afresh on its own next connect).
@@ -183,12 +191,20 @@ const describe = (error: unknown) => (error instanceof Error ? error.message : S
 
 type RequestId = string | number
 
+interface PendingHostRequest {
+  readonly method: string
+  readonly timer: unknown
+  readonly resolve: (result: unknown) => void
+  readonly reject: (error: Error) => void
+}
+
 interface Connection {
   socket?: LinkSocket
   live: boolean
   initialized: boolean
   ping?: unknown
   idle?: unknown
+  readonly pending: Map<string, PendingHostRequest>
 }
 
 export function startHostLink(options: HostLinkOptions): HostLink {
@@ -203,6 +219,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
   let failures = 0
   let retry: unknown
   let current: Connection | undefined
+  let nextRequestSeq = 0
   const unknownNotifications = new Set<string>()
 
   const say = (level: "info" | "error", code: AhpLinkCode, text: string) => log[level](`ahp-host: ${code}: ${text}`)
@@ -222,6 +239,16 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     if (connection.idle !== undefined) timers.clear(connection.idle)
     connection.ping = undefined
     connection.idle = undefined
+  }
+
+  const rejectPending = (connection: Connection, code: string, why: string) => {
+    if (connection.pending.size === 0) return
+    const waiting = [...connection.pending.values()]
+    connection.pending.clear()
+    for (const entry of waiting) {
+      timers.clear(entry.timer)
+      entry.reject(new HostRefusal(code, `${entry.method} failed: ${why}`))
+    }
   }
 
   const closeSocket = (socket: LinkSocket | undefined, code?: number, reason?: string) => {
@@ -278,6 +305,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     if (stopped || connection !== current || !connection.live) return
     connection.live = false
     stopKeepalive(connection)
+    rejectPending(connection, "AHP_LINK_DOWN", why)
     setUp(false)
     closeSocket(connection.socket)
     const delay = redialDelay()
@@ -296,6 +324,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
     connection.live = false
     stopped = true
     stopKeepalive(connection)
+    rejectPending(connection, code, `the Gateway closed the socket ${String(closeCode)}`)
     // An error event can come first and schedule a redial; a final close cancels it.
     if (retry !== undefined) timers.clear(retry)
     retry = undefined
@@ -533,6 +562,32 @@ export function startHostLink(options: HostLinkOptions): HostLink {
       notification(connection, frame, method).catch((error: unknown) =>
         say("error", "AHP_NOTIFICATION_FAILED", `${method} failed outside its handler: ${describe(error)}`),
       )
+    } else if (typeof id === "string" && connection.pending.has(id)) {
+      const pending = connection.pending.get(id)
+      if (pending === undefined) return
+      connection.pending.delete(id)
+      timers.clear(pending.timer)
+      if ("error" in frame && isRecord(frame.error)) {
+        const err = frame.error
+        const data = isRecord(err.data) ? err.data : undefined
+        const msgCode =
+          typeof err.message === "string" ? /^([A-Z][A-Z0-9_]+)(?::|\s*$)/u.exec(err.message)?.[1] : undefined
+        const code =
+          typeof err.code === "string" && err.code.length > 0
+            ? err.code
+            : typeof data?.code === "string" && data.code.length > 0
+              ? data.code
+              : (msgCode ?? "AHP_REQUEST_FAILED")
+        const message =
+          typeof err.message === "string" && err.message.length > 0
+            ? err.message
+            : `${pending.method} refused (${code})`
+        pending.reject(new HostRefusal(code, message))
+      } else if ("result" in frame) {
+        pending.resolve(frame.result)
+      } else {
+        pending.reject(new HostRefusal("AHP_FRAME_INVALID", `${pending.method} answered without result or error`))
+      }
     } else {
       say(
         "error",
@@ -544,7 +599,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
 
   const connect = () => {
     if (stopped) return
-    const connection: Connection = { live: true, initialized: false }
+    const connection: Connection = { live: true, initialized: false, pending: new Map() }
     current = connection
     const listen = () => {
       if (connection.idle !== undefined) timers.clear(connection.idle)
@@ -622,6 +677,27 @@ export function startHostLink(options: HostLinkOptions): HostLink {
       if (stopped || !up || connection === undefined || !connection.live) return false
       return sendOn(connection, { jsonrpc: "2.0", method, params })
     },
+    request: (method, params, timeoutMs = HOST_REQUEST_TIMEOUT_MS) => {
+      const connection = current
+      if (stopped || !up || connection === undefined || !connection.live || !connection.initialized) {
+        return Promise.reject(new HostRefusal("AHP_LINK_DOWN", `the Gateway link is down, so ${method} was not sent`))
+      }
+      const id = `req-${String(++nextRequestSeq)}-${randomUUID().slice(0, 8)}`
+      return new Promise<unknown>((resolve, reject) => {
+        const timer = timers.set(() => {
+          if (!connection.pending.delete(id)) return
+          say("error", "AHP_REQUEST_TIMEOUT", `${method} did not answer within ${String(timeoutMs)} ms`)
+          reject(new HostRefusal("AHP_REQUEST_TIMEOUT", `${method} did not answer within ${String(timeoutMs)} ms`))
+        }, timeoutMs)
+        connection.pending.set(id, { method, timer, resolve, reject })
+        if (!sendOn(connection, { jsonrpc: "2.0", id, method, params })) {
+          connection.pending.delete(id)
+          timers.clear(timer)
+          say("error", "AHP_REQUEST_DROPPED", `the link closed before ${method} could be sent`)
+          reject(new HostRefusal("AHP_LINK_DOWN", `the Gateway link closed before ${method} could be sent`))
+        }
+      })
+    },
     redial: (why) => {
       const connection = current
       if (stopped || !up || connection === undefined || !connection.live) return false
@@ -633,6 +709,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
             if (connection === current && connection.live) {
               connection.live = false
               stopKeepalive(connection)
+              rejectPending(connection, "AHP_LINK_DOWN", `redialing (${why})`)
               setUp(false)
               closeSocket(connection.socket, 1000, "tribe host redials")
             }
@@ -650,6 +727,7 @@ export function startHostLink(options: HostLinkOptions): HostLink {
       if (connection !== undefined) {
         connection.live = false
         stopKeepalive(connection)
+        rejectPending(connection, "AHP_LINK_DOWN", "tribe host stopping")
         closeSocket(connection.socket, 1000, "tribe host stopping")
       }
       current = undefined

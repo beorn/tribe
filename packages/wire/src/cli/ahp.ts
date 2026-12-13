@@ -29,8 +29,9 @@ import { withCliDaemonClient } from "./daemon-client.ts"
 import { writeJsonStdout } from "./json-output.ts"
 import { mcpJsonContent } from "./mcp-json-content.ts"
 
-/** The daemon handler `tribe ahp turn-end` calls (handlers.ts TRIBE_COORD_METHODS.highteaTurnEnd). */
+/** The daemon handlers `tribe hightea ...` / `tribe ahp turn-end` call (handlers.ts TRIBE_COORD_METHODS). */
 const TURN_END_METHOD = "tribe.hightea.turn.end"
+const CHAT_READ_METHOD = "tribe.hightea.chat.read"
 
 export interface AhpJoinIo {
   out(line: string): void
@@ -137,12 +138,16 @@ class TurnEndRefusal extends Error {
   }
 }
 
-/** The connection as the token's seat, then the handler on it. Returns the handler's unwrapped answer. */
-async function callTurnEndAsSeat(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+/** The connection as the token's seat, then the daemon handler on it. Returns the handler's unwrapped answer. */
+async function callAsSeat(
+  method: string,
+  params: Record<string, unknown>,
+  nothingDoneNote: string,
+): Promise<Record<string, unknown>> {
   const target = readLaunchInboxTargetFromEnvironment(process.env)
   if (!target.ok) throw new TurnEndRefusal("AHP_CALLER_NOT_JOINED", target.reason)
   return withCliDaemonClient(async (client) => {
-    const call = (method: string, p: Record<string, unknown>) => client.call(method, p)
+    const call = (rpcMethod: string, p: Record<string, unknown>) => client.call(rpcMethod, p)
     const seat = await resolveLaunchSeat(call, {
       launchId: target.launchId,
       idToken: target.idToken,
@@ -164,11 +169,19 @@ async function callTurnEndAsSeat(params: Record<string, unknown>): Promise<Recor
     if (registered?.name !== seat.session) {
       throw new TurnEndRefusal(
         "AHP_CALLER_NOT_JOINED",
-        `could not take identity ${seat.session} (assigned ${registered?.name ?? "an anonymous session"}); nothing was ended`,
+        `could not take identity ${seat.session} (assigned ${registered?.name ?? "an anonymous session"}); ${nothingDoneNote}`,
       )
     }
-    return mcpJsonContent(await call(TURN_END_METHOD, params)) as Record<string, unknown>
+    return mcpJsonContent(await call(method, params)) as Record<string, unknown>
   }, "throw")
+}
+
+async function callTurnEndAsSeat(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return callAsSeat(TURN_END_METHOD, params, "nothing was ended")
+}
+
+async function callChatReadAsSeat(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return callAsSeat(CHAT_READ_METHOD, params, "nothing was read")
 }
 
 /** Returns the exit code. */
@@ -251,6 +264,140 @@ export async function runAhpTurnEnd(
 }
 /** `tribe ahp turn-end` exit status when the reply reached the room but the turn then ended in an error. */
 export const TURN_END_POSTED_THEN_FAILED = 3
+
+/**
+ * #44921 (@cto ec92988d / d4342d59): `tribe hightea read` reads Hightea rooms, room messages, or a thread for this
+ * seat without a mention, using the daemon's `tribe.hightea.chat.read` handler. Caller identity comes strictly from
+ * the launch identity token (never an argument); no Hightea token ever leaves daemon memory.
+ */
+export interface HighteaReadArgs {
+  readonly rooms?: boolean
+  readonly room?: string
+  readonly thread?: string
+  readonly team?: string
+  readonly limit?: string
+  readonly before?: string
+  readonly json?: boolean
+}
+
+const HIGHTEA_READ_USAGE =
+  "usage: tribe hightea read (--rooms | --room <roomId> [--thread <messageId>]) [--team <slug|ws>] [--limit <1..50>] [--before <cursor>] [--json]"
+
+/** Returns the exit code (0 ok, 1 refused/failed, 2 bad input). */
+export async function runHighteaRead(
+  args: HighteaReadArgs,
+  io: AhpJoinIo,
+  options: {
+    readonly call?: (params: Record<string, unknown>) => Promise<Record<string, unknown>>
+  } = {},
+): Promise<number> {
+  const refuse = async (code: string, message: string, exit: number): Promise<number> => {
+    if (args.json) await io.json({ ok: false, code, error: message })
+    else io.err(`tribe hightea read: ${message}`)
+    return exit
+  }
+  const rooms = args.rooms === true
+  const roomId = args.room?.trim()
+  const messageId = args.thread?.trim()
+  if (args.room !== undefined && roomId === "") {
+    return refuse("AHP_CHAT_READ_INVALID", `--room must be a non-empty room id; ${HIGHTEA_READ_USAGE}`, 2)
+  }
+  if (args.thread !== undefined && messageId === "") {
+    return refuse("AHP_CHAT_READ_INVALID", `--thread must be a non-empty message id; ${HIGHTEA_READ_USAGE}`, 2)
+  }
+  if (rooms && (roomId !== undefined || messageId !== undefined)) {
+    return refuse(
+      "AHP_CHAT_READ_INVALID",
+      `--rooms cannot be combined with --room or --thread; ${HIGHTEA_READ_USAGE}`,
+      2,
+    )
+  }
+  if (!rooms && roomId === undefined) {
+    return refuse(
+      "AHP_CHAT_READ_INVALID",
+      messageId !== undefined
+        ? `--thread requires --room <roomId>; ${HIGHTEA_READ_USAGE}`
+        : `pick one of --rooms, --room <roomId>, or --room <roomId> --thread <messageId>; ${HIGHTEA_READ_USAGE}`,
+      2,
+    )
+  }
+  const team = args.team?.trim()
+  if (args.team !== undefined && team === "") {
+    return refuse("AHP_CHAT_READ_INVALID", `--team must be a non-empty slug or workspace id; ${HIGHTEA_READ_USAGE}`, 2)
+  }
+  const before = args.before?.trim()
+  if (args.before !== undefined && before === "") {
+    return refuse("AHP_CHAT_READ_INVALID", `--before must be a non-empty cursor; ${HIGHTEA_READ_USAGE}`, 2)
+  }
+  let limit: number | undefined
+  if (args.limit !== undefined) {
+    const parsed = Number(args.limit)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 50) {
+      return refuse(
+        "AHP_CHAT_READ_INVALID",
+        `--limit must be an integer between 1 and 50, not ${JSON.stringify(args.limit)}`,
+        2,
+      )
+    }
+    limit = parsed
+  }
+  const op = rooms ? "rooms" : messageId !== undefined ? "thread" : "room"
+  const params: Record<string, unknown> = {
+    op,
+    ...(roomId === undefined ? {} : { roomId }),
+    ...(messageId === undefined ? {} : { messageId }),
+    ...(team === undefined ? {} : { team }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(before === undefined ? {} : { before }),
+  }
+  let answer: Record<string, unknown>
+  try {
+    answer = await (options.call ?? callChatReadAsSeat)(params)
+  } catch (error) {
+    const code = error instanceof TurnEndRefusal ? error.code : "AHP_CHAT_READ_FAILED"
+    return refuse(code, `${code}: ${error instanceof Error ? error.message : String(error)}`, 1)
+  }
+  if (typeof answer.error === "string") {
+    const code = typeof answer.code === "string" ? answer.code : "AHP_CHAT_READ_FAILED"
+    return refuse(code, answer.error, 1)
+  }
+  if (args.json) {
+    await io.json(answer)
+    return 0
+  }
+  if (typeof answer.summary === "string") io.out(answer.summary)
+  if (answer.op === "rooms" && Array.isArray(answer.rooms)) {
+    for (const row of answer.rooms as Array<Record<string, unknown>>) {
+      const slug = typeof row.slug === "string" ? `#${row.slug}` : String(row.name ?? row.id ?? "")
+      const last = typeof row.lastMessageAt === "string" ? ` (last: ${row.lastMessageAt})` : ""
+      io.out(`  ${String(row.id)}  ${String(row.kind ?? "room")}  ${slug}${last}`)
+    }
+  } else if (answer.op === "room" && Array.isArray(answer.messages)) {
+    for (const msg of answer.messages as Array<Record<string, unknown>>) {
+      io.out(`[${String(msg.at ?? "")}] ${String(msg.author ?? "")} (${String(msg.id ?? "")}):`)
+      io.out(String(msg.text ?? ""))
+    }
+    if (answer.more === true && typeof answer.older === "string") {
+      io.out(`older cursor: ${answer.older}`)
+    }
+  } else if (answer.op === "thread") {
+    const root = answer.root as Record<string, unknown> | undefined
+    if (root) {
+      io.out(`ROOT [${String(root.at ?? "")}] ${String(root.author ?? "")} (${String(root.id ?? "")}):`)
+      io.out(String(root.text ?? ""))
+    }
+    if (Array.isArray(answer.replies)) {
+      for (const reply of answer.replies as Array<Record<string, unknown>>) {
+        io.out(`REPLY [${String(reply.at ?? "")}] ${String(reply.author ?? "")} (${String(reply.id ?? "")}):`)
+        io.out(String(reply.text ?? ""))
+      }
+    }
+    if (answer.more === true && typeof answer.older === "string") {
+      io.out(`older cursor: ${answer.older}`)
+    }
+  }
+  return 0
+}
 
 /** #44572: `tribe ahp leave --team <slug|ws> [--json]`. Returns the exit code. */
 export async function runAhpLeave(
@@ -380,11 +527,65 @@ export function registerAhpCommands(program: Command): void {
     .action(async (deliveryId: string, opts: { textFile?: string; failed?: boolean; json?: boolean }) => {
       process.exitCode = await runAhpTurnEnd(
         { deliveryId, textFile: opts.textFile, failed: Boolean(opts.failed), json: Boolean(opts.json) },
-        {
-          out: (line) => process.stdout.write(`${line}\n`),
-          err: (line) => process.stderr.write(`${line}\n`),
-          json: (value) => writeJsonStdout(value),
-        },
+        stdio,
+      )
+    })
+}
+
+/** #44921 (@cto ec92988d condition 1): seat-facing Hightea commands (`tribe hightea read`, `tribe hightea turn-end`). */
+export function registerHighteaCommands(program: Command): void {
+  const hightea = program.command("hightea").description("Read Hightea chats and end Hightea turns as this seat")
+  hightea
+    .command("read")
+    .description(
+      "Read Hightea rooms, room messages, or a thread for this seat without waiting for a mention. " +
+        "Caller identity is this seat's Tribe identity, never an argument.",
+    )
+    .option("--rooms", "list rooms this seat can read", false)
+    .option("--room <roomId>", "read messages in this room (or pair with --thread)")
+    .option("--thread <messageId>", "read a thread root and replies (requires --room)")
+    .option("--team <slug|ws>", "team slug or workspace id (required if this seat is in more than one team)")
+    .option("--limit <n>", "maximum messages/replies to return (1-50, default 20)")
+    .option("--before <cursor>", "pagination cursor from a prior read's older field")
+    .option("--json", "Emit machine-readable JSON", false)
+    .action(
+      async (opts: {
+        rooms?: boolean
+        room?: string
+        thread?: string
+        team?: string
+        limit?: string
+        before?: string
+        json?: boolean
+      }) => {
+        process.exitCode = await runHighteaRead(
+          {
+            rooms: Boolean(opts.rooms),
+            ...(opts.room === undefined ? {} : { room: opts.room }),
+            ...(opts.thread === undefined ? {} : { thread: opts.thread }),
+            ...(opts.team === undefined ? {} : { team: opts.team }),
+            ...(opts.limit === undefined ? {} : { limit: opts.limit }),
+            ...(opts.before === undefined ? {} : { before: opts.before }),
+            json: Boolean(opts.json),
+          },
+          stdio,
+        )
+      },
+    )
+  hightea
+    .command("turn-end")
+    .description(
+      "End this seat's Hightea turn: post the reply and finish the turn. " +
+        "The caller is this seat's own Tribe identity, never an argument.",
+    )
+    .argument("<deliveryId>", "the delivery id your Hightea wake named")
+    .option("--text-file <path|->", "your reply, from a file or stdin (-); posted in the Hightea thread")
+    .option("--failed", "you cannot answer: end the turn failed, with no reply", false)
+    .option("--json", "Emit machine-readable JSON", false)
+    .action(async (deliveryId: string, opts: { textFile?: string; failed?: boolean; json?: boolean }) => {
+      process.exitCode = await runAhpTurnEnd(
+        { deliveryId, textFile: opts.textFile, failed: Boolean(opts.failed), json: Boolean(opts.json) },
+        stdio,
       )
     })
 }

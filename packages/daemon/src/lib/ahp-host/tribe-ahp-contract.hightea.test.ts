@@ -30,6 +30,7 @@ import { registerLinkRows } from "./index.ts"
 import { type LinkSocket, startHostLink } from "./link.ts"
 import { parseThreadRead, THREAD_READ_ARGUMENTS, threadReadRequest } from "./room-read.ts"
 import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
+import { createOwnTurnClient, OWN_TURN_METHOD, parseOwnTurnEndResult, parseOwnTurnOpenResult } from "./own-turn.ts"
 import { createHostTables } from "./tables.ts"
 import {
   AHP_PROTOCOL_VERSION,
@@ -71,6 +72,11 @@ const HIGHTEA_SYMBOLS = [
   "COMPUTER_PAIRING_CHANNEL",
   "COMPUTER_AGENT_SHARE_OPERATION",
   "hostRequestOutcome",
+  "OWN_TURN_METHOD",
+  "OwnTurnParamsSchema",
+  "OwnTurnOpenResultSchema",
+  "OwnTurnEndResultSchema",
+  "OWN_TURN_REFUSALS",
 ] as const
 
 const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
@@ -130,6 +136,11 @@ type Hightea = {
   COMPUTER_PAIRING_CHANNEL: string
   COMPUTER_AGENT_SHARE_OPERATION: string
   hostRequestOutcome: (frame: { result?: unknown; error?: unknown }) => { kind: string; message?: string }
+  OWN_TURN_METHOD: string
+  OwnTurnParamsSchema: { safeParse: (value: unknown) => { success: boolean } }
+  OwnTurnOpenResultSchema: { safeParse: (value: unknown) => { success: boolean } }
+  OwnTurnEndResultSchema: { safeParse: (value: unknown) => { success: boolean } }
+  OWN_TURN_REFUSALS: readonly string[]
 }
 const hi = loaded as unknown as Hightea
 
@@ -1023,5 +1034,53 @@ describe("#44360: the host's name reads as Hightea's Gateway records it", () => 
       }
     }
     expect(tribeHostName("hab1.example.lan")).toEqual({ name: "hab1 · Tribe", machine: "hab1" })
+  })
+})
+
+describe("#44921: Tribe x-hh/ownTurn params and answer parsers match Hightea's schemas", () => {
+  test("OWN_TURN_METHOD, open/end request params, and open/end result parsers agree with @hi/ahp-ext", async () => {
+    expect(OWN_TURN_METHOD, at("OWN_TURN_METHOD")).toBe(hi.OWN_TURN_METHOD)
+    expect(hi.OWN_TURN_REFUSALS, at("BUDGET_EXHAUSTED in OWN_TURN_REFUSALS")).toContain("BUDGET_EXHAUSTED")
+
+    const sent: Array<{ method: string; params: unknown }> = []
+    let idleFn: (() => void) | undefined
+    const client = createOwnTurnClient({
+      workspaceId: "ws_contract",
+      log: { info: () => {}, error: () => {} },
+      timers: {
+        set: (fn) => {
+          idleFn = fn
+          return 1
+        },
+        clear: () => {
+          idleFn = undefined
+        },
+      },
+      requester: {
+        async request(method, params) {
+          sent.push({ method, params })
+          expect(method, at("request method")).toBe(hi.OWN_TURN_METHOD)
+          expect(hi.OwnTurnParamsSchema.safeParse(params).success, at(`params ${JSON.stringify(params)}`)).toBe(true)
+          const p = params as { action: string }
+          if (p.action === "open") {
+            const answer = { deliveryId: "dlv_1", turnId: "turn_1", authenticateToken: "tok_contract_1" }
+            expect(hi.OwnTurnOpenResultSchema.safeParse(answer).success, at("open result")).toBe(true)
+            expect(parseOwnTurnOpenResult(answer)).toEqual(answer)
+            return answer
+          }
+          const answer = { ended: true }
+          expect(hi.OwnTurnEndResultSchema.safeParse(answer).success, at("end result")).toBe(true)
+          expect(parseOwnTurnEndResult(answer)).toEqual(answer)
+          return answer
+        },
+      },
+    })
+
+    const lease = await client.acquire("mem_1")
+    lease.release()
+    expect(idleFn).toBeDefined()
+    idleFn!()
+    await Promise.resolve()
+    expect(sent.map((s) => (s.params as { action: string }).action)).toEqual(["open", "end"])
   })
 })

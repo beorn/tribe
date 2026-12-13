@@ -150,6 +150,17 @@ export const AHP_SESSION_CODES = [
   "AHP_HOST_NOT_ACTIVE",
   "AHP_CALLER_NOT_JOINED",
   "AHP_TURN_END_INVALID",
+  // #44921 (@cto ec92988d / d4342d59): the seat's hightea.chat.read call via x-hh/ownTurn (own-turn.ts, chat-read.ts).
+  "AHP_CHAT_READ_INVALID",
+  "AHP_SEAT_NOT_MAPPED",
+  "AHP_TEAM_AMBIGUOUS",
+  "AHP_TEAM_UNKNOWN",
+  "AHP_OWN_TURN_UNAVAILABLE",
+  "AHP_OWN_TURN_END_FAILED",
+  "AHP_CHAT_READ_FAILED",
+  "AHP_CHAT_READ_TIMEOUT",
+  "AHP_CHAT_READ_UNREACHABLE",
+  "AHP_CHAT_READ_UNREADABLE",
 ] as const
 /** The link's own log lines (`ahp-host: <CODE>: …`); the terminal ones also raise a health alert. */
 export const AHP_LINK_CODES = [
@@ -168,6 +179,8 @@ export const AHP_LINK_CODES = [
   "AHP_ANSWER_UNEXPECTED",
   "AHP_ANSWER_DROPPED",
   "AHP_NOTIFY_DROPPED",
+  "AHP_REQUEST_TIMEOUT",
+  "AHP_REQUEST_DROPPED",
   "AHP_LINK_OBSERVER_FAILED",
   // #44360 P1: a link timer or socket event callback threw; caught and said by name.
   "AHP_LINK_REDIAL_FAILED",

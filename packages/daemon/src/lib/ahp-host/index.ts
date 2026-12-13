@@ -78,6 +78,8 @@ import { registerHostLists } from "./host-lists.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
 import { publishTurnEnder } from "./turn-end.ts"
+import { createOwnTurnClient, type OwnTurnClient } from "./own-turn.ts"
+import { publishChatReader } from "./chat-read.ts"
 
 /** Requests carry no workspaceId/hostId in `_meta` (hi-ahp-ext META_ROUTING_IDS_CAPABILITY). */
 export const META_ROUTING_IDS = "meta-routing-ids@1"
@@ -618,13 +620,17 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     }
     const roster = lane?.roster?.(api)
     let withdraw: (() => void) | undefined
+    let withdrawChatRead: (() => void) | undefined
+    let ownTurn: OwnTurnClient | undefined
     let link: HostLink | undefined
     let unwatchAliases: (() => void) | undefined
     let unwatchAgents: (() => void) | undefined
     const cleanup = () => {
       unwatchAgents?.()
       unwatchAliases?.()
+      withdrawChatRead?.()
       withdraw?.()
+      ownTurn?.dropAll()
       link?.stop()
       host.linkChanged(false)
       roster?.close?.()
@@ -700,6 +706,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         },
         onLinkChange: (up) => {
           host.linkChanged(up)
+          if (!up) ownTurn?.dropAll()
           if (up) {
             alert(subject, "AHP_LINK_REVOKED", "resolved", `team ${label}: host ${record.hostId} is linked`)
             alert(subject, "AHP_LINK_REFUSED", "resolved", `team ${label}: host ${record.hostId} is linked`)
@@ -726,6 +733,22 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         ...(options.link?.dial === undefined ? {} : { dial: options.link.dial }),
       })
       link = teamLink
+      ownTurn = createOwnTurnClient({
+        workspaceId: record.workspaceId,
+        requester: teamLink,
+        log: teamLog,
+        ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
+      })
+      withdrawChatRead = publishChatReader({
+        workspaceId: record.workspaceId,
+        ...(record.slug === undefined ? {} : { slug: record.slug }),
+        label,
+        roster: roster ?? NO_SEATS,
+        linkUp: () => teamLink.linkUp(),
+        ownTurn,
+        doorUrl: mcpDoorUrl(record.origin, record.workspaceId),
+        ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
+      })
       unwatchAliases = roster?.onChange(() => checkAliases())
       unwatchAgents = lane?.notifyChanges?.({
         notify: (method, params) => {
