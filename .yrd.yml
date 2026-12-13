@@ -1,0 +1,25 @@
+# Tribe's own merge queue (CTO split answer, 2026-12-12, "The small try: Tribe":
+# give Tribe its own line the way Hightea's is set up). This declaration is
+# what the queue reads from the target branch at merge.
+event-actor: yrd
+# #40878/#43290: the queue's one GitHub credential, served through the frozen
+# Hallo App launcher; one repository-scoped contents:write mint per Git op.
+github-credential-helper: ["/nix/store/hlyzwdvfagma9y6yv9w7m4asn59i0dc7-hallo-app-launcher-a20229563e92/bin/hallo-git-credential", "github-queue-credential"]
+setup: bun install --frozen-lockfile
+checks:
+  # The component's own checks. Start narrow: the full suite still contains
+  # host-timing tests that time out on a loaded host, and a line's first job
+  # is to merge safely. Widen by a one-way gate the way Hightea does.
+  - typecheck:
+      run: bun run typecheck
+      timeoutMs: 180000
+  - recall:
+      run: bunx --bun vitest run packages/recall --testTimeout=30000
+      timeoutMs: 300000
+notify:
+  - submitter:
+      on: [merged, failed, deferred, cancelled, env-retired, submit-refused, conflict]
+      run: bun /hh/dev-rev/current/tools/yrd-notify.ts
+  - supervisor:
+      on: [stuck, merged-direct, deferred]
+      run: bun /hh/dev-rev/current/tools/yrd-notify.ts --to @chief
