@@ -721,10 +721,7 @@ console.log('HOSTED_WAKE_STDOUT_IS_NOT_MCP');\n`,
 writeFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3) }));\n`,
     )
     const id = "88888888-2222-4333-8444-555555555555"
-    daemon = await spawnFakeDaemon(socketPath, {
-      fetchEvents: [],
-      idsRows: [{ id, type: "verdict", from: "@cto", to: "@agent/test", content: "DELIVERED_ANSWER" }],
-    })
+    daemon = await spawnFakeDaemon(socketPath, { fetchEvents: [] })
     child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
       cwd: tmpDir,
       env: {
@@ -739,105 +736,93 @@ writeFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3) }));
     await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
     writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
     await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
-    daemon.clients[0]?.write(makeNotification("wakeup", { message_id: id, latest_seq: 1, count: 1 }))
+    daemon.clients[0]?.write(
+      makeNotification("wakeup", { message_id: id, type: "verdict", to: "@agent/test", latest_seq: 1, count: 1 }),
+    )
     await waitForCondition(() => existsSync(capture), "hosted wake named by the wakeup")
     expect(JSON.parse(readFileSync(capture, "utf8"))).toEqual({
       argv: ["--input", id, "@agent/test", "--", `read your tribe inbox now: ${id}`],
     })
+    // #44978 — the type/to in the params decided the wake, so no journal-wide tribe.fetch { ids } was made (a
+    // participant seat is refused one under #30968 ruling 5). The drain's own attention fetch carries no ids.
+    expect(
+      daemon.requests.filter(
+        (row) => row.method === "tribe.fetch" && (row.params as { ids?: unknown } | undefined)?.ids !== undefined,
+      ),
+    ).toHaveLength(0)
   }, 20_000)
 
-  // @failure 44739: a hosted seat can miss a direct verdict when its inbox window has moved past the row and the
-  //          announced-id lookup fails. The adapter printed a THROWN read only to stderr (a hosted launch reads none
-  //          of it) and a malformed answer returned null with no warning; neither reached the delivery report, so a
-  //          lost verdict looked like a row that simply did not qualify.
-  // @level l2 @consumer real stdio adapter, `tribe.fetch { ids }` failure injection, per-pane delivery ledger.
-  it("44739 a failed or unreadable announced-row lookup reaches the delivery ledger, and a readable skip stays silent", async () => {
-    const id = "11111111-2222-4333-8444-555555555555"
-    const cases: Array<{
-      readonly label: string
-      readonly opts: Parameters<typeof spawnFakeDaemon>[1]
-      readonly expected: string | null
-    }> = [
-      {
-        label: "RPC error",
-        opts: { idsError: { code: -32603, message: "fixture lookup unavailable" } },
-        expected: "fixture lookup unavailable",
+  // @failure 44978: a hosted participant seat is refused a journal-wide tribe.fetch { ids } (#30968 ruling 5),
+  //          so the announce must carry enough to decide the wake without a fetch. A wakeup addressed to another
+  //          seat must not wake this one.
+  // @level l2 @consumer real stdio adapter, wakeup params, fixed-argv wake child.
+  it("44978 a wakeup addressed to another seat does not wake and makes no id fetch", async () => {
+    const socketPath = join(tmpDir, "tribe-not-mine.sock")
+    const capture = join(tmpDir, "wake-not-mine.json")
+    const wakeScript = join(tmpDir, "wake.mjs")
+    writeFileSync(wakeScript, `import { writeFileSync } from 'node:fs';\nwriteFileSync(process.argv[2], 'woke');\n`)
+    const id = "99999999-2222-4333-8444-555555555555"
+    daemon = await spawnFakeDaemon(socketPath, { fetchEvents: [] })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
       },
-      {
-        label: "malformed answer",
-        opts: { idsText: "not json" },
-        expected: "not a readable tribe.fetch result",
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+    await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+    daemon.clients[0]?.write(
+      makeNotification("wakeup", { message_id: id, type: "verdict", to: "@dev/other", latest_seq: 1, count: 1 }),
+    )
+    await new Promise((resolveTick) => setTimeout(resolveTick, 400))
+    expect(existsSync(capture)).toBe(false)
+    expect(
+      daemon.requests.filter(
+        (row) => row.method === "tribe.fetch" && (row.params as { ids?: unknown } | undefined)?.ids !== undefined,
+      ),
+    ).toHaveLength(0)
+  }, 20_000)
+
+  // @failure 44978 (condition 3): a wakeup from an older daemon without type/to must still wake — never silently
+  //          dropped — and say once that the announcement could not be checked.
+  // @level l2 @consumer real stdio adapter, wakeup params, fixed-argv wake child.
+  it("44978 an old-daemon wakeup without type/to wakes anyway and logs once", async () => {
+    const socketPath = join(tmpDir, "tribe-old-daemon.sock")
+    const capture = join(tmpDir, "wake-old-daemon.json")
+    const wakeScript = join(tmpDir, "wake.mjs")
+    writeFileSync(wakeScript, `import { writeFileSync } from 'node:fs';\nwriteFileSync(process.argv[2], 'woke');\n`)
+    const id = "aaaaaaaa-2222-4333-8444-555555555555"
+    daemon = await spawnFakeDaemon(socketPath, { fetchEvents: [] })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
       },
-      // The same daemon answering cleanly with no row for this id is an ordinary skip: not this seat's, settled, or
-      // never woke it. It must record nothing and say nothing, or every clean lookup would read as a failure.
-      { label: "clean skip", opts: { idsRows: [] }, expected: null },
-    ]
-    for (const { label, opts, expected } of cases) {
-      const socketPath = join(tmpDir, `tribe-${label.replace(/\s+/gu, "-")}.sock`)
-      const capture = join(tmpDir, `wake-${label.replace(/\s+/gu, "-")}.json`)
-      const ledgerDir = join(tmpDir, `kpi-${label.replace(/\s+/gu, "-")}`)
-      const wakeScript = join(tmpDir, "wake.mjs")
-      writeFileSync(
-        wakeScript,
-        `import { writeFileSync } from 'node:fs';
-writeFileSync(process.argv[2], JSON.stringify({ argv: process.argv.slice(3) }));\n`,
-      )
-      daemon = await spawnFakeDaemon(socketPath, { fetchEvents: [], ...opts })
-      child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
-        cwd: tmpDir,
-        env: {
-          ...fixtureEnv(),
-          ...launchEnvironment(""),
-          TRIBE_DELIVERY: "push",
-          TRIBE_NO_AUTOSTART: "1",
-          TRIBE_DELIVERY_LEDGER_DIR: ledgerDir,
-          TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
-        },
-        stdio: ["pipe", "pipe", "pipe"],
-      })
-      const stderr = collectStderrText(child)
-      await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
-      writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
-      await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
-      const ledgerPath = deliveryLedgerPath({ pane: "@agent/test", env: { TRIBE_DELIVERY_LEDGER_DIR: ledgerDir } })
-      expect(ledgerPath).not.toBeNull()
-      daemon.clients[0]?.write(makeNotification("wakeup", { message_id: id, latest_seq: 1, count: 1 }))
-      // The lookup is made with receipt:false in every case, so the read acknowledges nothing either way.
-      await waitForCondition(
-        () => daemon!.requests.some((row) => row.method === "tribe.fetch"),
-        `${label}: announced-row lookup made`,
-      )
-      expect(
-        daemon.requests
-          .filter((row) => row.method === "tribe.fetch")
-          .every((row) => (row.params as { receipt?: boolean }).receipt === false),
-      ).toBe(true)
-      if (expected === null) {
-        await new Promise((resolveTick) => setTimeout(resolveTick, 300))
-        expect(loadDeliveryLedger(ledgerPath!).state?.wakeFailures ?? []).toHaveLength(0)
-        expect(stderr()).not.toContain("could not read announced row")
-      } else {
-        await waitForCondition(
-          () => (loadDeliveryLedger(ledgerPath!).state?.wakeFailures?.length ?? 0) > 0,
-          `${label}: lookup failure recorded in the delivery ledger`,
-          { timeoutMs: 5_000 },
-        )
-        const failure = loadDeliveryLedger(ledgerPath!).state?.wakeFailures?.[0]
-        expect(failure).toMatchObject({ rowId: id })
-        expect(failure?.cause).toContain("announced-row lookup failed")
-        expect(failure?.cause).toContain(expected)
-        expect(failure?.cause).not.toContain("\n")
-        // A lookup that failed cannot wake; the stderr line stays for an attached terminal (NO SILENT ERRORS).
-        expect(existsSync(capture)).toBe(false)
-        expect(stderr()).toContain(`could not read announced row ${id}`)
-      }
-      child?.kill("SIGTERM")
-      child = undefined
-      for (const socket of daemon?.clients ?? []) socket.destroy()
-      await new Promise<void>((resolveClose) => daemon!.server.close(() => resolveClose()))
-      daemon = undefined
-    }
-  }, 40_000)
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    const stderr = collectStderrText(child)
+    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+    await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+    daemon.clients[0]?.write(makeNotification("wakeup", { message_id: id, latest_seq: 1, count: 1 }))
+    await waitForCondition(() => existsSync(capture), "old-daemon wake still fires")
+    await waitForCondition(() => stderr().includes("wake params lack type/to; waking"), "old-daemon wake is named once")
+    expect(
+      daemon.requests.filter(
+        (row) => row.method === "tribe.fetch" && (row.params as { ids?: unknown } | undefined)?.ids !== undefined,
+      ),
+    ).toHaveLength(0)
+  }, 20_000)
 
   // @failure 33127: malformed optional wake config must be loud without losing the recipient's MCP tools.
   // @failure 44722: a verdict the daemon already marked delivered (`acted-after.ts` deliveredAnswer) is retired

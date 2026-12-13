@@ -34,6 +34,8 @@ export type CatchUpRow = {
   readonly type: string
   readonly kind: MessageKind
   readonly sender: string
+  /** The row's durable recipient (`*` for a broadcast). Carried so the wakeup params can name it (#44978). */
+  readonly recipient: string
   readonly topic: string | null
   readonly isIncident: boolean
   readonly wakesOwner: boolean
@@ -92,7 +94,7 @@ function prepared(db: Database): Statements {
       ),
       newest: db.prepare(
         assertSingleStatement(`
-        SELECT rowid, id, ts, type, kind, sender, topic, is_incident, wakes_owner, attention_required,
+        SELECT rowid, id, ts, type, kind, sender, recipient, topic, is_incident, wakes_owner, attention_required,
                (correlated_reply_requester = $name) AS settles_own
         ${undelivered}
         ORDER BY rowid DESC
@@ -136,6 +138,7 @@ export function readCatchUp(db: Database, sessionId: string, name: string): Catc
     type: string
     kind: string
     sender: string
+    recipient: string
     topic: string | null
     is_incident: number
     wakes_owner: number
@@ -153,6 +156,7 @@ export function readCatchUp(db: Database, sessionId: string, name: string): Catc
       type: row.type,
       kind: row.kind as MessageKind,
       sender: row.sender,
+      recipient: row.recipient,
       topic: row.topic,
       isIncident: row.is_incident === 1,
       wakesOwner: row.wakes_owner === 1,

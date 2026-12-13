@@ -28,6 +28,9 @@ export type PendingBroadcast = {
   rowid: number
   type: string
   sender: string
+  /** The row's durable recipient (`recipient` on the messages table; `*` for a broadcast). Carried so the
+   *  wakeup params can name who the announced row is for without a second read (#44978). */
+  to: string
   content: string // already scrubbed by caller
   bead_id: string | null
   /** Per-event reply hint derived at delivery time from kind + sender role +

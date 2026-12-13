@@ -211,6 +211,9 @@ const hostedWebhookWake =
         signal: proxyAc.signal,
       })
 
+/** The row types a hosted wake may name: the ones that open or settle a ball for their recipient. */
+const HOSTED_WAKE_TYPES: ReadonlySet<string> = new Set(["request", "query", "assign", "verdict"])
+
 /**
  * The row id a hosted wake may name, or undefined: only this joined seat's
  * unsettled request/query/assign/verdict rows with a nameable id qualify. The
@@ -218,7 +221,7 @@ const hostedWebhookWake =
  */
 function hostedWakeRowId(row: NonNullable<TribeFetchResult["events"]>[number]): string | undefined {
   if (!joined || proxyAc.signal.aborted || row.settled === true) return undefined
-  if (!["request", "query", "assign", "verdict"].includes(String(row.type))) return undefined
+  if (!HOSTED_WAKE_TYPES.has(String(row.type))) return undefined
   const id = typeof row.id === "string" ? row.id.trim() : ""
   return isWakeReadDirectiveId(id) ? id : undefined
 }
@@ -234,6 +237,11 @@ function wakeHostedSeat(row: NonNullable<TribeFetchResult["events"]>[number]): v
   if (!hostedWakeArgv) return
   const id = hostedWakeRowId(row)
   if (id === undefined) return
+  enqueueHostedWake(id)
+}
+
+/** Queue one hosted wake for `id` (deduped against a row already woken or in flight) and start delivery. */
+function enqueueHostedWake(id: string): void {
   if (hostedWoken.has(id) || hostedWakeInFlight === id || hostedWakePending.includes(id)) return
   hostedWoken.add(id)
   hostedWakePending.push(id)
@@ -244,34 +252,30 @@ function wakeHostedSeat(row: NonNullable<TribeFetchResult["events"]>[number]): v
  * #44722 — wake on the row a `wakeup` ANNOUNCED, by id. A delivered answer (verdict/response) is retired
  * from attention by `deliveredAnswer` before the drain that follows the wakeup, and the mailbox cursor can
  * already be past it, so neither attention nor the ambient window is a reliable carrier. The daemon names
- * the row it wrote (`params.message_id`); reading that one id back (receipt:false, so it acknowledges
- * nothing) answers "is this my unsettled actionable row" without depending on either cursor.
+ * the row it wrote (`params.message_id`) and, since #44978, the row's `type` and `to`, so the decision
+ * "is this my actionable row" needs NO `tribe.fetch {ids}` — which a participant seat is refused
+ * (#30968 ruling 5). The woken seat still reads the row through its normal inbox.
  */
-async function wakeHostedSeatById(id: string | undefined): Promise<void> {
+let loggedMissingWakeParams = false
+
+function wakeHostedSeatById(id: string | undefined, type: string | undefined, to: string | undefined): void {
   if (id === undefined || hostedWakeArgv === undefined || !joined || proxyAc.signal.aborted) return
   if (!isWakeReadDirectiveId(id) || hostedWoken.has(id)) return
-  const client = daemon
-  if (client === undefined) return
-  // #44739: a hosted seat's MCP launch reads no stderr, so the line below reaches nobody. The same row id and a
-  // bounded cause go to the delivery ledger the report reads, where a FAILED lookup is told apart from a readable
-  // answer whose row merely did not qualify (absent, not this seat's, or already settled).
-  const failed = (why: string): void => {
-    const cause = `announced-row lookup failed: ${boundedWakeCause(why)}`
-    process.stderr.write(`tribe hosted wake: could not read announced row ${id} for ${myName}: ${cause}\n`)
-    recordHostedWakeFailure(id, cause)
-  }
-  try {
-    const result = parseToolText<TribeFetchResult>(await client.call("tribe.fetch", { ids: [id], receipt: false }))
-    if (result === null || !Array.isArray(result.events)) {
-      failed("the answer was not a readable tribe.fetch result")
-      return
+  if (type === undefined || to === undefined) {
+    // #44978 condition 3 — an older daemon did not send type/to. NEVER silently drop the wake: wake anyway,
+    // and say once that the announcement could not be checked.
+    if (!loggedMissingWakeParams) {
+      loggedMissingWakeParams = true
+      process.stderr.write("tribe hosted wake: wake params lack type/to; waking\n")
     }
-    const row = result.events.find((event) => event.id === id)
-    if (row !== undefined && row.to === myName) wakeHostedSeat(row)
-  } catch (error) {
-    // The wakeup's row stays durable and fetchable; say why this wake could not be checked (NO SILENT ERRORS).
-    failed(error instanceof Error ? error.message : String(error))
+    enqueueHostedWake(id)
+    return
   }
+  // #44978 condition 2 — the fields decide only whether to wake. Wake only a row addressed to this seat
+  // whose type opens/settles a ball; the row's body and settled state are the seat's own inbox read.
+  if (to !== myName) return
+  if (!HOSTED_WAKE_TYPES.has(String(type))) return
+  enqueueHostedWake(id)
 }
 
 function deliverHostedWake(): void {
@@ -2052,12 +2056,6 @@ function recordHostedWakeFailure(rowId: string, cause: string, atMs = Date.now()
   persistDeliveryLedger(atMs)
 }
 
-/** #44739 — one bounded, single-line cause, so a ledger row stays readable and a daemon message cannot flood it. */
-function boundedWakeCause(text: string): string {
-  const oneLine = text.replace(/\s+/g, " ").trim()
-  return oneLine.length > 300 ? `${oneLine.slice(0, 297)}...` : oneLine
-}
-
 /** #41281 - a webhook wake that landed clears its rows' webhook failures; argv failures stay. */
 function cureHostedWebhookWakeFailures(rowIds: readonly string[]): void {
   const now = Date.now()
@@ -2312,7 +2310,11 @@ function handleDaemonNotification(method: string, params?: Record<string, unknow
     // #44722: the wakeup names the row the daemon wrote (`singleEventNotification`/`batchedNotification`).
     // Waking on that id is what keeps an answer that `deliveredAnswer` already retired, and a mailbox cursor
     // already advanced past it, from being an announcement no model ever sees.
-    void wakeHostedSeatById(typeof params?.message_id === "string" ? params.message_id : undefined)
+    void wakeHostedSeatById(
+      typeof params?.message_id === "string" ? params.message_id : undefined,
+      typeof params?.type === "string" ? params.type : undefined,
+      typeof params?.to === "string" ? params.to : undefined,
+    )
     return
   }
   // 29327 row 5 (@cto 1eb4c66c requirement 4): the body-pushing `channel`

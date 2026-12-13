@@ -52,6 +52,11 @@ function singleEventNotification(ev: PendingBroadcast): string {
     message_id: ev.id,
     count: 1,
     topic: ev.topic,
+    // #44978 — the announced row's type and recipient, so a hosted hook can decide whether to wake
+    // WITHOUT a journal-wide tribe.fetch {ids} a participant is refused (#30968 ruling 5). Both come
+    // from the daemon's own row; body and summary stay out (#31044).
+    type: ev.type,
+    to: ev.to,
   })
 }
 
@@ -63,6 +68,9 @@ function batchedNotification(events: PendingBroadcast[], dropped: number): strin
     count: events.length + dropped,
     dropped,
     topic: last?.topic ?? null,
+    // #44978 — same two fields for a batch, from the row `message_id` names (the last one).
+    type: last?.type ?? null,
+    to: last?.to ?? null,
   })
 }
 
@@ -318,6 +326,7 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
         rowid: info.rowid,
         type: info.type,
         sender: info.sender,
+        to: info.recipient,
         content: cleaned,
         bead_id: info.bead_id,
         replyHint,
@@ -451,6 +460,7 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
         rowid: newest.rowid,
         type: newest.type,
         sender: newest.sender,
+        to: newest.recipient,
         content: "",
         bead_id: null,
         replyHint: "optional",
