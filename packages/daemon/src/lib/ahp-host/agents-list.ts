@@ -19,6 +19,12 @@ export const AGENTS_LIST_METHOD = "x-hh/agents/list"
 export const RETIRED_AGENTS_LIST_METHOD = "x-ahpd/agents/list"
 export const AGENT_WAKE_CAPABILITY = "agent-wake@1"
 export const AGENTS_CHANGED_CAPABILITY = "agents-changed@1"
+/** Hightea's agents channel and data-free change action (#44363 / #44895, hi-ahp-ext host-requests.ts). */
+export const AGENTS_CHANNEL = "x-ahpd-agents://"
+export const AGENTS_CHANGED_ACTION = "x-ahpd-agents/changed"
+export const AGENTS_CHANGED_METHOD = "action"
+/** Minimum interval between emitted agents-changed notices, matching Gateway's 1/s throttle. */
+export const AGENTS_CHANGED_THROTTLE_MS = 1000
 /** The reads this host knows (hi-ahp-ext AGENT_READS). */
 const KNOWN_READS = ["wake"] as const
 
@@ -86,25 +92,55 @@ export function agentsListReads(params: unknown): readonly string[] {
 }
 
 /**
- * The agents-changed@1 notice. Its method name is the Gateway's (#44363); until that name is settled the capability
- * stays dark and nothing calls this.
+ * The agents-changed@1 notice (#44363 / #44895, @cto/hightea fc956a68): an AHP `action` frame on `x-ahpd-agents://`
+ * carrying no agent data, only `type: "x-ahpd-agents/changed"` and optional monotonic `seq`.
  */
-export function agentsChangedNotification(method: string): {
-  readonly method: string
-  readonly params: Record<string, never>
+export function agentsChangedNotification(seq?: number): {
+  readonly method: typeof AGENTS_CHANGED_METHOD
+  readonly params: {
+    readonly channel: typeof AGENTS_CHANNEL
+    readonly action: { readonly type: typeof AGENTS_CHANGED_ACTION; readonly seq?: number }
+  }
 } {
-  return { method, params: {} }
+  return {
+    method: AGENTS_CHANGED_METHOD,
+    params: {
+      channel: AGENTS_CHANNEL,
+      action: {
+        type: AGENTS_CHANGED_ACTION,
+        ...(seq === undefined ? {} : { seq }),
+      },
+    },
+  }
+}
+
+export interface AgentsListTimers {
+  set(fn: () => void, ms: number): unknown
+  clear(handle: unknown): void
 }
 
 export interface AgentsListRegistration {
-  /** Set once the Gateway's notice name is settled: the capability turns on and roster changes are sent. */
-  readonly agentsChangedMethod?: string
+  /** Declare agents-changed@1 and emit throttled notices on roster changes while linked (default true; #44895). */
+  readonly agentsChanged?: boolean
+  /** Minimum interval between emitted notices (default 1000 ms). */
+  readonly throttleMs?: number
+  readonly timers?: AgentsListTimers
+  readonly now?: () => number
+}
+
+const defaultTimers: AgentsListTimers = {
+  set(fn, ms) {
+    const handle = setTimeout(fn, ms)
+    ;(handle as { unref?: () => void }).unref?.()
+    return handle
+  },
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
 
 /**
  * Lane 2's rows in lane 1's tables: agent-wake@1, the agents read, the retired ahpd name refused by name, and the
- * agents-changed@1 capability (dark until named). Returns the wiring lane 1 calls per connection: it sends the notice
- * on every roster change while the link is up, and returns the unsubscribe.
+ * agents-changed@1 capability (#44895). Returns the wiring lane 1 calls per connection: it emits throttled notices
+ * on roster changes while the link is up, and returns the unsubscribe (which clears any pending trailing timer).
  */
 export function registerAgentsList(
   tables: HostTables,
@@ -113,9 +149,21 @@ export function registerAgentsList(
 ): {
   readonly notifyChanges: (ctx: { notify(method: string, params: unknown): void; linkUp(): boolean }) => () => void
 } {
-  const changedMethod = registration.agentsChangedMethod
+  const enabled = registration.agentsChanged !== false
+  const throttleMs = registration.throttleMs ?? AGENTS_CHANGED_THROTTLE_MS
+  const timers = registration.timers ?? defaultTimers
+  const now = registration.now ?? (() => Date.now())
+  let seq = 0
+  let lastSentAt = -Infinity
+  let trailing: unknown
+  const clearTrailing = () => {
+    if (trailing !== undefined) {
+      timers.clear(trailing)
+      trailing = undefined
+    }
+  }
   tables.capability({ capability: AGENT_WAKE_CAPABILITY, enabled: () => true })
-  tables.capability({ capability: AGENTS_CHANGED_CAPABILITY, enabled: () => changedMethod !== undefined })
+  tables.capability({ capability: AGENTS_CHANGED_CAPABILITY, enabled: () => enabled })
   tables.method(AGENTS_LIST_METHOD, (params, ctx) => {
     const reads = agentsListReads(params)
     // F1: a seat file that never read well in this run is refused by name, never answered as "no seats".
@@ -134,12 +182,35 @@ export function registerAgentsList(
   })
   return {
     notifyChanges(ctx) {
-      if (changedMethod === undefined) return () => {}
-      return roster.onChange(() => {
+      if (!enabled) return () => {}
+      const emit = () => {
         if (!ctx.linkUp()) return
-        const notice = agentsChangedNotification(changedMethod)
+        lastSentAt = now()
+        const notice = agentsChangedNotification(seq++)
         ctx.notify(notice.method, notice.params)
+      }
+      const unsub = roster.onChange(() => {
+        if (!ctx.linkUp()) return
+        const elapsed = now() - lastSentAt
+        if (elapsed >= throttleMs) {
+          clearTrailing()
+          emit()
+          return
+        }
+        if (trailing === undefined) {
+          trailing = timers.set(
+            () => {
+              trailing = undefined
+              emit()
+            },
+            Math.max(0, throttleMs - elapsed),
+          )
+        }
       })
+      return () => {
+        clearTrailing()
+        unsub()
+      }
     },
   }
 }

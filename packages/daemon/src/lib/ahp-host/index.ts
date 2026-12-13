@@ -172,6 +172,8 @@ export interface TeamLane {
    * did not prove (or a redial that could not start) raises AHP_ALIASES_STALE on the alert emitter until a proof does.
    */
   readonly aliasMembers?: () => readonly string[]
+  /** #44895: wire throttled agents-changed@1 notices on this team's link. */
+  readonly notifyChanges?: (ctx: { notify(method: string, params: unknown): void; linkUp(): boolean }) => () => void
 }
 
 export interface AhpHostPluginOptions {
@@ -618,7 +620,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     let withdraw: (() => void) | undefined
     let link: HostLink | undefined
     let unwatchAliases: (() => void) | undefined
+    let unwatchAgents: (() => void) | undefined
     const cleanup = () => {
+      unwatchAgents?.()
       unwatchAliases?.()
       withdraw?.()
       link?.stop()
@@ -723,6 +727,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       })
       link = teamLink
       unwatchAliases = roster?.onChange(() => checkAliases())
+      unwatchAgents = lane?.notifyChanges?.({
+        notify: (method, params) => {
+          teamLink.notify(method, params)
+        },
+        linkUp: () => teamLink.linkUp(),
+      })
       /**
        * pmr-1211-J MED 4, per team: compare the members this team's seats serve now with this link's last proof, while
        * linked. Equal: this team's stale alert clears. A new set: said once and this team's link redials once (no other

@@ -32,7 +32,13 @@ async function until(check: () => boolean, what: string, ms = 3_000): Promise<vo
   }
 }
 
-type Frame = { id?: string; result?: unknown; error?: { code?: number; message?: string; data?: unknown } }
+type Frame = {
+  id?: string
+  method?: string
+  params?: unknown
+  result?: unknown
+  error?: { code?: number; message?: string; data?: unknown }
+}
 
 async function joinedHost(seatFile: string | undefined) {
   const root = mkdtempSync(joinPath(tmpdir(), "ahp-seat-lane-"))
@@ -99,7 +105,7 @@ async function joinedHost(seatFile: string | undefined) {
     await until(() => frames.some((frame) => frame.id === id), `the answer to ${id}`)
     return frames.find((frame) => frame.id === id)!
   }
-  return { frames, logs, ask }
+  return { frames, logs, ask, root }
 }
 
 it("declares agent-wake@1 on lane 1's link and answers the agents read with the seat file's seats, connected = awake", async () => {
@@ -115,7 +121,7 @@ it("declares agent-wake@1 on lane 1's link and answers the agents read with the 
   )
   const initialized = JSON.stringify(host.frames.find((frame) => frame.id === "initialize:1")?.result)
   expect(initialized).toContain("agent-wake@1")
-  expect(initialized, "agents-changed@1 stays dark until its notice is named").not.toContain("agents-changed@1")
+  expect(initialized, "agents-changed@1 is declared (#44895)").toContain("agents-changed@1")
   const listed = await host.ask("list:1", "x-hh/agents/list", { reads: ["wake"] })
   expect(listed.error).toBeUndefined()
   const entries = (listed.result as { configuredAgents: { entries: { memberId: string; wake?: string }[] } })
@@ -134,4 +140,41 @@ it("an unreadable seat file with no good read in this run refuses the agents rea
   const listed = await host.ask("list:1", "x-hh/agents/list", { reads: ["wake"] })
   expect(listed.result).toBeUndefined()
   expect(JSON.stringify(listed.error)).toContain("AHP_SEATS_UNREADABLE")
+})
+
+it("emits one action x-ahpd-agents/changed notice when an unreadable seat file is repaired after a refused read (#44895)", async () => {
+  const host = await joinedHost("{ not json")
+  const seatsPath = joinPath(host.root, "ahp-host", "teams", "ws_hh", "ahp-seats.json")
+  const notices = () =>
+    host.frames.filter(
+      (frame) =>
+        frame.method === "action" &&
+        (frame.params as { channel?: unknown; action?: { type?: unknown } } | undefined)?.channel ===
+          "x-ahpd-agents://",
+    )
+
+  // First agents read is refused because the seat file is unreadable.
+  const refused = await host.ask("list:1", "x-hh/agents/list", { reads: ["wake"] })
+  expect(refused.result).toBeUndefined()
+  expect(JSON.stringify(refused.error)).toContain("AHP_SEATS_UNREADABLE")
+  expect(notices()).toEqual([])
+
+  // Repairing the seat file emits one strict agents-changed@1 action frame over the live link.
+  writeFileSync(
+    seatsPath,
+    JSON.stringify({
+      v: 1,
+      workspaceId: "ws_hh",
+      seats: [{ seat: "@dev/4", memberId: "mem_dev4" }],
+    }),
+  )
+  await until(() => notices().length > 0, "agents-changed action frame after seat-file repair")
+  expect(notices()).toHaveLength(1)
+  expect(notices()[0]).toMatchObject({
+    method: "action",
+    params: {
+      channel: "x-ahpd-agents://",
+      action: { type: "x-ahpd-agents/changed", seq: 0 },
+    },
+  })
 })

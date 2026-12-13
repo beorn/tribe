@@ -30,8 +30,9 @@ export interface SeatLaneOptions {
   /** The ahp-host folder (AhpHostPaths.dir); the seat file is `ahp-seats.json` in it. */
   readonly dir: string
   readonly log: { info(line: string): void; error(line: string): void }
-  /** Set once the Gateway's agents-changed notice name is settled; until then the capability stays dark. */
-  readonly agentsChangedMethod?: string
+  /** Declare agents-changed@1 and emit throttled roster change notices (default true; #44895). */
+  readonly agentsChanged?: boolean
+  readonly agentsChangedThrottleMs?: number
   readonly pollMs?: number
   /**
    * #44572 (@cto/hightea condition 4): this installation's alias for a member (frames.ts localAgentId with the one key),
@@ -50,12 +51,15 @@ export interface SeatLane {
   readonly reconcileBindings: (raw: unknown) => void
   /** The members the proof aliases: seat-file members a seat serves now, minus every bound member; sorted, once each. */
   readonly aliasMembers: () => readonly string[]
+  /** #44895: send throttled agents-changed notices on roster changes while the link is up. */
+  readonly notifyChanges: (ctx: { notify(method: string, params: unknown): void; linkUp(): boolean }) => () => void
 }
 
 /** One roster per start: the session host and the agents read share it, so both name the same seats. */
 export function seatLane(options: SeatLaneOptions): SeatLane {
   let roster: LoadedSeatRoster | undefined
   let bindings: BindingStore | undefined
+  let agentsList: ReturnType<typeof registerAgentsList> | undefined
   let presence: () => readonly string[] = () => []
   /** pmr-1211-J LOW 1: the last initialize's set was kept whole while the seat file did not read. */
   let unfiltered = false
@@ -108,11 +112,10 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
         if (roster === undefined) {
           throw new Error("ahp-host: AHP_SEAT_UNKNOWN: the seat lane registered before its roster was built")
         }
-        registerAgentsList(
-          tables,
-          roster,
-          options.agentsChangedMethod === undefined ? {} : { agentsChangedMethod: options.agentsChangedMethod },
-        )
+        agentsList = registerAgentsList(tables, roster, {
+          ...(options.agentsChanged === undefined ? {} : { agentsChanged: options.agentsChanged }),
+          ...(options.agentsChangedThrottleMs === undefined ? {} : { throttleMs: options.agentsChangedThrottleMs }),
+        })
       },
       (tables) => registerAgentShare(tables, () => ({ ...started(), presence, log: say, localAgents })),
     ],
@@ -126,5 +129,6 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
       const served = seats.seats().flatMap((seat) => (seat.memberId === undefined ? [] : [seat.memberId]))
       return [...new Set(served.filter((memberId) => !shared.has(memberId)))].sort()
     },
+    notifyChanges: (ctx) => agentsList?.notifyChanges(ctx) ?? (() => {}),
   }
 }

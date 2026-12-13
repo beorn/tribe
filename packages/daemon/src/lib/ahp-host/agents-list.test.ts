@@ -73,17 +73,17 @@ describe("agentsListResult", () => {
 })
 
 describe("registerAgentsList", () => {
-  test("declares agent-wake@1 and keeps agents-changed@1 dark until its name is set", () => {
+  test("declares agent-wake@1 and agents-changed@1 by default, and allows disabling agents-changed@1 (#44895)", () => {
     const { tables, capabilities } = fakeTables()
     registerAgentsList(tables, fakeRoster([]).roster)
     expect(capabilities.map((row) => [row.capability, row.enabled()])).toEqual([
       ["agent-wake@1", true],
-      ["agents-changed@1", false],
+      ["agents-changed@1", true],
     ])
 
-    const named = fakeTables()
-    registerAgentsList(named.tables, fakeRoster([]).roster, { agentsChangedMethod: "x-hh/agents/changed" })
-    expect(named.capabilities.find((row) => row.capability === "agents-changed@1")?.enabled()).toBe(true)
+    const disabled = fakeTables()
+    registerAgentsList(disabled.tables, fakeRoster([]).roster, { agentsChanged: false })
+    expect(disabled.capabilities.find((row) => row.capability === "agents-changed@1")?.enabled()).toBe(false)
   })
 
   test("answers wake when the read asks for it, and every seat is unwakable while the link is down", async () => {
@@ -137,28 +137,113 @@ describe("registerAgentsList", () => {
     })
   })
 
-  test("sends the agents-changed notice on a roster change while the link is up, and only once it is named", () => {
+  test("sends throttled agents-changed notices while linked, including after a refused read is repaired, and cleans up on stop (#44895)", async () => {
     const { roster, fire } = fakeRoster([])
-    const dark = registerAgentsList(fakeTables().tables, roster)
-    const darkSent: unknown[] = []
-    dark.notifyChanges(ctx(true, darkSent))
+    const disabled = registerAgentsList(fakeTables().tables, roster, { agentsChanged: false })
+    const disabledSent: unknown[] = []
+    disabled.notifyChanges(ctx(true, disabledSent))
     fire()
-    expect(darkSent).toEqual([])
+    expect(disabledSent).toEqual([])
 
-    const named = registerAgentsList(fakeTables().tables, roster, { agentsChangedMethod: "x-hh/agents/changed" })
+    let clock = 10_000
+    const pending: { fn: () => void; ms: number; cleared: boolean }[] = []
+    const timers = {
+      set(fn: () => void, ms: number) {
+        const entry = { fn, ms, cleared: false }
+        pending.push(entry)
+        return entry
+      },
+      clear(handle: unknown) {
+        ;(handle as { cleared: boolean }).cleared = true
+      },
+    }
+    let reading: { state: "ok" | "unreadable"; detail: string; keptLast: boolean } = {
+      state: "unreadable",
+      detail: "SEAT_FILE_INVALID: broken",
+      keptLast: false,
+    }
+    const wired = fakeTables()
+    const controller = registerAgentsList(
+      wired.tables,
+      { ...roster, reading: () => reading },
+      {
+        throttleMs: 1000,
+        timers,
+        now: () => clock,
+      },
+    )
     const sent: unknown[] = []
     let up = true
-    const stop = named.notifyChanges({
+    const stop = controller.notifyChanges({
       notify: (method, params) => void sent.push({ method, params }),
       linkUp: () => up,
     })
+
+    // First read fails because the seat file is unreadable.
+    await expect(async () =>
+      wired.methods.get("x-hh/agents/list")!({ reads: ["wake"] }, ctx(true)),
+    ).rejects.toMatchObject({
+      code: "AHP_SEATS_UNREADABLE",
+    })
+
+    // Repairing the seat file fires onChange and emits one notice even though no read succeeded yet.
+    reading = { state: "ok", detail: "ok", keptLast: false }
     fire()
-    up = false
+    expect(sent).toEqual([
+      {
+        method: "action",
+        params: { channel: "x-ahpd-agents://", action: { type: "x-ahpd-agents/changed", seq: 0 } },
+      },
+    ])
+
+    // Burst inside 1000 ms folds into one trailing notice.
+    clock += 200
     fire()
-    expect(sent).toEqual([{ method: "x-hh/agents/changed", params: {} }])
-    stop()
-    up = true
+    clock += 200
     fire()
     expect(sent).toHaveLength(1)
+    expect(pending).toHaveLength(1)
+    expect(pending[0]!.ms).toBe(800)
+
+    // Trailing timer fires at 1000 ms with seq 1.
+    clock += 600
+    pending[0]!.fn()
+    expect(sent).toEqual([
+      {
+        method: "action",
+        params: { channel: "x-ahpd-agents://", action: { type: "x-ahpd-agents/changed", seq: 0 } },
+      },
+      {
+        method: "action",
+        params: { channel: "x-ahpd-agents://", action: { type: "x-ahpd-agents/changed", seq: 1 } },
+      },
+    ])
+
+    // Link down suppresses emission (including a late trailing timer).
+    clock += 100
+    fire()
+    expect(pending).toHaveLength(2)
+    up = false
+    clock += 900
+    pending[1]!.fn()
+    expect(sent).toHaveLength(2)
+
+    // Link back up resumes notices; stop() clears pending timer and unsubscribes.
+    up = true
+    clock += 1000
+    fire()
+    expect(sent).toHaveLength(3)
+    expect(sent[2]).toEqual({
+      method: "action",
+      params: { channel: "x-ahpd-agents://", action: { type: "x-ahpd-agents/changed", seq: 2 } },
+    })
+    clock += 100
+    fire()
+    expect(pending).toHaveLength(3)
+    stop()
+    expect(pending[2]!.cleared).toBe(true)
+    clock += 2000
+    fire()
+    expect(sent).toHaveLength(3)
   })
 })

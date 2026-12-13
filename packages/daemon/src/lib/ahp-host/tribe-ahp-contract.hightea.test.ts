@@ -56,6 +56,8 @@ const HIGHTEA_SYMBOLS = [
   "META_ROUTING_IDS_CAPABILITY",
   "WAKE_NOTIFICATION_CAPABILITY",
   "AGENT_WAKE_CAPABILITY",
+  "AGENTS_CHANGED_CAPABILITY",
+  "AgentsChangedNotificationSchema",
   "AGENTS_LIST_METHOD",
   "RENAMED_HOST_METHODS",
   "readConfiguredAgents",
@@ -109,6 +111,8 @@ type Hightea = {
   META_ROUTING_IDS_CAPABILITY: string
   WAKE_NOTIFICATION_CAPABILITY: string
   AGENT_WAKE_CAPABILITY: string
+  AGENTS_CHANGED_CAPABILITY: string
+  AgentsChangedNotificationSchema: { safeParse: (value: unknown) => { success: boolean } }
   AGENTS_LIST_METHOD: string
   RENAMED_HOST_METHODS: Readonly<Record<string, string>>
   readConfiguredAgents: (value: unknown) => { kind: string; reason?: string }
@@ -350,6 +354,14 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
     const read = frame(hi.AGENTS_LIST_METHOD)
     expect(read.params.reads, at("agents read")).toEqual(["wake"])
     expect(TRIBE_CAPABILITIES).toContain(hi.AGENT_WAKE_CAPABILITY)
+    expect(TRIBE_CAPABILITIES).toContain(hi.AGENTS_CHANGED_CAPABILITY)
+  })
+
+  test("agents-changed@1 notice matches Hightea's strict AgentsChangedNotificationSchema (#44895)", async () => {
+    const { agentsChangedNotification } = await import("./agents-list.ts")
+    const notice = agentsChangedNotification(0)
+    expect(notice.method).toBe("action")
+    expect(hi.AgentsChangedNotificationSchema.safeParse(notice.params).success, at("agents-changed notice")).toBe(true)
   })
 
   test("the agents read is Hightea's x-hh name, and the old x-ahpd name maps to it", () => {

@@ -131,6 +131,8 @@ export interface HostLinkOptions {
 
 export interface HostLink {
   linkUp(): boolean
+  /** Send a host-originated JSON-RPC notification while the link is up; false when down or stopped. */
+  notify(method: string, params: unknown): boolean
   /**
    * pmr-1211-J MED 4: drop the live connection and dial again at once, so the next initialize proves what the host
    * serves now. Deferred to the next timer turn, so an answer the caller's own frame owes still goes out first. False,
@@ -615,6 +617,11 @@ export function startHostLink(options: HostLinkOptions): HostLink {
   connect()
   return {
     linkUp: () => up,
+    notify: (method, params) => {
+      const connection = current
+      if (stopped || !up || connection === undefined || !connection.live) return false
+      return sendOn(connection, { jsonrpc: "2.0", method, params })
+    },
     redial: (why) => {
       const connection = current
       if (stopped || !up || connection === undefined || !connection.live) return false
