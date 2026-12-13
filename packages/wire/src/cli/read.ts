@@ -2414,6 +2414,10 @@ interface InboxStatusSummary {
   owed_count?: number
   /** Total alarm (incident) balls owned by `session` from the complete owned set. */
   owed_alarm_count?: number
+  /** Owned alarm (incident) balls whose quiet-until has not passed: open, not owed,
+   *  and deliberately excluded from owed_count (#33312). Absent from daemons older
+   *  than this field: read absence as UNKNOWN, never as zero. */
+  acknowledged_incident_count?: number
   /** Oldest open ball owned by `session` from the complete owned set. */
   oldest_owed?: {
     id: string
@@ -2451,12 +2455,18 @@ export function formatInboxStatus(result: InboxStatusSummary): string {
       : `${result.session}: ${n} unanswered actionable item${n === 1 ? "" : "s"}, oldest ${result.oldest_unread_age_min}min ago.`
   const count = result.open_request_status_count
   const seq = result.latest_open_request_status_seq
+  const acknowledged = result.acknowledged_incident_count
+  // Absence means the daemon predates the field: say nothing rather than "0".
+  const incidents =
+    acknowledged !== undefined && acknowledged > 0
+      ? `\n${acknowledged} open incident${acknowledged === 1 ? "" : "s"} acknowledged (next check in the future).`
+      : ""
   const statuses =
     count == null || seq === undefined
       ? "Open-request status evidence unavailable."
       : `${count} status message${count === 1 ? "" : "s"} associated with your open requests` +
         (seq === null ? "." : ` (latest sequence ${seq}).`)
-  return `${attention}\n${statuses}\nRecover a request's statuses: tribe log --ref-prefix <request-id> --json`
+  return `${attention}${incidents}\n${statuses}\nRecover a request's statuses: tribe log --ref-prefix <request-id> --json`
 }
 
 async function cmdInboxStatus(opts: { session?: string; json?: boolean }): Promise<void> {

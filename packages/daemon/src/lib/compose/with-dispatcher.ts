@@ -451,6 +451,10 @@ export function withDispatcher<
       owed_count: number
       /** Owed alarm (incident) balls from the complete owned set; a quiet incident is not owed. */
       owed_alarm_count: number
+      /** Owned alarm (incident) balls that are NOT owed because their quiet-until has
+       *  not passed. Named here so a mid-work rescan can see an open incident instead
+       *  of reading a clean inbox (#33312); never added to owed_count. */
+      acknowledged_incident_count: number
       /** Oldest owed ball from the complete owned set. */
       oldest_owed: {
         id: string
@@ -469,8 +473,14 @@ export function withDispatcher<
         alarm: boolean
       }>
     } {
-      const { attentionRows, unreadRows, untakenPendingBalls, owedPendingBalls, actionableCount } =
-        readAttentionProjection(daemonCtx, sessionName, Date.now(), 0, DAEMON_HANDLER_OPTS)
+      const {
+        attentionRows,
+        unreadRows,
+        untakenPendingBalls,
+        owedPendingBalls,
+        actionableCount,
+        acknowledgedIncidentCount,
+      } = readAttentionProjection(daemonCtx, sessionName, Date.now(), 0, DAEMON_HANDLER_OPTS)
       // 38730: the count, the ids that explain it and their age all describe the
       // OWED set. A hand-closed row is still presented by the fetch (29327) but
       // is not unread work, so it must not re-block the Stop hook.
@@ -508,6 +518,7 @@ export function withDispatcher<
         latest_type: latest?.type ?? null,
         owed_count,
         owed_alarm_count,
+        acknowledged_incident_count: acknowledgedIncidentCount,
         oldest_owed,
         owed_balls,
       }

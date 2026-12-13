@@ -1930,6 +1930,40 @@ describe("dispatcher bounded mailbox drain", () => {
     expect(await readOwed("incident-quiet-passed")).toMatchObject({ owed_count: 2, owed_alarm_count: 1 })
   })
 
+  it("33312: inbox-status names quiet incident balls instead of dropping them", async () => {
+    const harness = createDispatcherHarness({ operatorCapability: "operator-test-secret" })
+    cleanup = harness.dispose
+    const readNamed = async (id: string) =>
+      parseResult<{
+        owed_count: number
+        owed_alarm_count: number
+        acknowledged_incident_count: number
+      }>(
+        await harness.dispatcher.handleRequest(
+          { jsonrpc: "2.0", id, method: "cli_inbox_status", params: { session: "@chief" } },
+          "conn-33312",
+        ),
+      )
+    harness.sendActionable("@chief", "project watch alarm", "quiet-incident")
+    harness.db
+      .prepare("UPDATE pending_request SET request_kind = 'incident', expires_at = ? WHERE request_id = ?")
+      .run(Date.now() + 600_000, "quiet-incident")
+    // Quiet until the next re-alert: still owned, not owed -- and now NAMED, so a
+    // /do mid-work rescan can see the open incident instead of reading a clean inbox.
+    expect(await readNamed("quiet")).toMatchObject({
+      owed_count: 0,
+      owed_alarm_count: 0,
+      acknowledged_incident_count: 1,
+    })
+    harness.db.prepare("UPDATE pending_request SET expires_at = NULL WHERE request_id = ?").run("quiet-incident")
+    // Owed incidents are counted as owed, never again as acknowledged.
+    expect(await readNamed("open")).toMatchObject({
+      owed_count: 1,
+      owed_alarm_count: 1,
+      acknowledged_incident_count: 0,
+    })
+  })
+
   it("keeps taken obligations open without counting them as idle attention", async () => {
     const harness = createDispatcherHarness({ operatorCapability: "operator-test-secret" })
     cleanup = harness.dispose
@@ -2692,11 +2726,16 @@ describe("dispatcher durable log projection", () => {
           (message) => message.id,
         ),
       ).toEqual([tieB, tieD])
-      expect((await log({ ref_prefix: "ball-controller:v1:", reply_prefix: "ball-rescue:v1:" })).messages).toHaveLength(3)
-      expect((await log({ ref_prefix: "ball-controller:v1:", limit: 10 })).messages.map((m) => m.id)).toEqual([tieA, tieB])
-      expect(
-        (await log({ ref_prefix: "z\u{10FFFF}", all: true })).messages.map((message) => message.id),
-      ).toEqual([maxSuffix])
+      expect((await log({ ref_prefix: "ball-controller:v1:", reply_prefix: "ball-rescue:v1:" })).messages).toHaveLength(
+        3,
+      )
+      expect((await log({ ref_prefix: "ball-controller:v1:", limit: 10 })).messages.map((m) => m.id)).toEqual([
+        tieA,
+        tieB,
+      ])
+      expect((await log({ ref_prefix: "z\u{10FFFF}", all: true })).messages.map((message) => message.id)).toEqual([
+        maxSuffix,
+      ])
     } finally {
       nowSpy.mockRestore()
     }

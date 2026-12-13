@@ -6217,6 +6217,9 @@ export function readAttentionProjection(
   untakenPendingBalls: PendingBall[]
   owedPendingBalls: PendingBall[]
   actionableCount: number
+  /** 33312: owned incidents whose quiet-until has not passed. Owned, not owed --
+   *  the count is a named exclusion, never part of `owedPendingBalls`. */
+  acknowledgedIncidentCount: number
   attention: AttentionProjection
 } {
   // #38555: the acted-after rule (acted-after.ts) binds this seat's push high-water mark and its last action.
@@ -6321,6 +6324,7 @@ export function readAttentionProjection(
     untakenPendingBalls,
     owedPendingBalls,
     actionableCount,
+    acknowledgedIncidentCount,
     attention: {
       ...pruned,
       actionable_unread: attentionRows.map((row) =>
