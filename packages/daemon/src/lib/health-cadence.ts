@@ -859,7 +859,7 @@ function inboxLagProjection(
   const lagQueryMessages = db.prepare(
     assertSingleStatement(`
     SELECT COUNT(*) AS rows, MIN(ts) AS oldest_ts
-    FROM messages
+    FROM messages INDEXED BY idx_messages_inbox_lag
     WHERE rowid > $cursor
       AND ${lagPredicate}
   `),

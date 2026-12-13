@@ -380,7 +380,14 @@ export function openDatabase(path: string): Database {
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_archive_seq ON messages_archive(seq)")
   // The all-kind inbox backlog count reads recipient/seq plus scalar fields,
   // never content. A seq-only seek rereads unrelated archived payloads for an
-  // old disconnected cursor; keep that existing count inside a covering index.
+  // old disconnected cursor; keep that existing count inside a covering index
+  // on both tiers (messages + messages_archive). Without the live-table twin,
+  // `lagQueryMessages` fell back to non-covering `idx_messages_recipient_kind`
+  // and paid thousands of random heap lookups per seat (hab-alarm-d1df1577:
+  // 2.8 s idle / 5.8-7.3 s under load across ~65 declared seats).
+  db.run(
+    "CREATE INDEX IF NOT EXISTS idx_messages_inbox_lag ON messages(recipient, rowid, kind, sender, ts) WHERE kind IN ('direct', 'broadcast')",
+  )
   db.run(
     "CREATE INDEX IF NOT EXISTS idx_messages_archive_inbox_lag ON messages_archive(recipient, seq, kind, sender, ts) WHERE kind IN ('direct', 'broadcast')",
   )
