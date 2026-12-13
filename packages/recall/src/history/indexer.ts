@@ -143,6 +143,8 @@ export interface IndexOptions {
   chunkSize?: number // Number of files per commit chunk (default 50)
   allowLargePrune?: boolean
   windowMs?: number
+  /** #41637: wall-clock deadline (Date.now() ms) bounding the transcript indexing phase. */
+  runDeadlineMs?: number
   onProgress?: (progress: IndexProgress) => void
 }
 
@@ -901,6 +903,13 @@ export interface IndexResult {
   pruned?: number
   /** Set when the incremental pass refused to prune because it would exceed the max prune share. */
   pruneRefused?: { count: number; total: number }
+  /** #41637: set when transcript indexing stopped cleanly at `runDeadlineMs` so the next run resumes. */
+  stoppedAtBudget?: {
+    readonly phase: "claude" | "provider"
+    readonly filesIndexed: number
+    readonly messagesIndexed: number
+    readonly filesRemaining: number
+  }
 }
 
 /**
@@ -1212,6 +1221,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
   let claudeVanished = 0
   let prunedCount = 0
   let pruneRefused: IndexResult["pruneRefused"]
+  let stoppedAtBudget: IndexResult["stoppedAtBudget"]
   const claudeFailures: ClaudeFailureRecord[] = []
   /** Every claude root this run considered, and what it gave; the caller prints it so a thin result names its roots. */
   const claudeRootReports = new Map<string, ClaudeRootReport>()
@@ -1318,7 +1328,22 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     }
 
     try {
-      for await (const { file: sessionFile, projectsDir } of findSessionFilesAcross(claudeRoots)) {
+      const claudeCandidates: Array<{ file: string; projectsDir: string }> = []
+      for await (const entry of findSessionFilesAcross(claudeRoots)) {
+        claudeCandidates.push(entry)
+      }
+      for (let candidateIndex = 0; candidateIndex < claudeCandidates.length; candidateIndex++) {
+        if (options.runDeadlineMs !== undefined && Date.now() >= options.runDeadlineMs) {
+          commitChunk()
+          stoppedAtBudget = {
+            phase: "claude",
+            filesIndexed: totalFiles,
+            messagesIndexed: totalMessages,
+            filesRemaining: claudeCandidates.length - candidateIndex,
+          }
+          break
+        }
+        const { file: sessionFile, projectsDir } = claudeCandidates[candidateIndex]!
         const rootReport = claudeRootReports.get(projectsDir)
         // Skip sessions older than 180 days
         let stats: fs.Stats
@@ -1457,7 +1482,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
   let codexFailures: CodexFailureRecord[] = []
   let codexReasonCounts: Record<string, number> = {}
 
-  if (!options.path || !isClaudeTarget) {
+  if (stoppedAtBudget === undefined && (!options.path || !isClaudeTarget)) {
     const codexResult = await indexCodexTranscripts(
       db,
       {
@@ -1470,6 +1495,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
         catalog: preloadedCatalog,
         skipCodex: options.skipCodex,
         cutoffTime: options.full ? undefined : cutoffTime,
+        deadlineMs: options.runDeadlineMs,
         onProgress: (p) => {
           options.onProgress?.({
             filesProcessed: totalFiles + p.sessionsProcessed,
@@ -1501,6 +1527,14 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
         seenSessionIds.add(sid)
       }
     }
+    if (codexResult.stoppedAtBudget !== undefined) {
+      stoppedAtBudget = {
+        phase: "provider",
+        filesIndexed: totalFiles,
+        messagesIndexed: totalMessages,
+        filesRemaining: codexResult.stoppedAtBudget.sessionsRemaining,
+      }
+    }
   }
 
   // Index project sources only during corpus rebuilds.
@@ -1513,7 +1547,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     research: 0,
   }
 
-  if (!options.path) {
+  if (!options.path && stoppedAtBudget === undefined) {
     // B3: Timer run indexes project sources for every project it discovers under the same writer
     const projectRootsToIndex = new Set<string>()
     if (options.projectRoot) {
@@ -1651,7 +1685,8 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
   db.run("PRAGMA optimize;")
 
   // Publish success only after all completion and diagnostic writes have succeeded.
-  if (!options.path) setIndexMeta(db, "last_rebuild", new Date().toISOString())
+  // #41637: a partial budget-stopped run commits indexed rows so the next run resumes, but never advances last_rebuild.
+  if (!options.path && stoppedAtBudget === undefined) setIndexMeta(db, "last_rebuild", new Date().toISOString())
 
   return {
     files: totalFiles,
@@ -1679,6 +1714,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     claudeFailures,
     pruned: prunedCount,
     pruneRefused,
+    ...(stoppedAtBudget === undefined ? {} : { stoppedAtBudget }),
     ...projectSourceResult,
   }
 }

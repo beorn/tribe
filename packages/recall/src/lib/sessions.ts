@@ -26,6 +26,26 @@ export const RECALL_INDEX_BUSY_EXIT = 4
 export const RECALL_INDEX_PRUNE_REFUSED_EXIT = 5
 /** Vault embed phase: cooperative budget measured from embed-pass entry, not from index start. */
 export const RECALL_VAULT_EMBED_STOP_MS = 240_000
+/** Default polling interval while a budgeted index waits for an active writer lock to clear (#41637). */
+const RECALL_INDEX_LOCK_WAIT_POLL_MS = 1_000
+
+async function acquireIndexWriterWithinBudget(
+  db: ReturnType<typeof getDb>,
+  runDeadline: number | null,
+  pollMs: number,
+): Promise<{ lock: ReturnType<typeof acquireIndexWriter>; waitedMs: number }> {
+  const waitStartedAt = Date.now()
+  for (;;) {
+    try {
+      return { lock: acquireIndexWriter(db), waitedMs: Date.now() - waitStartedAt }
+    } catch (error) {
+      if (!(error instanceof IndexWriterBusyError) || runDeadline === null) throw error
+      const remainingMs = runDeadline - Date.now()
+      if (remainingMs <= 0) throw error
+      await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remainingMs)))
+    }
+  }
+}
 
 export async function cmdIndex(opts: {
   incremental?: boolean
@@ -36,8 +56,10 @@ export async function cmdIndex(opts: {
   path?: string
   migrate?: boolean
   vaultSeedQmd?: string
-  /** 38987: the caller's own wall-clock budget for the whole run (see recall-index.sh's timeout). */
+  /** 38987 / 41637: the caller's own wall-clock budget for the whole run (transcripts + vault embed + lock wait). */
   runBudgetMs?: number
+  /** Internal/test override for lock-wait polling cadence when `runBudgetMs` is set. */
+  lockWaitPollMs?: number
 }): Promise<void> {
   const startedAt = Date.now()
   // 38987: with a caller budget, the vault embed phase spends only what the transcript phase left;
@@ -53,7 +75,15 @@ export async function cmdIndex(opts: {
     return
   }
   try {
-    using _lock = acquireIndexWriter(db)
+    const acquired = await acquireIndexWriterWithinBudget(
+      db,
+      runDeadline,
+      opts.lockWaitPollMs ?? RECALL_INDEX_LOCK_WAIT_POLL_MS,
+    )
+    using _lock = acquired.lock
+    if (acquired.waitedMs > 0) {
+      console.log(`Waited ${acquired.waitedMs} ms for active index writer; proceeding within run budget.`)
+    }
 
     console.log(opts.incremental ? "Updating session index..." : "Building session index...")
     console.log("(indexing sessions from the last 180 days)\n")
@@ -66,6 +96,7 @@ export async function cmdIndex(opts: {
       allowLargePrune: opts.allowLargePrune,
       force: opts.force,
       path: opts.path,
+      runDeadlineMs: runDeadline ?? undefined,
       onProgress: (progress) => {
         if (progress.filesProcessed - lastProgressUpdate >= 50) {
           lastProgressUpdate = progress.filesProcessed
@@ -76,7 +107,15 @@ export async function cmdIndex(opts: {
     const transcriptMs = Date.now() - startedAt
     process.stdout.write("\r" + " ".repeat(60) + "\r")
 
-    console.log(`\n\n\u2713 Indexed content:`)
+    if (result.stoppedAtBudget !== undefined) {
+      const { phase, filesIndexed, messagesIndexed, filesRemaining } = result.stoppedAtBudget
+      console.log(
+        `\n\nPARTIAL (stopped at run budget in ${phase} phase): ` +
+          `${filesIndexed} files, ${messagesIndexed} messages indexed; ${filesRemaining} files left; resumes next run`,
+      )
+    } else {
+      console.log(`\n\n\u2713 Indexed content:`)
+    }
     console.log(`  ${result.messages.toLocaleString()} messages from ${result.files} session files`)
     if (result.codexSessions !== undefined && result.codexSessions > 0) {
       console.log(
@@ -150,7 +189,9 @@ export async function cmdIndex(opts: {
     // @ag/recall/three-dark-search-paths: vault embeddings refresh only for a bound --vault-db, inside the same
     // writer lock. The embed phase has its own budget from pass entry; native setup and calls may overrun it.
     const vaultDbPath = getVaultDbPath()
-    if (vaultDbPath !== null) {
+    if (vaultDbPath !== null && result.stoppedAtBudget !== undefined) {
+      console.log("  vault embeddings deferred (run budget spent in transcript phase; resumes next run)")
+    } else if (vaultDbPath !== null) {
       // Loaded only here: qmd and node-llama-cpp never load on an unbound index or any other command.
       const { runVaultEmbedPass, runVaultEmbedSeed } = await import("../history/vault-embed-index.ts")
       if (opts.vaultSeedQmd !== undefined) {
@@ -211,7 +252,7 @@ export async function cmdIndex(opts: {
     process.exitCode = result.pruneRefused !== undefined ? RECALL_INDEX_PRUNE_REFUSED_EXIT : 0
   } catch (error) {
     if (error instanceof IndexWriterBusyError) {
-      console.error(error.message)
+      console.error(`skipped-because-busy: ${error.message}`)
       process.exitCode = RECALL_INDEX_BUSY_EXIT
       return
     }
