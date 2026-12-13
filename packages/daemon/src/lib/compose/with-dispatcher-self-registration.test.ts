@@ -2673,12 +2673,12 @@ describe("dispatcher durable log projection", () => {
       // A ref whose prefix ends in the maximum scalar and whose next scalar is also the maximum:
       // an appended bound would drop it.
       harness.sendWithRef("z\u{10FFFF}\u{10FFFF}tail")
-      const id = (sql: string, value: string) =>
-        (harness.db.prepare(sql).get(value) as { id: string }).id
-      const tieA = id("SELECT id FROM messages WHERE ref = ?", "ball-controller:v1:tie-a")
-      const tieB = id("SELECT id FROM messages WHERE ref = ?", "ball-controller:v1:tie-b")
-      const tieD = id("SELECT id FROM messages WHERE reply = ?", "ball-rescue:v1:tie-d")
-      const maxSuffix = id("SELECT id FROM messages WHERE ref = ?", "z\u{10FFFF}\u{10FFFF}tail")
+      const byRef = harness.db.prepare("SELECT id FROM messages WHERE ref = ?")
+      const byReply = harness.db.prepare("SELECT id FROM messages WHERE reply = ?")
+      const tieA = (byRef.get("ball-controller:v1:tie-a") as { id: string }).id
+      const tieB = (byRef.get("ball-controller:v1:tie-b") as { id: string }).id
+      const tieD = (byReply.get("ball-rescue:v1:tie-d") as { id: string }).id
+      const maxSuffix = (byRef.get("z\u{10FFFF}\u{10FFFF}tail") as { id: string }).id
       const log = async (params: Record<string, unknown>) =>
         parseResult<{ messages: Array<{ id: string }> }>(
           await harness.dispatcher.handleRequest(

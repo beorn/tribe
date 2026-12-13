@@ -84,15 +84,23 @@ describe("#34062 cli_log prefix filters", () => {
   it("selects exactly the rows the old substr predicate selected", () => {
     const db = fresh()
     seed(db)
-    const ids = (sql: string, ...params: string[]) =>
-      (db.prepare(sql).all(...params) as { id: string }[]).map((row) => row.id).sort()
-    for (const column of ["ref", "reply"] as const) {
+    const ids = (stmt: ReturnType<Database["prepare"]>, ...params: string[]) =>
+      (stmt.all(...params) as { id: string }[]).map((row) => row.id).sort()
+    const pairs = [
+      [
+        db.prepare("SELECT id FROM messages WHERE ref >= ? AND ref < ?"),
+        db.prepare("SELECT id FROM messages WHERE substr(ref, 1, length(?)) = ?"),
+      ],
+      [
+        db.prepare("SELECT id FROM messages WHERE reply >= ? AND reply < ?"),
+        db.prepare("SELECT id FROM messages WHERE substr(reply, 1, length(?)) = ?"),
+      ],
+    ] as const
+    for (const [rangeStmt, substrStmt] of pairs) {
       for (const prefix of ["req", "req-12345", "req-1234", "req-99999", "no-match"]) {
         const upper = derivedLaunchPrefixUpperBound(prefix)
         expect(upper).not.toBeNull()
-        expect(ids(`SELECT id FROM messages WHERE ${column} >= ? AND ${column} < ?`, prefix, upper!)).toEqual(
-          ids(`SELECT id FROM messages WHERE substr(${column}, 1, length(?)) = ?`, prefix, prefix),
-        )
+        expect(ids(rangeStmt, prefix, upper!)).toEqual(ids(substrStmt, prefix, prefix))
       }
     }
   })
@@ -106,12 +114,10 @@ describe("#34062 cli_log prefix filters", () => {
     // The old bound appended another U+10FFFF, which no longer bounds a suffix that begins with it.
     expect(`${prefix}\u{10FFFF}` < `${prefix}\u{10FFFF}`).toBe(false)
     expect(`${prefix}\u{10FFFF}tail` < `${prefix}\u{10FFFF}`).toBe(false)
-    const ids = (sql: string, ...params: string[]) =>
-      (db.prepare(sql).all(...params) as { id: string }[]).map((row) => row.id)
-    expect(ids("SELECT id FROM messages WHERE ref >= ? AND ref < ?", prefix, upper!)).toContain("m6")
-    expect(ids("SELECT id FROM messages WHERE ref >= ? AND ref < ?", prefix, `${prefix}\u{10FFFF}`)).not.toContain(
-      "m6",
-    )
+    const rangeRef = db.prepare("SELECT id FROM messages WHERE ref >= ? AND ref < ?")
+    const ids = (...params: string[]) => (rangeRef.all(...params) as { id: string }[]).map((row) => row.id)
+    expect(ids(prefix, upper!)).toContain("m6")
+    expect(ids(prefix, `${prefix}\u{10FFFF}`)).not.toContain("m6")
   })
 
   it("returns no upper bound when every code point is the maximum", () => {

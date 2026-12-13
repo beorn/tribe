@@ -106,11 +106,18 @@ describe("the attention read reaches actionable broadcasts through the partial i
     actionableBroadcast(a, "self")
     sendMessage(b, "@a", "direct", "notify")
 
-    const predicate = `WHERE recipient = '*' AND kind = 'broadcast' AND attention_required = 1 ORDER BY rowid`
     // A table scan is the authority: forcing the partial index must return every row it finds, and no
     // more. A missing entry would surface here as a hoisted row the arm can never see.
-    const scanned = db.prepare(`SELECT rowid FROM messages NOT INDEXED ${predicate}`).all()
-    const throughIndex = db.prepare(`SELECT rowid FROM messages INDEXED BY ${INDEX} ${predicate}`).all()
+    const scanned = db
+      .prepare(
+        "SELECT rowid FROM messages NOT INDEXED WHERE recipient = '*' AND kind = 'broadcast' AND attention_required = 1 ORDER BY rowid",
+      )
+      .all()
+    const throughIndex = db
+      .prepare(
+        "SELECT rowid FROM messages INDEXED BY idx_messages_broadcast_attention WHERE recipient = '*' AND kind = 'broadcast' AND attention_required = 1 ORDER BY rowid",
+      )
+      .all()
     expect(throughIndex).toEqual(scanned)
     expect(throughIndex).toHaveLength(2)
   })
@@ -124,7 +131,7 @@ describe("the attention read reaches actionable broadcasts through the partial i
 
     // The database as it exists before this change: rows present, index absent, statements not yet prepared.
     db = openDatabase(path)
-    db.run("DROP INDEX " + INDEX)
+    db.run("DROP INDEX idx_messages_broadcast_attention")
     expect(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = ?").get(INDEX)).toEqual({ n: 0 })
     db.close()
 
@@ -142,7 +149,7 @@ describe("the attention read reaches actionable broadcasts through the partial i
   })
 
   it("preparation names the index in both broadcast arms, so its absence is loud rather than a silent full walk", () => {
-    db.run("DROP INDEX " + INDEX)
+    db.run("DROP INDEX idx_messages_broadcast_attention")
     // INDEXED BY refuses to prepare against a missing index; this is the one reason a planner hint is
     // used here at all - the planner does not pick the partial index unaided.
     expect(() => createStatements(db)).toThrow(/no such index: idx_messages_broadcast_attention/)
