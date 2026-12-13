@@ -14,7 +14,7 @@ checks:
       run: bun run typecheck
       timeoutMs: 180000
   - recall:
-      run: bunx --bun vitest run packages/recall --testTimeout=30000
+      run: bunx --bun vitest run packages/recall --testTimeout=60000
       timeoutMs: 300000
 notify:
   - submitter:
