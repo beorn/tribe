@@ -33,6 +33,8 @@ export type MailboxProgress =
       reason: "no-canonical-read-receipt"
     }
 
+export type MemberMailboxConsumer = "push-client" | "inbox-wait"
+
 export type MemberObservation = Readonly<
   Record<string, unknown> & {
     member_id: string
@@ -43,6 +45,8 @@ export type MemberObservation = Readonly<
       state: "registered" | "finished"
       registered_at_ms: number
     }
+    /** Active mailbox consumers observed by the daemon (#44960, @cto fd7b9a03). Optional for older daemons. */
+    consumers?: readonly MemberMailboxConsumer[]
     transport_registered: boolean
     transport_state: "connected" | "disconnected"
     /** The registered connector process, never the agent or its supervisor. */
@@ -139,6 +143,13 @@ export function parseMembersObservation(value: unknown): MembersObservation {
       !row.transport_pids.every((pid: unknown) => clock(pid) && pid > 0)
     ) {
       invalid(`${field}.transport`)
+    }
+    if (
+      row.consumers !== undefined &&
+      (!Array.isArray(row.consumers) ||
+        !row.consumers.every((consumer: unknown) => consumer === "push-client" || consumer === "inbox-wait"))
+    ) {
+      invalid(`${field}.consumers`)
     }
     const capability = row.mailbox_read_capability
     if (

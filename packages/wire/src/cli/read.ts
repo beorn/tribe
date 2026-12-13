@@ -2441,6 +2441,9 @@ interface InboxStatusSummary {
    * is not connected (G9 P0 row 7). */
   transport_state?: "disconnected"
   transport_reason?: string
+  /** True while this seat has a live inbox-wait parked on the daemon (#44960, @cto fd7b9a03).
+   * Absent on older daemons. */
+  inbox_wait_active?: boolean
 }
 
 export function formatInboxStatus(result: InboxStatusSummary): string {

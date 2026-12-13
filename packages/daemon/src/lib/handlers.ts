@@ -2038,8 +2038,13 @@ function maybeDeliveryNote(
       }
       if (attentionRequired || !isExplicitTribePersonaName(sender) || !isExplicitTribePersonaName(name)) continue
       const { consumers, filterMode } = transport.deliveryTarget(name)
-      if (!consumers.includes("push-client")) clauses.push(`${name}: queued, no wakeup (no push client)`)
-      else if (filterMode === "focus") clauses.push(`${name}: queued, no wakeup (focus mode)`)
+      if (!consumers.includes("push-client")) {
+        clauses.push(
+          consumers.includes("inbox-wait")
+            ? `${name}: queued (inbox-wait wakes on actionable/correlated mail, not untracked ${msgType})`
+            : `${name}: queued, no wakeup (no push client)`,
+        )
+      } else if (filterMode === "focus") clauses.push(`${name}: queued, no wakeup (focus mode)`)
       continue
     }
     if (observation.owner_transport_reason === "no-session-record") {
@@ -4550,6 +4555,11 @@ function handleSessions(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): Tool
     const lastRefusal = opts.getLastRefusal?.(r.id)
     const active = activeInfo.find((session) => session.id === r.id)
     const transportPids = active?.transportPids ?? []
+    const consumers = observeMailboxConsumers({
+      pushTransportPids: active?.pushTransportPids ?? [],
+      probe: (pid) => (pidStillAlive(pid) ? "live" : "dead"),
+      ownerWaiting: opts.inboxWait?.hasLiveWaiter(r.name) === true,
+    })
     const evidence = projectSessionTransportState({
       transportConnected: activeIds.has(r.id),
       transportPidsAlive: transportPids.length === 0 || transportPids.some((pid) => pidStillAlive(pid)),
@@ -4571,6 +4581,7 @@ function handleSessions(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): Tool
         registered_at_ms: r.started_at,
       },
       delivery: r.delivery,
+      consumers,
       transport_pids: transportPids,
       protocol_versions: protocolVersions,
       version_state:

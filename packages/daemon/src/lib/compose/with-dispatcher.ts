@@ -4465,6 +4465,7 @@ export function withDispatcher<
             }
             return makeResponse(id, {
               ...status,
+              inbox_wait_active: inboxWait.hasLiveWaiter(target.sessionName),
               ...(stmts.getOpenRequestStatus.get({ $name: target.sessionName }) as {
                 open_request_status_count: number | null
                 /** Latest retained status for current open requests; not a cursor.
