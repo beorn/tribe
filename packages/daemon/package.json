@@ -33,7 +33,7 @@
     "@bearly/flock": "0.2.3",
     "@bearly/sqlite": "0.1.0",
     "loggily": "0.14.0",
-    "removely": "workspace:*",
+    "removely": "0.5.0",
     "tribe-injection-envelope": "workspace:*",
     "tribe-recall": "workspace:*",
     "tribe-wire": "workspace:*"
