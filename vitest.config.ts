@@ -6,8 +6,10 @@
  */
 
 import { defineConfig } from "vitest/config"
+import { tribeNamedFileCoveragePlugin } from "./tests/setup/named-file-coverage-plugin.ts"
 
 export default defineConfig({
+  plugins: [tribeNamedFileCoveragePlugin()],
   test: {
     include: ["packages/**/tests/**/*.test.ts", "packages/daemon/src/**/*.test.ts", "plugins/**/tests/**/*.test.ts"],
     // .slow. tests hit real services (sockets, daemons) — opt-in only.
