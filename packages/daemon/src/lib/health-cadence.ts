@@ -158,6 +158,10 @@ export type HealthCadenceProjection = ProjectionStamp & {
   inbox_lag: Array<
     ProjectionStamp & {
       session: string
+      /** #45037 (@cto b535023c): the seat's delivery class from its durable session row. A pull seat legitimately
+       *  holds no live transport between calls, so a reader judging "no live transport" needs this to tell a dropped
+       *  push bridge from a pull seat that is working. */
+      delivery: "push" | "pull"
       transport_state?: "connected" | "disconnected"
       rows: number
       oldest_age_ms: number
@@ -992,6 +996,10 @@ function inboxLagProjection(
       {
         as_of_ms: now,
         session,
+        // #45037 (@cto b535023c): the delivery class the daemon already holds on the session row, so a bridge reader
+        // can tell a push seat whose transport dropped from a pull seat that holds no transport by design. Anything
+        // other than the explicit `pull` value reads as `push`, matching the actionable-lag SQL's own comparison.
+        delivery: cursor?.delivery === "pull" ? ("pull" as const) : ("push" as const),
         ...(requestedSessionNames === undefined
           ? {}
           : {
