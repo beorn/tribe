@@ -2102,18 +2102,30 @@ export async function probeDoctorRail(
     if (sent.sent !== true || typeof sent.id !== "string") {
       throw new Error("daemon send did not acknowledge the canary message")
     }
+    // The wait and the send share one sender socket, so the daemon can deliver the
+    // canary before the wait arms; that wait then times out on a message already in
+    // the mailbox. A timeout is a rail failure only when the canary never arrived:
+    // read the mailbox (no receipt, #21757) and let its presence prove delivery.
+    let waitedMs = typeof waited.waited_ms === "number" ? waited.waited_ms : 0
     if (waited.status !== "woken" || waited.timed_out !== false) {
-      throw new Error(`long-poll returned status=${String(waited.status)} timed_out=${String(waited.timed_out)}`)
+      const fetched = mcpJsonContent(await receiver.call("tribe.fetch", { receipt: false })) as {
+        attention?: { actionable_unread?: readonly { id?: unknown }[] }
+      }
+      const arrived = (fetched.attention?.actionable_unread ?? []).some((row) => row.id === sent.id)
+      if (!arrived) {
+        throw new Error(`long-poll returned status=${String(waited.status)} timed_out=${String(waited.timed_out)}`)
+      }
+      waitedMs = typeof waited.waited_ms === "number" ? waited.waited_ms : 2_000
+    } else {
+      // 21757 — no model is behind the doctor's canary read; do not let a
+      // health probe acknowledge a mailbox or stamp an attention read.
+      await receiver.call("tribe.fetch", { receipt: false })
     }
-
-    // 21757 — no model is behind the doctor's canary read; do not let a
-    // health probe acknowledge a mailbox or stamp an attention read.
-    await receiver.call("tribe.fetch", { receipt: false })
     return {
       severity: "OK",
       evidence: {
         messageId: sent.id,
-        waitedMs: typeof waited.waited_ms === "number" ? waited.waited_ms : 0,
+        waitedMs,
       },
     }
   } catch (error) {

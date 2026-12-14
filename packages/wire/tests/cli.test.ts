@@ -3275,7 +3275,15 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
         'REMEDY — run `tribe restart --reason "doctor rail canary failed"`, then re-run `tribe doctor`',
       )
       expect(result.stderr).toContain("FINAL FAIL — derived from the worst doctor check")
-      expect(methods).toEqual(["cli_status", "tribe.members", "cli_health", "register", "cli_inbox_wait", "tribe.send"])
+      expect(methods).toEqual([
+        "cli_status",
+        "tribe.members",
+        "cli_health",
+        "register",
+        "cli_inbox_wait",
+        "tribe.send",
+        "tribe.fetch",
+      ])
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
       rmSync(dir, { recursive: true, force: true })
