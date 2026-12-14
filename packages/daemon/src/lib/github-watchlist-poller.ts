@@ -42,9 +42,19 @@ export const GITHUB_RATE_LIMIT_PROBE_PATH = "/rate_limit"
 export const GITHUB_WATCHLIST_CALLS_PER_ITEM = 4
 /** Slots a budget-starved poller skips before it says so once; under 3 x the 10 min interval. */
 export const GITHUB_BUDGET_SKIPS_BEFORE_INCIDENT = 3
+/**
+ * How long after the reset instant the free probe named one retry is made. The fresh anonymous
+ * window opens at the first request after the reset, so a tick on its own 10-minute grid usually
+ * lands after another caller on the shared IP has taken it; retrying a few seconds past the reset
+ * takes the window first (#45104). A reset already in the past (a skewed or stale value) waits the
+ * same grace from now.
+ */
+export const GITHUB_RATE_LIMIT_RESET_GRACE_MS = 30_000
 
 interface GitHubRateLimitPayload {
-  readonly resources?: { readonly core?: { readonly remaining?: number; readonly limit?: number } }
+  readonly resources?: {
+    readonly core?: { readonly remaining?: number; readonly limit?: number; readonly reset?: number }
+  }
 }
 
 export interface GitHubIssuePayload {
@@ -107,6 +117,8 @@ export interface WatchlistPoller {
     readonly notificationsSent: number
     readonly expiredTargets: readonly string[]
     readonly errors: readonly PollError[]
+    /** When the probe named a reset and the budget could not carry a pass: retry at this instant. */
+    readonly retryAtMs?: number
   }>
 }
 
@@ -158,6 +170,8 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
   let nextAllowedPollAtMs = 0
   /** Consecutive slots skipped because the shared budget could not carry a pass. */
   let budgetSkips = 0
+  /** The reset instant (plus grace) a starved poller is waiting for, once the probe named one. */
+  let starvedResetAtMs: number | undefined
   // The persisted rate-limit horizon (#44339): survives daemon restarts, so a restart inside a
   // limit window neither re-polls from cold nor re-pages the same episode.
   let persistedPauseUntilMs = options.cursorStore.state.rateLimitPausedUntilMs ?? 0
@@ -275,11 +289,14 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       const needed = dueItems.length * GITHUB_WATCHLIST_CALLS_PER_ITEM
       let budgetRemaining: number | undefined
       let budgetTotal: number | undefined
+      let budgetResetAtMs: number | undefined
       let probeLimit: RateLimitInfo | null = null
       try {
         const probe = await options.fetchJson<GitHubRateLimitPayload>(GITHUB_RATE_LIMIT_PROBE_PATH)
         budgetRemaining = probe.data?.resources?.core?.remaining
         budgetTotal = probe.data?.resources?.core?.limit
+        const resetSec = probe.data?.resources?.core?.reset
+        budgetResetAtMs = typeof resetSec === "number" && Number.isFinite(resetSec) ? resetSec * 1_000 : undefined
       } catch (err) {
         // A probe refused for the rate limit is itself the answer: nothing is left this hour.
         probeLimit = rateLimitInfoOf(err)
@@ -326,6 +343,43 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
             `github watchlist ${probeLimit.kind} rate limit hit`,
             `github watchlist: budget probe refused at ${budget}`,
           )
+        } else if (budgetResetAtMs !== undefined) {
+          // The free probe named when the shared hour turns over: wait for that instant and retry once
+          // just past it instead of spending a slot every 10 minutes and landing after another
+          // anonymous caller on this IP has taken the fresh window (#45104). Page only when the fresh
+          // window is taken too — that is a budget this watchlist cannot win, not a 30-minute spell.
+          let retryAtMs: number | undefined
+          if (starvedResetAtMs !== undefined && nowMs >= starvedResetAtMs) {
+            starvedResetAtMs = undefined
+            raiseIncident(
+              `github watchlist starved across the shared budget reset (${budget} left)`,
+              `github watchlist: still ${budget} after waiting for the reset — another unauthenticated ` +
+                `caller on this IP is spending the fresh window; a pass needs up to ${needed}`,
+            )
+          } else {
+            starvedResetAtMs = Math.max(budgetResetAtMs, nowMs) + GITHUB_RATE_LIMIT_RESET_GRACE_MS
+            if (starvedResetAtMs > nextAllowedPollAtMs) nextAllowedPollAtMs = starvedResetAtMs
+            if (starvedResetAtMs > persistedPauseUntilMs) {
+              persistedPauseUntilMs = starvedResetAtMs
+              options.cursorStore.save({
+                items: options.cursorStore.state.items,
+                rateLimitPausedUntilMs: persistedPauseUntilMs,
+              })
+            }
+            retryAtMs = starvedResetAtMs
+            options.log?.info?.(
+              `github watchlist: waiting for the shared anonymous budget to reset at ` +
+                `${new Date(starvedResetAtMs - GITHUB_RATE_LIMIT_RESET_GRACE_MS).toISOString()}, then one retry`,
+            )
+          }
+          return {
+            skipped: true,
+            polledItems: 0,
+            notificationsSent: 0,
+            expiredTargets: [],
+            errors: [],
+            ...(retryAtMs === undefined ? {} : { retryAtMs }),
+          }
         } else if (budgetSkips === GITHUB_BUDGET_SKIPS_BEFORE_INCIDENT) {
           const warnLine =
             `github watchlist: starved ${budgetSkips} slots — the host's shared anonymous budget is ${budget}, ` +
@@ -337,6 +391,7 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       const carried = Math.max(0, toPoll.length - capacity)
       if (carried > 0) toPoll = toPoll.slice(0, capacity)
       budgetSkips = 0
+      starvedResetAtMs = undefined
 
       const errors: PollError[] = []
       let rateLimit: RateLimitInfo | null = null
