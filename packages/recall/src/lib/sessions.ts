@@ -120,6 +120,11 @@ export async function cmdIndex(opts: {
     if (result.docs > 0) {
       console.log(`  ${result.docs.toLocaleString()} documentation files`)
     }
+    if (result.removedProjectDocs.rows > 0) {
+      console.log(
+        `  (removed ${result.removedProjectDocs.rows.toLocaleString()} doc rows from ${result.removedProjectDocs.paths.toLocaleString()} project paths that no longer exist)`,
+      )
+    }
     if (result.claudeMd > 0) {
       console.log(`  ${result.claudeMd.toLocaleString()} CLAUDE.md files`)
     }
