@@ -8,9 +8,10 @@
  * @testonly none: exercises registerVoiceMint directly and over startHostLink with synthetic temp env files and mock
  *           provider transport.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { safeRemoveSync } from "removely"
 import { afterEach, describe, expect, it } from "vitest"
 import { HostRefusal, type HostContext, type SeatRoster } from "./contract.ts"
 import { requireVoiceEnvFileForBoot, voiceEnvFileFlag } from "../compose/with-config.ts"
@@ -50,7 +51,7 @@ afterEach(() => {
 
 function tempEnvFile(content: string): string {
   const dir = mkdtempSync(join(tmpdir(), "tribe-voice-env-"))
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  cleanups.push(() => safeRemoveSync(dir, { within: realpathSync(tmpdir()) }))
   const path = join(dir, ".env")
   writeFileSync(path, content, "utf8")
   return path
@@ -242,7 +243,7 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
 
     // 2. Declared envFile missing at startup -> loud line naming the exact file, then state transitions off -> on -> off.
     const dir = mkdtempSync(join(tmpdir(), "tribe-voice-state-"))
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    cleanups.push(() => safeRemoveSync(dir, { within: realpathSync(tmpdir()) }))
     const declaredPath = join(dir, "voice")
     const infos: string[] = []
     const errors: string[] = []
