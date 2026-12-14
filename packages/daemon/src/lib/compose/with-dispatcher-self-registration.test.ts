@@ -1680,6 +1680,11 @@ describe("dispatcher bounded mailbox drain", () => {
       latest_type: "request",
     })
     expect(status).not.toHaveProperty("content")
+    const readMark = () =>
+      harness.db
+        .prepare("SELECT 1 FROM message_reads WHERE recipient = ? AND message_id = ?")
+        .get("@agent/0", latest.id)
+    expect(readMark()).toBeNull()
 
     const delivery = parseResult<Record<string, unknown>>(
       await harness.dispatcher.handleRequest(
@@ -1708,6 +1713,7 @@ describe("dispatcher bounded mailbox drain", () => {
         content: "newer private body",
       },
     })
+    expect(readMark()).toBeNull()
 
     const log = parseResult<{ messages: Array<Record<string, unknown>> }>(
       await harness.dispatcher.handleRequest(
@@ -2075,6 +2081,12 @@ describe("dispatcher bounded mailbox drain", () => {
     ])
     expect(first.drained_count).toBe(2)
     expect(first.unread_count).toBe(3)
+    // An administrative drain advances a cursor without proving the owner read either wake.
+    expect(
+      harness.db
+        .prepare("SELECT 1 FROM message_reads WHERE recipient = ? AND message_id IN (?, ?)")
+        .all("@chief", secondRequest.id, thirdRequest.id),
+    ).toEqual([])
 
     const second = parseResult<InboxDrainResult>(
       await harness.dispatcher.handleRequest(
@@ -2459,6 +2471,11 @@ describe("dispatcher bounded mailbox drain", () => {
     harness.addTransport("conn-subagent", "conn-parent", liveHolderPid)
     const body = "an answered ruling the parent must see"
     harness.sendAttentionResponse("@dev/11", body)
+    const request = harness.sendActionable("@dev/11", "a tracked wake", "owned-wake")
+    const mark = () =>
+      harness.db
+        .prepare("SELECT 1 FROM message_reads WHERE recipient = ? AND message_id = ?")
+        .get("@dev/11", request.id)
     const fetch = async (connId: string, params: Record<string, unknown> = { limit: 50 }) =>
       parseResult<{ structuredContent: { attention: { actionable_unread: Array<{ content: string }> } } }>(
         await harness.dispatcher.handleRequest(
@@ -2467,10 +2484,14 @@ describe("dispatcher bounded mailbox drain", () => {
         ),
       ).structuredContent
     const bySubagentPeek = await fetch("conn-subagent", { limit: 50, advance: false, receipt: false })
+    expect(mark()).toBeNull()
     const byParent = await fetch("conn-parent")
+    expect(mark()).not.toBeNull()
     expect(bySubagentPeek.attention.actionable_unread.map((row) => row.content)).toContain(body)
     expect(byParent.attention.actionable_unread.map((row) => row.content)).toContain(body)
-    expect((await fetch("conn-parent")).attention.actionable_unread).toEqual([])
+    expect((await fetch("conn-parent")).attention.actionable_unread.map((row) => row.content)).toEqual([
+      "a tracked wake",
+    ])
   })
 
   it("counts attention-required responses through the canonical inbox projection", async () => {

@@ -28,6 +28,8 @@ export interface HostRequestOpen {
 export interface HostRequests {
   /** Store the request row and open its ball, in one commit, before returning. */
   open(request: HostRequestOpen): void
+  /** Did the owner receive this request's body? Throws if the open request or its source is missing. */
+  wasRead(requestId: string, owner: string): boolean
   /** Move an open ball's due. False when the ball is no longer open. */
   redue(requestId: string, owner: string, dueAtMs: number): boolean
   /**
@@ -44,6 +46,12 @@ export function createHostRequests(ctx: TribeContext, now: () => number = Date.n
     "SELECT sender, message_id FROM pending_request WHERE request_id = ? AND recipient = ? AND request_kind = 'request'",
   )
   const topicOf = ctx.db.prepare("SELECT topic FROM messages WHERE id = ?")
+  const readReceipt = ctx.db.prepare(`
+    SELECT r.read_at IS NOT NULL AS seen FROM pending_request p
+    JOIN messages m ON m.id = p.message_id AND m.recipient = p.recipient
+    LEFT JOIN message_reads r ON r.recipient = p.recipient AND r.message_id = m.id
+    WHERE p.request_id = ? AND p.recipient = ? AND p.request_kind = 'request'
+  `)
   const moveDue = ctx.db.prepare("UPDATE pending_request SET expires_at = ? WHERE request_id = ? AND recipient = ?")
   const openFrom = ctx.db.prepare(
     `SELECT p.request_id AS request_id, p.recipient AS recipient FROM pending_request p
@@ -66,6 +74,11 @@ export function createHostRequests(ctx: TribeContext, now: () => number = Date.n
         { expiresInMs: ttl },
         { sender: request.sender, senderRole: "daemon" },
       )
+    },
+    wasRead(requestId, owner) {
+      const row = readReceipt.get(requestId, owner) as { seen: number } | null
+      if (row === null) throw new Error(`no open request and source message for ${requestId} owned by ${owner}`)
+      return row.seen === 1
     },
     redue(requestId, owner, dueAtMs) {
       return moveDue.run(dueAtMs, requestId, owner).changes === 1

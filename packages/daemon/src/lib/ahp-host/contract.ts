@@ -111,6 +111,7 @@ export const AHP_SESSION_CODES = [
   // armClocks); the first missed read is AHP_SEAT_ABSENT and ends nothing (@cto 8782f679 row 8).
   "AHP_SEAT_ABSENT",
   "AHP_SEAT_GONE",
+  "SEAT_DID_NOT_ANSWER",
   // @cto 8782f679 row 5: a turn that ran TURN_LONG_MS pages @chief once and runs on; nothing caps it.
   "AHP_TURN_LONG",
   "AHP_TURN_FAILED",
@@ -319,6 +320,8 @@ export class WakeBallGone extends Error {
 export interface SeatWaker {
   /** Store the wake and open its ball, due at `dueAtMs`; resolves with the ball's id once Tribe holds both. */
   wake(seat: AhpSeat, ids: WakeIds, dueAtMs: number): Promise<string>
+  /** Only the seat's own receipt of the wake body counts. Missing evidence throws. */
+  wasRead(seat: AhpSeat, ballId: string): boolean
   /** The turn's deadline moved (a renewal was answered): the ball's due moves with it. Throws WakeBallGone if not open. */
   redue(seat: AhpSeat, ballId: string, dueAtMs: number): void
   /** Settle the ball as the seat, naming how the turn ended. Throws WakeBallGone if not open, or when Tribe cannot write. */

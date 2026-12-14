@@ -166,6 +166,8 @@ interface OpenTurn {
   longPaged?: boolean
   /** The seat called hightea.turn.end for this delivery since the last renewal ask: a sign of life beside presence. */
   touched?: boolean
+  /** Check only on the first renewal. A read error is logged once and leaves this turn on the normal idle rules. */
+  readChecked?: boolean
   /** This host asked a fresh token (auth/required) and no fresh token has come since. */
   renewalAsked?: boolean
   /** The wake ball's id, once Tribe has stored it. */
@@ -280,7 +282,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
    * delivery → how its turn ended and whether it posted a reply, so a late finishTurn is refused with the end it met
    * (oldest forgotten first).
    */
-  const finished = new Map<string, { outcome: string; posted: boolean }>()
+  const finished = new Map<string, { outcome: string; posted: boolean; late?: { seat: string; threadRef: string } }>()
 
   const say = (level: "info" | "error", code: AhpHostCode, text: string) => log[level](`ahp-host: ${code}: ${text}`)
 
@@ -354,7 +356,13 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     clearTimers(turn)
     if (turns.get(turn.deliveryId) === turn) turns.delete(turn.deliveryId)
     tokens.delete(turn.session)
-    if (remember) finished.set(turn.deliveryId, { outcome, posted })
+    if (remember) {
+      finished.set(turn.deliveryId, {
+        outcome,
+        posted,
+        ...(outcome === "SEAT_DID_NOT_ANSWER" ? { late: { seat: turn.seat.seat, threadRef: turn.threadRef } } : {}),
+      })
+    }
     const oldest = finished.size > FINISHED_REMEMBERED ? finished.keys().next().value : undefined
     if (oldest !== undefined) finished.delete(oldest)
     turn.endedAs = outcome
@@ -455,6 +463,31 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     const renew = (recheck: boolean) => {
       if (turns.get(turn.deliveryId) !== turn) return
       try {
+        if (!turn.readChecked) {
+          turn.readChecked = true
+          if (!turn.touched && turn.state === "running") {
+            let read: boolean | undefined
+            try {
+              if (!turn.ballId) throw new Error("missing wake request id")
+              read = waker.wasRead(turn.seat, turn.ballId)
+            } catch (error) {
+              say(
+                "error",
+                "AHP_TURN_DEADLINE_FAILED",
+                `delivery ${turn.deliveryId}: cannot check wake receipt, keeping the turn active: ${describe(error)}`,
+              )
+            }
+            if (read === false) {
+              endWithError(
+                turn,
+                "SEAT_DID_NOT_ANSWER",
+                "SEAT_DID_NOT_ANSWER",
+                `${turn.seat.seat} did not read wake ${turn.ballId} within ten minutes`,
+              )
+              return
+            }
+          }
+        }
         // @cto pmr-1211-D (HIGH): a token is asked only for a seat that shows life, or the Gateway would keep a dead
         // seat's turn running for ever. Life is presence in Tribe, or a hightea.turn.end call for this delivery since
         // the last ask. @cto 8782f679 row 8: two missed reads SEAT_GONE_RECHECK_MS apart end the turn, never one.
@@ -865,7 +898,8 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const finishTurn = async (request: FinishTurnRequest, outcome: TurnOutcome): Promise<FinishTurnResult> => {
     const turn = turns.get(request.deliveryId)
     if (turn === undefined || turn.state === "waking") {
-      const ended = finished.get(request.deliveryId)?.outcome
+      const prior = finished.get(request.deliveryId)
+      const ended = prior?.outcome
       if (ended === "AHP_TURN_REMOVED") {
         throw new HostRefusal(
           "AHP_TURN_REMOVED",
@@ -879,14 +913,16 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         )
       }
       // @cto pmr-1211-D MED 2: "already posted" only for a turn that did post; every other end is named as it was.
-      if (finished.get(request.deliveryId)?.posted === true) {
+      if (prior?.posted === true) {
         throw new HostRefusal("AHP_REPLY_ALREADY_POSTED", `delivery ${request.deliveryId} already posted its reply`)
       }
       if (ended !== undefined) {
-        throw new HostRefusal(
-          "AHP_TURN_ENDED_UNPOSTED",
-          `delivery ${request.deliveryId} ended ${ended}; nothing was posted for it, and its turn is over on this host`,
-        )
+        const late = prior?.late
+        const guidance =
+          late && late.seat === request.caller
+            ? `use your own room_post to reply in ${late.threadRef} if you still have access`
+            : "nothing was posted for it, and its turn is over on this host"
+        throw new HostRefusal("AHP_TURN_ENDED_UNPOSTED", `delivery ${request.deliveryId} ended ${ended}, ${guidance}`)
       }
       throw new HostRefusal(
         "AHP_TURN_UNKNOWN",
@@ -1047,6 +1083,9 @@ export function tribeSeatWaker(api: TribeSend): SeatWaker {
         dueAtMs,
       })
       return Promise.resolve(requestId)
+    },
+    wasRead(seat, ballId) {
+      return requests().wasRead(ballId, seat.seat)
     },
     redue(seat, ballId, dueAtMs) {
       if (!requests().redue(ballId, seat.seat, dueAtMs)) throw new WakeBallGone(ballId)
