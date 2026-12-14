@@ -183,7 +183,13 @@ function declaredCapabilities(): string[] {
     wakeOf: () => "unwakable",
     onChange: () => () => {},
   }
-  const waker: SeatWaker = { wake: async () => "", redue: () => {}, settle: () => {}, settleLeftover: () => 0 }
+  const waker: SeatWaker = {
+    wake: async () => "",
+    redue: () => {},
+    settle: () => {},
+    wasRead: () => true,
+    settleLeftover: () => 0,
+  }
   const tables = createHostTables()
   registerLinkRows(tables)
   createSessionHost({ roster, waker, toolsResource: "https://hightea.example/mcp", log: quiet }).register(tables)
@@ -285,7 +291,7 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
         wakeOf: () => "unwakable",
         onChange: () => () => {},
       },
-      waker: { wake: async () => "", redue: () => {}, settle: () => {}, settleLeftover: () => 0 },
+      waker: { wake: async () => "", redue: () => {}, settle: () => {}, wasRead: () => true, settleLeftover: () => 0 },
       toolsResource: "https://hightea.example/api/mcp/hf-44360",
       log: { info: () => {}, error: () => {} },
     }).register(tables)
@@ -607,6 +613,7 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
       ),
       redue: () => {},
       settle: () => {},
+      wasRead: () => true,
       settleLeftover: () => 0,
     }
     const log = { info: (line: string) => void logs.push(line), error: (line: string) => void logs.push(line) }

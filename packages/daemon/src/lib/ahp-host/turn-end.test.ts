@@ -229,22 +229,24 @@ describe("hightea.turn.end: the seat ends its own Hightea turn (#44360 S2)", () 
 
   it.each(["default", "by id"])("records the owner's delivered %s read without settling the wake", async (route) => {
     const { ballId } = await openTurn()
-    const read = () =>
-      db.prepare("SELECT 1 FROM message_reads WHERE recipient = ? AND message_id = ?").get(SEAT.seat, ballId)
+    const requests = createHostRequests(daemon)
+    const read = () => requests.wasRead(ballId, SEAT.seat)
+    expect(() => requests.wasRead(ballId, "@dev/31")).toThrow("no open request")
+    expect(() => requests.wasRead("missing", SEAT.seat)).toThrow("no open request")
     const args = route === "default" ? {} : { ids: [ballId] }
     await handleToolCall(dev31, TRIBE_COORD_METHODS.fetch, args, makeOpts())
     await handleToolCall(dev30, TRIBE_COORD_METHODS.pending, {}, makeOpts())
     await handleToolCall(dev30, TRIBE_COORD_METHODS.fetch, { ...args, receipt: false }, makeOpts())
-    expect(read()).toBeNull()
+    expect(read()).toBe(false)
     const acknowledgements: Array<() => void> = []
     const result = await handleToolCall(dev30, TRIBE_COORD_METHODS.fetch, args, {
       ...makeOpts(),
       onDelivered: (acknowledge) => acknowledgements.push(acknowledge),
     })
     expect(JSON.stringify(json(result))).toContain(ballId)
-    expect(read()).toBeNull()
+    expect(read()).toBe(false)
     for (const acknowledge of acknowledgements) acknowledge()
-    expect(read()).not.toBeNull()
+    expect(read()).toBe(true)
     expect(openBalls(ballId)).toHaveLength(1)
   })
 
@@ -517,6 +519,7 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
         wake: async () => "b",
         redue: () => {},
         settle: () => {},
+        wasRead: () => true,
         settleLeftover: (outcome) => {
           swept.push(outcome)
           return 2
@@ -582,7 +585,15 @@ describe("the ahp-host plugin publishes its turn ender and sweeps a restart's ba
       const plugin = createAhpHostPlugin({
         dir,
         writeAlert: () => {},
-        sessions: { waker: { wake: async () => "b", redue: () => {}, settle: () => {}, settleLeftover: () => 0 } },
+        sessions: {
+          waker: {
+            wake: async () => "b",
+            redue: () => {},
+            settle: () => {},
+            wasRead: () => true,
+            settleLeftover: () => 0,
+          },
+        },
         link: { log: { info: (line) => logs.push(line), error: (line) => logs.push(line) }, dial: () => socket },
       })
       const dispose = plugin.start({} as TribeClientApi)
