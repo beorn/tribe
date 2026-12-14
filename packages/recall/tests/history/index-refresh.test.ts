@@ -8,7 +8,6 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
-  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -359,7 +358,7 @@ describe("Recall refresh completion", () => {
     }
     expect(indexProjectSources(db, alive).docs).toBe(1)
     expect(indexProjectSources(db, dead).docs).toBe(1)
-    rmSync(dead, { recursive: true, force: true })
+    safeRemoveSync(dead, { within: realpathSync(tmpdir()) })
 
     const result = await rebuildIndex(db, { incremental: true })
 
