@@ -18,6 +18,7 @@ import { IndexWriterBusyError } from "../history/db.ts"
 import type { RecallOptions, RecallResult } from "../history/recall-shared.ts"
 import { RECALL_WALL_MS } from "../history/recall-budget.ts"
 import type { recall } from "../history/search.ts"
+import { VaultDbError } from "../history/vault-fts.ts"
 import { deriveVaultAnchor, type VaultAnchor } from "../history/vault-glossary.ts"
 
 /** Recall outlived its deadline; the message is the line the hook says in its output. */
@@ -36,7 +37,9 @@ export type DeadlineRecall = typeof recall & {
 
 type WorkerRequest = { query: string; options: RecallOptions } | { prompt: string; vaultDb: string }
 type WorkerSuccess = { id: number; ok: true } & ({ result: RecallResult } | { anchor: VaultAnchor | null })
-type WorkerAnswer = WorkerSuccess | { id: number; ok: false; busy: boolean; message: string }
+type WorkerAnswer =
+  | WorkerSuccess
+  | { id: number; ok: false; busy: boolean; message: string; errorName?: string }
 
 /**
  * The anchor and both searches share one deadline. The prompt hook supplies its monotonic start time
@@ -76,6 +79,9 @@ export function createDeadlineRecall(
       pending.delete(answer.id)
       if (answer.ok) waiter.resolve(answer)
       else if (answer.busy) waiter.reject(new IndexWriterBusyError(answer.message))
+      // 45149: the hook's vault skip keys on the class, so the class has to survive the Worker boundary; every
+      // other worker failure keeps the plain Error the hook has always reported.
+      else if (answer.errorName === "VaultDbError") waiter.reject(new VaultDbError(answer.message))
       else waiter.reject(new Error(`recall failed in its worker: ${answer.message}`))
     }
     started.onerror = (event: ErrorEvent) => {

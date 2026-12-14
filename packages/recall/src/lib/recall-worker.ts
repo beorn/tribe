@@ -33,6 +33,9 @@ self.onmessage = async (
       ok: false,
       busy: error instanceof IndexWriterBusyError,
       message: error instanceof Error ? error.message : String(error),
+      // 45149: the class name is what lets the caller rebuild a VaultDbError on its own thread; a plain Error
+      // across the Worker boundary would read as an unrelated failure and fail the whole prompt hook.
+      errorName: error instanceof Error ? error.name : "Error",
     })
   }
 }
