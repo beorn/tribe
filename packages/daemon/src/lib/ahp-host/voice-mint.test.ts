@@ -13,6 +13,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { HostRefusal, type HostContext, type SeatRoster } from "./contract.ts"
+import { requireVoiceEnvFileForBoot, voiceEnvFileFlag } from "../compose/with-config.ts"
 import { registerLinkRows } from "./index.ts"
 import { type LinkSocket, startHostLink } from "./link.ts"
 import { createHostTables } from "./tables.ts"
@@ -174,8 +175,47 @@ describe("#44360: readEnvKeyFromFile", () => {
   })
 })
 
+describe("#44360: --voice-env-file startup declaration contract", () => {
+  it("refuses empty or relative --voice-env-file flags and refuses startup when missing on hab-managed or AHP-joined daemons", () => {
+    expect(voiceEnvFileFlag(undefined)).toBeNull()
+    expect(voiceEnvFileFlag("/hh/main.hab/run/fleet-env/voice")).toBe("/hh/main.hab/run/fleet-env/voice")
+    expect(() => voiceEnvFileFlag("")).toThrow(/--voice-env-file requires an absolute path/u)
+    expect(() => voiceEnvFileFlag("fleet-env/voice")).toThrow(/--voice-env-file requires an absolute path/u)
+    expect(() => voiceEnvFileFlag(true)).toThrow(/--voice-env-file requires an absolute path/u)
+
+    expect(
+      requireVoiceEnvFileForBoot({
+        voiceEnvFilePath: "/hh/main.hab/run/fleet-env/voice",
+        habManaged: true,
+        ahpHostJoined: true,
+      }),
+    ).toBe("/hh/main.hab/run/fleet-env/voice")
+    expect(
+      requireVoiceEnvFileForBoot({
+        voiceEnvFilePath: null,
+        habManaged: false,
+        ahpHostJoined: false,
+      }),
+    ).toBeNull()
+    expect(() =>
+      requireVoiceEnvFileForBoot({
+        voiceEnvFilePath: null,
+        habManaged: true,
+        ahpHostJoined: false,
+      }),
+    ).toThrow(/--voice-env-file is missing/u)
+    expect(() =>
+      requireVoiceEnvFileForBoot({
+        voiceEnvFilePath: null,
+        habManaged: false,
+        ahpHostJoined: true,
+      }),
+    ).toThrow(/--voice-env-file is missing/u)
+  })
+})
+
 describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
-  it("advertises voice-mint@1 and voice-client@1 only when the declared env file holds OPENAI_API_KEY and ignores process.env", async () => {
+  it("logs loudly at startup and on state change when the declared voice env file lacks OPENAI_API_KEY, never falls back to process.env or a default file", async () => {
     const prevEnv = process.env.OPENAI_API_KEY
     process.env.OPENAI_API_KEY = "sk-process-env-must-be-ignored"
     cleanups.push(() => {
@@ -183,7 +223,25 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
       else process.env.OPENAI_API_KEY = prevEnv
     })
 
-    const missingPath = join(tmpdir(), `missing-env-${Date.now()}.env`)
+    // 1. Undeclared envFile: loud startup line, no default file read, no capabilities advertised.
+    const undeclaredErrors: string[] = []
+    const undeclaredTables = createHostTables()
+    const undeclaredVoice = registerVoiceMint(undeclaredTables, {
+      workspaceId: WORKSPACE,
+      roster: makeRoster(),
+      log: { info: () => {}, error: (l) => undeclaredErrors.push(l) },
+    })
+    cleanups.push(() => undeclaredVoice.close())
+    expect(undeclaredErrors).toHaveLength(1)
+    expect(undeclaredErrors[0]).toContain("AHP_VOICE_MINT_OFF")
+    expect(undeclaredErrors[0]).toContain("--voice-env-file")
+    expect(undeclaredErrors[0]).toContain("voice-mint is off")
+    expect(undeclaredTables.capabilities()).toEqual([])
+
+    // 2. Declared envFile missing at startup -> loud line naming the exact file, then state transitions off -> on -> off.
+    const dir = mkdtempSync(join(tmpdir(), "tribe-voice-state-"))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const declaredPath = join(dir, "voice")
     const infos: string[] = []
     const errors: string[] = []
     const tables = createHostTables()
@@ -191,7 +249,7 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
     const voice = registerVoiceMint(tables, {
       workspaceId: WORKSPACE,
       roster: makeRoster(),
-      envFile: missingPath,
+      envFile: declaredPath,
       log: { info: (l) => infos.push(l), error: (l) => errors.push(l) },
       fetch: async () => {
         fetchCalls += 1
@@ -200,33 +258,47 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
     })
     cleanups.push(() => voice.close())
 
+    // Startup wrote exactly one loud line naming the file and that voice-mint is off.
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain("AHP_VOICE_MINT_OFF")
+    expect(errors[0]).toContain(declaredPath)
+    expect(errors[0]).toContain("voice-mint is off")
+
+    // Repeated capability checks while state is unchanged do not spam the log.
     expect(tables.capabilities()).not.toContain(VOICE_MINT_CAPABILITY)
     expect(tables.capabilities()).not.toContain(VOICE_CLIENT_CAPABILITY)
+    expect(errors).toHaveLength(1)
 
     const handler = tables.handler(VOICE_MINT_METHOD)!
     const reply = (await handler(makeMintParams(), makeCtx())) as HostVoiceMintResult
     expect(reply).toEqual({
       kind: "refused",
       code: "VOICE_PROVIDER_UNCONFIGURED",
-      reason: "No OpenAI API key is configured in the host's fleet env file.",
+      reason: "No OpenAI API key is configured in the host's declared voice env file.",
       provider: "openai",
     })
     expect(fetchCalls).toBe(0)
-    expect(errors).toHaveLength(1)
-    expect(errors[0]).toContain("AHP_VOICE_MINT")
-    expect(errors[0]).not.toContain("sk-process-env-must-be-ignored")
+    // 1 startup off line + 1 mint refusal line; never leaks process.env key.
+    expect(errors).toHaveLength(2)
+    expect(errors[1]).toContain("AHP_VOICE_MINT")
+    expect(errors.join("\n")).not.toContain("sk-process-env-must-be-ignored")
 
-    // With a valid env file, both capabilities are declared.
-    const validPath = tempEnvFile(`OPENAI_API_KEY=${SYNTHETIC_KEY}\n`)
-    const tables2 = createHostTables()
-    const voice2 = registerVoiceMint(tables2, {
-      workspaceId: WORKSPACE,
-      roster: makeRoster(),
-      envFile: validPath,
-      log: { info: () => {}, error: () => {} },
-    })
-    cleanups.push(() => voice2.close())
-    expect(tables2.capabilities()).toEqual([VOICE_MINT_CAPABILITY, VOICE_CLIENT_CAPABILITY])
+    // Transition missing -> present: key added to declared file -> loud READY line + capabilities turn ON.
+    writeFileSync(declaredPath, `OPENAI_API_KEY=${SYNTHETIC_KEY}\n`, "utf8")
+    expect(tables.capabilities()).toEqual([VOICE_MINT_CAPABILITY, VOICE_CLIENT_CAPABILITY])
+    expect(infos).toHaveLength(1)
+    expect(infos[0]).toContain("AHP_VOICE_MINT_READY")
+    expect(infos[0]).toContain(declaredPath)
+    expect(infos[0]).not.toContain(SYNTHETIC_KEY)
+
+    // Transition present -> empty: key cleared -> loud OFF line again naming the file + capabilities turn OFF.
+    writeFileSync(declaredPath, "OPENAI_API_KEY=\n", "utf8")
+    expect(tables.capabilities()).toEqual([])
+    expect(errors).toHaveLength(3)
+    expect(errors[2]).toContain("AHP_VOICE_MINT_OFF")
+    expect(errors[2]).toContain(declaredPath)
+    expect(errors[2]).toContain("empty-key")
+    expect(errors[2]).toContain("voice-mint is off")
   })
 
   it("refuses mint when there is no valid call scope, wrong workspace, or unmapped agent, with zero provider calls", async () => {
@@ -273,7 +345,9 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
       expect(errors.length, `${testCase.name} logs one line`).toBe(beforeErrors + 1)
     }
     expect(fetchCalls).toBe(0)
-    expect(infos).toEqual([])
+    // Only the startup AHP_VOICE_MINT_READY info line; no mint succeeded.
+    expect(infos).toHaveLength(1)
+    expect(infos[0]).toContain("AHP_VOICE_MINT_READY")
   })
 
   it("mints once per call, supports client delegation, refuses a second mint (sequential, concurrent, and post-close), and double close is harmless", async () => {
@@ -463,9 +537,9 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
     expect(replies[5]).toMatchObject({ kind: "unknown", step: "close-session" })
     expect(replies[6]).toEqual({ kind: "absent" })
 
-    // Exactly ONE log line per mint (5) and per close (2) = 7 total lines.
+    // 1 startup AHP_VOICE_MINT_READY line + exactly ONE log line per mint (5) and per close (2) = 8 total lines.
     const allLogs = [...infos, ...errors]
-    expect(allLogs).toHaveLength(7)
+    expect(allLogs).toHaveLength(8)
 
     // Key MUST NEVER appear in any reply or log line!
     for (const reply of replies) {

@@ -4,10 +4,12 @@
  * Answers Hightea's `x-hh/voice/mint` and `x-hh/voice/close` for calls targeting a mapped seat of this team, using the
  * OpenAI GPT-Live WebRTC session endpoint (`POST /v1/live/sessions`) and sideband close (`wss://.../attach`).
  *
- * Security & custody invariants (conditions a-e):
- * - (a) Reads `OPENAI_API_KEY` by name from the declared fleet env file (`/hh/.env` by default) at mint/close time,
- *   never from `process.env`, never into any seat environment, message, reply or log. Advertises `voice-mint@1` and
- *   `voice-client@1` only while that env file holds a non-empty `OPENAI_API_KEY`.
+ * Security & custody invariants (conditions a-e, @cto 8634dc29):
+ * - (a) Reads `OPENAI_API_KEY` by name from the consumer's own declared fleet env file (passed via `--voice-env-file`,
+ *   e.g. `/hh/main.hab/run/fleet-env/voice`; never a root `.env` default, never `process.env`, never into any seat
+ *   environment, message, reply or log). Advertises `voice-mint@1` and `voice-client@1` only while that file holds a
+ *   non-empty `OPENAI_API_KEY`, and logs one loud line naming the file whenever the key is missing at startup or on any
+ *   state change (`AHP_VOICE_MINT_OFF` / `AHP_VOICE_MINT_READY`).
  * - (b) Mint returns only the short-lived WebRTC session answer (`providerSessionId`, optional `expiresAt`, `answerSdp`)
  *   for that one call — never the API key.
  * - (c) Validates strict call scope (team `workspaceId`, mapped `agentMemberId`, `roomId`, `callerMemberId`,
@@ -30,8 +32,6 @@ export const VOICE_MINT_CAPABILITY = "voice-mint@1"
 /** hi-ahp-ext VOICE_CLIENT_CAPABILITY: this host supports GPT-Live `"client"` delegation as well as `"responses"`. */
 export const VOICE_CLIENT_CAPABILITY = "voice-client@1"
 
-/** Declared fleet env file on hab1 (pm/about/environment.md § Secrets). */
-export const DEFAULT_FLEET_ENV_PATH = "/hh/.env"
 export const OPENAI_API_KEY_NAME = "OPENAI_API_KEY"
 
 export interface VoiceProviderEndpoints {
@@ -113,7 +113,7 @@ export type VoiceFetch = (input: string, init?: RequestInit) => Promise<Response
 export type VoiceOpenSocket = (url: string, headers: Readonly<Record<string, string>>) => LinkSocket
 
 export interface VoiceMintPluginOptions {
-  /** Path to the declared fleet env file containing `OPENAI_API_KEY` (default `/hh/.env`). */
+  /** Path to the consumer's declared fleet env file containing only `OPENAI_API_KEY` (no default). */
   readonly envFile?: string
   readonly endpoints?: VoiceProviderEndpoints
   readonly fetch?: VoiceFetch
@@ -534,7 +534,7 @@ function parseUpgradeStatus(event: unknown): number | undefined {
  * host tables. Returns a cleanup hook to abort pending close timers when the team stops.
  */
 export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistrationOptions): { close(): void } {
-  const envFile = options.envFile ?? DEFAULT_FLEET_ENV_PATH
+  const envFile = options.envFile?.trim() ? options.envFile.trim() : undefined
   const endpoints = options.endpoints ?? GPT_LIVE_ENDPOINTS
   const fetchImpl: VoiceFetch = options.fetch ?? ((input, init) => fetch(input, init))
   const openSocket: VoiceOpenSocket = options.openSocket ?? defaultOpenSocket
@@ -601,7 +601,45 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
     log[level](`ahp-host: AHP_VOICE_CLOSE: ${parts.join(" ")}`)
   }
 
-  const hasKey = () => readEnvKeyFromFile(envFile, OPENAI_API_KEY_NAME).ok
+  type KeyCheck = EnvKeyRead | { readonly ok: false; readonly reason: "undeclared" }
+  let lastKeyState: string | undefined
+
+  /**
+   * Read `OPENAI_API_KEY` from the declared consumer fleet env file and report startup / state transitions loudly:
+   * missing key is never silent (@cto 8634dc29 item 2).
+   */
+  const checkKeyState = (): KeyCheck => {
+    if (envFile === undefined) {
+      const state = "missing:undeclared"
+      if (state !== lastKeyState) {
+        lastKeyState = state
+        log.error(
+          "ahp-host: AHP_VOICE_MINT_OFF: no voice env file declared (--voice-env-file); voice-mint is off (voice-mint@1 not advertised)",
+        )
+      }
+      return { ok: false, reason: "undeclared" }
+    }
+    const read = readEnvKeyFromFile(envFile, OPENAI_API_KEY_NAME)
+    const state = read.ok ? "present" : `missing:${read.reason}`
+    if (state !== lastKeyState) {
+      lastKeyState = state
+      if (read.ok) {
+        log.info(
+          `ahp-host: AHP_VOICE_MINT_READY: ${envFile} holds ${OPENAI_API_KEY_NAME}; voice-mint is on (voice-mint@1, voice-client@1)`,
+        )
+      } else {
+        log.error(
+          `ahp-host: AHP_VOICE_MINT_OFF: ${envFile} has no ${OPENAI_API_KEY_NAME} (${read.reason}); voice-mint is off (voice-mint@1 not advertised)`,
+        )
+      }
+    }
+    return read
+  }
+
+  // Startup check: report loudly right away if the declared file or key is absent.
+  checkKeyState()
+
+  const hasKey = () => checkKeyState().ok
 
   tables.capability({ capability: VOICE_MINT_CAPABILITY, enabled: hasKey })
   tables.capability({ capability: VOICE_CLIENT_CAPABILITY, enabled: hasKey })
@@ -903,8 +941,8 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
       }
     }
 
-    // Condition (a): read OPENAI_API_KEY by name from the declared fleet env file at mint time.
-    const keyRead = readEnvKeyFromFile(envFile, OPENAI_API_KEY_NAME)
+    // Condition (a): read OPENAI_API_KEY by name from the consumer's declared fleet env file at mint time.
+    const keyRead = checkKeyState()
     if (!keyRead.ok) {
       logMint("error", scope.workspaceId, scope.sessionKey, "refused", {
         code: "VOICE_PROVIDER_UNCONFIGURED",
@@ -913,7 +951,7 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
       return {
         kind: "refused",
         code: "VOICE_PROVIDER_UNCONFIGURED",
-        reason: "No OpenAI API key is configured in the host's fleet env file.",
+        reason: "No OpenAI API key is configured in the host's declared voice env file.",
         provider: "openai",
       }
     }
@@ -992,7 +1030,7 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
       return { kind: "absent" }
     }
 
-    const keyRead = readEnvKeyFromFile(envFile, OPENAI_API_KEY_NAME)
+    const keyRead = checkKeyState()
     if (!keyRead.ok) {
       logClose("error", scope.workspaceId, scope.sessionKey, "unknown", { reason_code: keyRead.reason })
       return {

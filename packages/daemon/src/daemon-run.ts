@@ -18,6 +18,9 @@ import { accountlyPlugin } from "./lib/accountly-plugin.ts"
 import { hookLatencyPlugin } from "./lib/hook-latency-plugin.ts"
 import { ahpHostPlugins } from "./lib/ahp-host/index.ts"
 import { seatLane } from "./lib/ahp-host/seat-lane.ts"
+import { ahpHostStateDir, hasHostState } from "tribe-wire/lib/ahp-host-join"
+import { HAB_SERVICE_NAME_ENV } from "tribe-wire/lib/hab-session-env"
+import { requireVoiceEnvFileForBoot } from "./lib/compose/with-config.ts"
 import type { TribePluginHandle } from "./lib/plugin-api.ts"
 
 import {
@@ -226,6 +229,21 @@ if (configShape.config.identityVerifierPath) {
   }
 }
 
+// #44360 (@cto 8634dc29): a hab-managed or AHP-joined daemon must receive its consumer-scoped voice env file path via
+// `--voice-env-file` (no default `/hh/.env`); a missing declaration refuses startup by name before anything binds.
+let voiceEnvFilePath: string | null = null
+try {
+  voiceEnvFilePath = requireVoiceEnvFileForBoot({
+    voiceEnvFilePath: configShape.config.voiceEnvFilePath,
+    habManaged: Boolean(process.env[HAB_SERVICE_NAME_ENV]?.trim()),
+    ahpHostJoined: !process.env.TRIBE_NO_PLUGINS && hasHostState(ahpHostStateDir()),
+  })
+} catch (error) {
+  log.error?.(error instanceof Error ? error.message : String(error))
+  await rootScope[Symbol.asyncDispose]()
+  process.exit(1)
+}
+
 // #44841: a non-election bind failure is reported through the broadcast half,
 // which this synchronous pipe produces further down. The error is delivered on
 // a later loop turn — after the pipe has returned — so the slot is filled by
@@ -390,6 +408,7 @@ const tribe = withRuntime<typeof withSignalsShape>({
         ...ahpHostPlugins({
           lane: (team) => seatLane({ dir: team.dir, log: seatLog, localAgentId: team.localAgentId }),
           socket: partialShape.config.socketPath,
+          ...(voiceEnvFilePath === null ? {} : { voice: { envFile: voiceEnvFilePath } }),
         }),
       ],
   expectedMemberCount: () => getExpectedMembers()?.byName.size,

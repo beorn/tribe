@@ -161,9 +161,11 @@ export const AHP_SESSION_CODES = [
   "AHP_CHAT_READ_TIMEOUT",
   "AHP_CHAT_READ_UNREACHABLE",
   "AHP_CHAT_READ_UNREADABLE",
-  // #44360 (@cto 12281821): one sanitized log line per x-hh/voice/mint and x-hh/voice/close (voice-mint.ts).
+  // #44360 (@cto 12281821 / 8634dc29): sanitized per-mint/close lines and loud voice-mint ready/off state lines (voice-mint.ts).
   "AHP_VOICE_MINT",
   "AHP_VOICE_CLOSE",
+  "AHP_VOICE_MINT_READY",
+  "AHP_VOICE_MINT_OFF",
 ] as const
 /** The link's own log lines (`ahp-host: <CODE>: …`); the terminal ones also raise a health alert. */
 export const AHP_LINK_CODES = [
