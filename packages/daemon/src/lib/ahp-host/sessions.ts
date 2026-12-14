@@ -166,7 +166,7 @@ interface OpenTurn {
   longPaged?: boolean
   /** The seat called hightea.turn.end for this delivery since the last renewal ask: a sign of life beside presence. */
   touched?: boolean
-  /** A renewal may re-arm the clocks, but the unread decision runs only once. */
+  /** Check only on the first renewal. A read error is logged once and leaves this turn on the normal idle rules. */
   readChecked?: boolean
   /** This host asked a fresh token (auth/required) and no fresh token has come since. */
   renewalAsked?: boolean
