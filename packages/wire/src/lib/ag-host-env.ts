@@ -28,6 +28,9 @@ export const AG_HOST_LAUNCH_GENERATION_ENV = "AG_HOST_LAUNCH_GENERATION"
  */
 export const AG_HOST_MCP_FORWARD_ENV_KEYS_ENV = "AG_HOST_MCP_FORWARD_ENV_KEYS"
 
+/** Comma-separated names a host asks Ag to preserve through the launch credential strip. */
+export const AG_LAUNCH_ALLOW_CREDENTIALS_ENV = "AG_LAUNCH_ALLOW_CREDENTIALS"
+
 /**
  * The host's own command-line name, so Ag can point a user at a verb the host
  * owns without spelling the host. Absent means no host named one.
