@@ -233,6 +233,7 @@ export function parseMcpAnswer(text: string): unknown {
         continue
       }
     }
+    // silent-fallback-allow: caller refuses loudly with AHP_DOOR_UNREADABLE when parseMcpAnswer returns undefined
     return undefined
   }
 }
