@@ -451,12 +451,26 @@ export const githubPlugin: TribePluginApi = {
 
     const ac = new AbortController()
     const timers = createTimers(ac.signal)
+    let budgetResetRetry: ReturnType<typeof timers.setTimeout> | undefined
     const ticker = startSingleFlightTicker({
       name: "github-watchlist-poll",
       intervalMs: GITHUB_WATCHLIST_POLL_INTERVAL_MS,
       run: async () => {
-        await poller.pollOnce()
+        const tick = await poller.pollOnce()
         persistGitHubResponseCache(responseCachePath)
+        // A starved poller that read the reset instant off the free probe retries just past it,
+        // instead of waiting for the next 10-minute tick that usually lands after another
+        // anonymous caller on the shared IP has taken the fresh window (#45104).
+        if (tick.retryAtMs !== undefined) {
+          if (budgetResetRetry !== undefined) timers.clearTimeout(budgetResetRetry)
+          budgetResetRetry = timers.setTimeout(
+            () => {
+              budgetResetRetry = undefined
+              void ticker.tick()
+            },
+            Math.max(0, tick.retryAtMs - Date.now()) + 2_000,
+          )
+        }
         if (progressPath === undefined) return
         try {
           atomicWriteFileSync(progressPath, "", 0o600)

@@ -26,7 +26,11 @@ import {
   persistGitHubResponseCache,
 } from "./github-plugin.ts"
 import { openGitHubWatchlistCursorStore } from "./github-watchlist-cursor-store.ts"
-import { createWatchlistPoller, type WatchlistFetchResult } from "./github-watchlist-poller.ts"
+import {
+  createWatchlistPoller,
+  GITHUB_RATE_LIMIT_RESET_GRACE_MS,
+  type WatchlistFetchResult,
+} from "./github-watchlist-poller.ts"
 
 const T0 = Date.parse("2026-12-10T16:00:00Z")
 let dir = ""
@@ -285,6 +289,70 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
       "poll-failed:firing",
       "poll-failed:resolved",
     ])
+  })
+
+  it("waits for the reset the probe names and reads the fresh window without paging", async () => {
+    const clock = { now: T0 }
+    const resetAtMs = T0 + 600_000
+    let remaining = 0
+    const { poller, watchlistPath } = makePoller(
+      (path) =>
+        path === "/rate_limit"
+          ? {
+              status: 200,
+              data: { resources: { core: { remaining, limit: 60, reset: Math.floor(resetAtMs / 1_000) } } },
+              remaining,
+            }
+          : { ...openIssue(path), remaining },
+      clock,
+    )
+    addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#287", owner: "@dev/15", operatorFollows: false })
+
+    // A starved slot with a known reset waits for it instead of paging after three slots.
+    const waited = await poller.pollOnce()
+    expect(waited.skipped).toBe(true)
+    expect(waited.retryAtMs).toBe(resetAtMs + GITHUB_RATE_LIMIT_RESET_GRACE_MS)
+    expect(incidentLines).toEqual([])
+
+    // The retry lands just past the reset, reads the daily item, and sends nothing: one page per
+    // genuinely starved window, never for a spell that the next hour heals (#45104).
+    remaining = 60
+    clock.now = waited.retryAtMs ?? 0
+    const fresh = await poller.pollOnce()
+    expect(fresh.skipped).toBe(false)
+    expect(fresh.polledItems).toBe(1)
+    expect(incidentLines.filter((line) => line.state === "firing")).toEqual([])
+  })
+
+  it("pages once when the fresh window after the reset is taken too", async () => {
+    const clock = { now: T0 }
+    const resetAtMs = T0 + 600_000
+    const { poller, watchlistPath } = makePoller(
+      (path) =>
+        path === "/rate_limit"
+          ? {
+              status: 200,
+              data: { resources: { core: { remaining: 0, limit: 60, reset: Math.floor(resetAtMs / 1_000) } } },
+              remaining: 0,
+            }
+          : { ...openIssue(path), remaining: 0 },
+      clock,
+    )
+    addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#287", owner: "@dev/15", operatorFollows: false })
+
+    const waited = await poller.pollOnce()
+    expect(incidentLines).toEqual([])
+
+    // The retry finds the fresh hour already spent by another anonymous caller: that is the one
+    // state worth a page, and it names the budget rather than a 30-minute spell.
+    clock.now = waited.retryAtMs ?? 0
+    const retried = await poller.pollOnce()
+    expect(retried.skipped).toBe(true)
+    expect(retried.retryAtMs).toBeUndefined()
+    expect(incidentLines.map((line) => `${line.condition}:${line.state}:${line.owner}`)).toEqual([
+      "poll-failed:firing:@chief",
+    ])
+    expect(incidentLines[0]?.summary).toBe("github watchlist starved across the shared budget reset (0/60 left)")
   })
 
   it("reads a pollIntervalMs item only when due, and an idle tick neither probes the budget nor pages", async () => {
