@@ -25,13 +25,13 @@ import {
 import { readFileSync } from "node:fs"
 import { oneShotRegisterParams, readLaunchInboxTargetFromEnvironment, resolveLaunchSeat } from "../launch-seat.ts"
 import { readUnverifiedTokenClaims } from "../lib/identity-token.ts"
+import { callHostDoor, readAnswer, resolveHostDoor } from "../lib/agents-host-door.ts"
 import { withCliDaemonClient } from "./daemon-client.ts"
 import { writeJsonStdout } from "./json-output.ts"
 import { mcpJsonContent } from "./mcp-json-content.ts"
 
 /** The daemon handlers `tribe hightea ...` / `tribe ahp turn-end` call (handlers.ts TRIBE_COORD_METHODS). */
 const TURN_END_METHOD = "tribe.hightea.turn.end"
-const CHAT_READ_METHOD = "tribe.hightea.chat.read"
 
 export interface AhpJoinIo {
   out(line: string): void
@@ -180,8 +180,40 @@ async function callTurnEndAsSeat(params: Record<string, unknown>): Promise<Recor
   return callAsSeat(TURN_END_METHOD, params, "nothing was ended")
 }
 
-async function callChatReadAsSeat(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-  return callAsSeat(CHAT_READ_METHOD, params, "nothing was read")
+/**
+ * #40198 (@cto/hightea b96e0fe5 GO): read through this computer's own Hightea host door — the seat's own launch
+ * token, loopback only, a loud refusal when the door is not there. No second Hightea host, no own turn, no daemon
+ * round trip. `--team` must name the team this computer's host is joined to; a different team is refused by name
+ * rather than silently read from the wrong workspace.
+ */
+async function readViaAgentsHostDoor(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const op = typeof params.op === "string" ? params.op : ""
+  const resolved = resolveHostDoor()
+  if (!resolved.ok) return { error: resolved.detail, code: resolved.code }
+  const asked = params.team === undefined ? undefined : String(params.team)
+  if (asked !== undefined && asked !== resolved.target.workspaceId) {
+    return {
+      error:
+        `AHP_DOOR_TEAM_MISMATCH: this computer's Hightea host serves ${resolved.target.workspaceId}, not ${asked}; ` +
+        "a seat reads the team its own host is joined to",
+      code: "AHP_DOOR_TEAM_MISMATCH",
+    }
+  }
+  const bounded: Record<string, unknown> = {
+    ...(params.roomId === undefined ? {} : { roomId: params.roomId }),
+    ...(params.limit === undefined ? {} : { limit: params.limit }),
+    ...(params.before === undefined ? {} : { before: params.before }),
+  }
+  const tool = op === "rooms" ? "room_list" : op === "room" ? "room_read" : "thread_read"
+  const toolArgs =
+    op === "rooms"
+      ? {}
+      : op === "room"
+        ? bounded
+        : { ...bounded, ...(params.messageId === undefined ? {} : { messageId: params.messageId }) }
+  const answer = await callHostDoor(tool, toolArgs)
+  if (!answer.ok) return { error: answer.detail, code: answer.code }
+  return readAnswer(op, answer.value)
 }
 
 /** Returns the exit code. */
@@ -352,7 +384,7 @@ export async function runHighteaRead(
   }
   let answer: Record<string, unknown>
   try {
-    answer = await (options.call ?? callChatReadAsSeat)(params)
+    answer = await (options.call ?? readViaAgentsHostDoor)(params)
   } catch (error) {
     const code = error instanceof TurnEndRefusal ? error.code : "AHP_CHAT_READ_FAILED"
     return refuse(code, `${code}: ${error instanceof Error ? error.message : String(error)}`, 1)
