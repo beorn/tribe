@@ -31,7 +31,7 @@ import {
 import { mergeRecallResults, recall } from "../history/search.ts"
 import type { RecallOptions, RecallPhase, RecallResult } from "../history/recall-shared.ts"
 import { deriveVaultAnchor, type VaultAnchor } from "../history/vault-glossary.ts"
-import type { VaultQuery } from "../history/vault-fts.ts"
+import { VaultDbError, type VaultQuery } from "../history/vault-fts.ts"
 import { RecallDeadlineError } from "./recall-deadline.ts"
 import { RECALL_WALL_MS } from "../history/recall-budget.ts"
 // Envelope framing primitives live in the shared library. Re-exported here so
@@ -395,18 +395,28 @@ async function runRecallInjection(
   // is to search, not to explain the skip); any other short prompt needs an identifier, by its regex shape
   // (prompt-filter.ts) or by the anchor's.
   const promptHasSalience = timeStep(steps, "classify", () => hasSalience(prompt))
+  // Carried in the result, so every caller (the hook library path and the daemon) can say what was skipped.
+  const skippedSteps: Record<string, string> = {}
   let anchor: VaultAnchor | null
   try {
     anchor = await timeStepAsync(steps, "anchor", () => Promise.resolve(deriveVaultAnchorImpl(prompt, vaultDb)))
   } catch (error) {
-    if (!(error instanceof RecallDeadlineError)) throw error
-    const line = `${error.message}: the vault anchor did not finish`
-    return {
-      skipped: false,
-      additionalContext: line,
-      newKeys: [],
-      turn: store.turn(),
-      skippedSteps: { anchor: line },
+    if (error instanceof VaultDbError) {
+      // A vault that cannot be opened is a skipped leg, not a failed prompt: the transcript search
+      // still answers, and the hook's warning row names the vault it could not use.
+      skippedSteps.anchor = error.message
+      anchor = null
+    } else if (error instanceof RecallDeadlineError) {
+      const line = `${error.message}: the vault anchor did not finish`
+      return {
+        skipped: false,
+        additionalContext: line,
+        newKeys: [],
+        turn: store.turn(),
+        skippedSteps: { anchor: line },
+      }
+    } else {
+      throw error
     }
   }
   const questionShape = /[?]|^\s*(?:what|which|where|how|why|when|who)\b/i.test(prompt)
@@ -421,8 +431,6 @@ async function runRecallInjection(
     return { skipped: true, reason: "low_salience" }
   }
 
-  // Carried in the result, so every caller (the hook library path and the daemon) can say what was skipped.
-  const skippedSteps: Record<string, string> = {}
   const withSkippedSteps = <R extends RunInjectDeltaResult>(result: R): R =>
     Object.keys(skippedSteps).length > 0 ? { ...result, skippedSteps } : result
 
@@ -474,12 +482,18 @@ async function runRecallInjection(
     try {
       vaultCall = await call("recall_vault", anchor.query, VAULT_PHASES)
     } catch (error) {
-      if (!(error instanceof RecallDeadlineError)) throw error
-      // Said in the hook output, not only its log: the turn runs without recall, and the reader should know why. The
-      // line keeps the deadline's own words first, the prefix the eval's reader keys on (tools/recall-eval-hook.ts).
-      const line = `${error.message}: the vault search for "${anchor.query}" did not finish, so nothing was searched after it`
-      skippedSteps.recall_vault = line
-      return withSkippedSteps({ skipped: false, additionalContext: line, newKeys: [], turn })
+      if (error instanceof VaultDbError) {
+        skippedSteps.recall_vault = error.message
+        vaultCall = null
+      } else if (error instanceof RecallDeadlineError) {
+        // Said in the hook output, not only its log: the turn runs without recall, and the reader should know why. The
+        // line keeps the deadline's own words first, the prefix the eval's reader keys on (tools/recall-eval-hook.ts).
+        const line = `${error.message}: the vault search for "${anchor.query}" did not finish, so nothing was searched after it`
+        skippedSteps.recall_vault = line
+        return withSkippedSteps({ skipped: false, additionalContext: line, newKeys: [], turn })
+      } else {
+        throw error
+      }
     }
   }
 
