@@ -890,6 +890,8 @@ export interface IndexResult {
   docs: number
   claudeMd: number
   research: number
+  /** 45130: doc rows dropped because their project (worktree) path no longer exists, and how many paths. */
+  removedProjectDocs: { paths: number; rows: number }
   codexSessions?: number
   codexMessages?: number
   codexSkipped?: number
@@ -1545,6 +1547,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     docs: 0,
     claudeMd: 0,
     research: 0,
+    removedProjectDocs: { paths: 0, rows: 0 },
   }
 
   if (!options.path && stoppedAtBudget === undefined) {
@@ -1570,6 +1573,10 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
       projectSourceResult.claudeMd += res.claudeMd
       projectSourceResult.research += res.research
     }
+
+    // 45130: a removed worktree is never walked again, so indexDocs' per-project reconcile cannot see
+    // its rows; drop docs whose project path no longer exists here, once per complete project pass.
+    projectSourceResult.removedProjectDocs = pruneRemovedProjectDocs(db)
 
     // Prune unreferenced sessions after all sources (Claude + Codex) have been indexed
     if (!options.incremental && !options.path) {
@@ -1966,6 +1973,50 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     if (!activeSourceIds.has(sourceId)) remove.run(sourceId, projectPath)
   }
   return count
+}
+
+/** False only when the path is definitely gone; an unreadable path keeps its rows and fails loudly. */
+function projectPathExists(projectPath: string): boolean {
+  try {
+    fs.statSync(projectPath)
+    return true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT" || code === "ENOTDIR") return false
+    throw new Error(`recall docs prune: cannot tell whether project ${projectPath} exists`, { cause: error })
+  }
+}
+
+/**
+ * Drop doc rows whose project path no longer exists (#45130).
+ *
+ * Doc rows are keyed to the project path they were read from, and indexDocs reconciles only the
+ * projects a run walks. A deleted worktree is never walked again, so its rows used to stay
+ * searchable forever — one README per historical worktree. A complete project-source pass now
+ * removes them with their mtime keys. New rows always carry an absolute resolved path, so a
+ * relative one cannot be re-walked either and is removed with the missing paths.
+ */
+export function pruneRemovedProjectDocs(db: Database): { paths: number; rows: number } {
+  const projects = db
+    .prepare("SELECT DISTINCT project_path FROM content WHERE content_type = 'doc' AND project_path IS NOT NULL")
+    .all() as Array<{ project_path: string }>
+  const countRows = db.prepare("SELECT COUNT(*) AS n FROM content WHERE content_type = 'doc' AND project_path = ?")
+  const removeMeta = db.prepare(
+    "DELETE FROM index_meta WHERE key IN (SELECT 'mtime:doc:' || source_id FROM content WHERE content_type = 'doc' AND project_path = ?)",
+  )
+  const removeRows = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND project_path = ?")
+
+  let paths = 0
+  let rows = 0
+  for (const { project_path: projectPath } of projects) {
+    if (path.isAbsolute(projectPath) && projectPathExists(projectPath)) continue
+    const { n } = countRows.get(projectPath) as { n: number }
+    removeMeta.run(projectPath)
+    removeRows.run(projectPath)
+    paths++
+    rows += n
+  }
+  return { paths, rows }
 }
 
 /** A folder's agent instruction file: AGENTS.md, or a CLAUDE.md where one remains (hh 26133). */

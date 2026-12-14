@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -45,7 +46,7 @@ vi.mock("../../src/history/vault-fts.ts", async (original) => ({
 vi.mock("../../src/history/vault-embed-index.ts", () => ({ runVaultEmbedPass: vi.fn(), runVaultEmbedSeed: vi.fn() }))
 const { runVaultEmbedPass } = await import("../../src/history/vault-embed-index.ts")
 
-const { rebuildIndex, indexSessionFile } = await import("../../src/history/indexer")
+const { rebuildIndex, indexProjectSources, indexSessionFile } = await import("../../src/history/indexer")
 const { cmdIndex, RECALL_INDEX_BUSY_EXIT } = await import("../../src/lib/sessions")
 const { ensureProjectSourcesIndexed, ProjectSourcesBusyError } = await import("../../src/history/project-sources")
 const { closeDb, getDb, initSchema, getIndexMeta, setIndexMeta } = await import("../../src/history/db")
@@ -343,6 +344,31 @@ describe("Recall refresh completion", () => {
     const prior = getIndexMeta(db, "last_rebuild")
     await expect(rebuildIndex(db, { incremental: true, projectRoot: missingProject })).rejects.toThrow(missingProject)
     expect(getIndexMeta(db, "last_rebuild")).toBe(prior)
+  })
+
+  /** @failure A deleted worktree's docs stayed searchable forever, one copy per dead path (45130). */
+  test("an index pass drops doc rows whose project path no longer exists", async () => {
+    const alive = join(root, "alive-project")
+    const dead = join(root, "dead-project")
+    for (const [dir, word] of [
+      [alive, "aliveword"],
+      [dead, "deadword"],
+    ] as const) {
+      mkdirSync(join(dir, "docs"), { recursive: true })
+      writeFileSync(join(dir, "docs", "README.md"), `# ${word}\n\n${word} body\n`)
+    }
+    expect(indexProjectSources(db, alive).docs).toBe(1)
+    expect(indexProjectSources(db, dead).docs).toBe(1)
+    rmSync(dead, { recursive: true, force: true })
+
+    const result = await rebuildIndex(db, { incremental: true })
+
+    expect(result.removedProjectDocs).toEqual({ paths: 1, rows: 1 })
+    expect(db.prepare("SELECT project_path, title FROM content WHERE content_type = 'doc'").all()).toEqual([
+      { project_path: alive, title: "aliveword" },
+    ])
+    expect(db.prepare("SELECT title FROM content_fts WHERE content_fts MATCH ?").all("deadword")).toEqual([])
+    expect(db.prepare("SELECT COUNT(*) AS n FROM index_meta WHERE key LIKE 'mtime:doc:%'").get()).toEqual({ n: 1 })
   })
 
   /** @failure Retired Claude session sources silently repopulated dead content types. */
