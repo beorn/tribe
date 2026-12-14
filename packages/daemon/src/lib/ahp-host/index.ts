@@ -75,6 +75,7 @@ import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poste
 import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
 import { registerHostLists } from "./host-lists.ts"
+import { registerVoiceMint, type VoiceMintPluginOptions } from "./voice-mint.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
 import { publishTurnEnder } from "./turn-end.ts"
@@ -201,6 +202,8 @@ export interface AhpHostPluginOptions {
   readonly rescanMs?: number
   /** #44572 S3 test seams for the pairing (pairing.ts): its fetch, clock, sleep and machine label. */
   readonly pairing?: Partial<Pick<PairingDeps, "fetch" | "now" | "sleep" | "hostName">>
+  /** #44360 (@cto 12281821) test seams for voice mint/close (voice-mint.ts): envFile, fetch, openSocket, endpoints. */
+  readonly voice?: VoiceMintPluginOptions
 }
 
 /** hi-ahp-ext COMPUTER_PAIRING_CAPABILITY and COMPUTER_PAIRING_OPERATION. */
@@ -625,11 +628,13 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     let link: HostLink | undefined
     let unwatchAliases: (() => void) | undefined
     let unwatchAgents: (() => void) | undefined
+    let voiceMint: { close(): void } | undefined
     const cleanup = () => {
       unwatchAgents?.()
       unwatchAliases?.()
       withdrawChatRead?.()
       withdraw?.()
+      voiceMint?.close()
       ownTurn?.dropAll()
       link?.stop()
       host.linkChanged(false)
@@ -663,6 +668,13 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       host.register(tables)
       // #44621: the relayed list asks (a Tribe host shares no lists), answered for this team's workspace.
       registerHostLists(tables, record.workspaceId)
+      // #44360 (@cto 12281821): voice session mint and close for calls to this team's mapped seats.
+      voiceMint = registerVoiceMint(tables, {
+        workspaceId: record.workspaceId,
+        roster: roster ?? NO_SEATS,
+        log: teamLog,
+        ...options.voice,
+      })
       for (const register of options.registrations ?? []) register(tables)
       for (const register of lane?.registrations ?? []) register(tables)
       // #44572 S3 (computer-pairing@1): a pair op on this team's link pairs another team of this origin. Refusals answer

@@ -8,6 +8,7 @@
  */
 
 import { readFileSync } from "node:fs"
+import { isAbsolute } from "node:path"
 import { parseArgs } from "node:util"
 import { createLogger } from "loggily"
 import { resolveSocketPath } from "tribe-wire/lib/socket"
@@ -47,6 +48,11 @@ export interface TribeConfig {
    * The daemon loads and checks it at boot (identity-verifier.ts) and refuses startup naming the path.
    */
   readonly identityVerifierPath?: string | null
+  /**
+   * #44360 (@cto 8634dc29): consumer-scoped fleet env file holding only OPENAI_API_KEY (e.g.
+   * `/hh/main.hab/run/fleet-env/voice`), passed from hab config via `--voice-env-file`. Never defaulted to `/hh/.env`.
+   */
+  readonly voiceEnvFilePath?: string | null
   /** Habitat policy owner for a verified duplicate launch. Unset outside a managed habitat. */
   readonly duplicateIncidentOwner?: string
   /** Observe verified successors before allowing a targeted yield notice. */
@@ -169,6 +175,40 @@ function identityVerifierFlag(value: string | boolean | undefined): string | nul
   return value
 }
 
+/**
+ * #44360 (@cto 8634dc29): `--voice-env-file` must name an absolute path to the consumer's declared fleet env file
+ * (never defaulted to `/hh/.env`). A bare, empty, or relative flag is refused before anything binds.
+ */
+export function voiceEnvFileFlag(value: string | boolean | undefined): string | null {
+  if (value === undefined) return null
+  if (typeof value !== "string" || value.trim().length === 0 || !isAbsolute(value)) {
+    throw new Error(
+      `--voice-env-file requires an absolute path to the consumer's declared fleet env file; received ${JSON.stringify(value)}`,
+    )
+  }
+  return value
+}
+
+/**
+ * #44360 (@cto 8634dc29): a hab-managed or AHP-joined Tribe daemon must have `--voice-env-file` declared by hab config;
+ * a missing declaration refuses startup by name instead of falling back to `/hh/.env`.
+ */
+export function requireVoiceEnvFileForBoot(input: {
+  readonly voiceEnvFilePath: string | null | undefined
+  readonly habManaged: boolean
+  readonly ahpHostJoined: boolean
+}): string | null {
+  if (typeof input.voiceEnvFilePath === "string" && input.voiceEnvFilePath.length > 0) {
+    return input.voiceEnvFilePath
+  }
+  if (input.habManaged || input.ahpHostJoined) {
+    throw new Error(
+      "Refusing to start: --voice-env-file is missing (declare a consumer-scoped fleet env file such as /hh/main.hab/run/fleet-env/voice in hab config; there is no default env file)",
+    )
+  }
+  return null
+}
+
 function readOperatorCapabilityFromInheritedFd(fdRaw: string | undefined): string | null {
   if (fdRaw === undefined) return null
   const fd = Number(fdRaw)
@@ -202,6 +242,7 @@ export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) =
         // bindVaultDb applies it, so this is the option carried through, not a second resolver.
         "vault-db": { type: "string" },
         "identity-verifier": { type: "string" },
+        "voice-env-file": { type: "string" },
         "focus-poll-ms": { type: "string", default: process.env.TRIBE_FOCUS_POLL_MS ?? "60000" },
         "summary-poll-ms": { type: "string", default: process.env.TRIBE_SUMMARY_POLL_MS ?? "120000" },
         "summarizer-model": { type: "string", default: process.env.TRIBE_SUMMARIZER_MODEL ?? "off" },
@@ -243,6 +284,7 @@ export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) =
       recallDbPath: resolveRecallDbPath(daemonArgs["recall-db"] as string | undefined),
       ...vaultDbConfig(classifyVaultDbFlag(daemonArgs["vault-db"])),
       identityVerifierPath: identityVerifierFlag(daemonArgs["identity-verifier"]),
+      voiceEnvFilePath: voiceEnvFileFlag(daemonArgs["voice-env-file"]),
       duplicateIncidentOwner: duplicateIncidentOwner?.trim(),
       duplicateYieldMode,
       unverifiedSendRoute: unverifiedSendRoute?.trim(),
