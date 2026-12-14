@@ -5105,8 +5105,14 @@ export function withDispatcher<
       socketToClient.set(sock, connId)
       onActiveClient()
 
-      const parse = createLineParser((msg: JsonRpcMessage) => {
-        if (!isRequest(msg)) return
+      // #44809 (@cto ruling eb6632f5): a request that arrives before this socket's register has settled used to be
+      // judged as a `pending-<connId>` and refused for a right it was about to have - the live page refusals came from
+      // sockets with no register row yet. While the client is still unidentified, requests on this connection are
+      // dispatched one after another, so register settles before the first send is judged with the identity it got.
+      // An identified connection keeps the old concurrent path.
+      let unidentified: Promise<void> = Promise.resolve()
+      const dispatchRequest = (msg: JsonRpcMessage): Promise<void> => {
+        if (!isRequest(msg)) return Promise.resolve()
         // 39440 — a mailbox acknowledgement queued by the handler runs only
         // after this response's bytes were accepted by the caller's socket. A
         // one-shot CLI that hit its 10 s daemon-call deadline has closed (and
@@ -5114,7 +5120,7 @@ export function withDispatcher<
         // and the rows it never saw stay unread instead of retiring silently.
         const acknowledgeOnDelivery: Array<() => void> = []
         // Slow-method timing covers this path and the MCP tools/call path.
-        void handleRequest(msg, connId, acknowledgeOnDelivery)
+        return handleRequest(msg, connId, acknowledgeOnDelivery)
           .then((response) => {
             deliverResponseThenAcknowledge(sock, response, acknowledgeOnDelivery, {
               onWithheld: (reason, writeErrorCode) => {
@@ -5149,6 +5155,15 @@ export function withDispatcher<
             log.error?.(`request ${msg.method} failed on connection ${connId}`, { error })
             sock.destroy()
           })
+      }
+
+      const parse = createLineParser((msg: JsonRpcMessage) => {
+        if (!isRequest(msg)) return
+        if (clients.get(connId)?.role === "pending") {
+          unidentified = unidentified.then(() => dispatchRequest(msg))
+          return
+        }
+        void dispatchRequest(msg)
       })
 
       sock.on("data", parse)
