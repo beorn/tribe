@@ -75,18 +75,20 @@ describe("callTribeTool send whose deadline passes before the daemon answers (#4
     expect(failure.message).toContain("tribe fetch --ids client-uuid-43396")
   })
 
-  it("tells a recipient-list sender to read its sent history, since a list carries no message_id", async () => {
+  it("names the minted message_id on a recipient-list timeout so a resend dedupes (#44370)", async () => {
     const call = vi.fn().mockRejectedValue(callTimeout())
     const failure = (await callTribeTool(fakeClient(call), "send", { ...SEND_ARGS, to: ["@a", "@b"] }).catch(
       (err: unknown) => err,
     )) as Error & { messageId?: unknown }
 
     expect(call).toHaveBeenCalledTimes(1)
-    expect((call.mock.calls[0]![1] as Record<string, unknown>).message_id).toBeUndefined()
+    const sentId = (call.mock.calls[0]![1] as Record<string, unknown>).message_id
+    expect(typeof sentId).toBe("string")
     expect(isDaemonCallTimeoutError(failure)).toBe(true)
-    expect(failure.messageId).toBeNull()
+    expect(failure.messageId).toBe(sentId)
     expect(failure.message).toContain("may still have been written")
     expect(failure.message).toContain("tribe fetch --from")
+    expect(failure.message).toContain(`same message_id ${String(sentId)}`)
     expect(failure.message).not.toContain("check Tribe daemon health before retrying")
   })
 

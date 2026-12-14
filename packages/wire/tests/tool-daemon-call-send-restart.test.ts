@@ -128,37 +128,59 @@ describe("callTribeTool send across a daemon restart (#44350)", () => {
     })
     clients.push(sender)
 
-    // A single send under one message_id lands on the first daemon. Its retry below models a first write that
-    // committed before the connection died: the same message_id must dedupe on the restarted daemon.
+    // A single send and a recipient-list send under client message_ids land on the first daemon. Their retries below
+    // model first writes that committed before the connection died: the same message_ids must dedupe on the restarted
+    // daemon with zero duplicate rows (#44350, #44370).
     const single = { to: "@restart/r1", message: `single ${randomUUID()}`, type: "notify", summary: "single" }
     const messageId = randomUUID()
     expect(sentResult(await callTribeTool(sender, "send", { ...single, message_id: messageId }))).toMatchObject({
       sent: true,
     })
-    // A control list send measures how many rows one list send writes.
-    const control = { to: ["@restart/r1", "@restart/r2"], message: `control ${randomUUID()}`, type: "notify" }
-    expect(sentResult(await callTribeTool(sender, "send", { ...control, summary: "control" }))).toMatchObject({
-      sent: true,
-    })
-    const listRows = rowsWithContent(dbPath, control.message)
-    expect(listRows).toBeGreaterThan(0)
+    const committedList = {
+      to: ["@restart/r1", "@restart/r2"],
+      message: `committed-list ${randomUUID()}`,
+      type: "notify",
+    }
+    const committedListId = randomUUID()
+    const firstListResult = sentResult(
+      await callTribeTool(sender, "send", { ...committedList, summary: "committed-list", message_id: committedListId }),
+    )
+    expect(firstListResult).toMatchObject({ sent: true })
+    const listRows = rowsWithContent(dbPath, committedList.message)
+    expect(listRows).toBe(2)
     expect(rowsWithContent(dbPath, single.message)).toBe(1)
 
     first.kill("SIGTERM")
     await waitFor(() => first.exitCode !== null || first.signalCode !== null, "first daemon exit")
     await waitFor(() => !existsSync(socketPath), "first daemon socket removed", 10_000)
 
-    // Both sends start while no daemon listens; they must outlast the gap and the reconnect.
+    // All three sends start while no daemon listens; they must outlast the gap and the reconnect.
     const list = { to: ["@restart/r1", "@restart/r2"], message: `list ${randomUUID()}`, type: "notify" }
     const retried = callTribeTool(sender, "send", { ...single, message_id: messageId }, { sendRetryDelayMs: 50 })
+    const retriedList = callTribeTool(
+      sender,
+      "send",
+      { ...committedList, summary: "committed-list", message_id: committedListId },
+      { sendRetryDelayMs: 50 },
+    )
     const listSend = callTribeTool(sender, "send", { ...list, summary: "list" }, { sendRetryDelayMs: 50 })
     await new Promise((gap) => setTimeout(gap, 1_500))
     spawnDaemon(socketPath, dbPath, verifier)
 
-    const [retriedResult, listResult] = await Promise.all([retried, listSend])
-    expect(sentResult(retriedResult)).toMatchObject({ id: messageId })
+    const [retriedResult, retriedListResult, listResult] = await Promise.all([retried, retriedList, listSend])
+    expect(sentResult(retriedResult)).toMatchObject({ id: messageId, deduplicated: true })
+    expect(sentResult(retriedListResult)).toMatchObject({
+      sent: true,
+      ids: firstListResult.ids,
+      deduplicated: true,
+      deliveries: (firstListResult.deliveries as Array<Record<string, unknown>>).map((d) => ({
+        recipient: d.recipient,
+        deduplicated: true,
+      })),
+    })
     expect(sentResult(listResult)).toMatchObject({ sent: true })
     expect(rowsWithContent(dbPath, single.message)).toBe(1)
+    expect(rowsWithContent(dbPath, committedList.message)).toBe(listRows)
     expect(rowsWithContent(dbPath, list.message)).toBe(listRows)
   }, 90_000)
 })
