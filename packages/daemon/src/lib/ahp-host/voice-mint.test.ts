@@ -21,6 +21,8 @@ import {
   RETIRED_VOICE_CLOSE_METHOD,
   RETIRED_VOICE_MINT_METHOD,
   VOICE_CLIENT_CAPABILITY,
+  VOICE_CLOSED_RETENTION_MAX,
+  VOICE_CLOSED_TTL_MS,
   VOICE_CLOSE_METHOD,
   VOICE_MINT_CAPABILITY,
   VOICE_MINT_METHOD,
@@ -444,9 +446,9 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
     expect(dials[0]?.headers.Authorization).toBe(`Bearer ${SYNTHETIC_KEY}`)
     expect(dials[0]?.socket.sent).toEqual([JSON.stringify({ type: "session.close" })])
 
-    // Second close (double close) is harmless ({ kind: "absent" }) with ZERO extra provider calls.
+    // #45119: retry close confirms closed idempotently with recorded providerSeconds and ZERO extra provider calls.
     const secondClose = (await close(makeCloseParams(), makeCtx())) as HostVoiceCloseResult
-    expect(secondClose).toEqual({ kind: "absent" })
+    expect(secondClose).toEqual({ kind: "closed", providerSeconds: 42 })
     expect(dials).toHaveLength(1)
 
     // Post-close mint for the same sessionKey is still refused.
@@ -559,7 +561,7 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
     )
   })
 
-  it("treats 404/410 sideband upgrade rejection on close as absent and marks session closed", async () => {
+  it("treats 404/410 sideband upgrade rejection on a minted session as closed and confirms idempotently on retry (#43329, #45119)", async () => {
     const envFile = tempEnvFile(`OPENAI_API_KEY=${SYNTHETIC_KEY}\n`)
     const tables = createHostTables()
     let dialCount = 0
@@ -584,11 +586,101 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
     const close = tables.handler(VOICE_CLOSE_METHOD)!
 
     expect(((await mint(makeMintParams(), makeCtx())) as HostVoiceMintResult).kind).toBe("minted")
-    expect(await close(makeCloseParams(), makeCtx())).toEqual({ kind: "absent" })
+    // Provider 404 for a session this host minted confirms closed with no usage figure (never absent).
+    expect(await close(makeCloseParams(), makeCtx())).toEqual({ kind: "closed" })
     expect(dialCount).toBe(1)
-    // Second close does not dial again.
-    expect(await close(makeCloseParams(), makeCtx())).toEqual({ kind: "absent" })
+    // Retry close confirms closed idempotently without dialing again.
+    expect(await close(makeCloseParams(), makeCtx())).toEqual({ kind: "closed" })
     expect(dialCount).toBe(1)
+  })
+
+  it("keeps never-minted keys absent, shares in-flight close result on concurrent close, and bounds closed retention by count and 24h TTL (#45119)", async () => {
+    expect(VOICE_CLOSED_RETENTION_MAX).toBeLessThanOrEqual(1_024)
+    expect(VOICE_CLOSED_TTL_MS).toBeLessThanOrEqual(24 * 60 * 60 * 1_000)
+
+    const envFile = tempEnvFile(`OPENAI_API_KEY=${SYNTHETIC_KEY}\n`)
+    const tables = createHostTables()
+    let nowMs = 1_700_000_000_000
+    let mintCount = 0
+    let dialCount = 0
+    let releaseSlowClose: (() => void) | undefined
+    const openSocket: VoiceOpenSocket = () => {
+      dialCount += 1
+      const socket = new MemorySocket()
+      if (dialCount === 1) {
+        releaseSlowClose = () => {
+          socket.readyState = 1
+          socket.emit("open")
+          socket.emit("message", { data: JSON.stringify({ type: "session.closed", usage: { seconds: 29 } }) })
+        }
+      } else {
+        queueMicrotask(() => {
+          socket.readyState = 1
+          socket.emit("open")
+          queueMicrotask(() => {
+            socket.emit("message", { data: JSON.stringify({ type: "session.closed", usage: { seconds: 15 } }) })
+          })
+        })
+      }
+      return socket
+    }
+
+    const voice = registerVoiceMint(tables, {
+      workspaceId: WORKSPACE,
+      roster: makeRoster([AGENT]),
+      envFile,
+      log: { info: () => {}, error: () => {} },
+      fetch: async () => okMintResponse(`sess_bound_${++mintCount}`),
+      openSocket,
+      now: () => nowMs,
+      maxClosed: 2,
+      closedTtlMs: 60_000,
+    })
+    cleanups.push(() => voice.close())
+
+    const mint = tables.handler(VOICE_MINT_METHOD)!
+    const close = tables.handler(VOICE_CLOSE_METHOD)!
+
+    // Never-minted session stays absent even on repeated close.
+    expect(await close(makeCloseParams({ sessionKey: "never_minted" }), makeCtx())).toEqual({ kind: "absent" })
+    expect(await close(makeCloseParams({ sessionKey: "never_minted" }), makeCtx())).toEqual({ kind: "absent" })
+    expect(dialCount).toBe(0)
+
+    // Concurrent close for the same minted call dials once and returns the confirmed result to both callers.
+    expect(((await mint(makeMintParams({ sessionKey: "call_1" }), makeCtx())) as HostVoiceMintResult).kind).toBe(
+      "minted",
+    )
+    const c1 = close(makeCloseParams({ sessionKey: "call_1" }), makeCtx()) as Promise<HostVoiceCloseResult>
+    const c2 = close(makeCloseParams({ sessionKey: "call_1" }), makeCtx()) as Promise<HostVoiceCloseResult>
+    expect(dialCount).toBe(1)
+    releaseSlowClose!()
+    expect(await Promise.all([c1, c2])).toEqual([
+      { kind: "closed", providerSeconds: 29 },
+      { kind: "closed", providerSeconds: 29 },
+    ])
+
+    // Mint + close two more calls so count bound (maxClosed = 2) evicts call_1.
+    for (const key of ["call_2", "call_3"]) {
+      expect(((await mint(makeMintParams({ sessionKey: key }), makeCtx())) as HostVoiceMintResult).kind).toBe("minted")
+      expect(await close(makeCloseParams({ sessionKey: key }), makeCtx())).toEqual({
+        kind: "closed",
+        providerSeconds: 15,
+      })
+    }
+    expect(await close(makeCloseParams({ sessionKey: "call_2" }), makeCtx())).toEqual({
+      kind: "closed",
+      providerSeconds: 15,
+    })
+    expect(await close(makeCloseParams({ sessionKey: "call_3" }), makeCtx())).toEqual({
+      kind: "closed",
+      providerSeconds: 15,
+    })
+    expect(await close(makeCloseParams({ sessionKey: "call_1" }), makeCtx())).toEqual({ kind: "absent" })
+
+    // TTL bound: advancing past closedTtlMs expires call_2 and call_3 -> absent.
+    nowMs += 60_001
+    expect(await close(makeCloseParams({ sessionKey: "call_2" }), makeCtx())).toEqual({ kind: "absent" })
+    expect(await close(makeCloseParams({ sessionKey: "call_3" }), makeCtx())).toEqual({ kind: "absent" })
   })
 
   it("refuses retired x-ahpd/voice/* method names by name", () => {
