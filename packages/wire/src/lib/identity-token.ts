@@ -34,7 +34,42 @@ export function readIdentityTokenFromEnvironment(env: Readonly<NodeJS.ProcessEnv
  * The generation opt-in reads a required safe-integer gen from the same payload, with value-free failures for
  * diagnostic attribution. One-argument callers keep their existing sid/actor read and ignore gen.
  */
-export type UnverifiedTokenClaims = Readonly<{ sid: string; actor: string; kind?: "service" }>
+const MAX_ACT_DEPTH = 8
+
+/** #45113 (RFC 8693 §4.1): recursive unverified `act` claim chain (outer acts now, earlier actors nest in `act`). */
+export type UnverifiedActClaim = Readonly<{
+  sub: string
+  kind?: "service" | "participant"
+  act?: UnverifiedActClaim
+}>
+
+function parseUnverifiedAct(value: unknown, depth = 0): UnverifiedActClaim {
+  if (depth >= MAX_ACT_DEPTH) {
+    throw new Error(`${HAB_ID_TOKEN_ENV} is malformed: claim act exceeds maximum depth ${MAX_ACT_DEPTH}; relaunch the seat through hab`)
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${HAB_ID_TOKEN_ENV} is malformed: nested act must be an object with non-empty sub; relaunch the seat through hab`)
+  }
+  const fields = value as { readonly sub?: unknown; readonly kind?: unknown; readonly act?: unknown }
+  if (typeof fields.sub !== "string" || fields.sub.length === 0) {
+    throw new Error(`${HAB_ID_TOKEN_ENV} is malformed: nested act must be an object with non-empty sub; relaunch the seat through hab`)
+  }
+  const kind = fields.kind === "service" || fields.kind === "participant" ? fields.kind : undefined
+  const nested = fields.act === undefined ? undefined : parseUnverifiedAct(fields.act, depth + 1)
+  return {
+    sub: fields.sub,
+    ...(kind === undefined ? {} : { kind }),
+    ...(nested === undefined ? {} : { act: nested }),
+  }
+}
+
+export type UnverifiedTokenClaims = Readonly<{
+  sid: string
+  actor: string
+  sub?: string
+  act?: UnverifiedActClaim
+  kind?: "service"
+}>
 
 export function readUnverifiedTokenClaims(
   token: string,
@@ -48,8 +83,9 @@ export function readUnverifiedTokenClaims(
   const payload = token.split(".")[1]
   let claims: {
     readonly sid?: unknown
+    readonly sub?: unknown
     readonly gen?: unknown
-    readonly act?: { readonly sub?: unknown; readonly kind?: unknown }
+    readonly act?: { readonly sub?: unknown; readonly kind?: unknown; readonly act?: unknown }
   }
   try {
     if (payload === undefined) throw new Error("it is not a three-part JWT")
@@ -75,6 +111,15 @@ export function readUnverifiedTokenClaims(
   if (typeof sid !== "string" || sid.length === 0 || typeof actor !== "string" || actor.length === 0) {
     throw new Error(`${HAB_ID_TOKEN_ENV} is malformed: it names no sid or no act.sub; relaunch the seat through hab`)
   }
+  const sub = typeof claims.sub === "string" && claims.sub.length > 0 ? claims.sub : undefined
+  const nestedAct = claims.act?.act === undefined ? undefined : parseUnverifiedAct(claims.act)
+  const base: UnverifiedTokenClaims = {
+    sid,
+    actor,
+    ...(sub === undefined ? {} : { sub }),
+    ...(nestedAct === undefined ? {} : { act: nestedAct }),
+    ...(claims.act?.kind === "service" ? { kind: "service" as const } : {}),
+  }
   if (options?.generation === true) {
     const gen = claims.gen
     if (typeof gen !== "number" || !Number.isSafeInteger(gen) || gen < 0) {
@@ -82,9 +127,9 @@ export function readUnverifiedTokenClaims(
         `${HAB_ID_TOKEN_ENV} is malformed: claim gen requires a non-negative safe integer; relaunch the seat through hab`,
       )
     }
-    return claims.act?.kind === "service" ? { sid, actor, kind: "service", gen } : { sid, actor, gen }
+    return { ...base, gen }
   }
-  return claims.act?.kind === "service" ? { sid, actor, kind: "service" } : { sid, actor }
+  return base
 }
 
 /**
