@@ -46,7 +46,9 @@ export const GPT_LIVE_ENDPOINTS: VoiceProviderEndpoints = {
 
 const DEFAULT_TIMEOUT_MS = 8_000
 const ERROR_BODY_BYTES = 8_192
-const MAX_TERMINAL_RECORDS = 1_024
+/** #45119 (@cto/hightea 66a42776): bounded retention for closed minted sessions so Gateway close retries confirm. */
+export const VOICE_CLOSED_RETENTION_MAX = 1_024
+export const VOICE_CLOSED_TTL_MS = 24 * 60 * 60 * 1_000
 
 /** Allowlisted OpenAI error metadata (matches ahpd-ext-hi openai-voice.ts #40812 — never log free-form text). */
 const KNOWN_PARAMS = new Set([
@@ -119,6 +121,9 @@ export interface VoiceMintPluginOptions {
   readonly fetch?: VoiceFetch
   readonly openSocket?: VoiceOpenSocket
   readonly timeoutMs?: number
+  readonly now?: () => number
+  readonly maxClosed?: number
+  readonly closedTtlMs?: number
 }
 
 export interface VoiceMintRegistrationOptions extends VoiceMintPluginOptions {
@@ -187,7 +192,13 @@ type SessionRecord =
   | { readonly kind: "active"; readonly scope: CallScope; readonly providerSessionId: string }
   | { readonly kind: "refused"; readonly scope: CallScope }
   | { readonly kind: "unknown"; readonly scope: CallScope }
-  | { readonly kind: "closed"; readonly scope: CallScope }
+  | {
+      readonly kind: "closed"
+      readonly scope: CallScope
+      readonly minted?: true
+      readonly closedAt?: number
+      readonly providerSeconds?: number
+    }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -539,6 +550,9 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
   const fetchImpl: VoiceFetch = options.fetch ?? ((input, init) => fetch(input, init))
   const openSocket: VoiceOpenSocket = options.openSocket ?? defaultOpenSocket
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const now = options.now ?? (() => Date.now())
+  const maxTerminalRecords = Math.max(1, options.maxClosed ?? VOICE_CLOSED_RETENTION_MAX)
+  const closedTtlMs = Math.max(1, options.closedTtlMs ?? VOICE_CLOSED_TTL_MS)
   const { workspaceId: expectedWorkspaceId, roster, log } = options
 
   const sessions = new Map<string, SessionRecord>()
@@ -550,17 +564,27 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
 
   const sessionMapKey = (workspaceId: string, sessionKey: string) => `${workspaceId}\0${sessionKey}`
 
-  const pruneTerminal = () => {
+  const setRecord = (key: string, record: SessionRecord) => {
+    sessions.delete(key)
+    sessions.set(key, record)
+  }
+
+  const pruneTerminal = (nowMs: number = now()) => {
+    for (const [key, record] of sessions) {
+      if (record.kind === "closed" && record.closedAt !== undefined && nowMs - record.closedAt > closedTtlMs) {
+        sessions.delete(key)
+      }
+    }
     let terminalCount = 0
     for (const record of sessions.values()) {
       if (record.kind === "closed" || record.kind === "refused" || record.kind === "unknown") terminalCount += 1
     }
-    if (terminalCount <= MAX_TERMINAL_RECORDS) return
+    if (terminalCount <= maxTerminalRecords) return
     for (const [key, record] of sessions) {
       if (record.kind === "closed" || record.kind === "refused" || record.kind === "unknown") {
         sessions.delete(key)
         terminalCount -= 1
-        if (terminalCount <= MAX_TERMINAL_RECORDS) break
+        if (terminalCount <= maxTerminalRecords) break
       }
     }
   }
@@ -965,14 +989,14 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
     try {
       const { result, logExtra } = await mintWithOpenAi(keyRead.value, request)
       if (result.kind === "minted") {
-        sessions.set(mapKey, { kind: "active", scope, providerSessionId: result.providerSessionId })
+        setRecord(mapKey, { kind: "active", scope, providerSessionId: result.providerSessionId })
         logMint("info", scope.workspaceId, scope.sessionKey, "minted", logExtra)
       } else if (result.kind === "refused") {
-        sessions.set(mapKey, { kind: "refused", scope })
+        setRecord(mapKey, { kind: "refused", scope })
         pruneTerminal()
         logMint("error", scope.workspaceId, scope.sessionKey, "refused", logExtra)
       } else {
-        sessions.set(mapKey, { kind: "unknown", scope })
+        setRecord(mapKey, { kind: "unknown", scope })
         pruneTerminal()
         logMint("error", scope.workspaceId, scope.sessionKey, "unknown", logExtra)
       }
@@ -999,9 +1023,11 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
         logClose("error", scope.workspaceId, scope.sessionKey, "unknown", { reason_code: "scope-mismatch" })
         return { kind: "unknown", reason: "Voice close scope does not match the active session." }
       }
-      await existingClose.promise
-      logClose("info", scope.workspaceId, scope.sessionKey, "absent", { reason_code: "concurrent-close" })
-      return { kind: "absent" }
+      const res = await existingClose.promise
+      logClose(res.kind === "unknown" ? "error" : "info", scope.workspaceId, scope.sessionKey, res.kind, {
+        reason_code: "concurrent-close",
+      })
+      return res
     }
 
     let record = sessions.get(mapKey)
@@ -1022,8 +1048,30 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
       }
     }
     if (record.kind !== "active") {
+      // #45119 (@cto/hightea 66a42776): a retry close for a session this host minted and already closed confirms
+      // idempotently within the bounded retention window (carrying recorded providerSeconds when present), instead of
+      // answering "absent" (which left the server's budget hold unconfirmed all day). Keys never minted stay "absent".
+      if (record.kind === "closed" && record.minted === true) {
+        const nowMs = now()
+        pruneTerminal(nowMs)
+        const expired = record.closedAt !== undefined && nowMs - record.closedAt > closedTtlMs
+        if (!expired) {
+          const res: HostVoiceCloseResult =
+            record.providerSeconds === undefined
+              ? { kind: "closed" }
+              : { kind: "closed", providerSeconds: record.providerSeconds }
+          logClose("info", scope.workspaceId, scope.sessionKey, "closed", {
+            reason_code: "already-closed",
+            ...(record.providerSeconds === undefined ? {} : { seconds: record.providerSeconds }),
+          })
+          return res
+        }
+        sessions.delete(mapKey)
+        logClose("info", scope.workspaceId, scope.sessionKey, "absent", { reason_code: "expired" })
+        return { kind: "absent" }
+      }
       if (record.kind !== "closed") {
-        sessions.set(mapKey, { kind: "closed", scope })
+        setRecord(mapKey, { kind: "closed", scope })
         pruneTerminal()
       }
       logClose("info", scope.workspaceId, scope.sessionKey, "absent", { reason_code: "already-ended" })
@@ -1043,11 +1091,24 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
 
     const providerSessionId = record.providerSessionId
     const closePromise = (async (): Promise<HostVoiceCloseResult> => {
-      const { result, logExtra } = await closeWithOpenAi(keyRead.value, providerSessionId)
-      if (result.kind === "closed" || result.kind === "absent") {
-        sessions.set(mapKey, { kind: "closed", scope })
-        pruneTerminal()
-        logClose("info", scope.workspaceId, scope.sessionKey, result.kind, logExtra)
+      const { result: answered, logExtra } = await closeWithOpenAi(keyRead.value, providerSessionId)
+      // #43329 / #45119: provider 404/410 for a session this host minted means nothing is running and nothing more can
+      // be billed — confirm closed with no usage figure (Room DO settles from serverMeasure, never unconfirmed).
+      const result: HostVoiceCloseResult = answered.kind === "absent" ? { kind: "closed" } : answered
+      if (result.kind === "closed") {
+        const closedAt = Math.max(0, Math.floor(now()))
+        setRecord(mapKey, {
+          kind: "closed",
+          scope,
+          minted: true,
+          closedAt,
+          ...(result.providerSeconds === undefined ? {} : { providerSeconds: result.providerSeconds }),
+        })
+        pruneTerminal(closedAt)
+        logClose("info", scope.workspaceId, scope.sessionKey, "closed", {
+          ...logExtra,
+          ...(answered.kind === "absent" ? { reason_code: "provider-gone" } : {}),
+        })
       } else {
         logClose("error", scope.workspaceId, scope.sessionKey, "unknown", logExtra)
       }
