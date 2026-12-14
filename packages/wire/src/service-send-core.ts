@@ -201,12 +201,20 @@ export async function registerLaunchSender(
         launchParentPid: seat.launchParentPid,
       }),
     ),
-  ) as { readonly name?: unknown }
+  ) as { readonly name?: unknown; readonly identified?: unknown; readonly identificationRefusal?: unknown }
   if (registered.name !== seat.session) {
     throw new Error(
       `${context.producer}: Tribe registered ${JSON.stringify(registered.name)} instead of the seat ${seat.session} ` +
         `that holds launch ${sender.launchId}`,
     )
+  }
+  // #44809 (@cto ruling c8c81c33): never send on a socket the daemon has not identified. See launch-registration.ts.
+  if (registered.identified === false) {
+    const why =
+      typeof registered.identificationRefusal === "string" && registered.identificationRefusal !== ""
+        ? registered.identificationRefusal
+        : "the daemon answered register with the socket still pending identification"
+    throw new Error(`${context.producer}: registered as an unidentified socket (${why}); no message was sent`)
   }
   return seat.session
 }
