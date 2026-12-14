@@ -1571,6 +1571,16 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
       projectSourceResult.research += res.research
     }
 
+    // Doc rows of projects that no longer exist cannot be reached by any project walk, so reconcile them
+    // against the filesystem here, after every project that does exist has had its say (#29481).
+    const docPrune = pruneDocRowsForMissingProjects(db)
+    if (docPrune.missingProjects > 0) {
+      console.log(
+        `[recall] docs prune: ${docPrune.missingProjects} of ${docPrune.projectsChecked} project path(s) no longer exist; ` +
+          `doc rows ${docPrune.rowsBefore} → ${docPrune.rowsAfter}`,
+      )
+    }
+
     // Prune unreferenced sessions after all sources (Claude + Codex) have been indexed
     if (!options.incremental && !options.path) {
       const allDbSessions = db.prepare("SELECT id FROM sessions").all() as { id: string }[]
@@ -1852,17 +1862,25 @@ function indexProjectMemory(db: Database, projectRoot: string, projectPath: stri
 
 interface ProjectDocumentationRoot {
   readonly root: string
-  readonly sourcePrefix: "doc:" | "doc:container:"
+  /** Identity of the repository that owns this docs tree: its Git common dir, or the project dir when it is not Git. */
+  readonly scopeId: string
+  /** The docs tree's path relative to that repository's top level, e.g. `docs` or `pm/docs`. */
+  readonly docsRelPath: string
+  /** The stable path written to content.project_path: the repo's main worktree, which outlives its worktrees. */
+  readonly projectPath: string
   readonly displayPrefix: "" | "container:"
 }
 
-function projectDocumentationSourceId(
-  sourcePrefix: ProjectDocumentationRoot["sourcePrefix"],
-  projectPath: string,
-  relativePath: string,
-): string {
-  const projectScope = createHash("sha256").update(path.resolve(projectPath)).digest("hex")
-  return `${sourcePrefix}${projectScope}:${relativePath}`
+function documentationScopeHash(scopeId: string): string {
+  return createHash("sha256").update(scopeId).digest("hex")
+}
+
+/**
+ * One id per document, wherever it was reached from (#29481): the scope is the repository, not the worktree
+ * whose path happened to index it, so a doc present in every worktree of one repo collapses to one row.
+ */
+function projectDocumentationSourceId(scopeId: string, relativePath: string): string {
+  return `doc:${documentationScopeHash(scopeId)}:${relativePath}`
 }
 
 function gitAbsolutePath(directory: string, args: readonly string[]): string | null {
@@ -1885,9 +1903,19 @@ function gitAbsolutePath(directory: string, args: readonly string[]): string | n
 function projectDocumentationRoots(projectRoot: string): readonly ProjectDocumentationRoot[] {
   const roots: ProjectDocumentationRoot[] = []
   const projectDocs = path.join(projectRoot, "docs")
-  if (fs.existsSync(projectDocs)) roots.push({ root: projectDocs, sourcePrefix: "doc:", displayPrefix: "" })
-
   const commonDir = gitAbsolutePath(projectRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+  const projectToplevel = commonDir === null ? null : gitAbsolutePath(projectRoot, ["rev-parse", "--show-toplevel"])
+  const projectScopeId = commonDir ?? path.resolve(projectRoot)
+  const projectPath = commonDir === null ? projectRoot : path.dirname(commonDir)
+  if (fs.existsSync(projectDocs)) {
+    roots.push({
+      root: projectDocs,
+      scopeId: projectScopeId,
+      docsRelPath: projectToplevel === null ? "docs" : path.relative(projectToplevel, projectDocs),
+      projectPath,
+      displayPrefix: "",
+    })
+  }
   if (commonDir === null) {
     if (fs.existsSync(path.join(projectRoot, ".git"))) {
       throw new Error(`recall docs index: cannot resolve Git common directory for project ${projectRoot}`)
@@ -1908,15 +1936,28 @@ function projectDocumentationRoots(projectRoot: string): readonly ProjectDocumen
     fs.existsSync(containerDocs) &&
     path.resolve(containerDocs) !== path.resolve(projectDocs)
   ) {
-    roots.push({ root: containerDocs, sourcePrefix: "doc:container:", displayPrefix: "container:" })
+    const containerCommonDir = gitAbsolutePath(containerRoot, [
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    ])
+    roots.push({
+      root: containerDocs,
+      scopeId: containerCommonDir ?? path.resolve(containerGitRoot),
+      docsRelPath: path.relative(containerGitRoot, containerDocs),
+      projectPath: containerCommonDir === null ? containerRoot : path.dirname(containerCommonDir),
+      displayPrefix: "container:",
+    })
   }
   return roots
 }
 
-/** Index code-owned and enclosing-container documentation without source-id collisions. */
+/** Index code-owned and enclosing-container documentation, one row per document across worktrees. */
 function indexDocs(db: Database, projectRoot: string, projectPath: string): number {
   let count = 0
   const activeSourceIds = new Set<string>()
+  const sources = projectDocumentationRoots(projectRoot)
+  const scopeHashes = new Set<string>()
 
   function indexDir(source: ProjectDocumentationRoot, dir: string): void {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1927,14 +1968,13 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
       if (!entry.isFile() || !entry.name.endsWith(".md")) continue
 
       const filePath = path.join(dir, entry.name)
-      const relPath = `docs/${path.relative(source.root, filePath)}`
+      const relPath = path.join(source.docsRelPath, path.relative(source.root, filePath))
       const stats = fs.statSync(filePath)
-      // The content table's identity is globally unique on
-      // (content_type, source_id), while project_path is only searchable
-      // metadata. Scope every doc identity (and therefore its mtime key) to
-      // the nested code project so two worktrees/projects that share one
-      // container docs tree cannot steal each other's rows.
-      const sourceId = projectDocumentationSourceId(source.sourcePrefix, projectPath, relPath)
+      // The content table's identity is globally unique on (content_type, source_id), while project_path is
+      // only searchable metadata. Scoping the identity to the owning repository means every worktree that
+      // holds the doc writes the same row, and the stable project_path keeps the row pointing at a path that
+      // outlives any one worktree (#29481).
+      const sourceId = projectDocumentationSourceId(source.scopeId, relPath)
       const metaKey = `mtime:doc:${sourceId}`
       activeSourceIds.add(sourceId)
 
@@ -1945,7 +1985,7 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
         if (!content.trim()) continue
 
         const title = extractMarkdownTitle(content, `${source.displayPrefix}${relPath}`)
-        upsertContent(db, "doc", sourceId, projectPath, title, content, stats.mtime.getTime())
+        upsertContent(db, "doc", sourceId, source.projectPath, title, content, stats.mtime.getTime())
         recordMtime(db, metaKey, stats.mtime.getTime())
         count++
       } catch (error) {
@@ -1954,16 +1994,35 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     }
   }
 
-  for (const source of projectDocumentationRoots(projectRoot)) indexDir(source, source.root)
+  for (const source of sources) {
+    scopeHashes.add(documentationScopeHash(source.scopeId))
+    indexDir(source, source.root)
+  }
 
-  // Incremental indexing used to leave deleted/moved docs searchable forever.
-  // Reconcile only this project's doc rows after every successful complete walk.
-  const existing = db
-    .query("SELECT source_id FROM content WHERE content_type = 'doc' AND project_path = ?")
-    .all(projectPath) as Array<{ source_id: string }>
-  const remove = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND source_id = ? AND project_path = ?")
-  for (const { source_id: sourceId } of existing) {
-    if (!activeSourceIds.has(sourceId)) remove.run(sourceId, projectPath)
+  const remove = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND source_id = ?")
+  const dropped = (prefix: string): number => {
+    const rows = db
+      .query("SELECT source_id FROM content WHERE content_type = 'doc' AND source_id LIKE ?")
+      .all(`${prefix}%`) as Array<{ source_id: string }>
+    let removed = 0
+    for (const { source_id: sourceId } of rows) {
+      if (activeSourceIds.has(sourceId)) continue
+      remove.run(sourceId)
+      removed++
+    }
+    return removed
+  }
+
+  // Reconcile after every successful complete walk: doc rows of these scopes that this pass did not see are
+  // gone from the repo (or were written by a sibling worktree under the shared identity).
+  for (const scopeHash of scopeHashes) dropped(`doc:${scopeHash}:`)
+
+  // Rows written under the old identity, which scoped each doc to the project path that indexed it. Left in
+  // place they keep a removed worktree's docs searchable forever; this pass now owns those docs instead.
+  const legacyScopeHash = createHash("sha256").update(path.resolve(projectPath)).digest("hex")
+  if (!scopeHashes.has(legacyScopeHash)) {
+    dropped(`doc:${legacyScopeHash}:`)
+    dropped(`doc:container:${legacyScopeHash}:`)
   }
   return count
 }
@@ -2070,4 +2129,58 @@ export function indexProjectSources(
     claudeMd: indexClaudeMd(db, projectRoot, projectPath),
     research: indexResearch(db, projectRoot, projectPath),
   }
+}
+
+export interface DocMissingProjectPrune {
+  readonly projectsChecked: number
+  readonly missingProjects: number
+  readonly rowsBefore: number
+  readonly rowsAfter: number
+}
+
+/** True only when the path is absent. An unreadable path is an error, never a deletion (#29481). */
+function projectPathIsMissing(projectPath: string): boolean {
+  try {
+    fs.statSync(projectPath)
+    return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true
+    throw new Error(
+      `recall docs prune: cannot check project path ${projectPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    )
+  }
+}
+
+/**
+ * Remove doc rows whose project path no longer exists (#29481).
+ *
+ * Doc reconcile only walks projects that still exist, so a removed worktree, landing or repository used to
+ * keep every doc row it ever wrote searchable forever: duplicates across worktrees, and hits that point at
+ * a path nothing can open. The corpus reconcile runs this once after indexing: a row is pruned only when its
+ * project path is absent, and the receipt names the before/after counts so the prune is never silent.
+ */
+export function pruneDocRowsForMissingProjects(db: Database): DocMissingProjectPrune {
+  const countRows = (): number =>
+    (db.query("SELECT count(*) AS rows FROM content WHERE content_type = 'doc'").get() as { rows: number }).rows
+  const projectRows = db
+    .query("SELECT project_path, count(*) AS rows FROM content WHERE content_type = 'doc' GROUP BY project_path")
+    .all() as Array<{ project_path: string | null; rows: number }>
+  const rowsBefore = countRows()
+  let missingProjects = 0
+  const remove = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND project_path = ?")
+  db.run("SAVEPOINT recall_doc_missing_project_prune")
+  try {
+    for (const { project_path: projectPath } of projectRows) {
+      if (projectPath === null || !projectPathIsMissing(projectPath)) continue
+      remove.run(projectPath)
+      missingProjects++
+    }
+    db.run("RELEASE recall_doc_missing_project_prune")
+  } catch (error) {
+    db.run("ROLLBACK TO recall_doc_missing_project_prune")
+    db.run("RELEASE recall_doc_missing_project_prune")
+    throw error
+  }
+  return { projectsChecked: projectRows.length, missingProjects, rowsBefore, rowsAfter: countRows() }
 }
