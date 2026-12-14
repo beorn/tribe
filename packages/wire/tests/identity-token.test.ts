@@ -63,4 +63,31 @@ describe("unverified token generation opt-in (29701)", () => {
     expect(() => readUnverifiedTokenClaims(token)).toThrow(TypeError)
     expect(() => readUnverifiedTokenClaims(token, { generation: true })).toThrow("HAB_ID_TOKEN is malformed")
   })
+
+  test("#45113: preserves sub and nested RFC 8693 act.act chain and fails loudly on malformed nested act", () => {
+    const nested = {
+      sid: "fixture-session",
+      sub: "hh",
+      gen: 4,
+      act: { sub: "hightea-host", kind: "service", act: { sub: "@dev/23" } },
+    }
+    const token = `e30.${Buffer.from(JSON.stringify(nested)).toString("base64url")}.c2ln`
+    expect(readUnverifiedTokenClaims(token)).toEqual({
+      sid: "fixture-session",
+      actor: "hightea-host",
+      sub: "hh",
+      act: { sub: "hightea-host", kind: "service", act: { sub: "@dev/23" } },
+      kind: "service",
+    })
+    expect(readUnverifiedTokenClaims(token, { generation: true })).toEqual({
+      sid: "fixture-session",
+      actor: "hightea-host",
+      sub: "hh",
+      act: { sub: "hightea-host", kind: "service", act: { sub: "@dev/23" } },
+      kind: "service",
+      gen: 4,
+    })
+    const malformed = `e30.${Buffer.from(JSON.stringify({ sid: "s", act: { sub: "outer", act: { sub: "" } } })).toString("base64url")}.c2ln`
+    expect(() => readUnverifiedTokenClaims(malformed)).toThrow("nested act must be an object with non-empty sub")
+  })
 })
