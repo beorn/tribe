@@ -281,6 +281,8 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const sessions = new Map<string, SessionRecord>()
   const chats = new Map<string, string>()
   const turns = new Map<string, OpenTurn>()
+  /** #45361: client ids of signed asks this host already accepted; a repeat is a replay. */
+  const acceptedSignedClients = new Set<string>()
   /** session → delivery token. Memory only (plan condition 5). */
   const tokens = new Map<string, string>()
   /**
@@ -811,7 +813,10 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
             replyTo: message.replyTo ?? null,
             signed: message.signed,
           },
-          { workspaceId: options.workspaceId, roomId: thread?.roomId ?? "", keys: trustedKeys },
+          {
+            workspaceId: options.workspaceId, roomId: thread?.roomId ?? "", keys: trustedKeys,
+            nowMs: now(), seenClientIds: acceptedSignedClients,
+          },
         )
         if (!check.ok) {
           turns.delete(deliveryId)
@@ -819,6 +824,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
           ctx.notify("action", turnErrorAction(ids, Math.max(0, now() - startedAtMs), check.code, check.why))
           return
         }
+        acceptedSignedClients.add(message.signed.clientId)
       }
     }
     let ballId: string

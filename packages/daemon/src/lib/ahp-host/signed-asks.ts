@@ -78,7 +78,10 @@ export function loadTrustedKeys(stateDir: string): readonly TrustedKey[] {
 
 export type SignatureCheck =
   | { readonly ok: true }
-  | { readonly ok: false; readonly code: "ASK_UNSIGNED" | "ROOM_ASKS_UNTRUSTED"; readonly why: string }
+  | { readonly ok: false; readonly code: "ASK_UNSIGNED" | "ROOM_ASKS_UNTRUSTED" | "ASK_STALE" | "ASK_REPLAYED"; readonly why: string }
+
+/** A signed ask older than this is stale (the same 10 minutes as ahpd-ext-hi's ask-gate). */
+export const SIGNED_ASK_MAX_AGE_MS = 10 * 60_000
 
 /** Check one signed message against the enrolled keys; an unenrolled key is untrusted, never unsigned. */
 export function checkSignedMessage(
@@ -89,7 +92,15 @@ export function checkSignedMessage(
     readonly replyTo: string | null
     readonly signed: SignedEnvelope
   },
-  context: { readonly workspaceId: string; readonly roomId: string; readonly keys: readonly TrustedKey[] },
+  context: {
+    readonly workspaceId: string
+    readonly roomId: string
+    readonly keys: readonly TrustedKey[]
+    /** Now in ms; an ask signed earlier than SIGNED_ASK_MAX_AGE_MS ago is stale. */
+    readonly nowMs?: number
+    /** Client ids this host has already accepted; a repeat is a replay. */
+    readonly seenClientIds?: ReadonlySet<string>
+  },
 ): SignatureCheck {
   const signed = message.signed
   const key = context.keys.find((trusted) => trusted.keyId === signed.keyId)
@@ -129,6 +140,12 @@ export function checkSignedMessage(
       code: "ASK_UNSIGNED",
       why: `message ${message.id}'s signature by ${key.name ?? signed.keyId} does not match what the room returned`,
     }
+  }
+  if (context.nowMs !== undefined && context.nowMs - Date.parse(signed.createdAt) > SIGNED_ASK_MAX_AGE_MS) {
+    return { ok: false, code: "ASK_STALE", why: `message ${message.id} was signed at ${signed.createdAt}, over 10 minutes ago` }
+  }
+  if (context.seenClientIds?.has(signed.clientId) === true) {
+    return { ok: false, code: "ASK_REPLAYED", why: `message ${message.id}'s client id ${signed.clientId} was already accepted by this host` }
   }
   return { ok: true }
 }

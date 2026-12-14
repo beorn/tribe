@@ -48,6 +48,18 @@ test("an unenrolled key is ROOM_ASKS_UNTRUSTED, never unsigned", () => {
   if (!check.ok) expect(check.code).toBe("ROOM_ASKS_UNTRUSTED")
 })
 
+test("an ask signed over 10 minutes ago is ASK_STALE", () => {
+  const check = checkSignedMessage(message, { ...ctx, nowMs: Date.parse("2026-12-14T00:11:00.000Z") })
+  expect(check.ok).toBe(false)
+  if (!check.ok) expect(check.code).toBe("ASK_STALE")
+})
+
+test("an already accepted client id is ASK_REPLAYED", () => {
+  const check = checkSignedMessage(message, { ...ctx, seenClientIds: new Set(["c1"]) })
+  expect(check.ok).toBe(false)
+  if (!check.ok) expect(check.code).toBe("ASK_REPLAYED")
+})
+
 test("a key bound to another member fails", () => {
   const check = checkSignedMessage({ ...message, authorMemberId: "m_bo" }, ctx)
   expect(check.ok).toBe(false)
