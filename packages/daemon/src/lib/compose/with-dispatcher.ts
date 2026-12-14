@@ -146,6 +146,13 @@ const QUIET_RECEIPT_METHODS: ReadonlySet<string> = new Set([
 const IDENTITY_VERIFIER_INCIDENT = { emitter: "wire", subject: "identity-verifier", condition: "fault" } as const
 
 /**
+ * hh 43797: the socket errors that mean the peer had already ended its side, so the client closed first. #43790 spelled
+ * this event EPIPE; the live socket raises a write after end (ERR_STREAM_WRITE_AFTER_END) for the same close. Both are
+ * ordinary — one line at debug — and every other socket error keeps its warning with its code.
+ */
+const CLIENT_CLOSED_FIRST_ERROR_CODES: ReadonlySet<string> = new Set(["EPIPE", "ERR_STREAM_WRITE_AFTER_END"])
+
+/**
  * 33937: the most rows one bounded log read may ask for. Above it a read is unbounded with extra steps, so the
  * dispatcher refuses rather than let one caller stall the single event loop for every other caller.
  */
@@ -5104,16 +5111,20 @@ export function withDispatcher<
         void handleRequest(msg, connId, acknowledgeOnDelivery)
           .then((response) => {
             deliverResponseThenAcknowledge(sock, response, acknowledgeOnDelivery, {
-              onWithheld: (reason) => {
+              onWithheld: (reason, writeErrorCode) => {
                 const event = {
                   ...connectionLogIdentity(clients.get(connId), connId),
                   operation: operationLogName(msg.method),
                   pending_acknowledgements: acknowledgeOnDelivery.length,
                   reason,
                 }
-                // #43790 level row 3: the caller's transport closed before the response (a one-shot CLI that hit
-                // its deadline) is ordinary; every other withheld reason stays a warning.
-                if (reason === "caller transport closed before the response") {
+                // #43790 level row 3, hh 43797: the caller's transport closed before the response (a one-shot CLI
+                // that hit its deadline) is ordinary, whether the socket was already gone or the write raced its
+                // close (EPIPE, ERR_STREAM_WRITE_AFTER_END); every other withheld reason stays a warning.
+                if (
+                  reason === "caller transport closed before the response" ||
+                  (writeErrorCode !== undefined && CLIENT_CLOSED_FIRST_ERROR_CODES.has(writeErrorCode))
+                ) {
                   log.debug?.("operation.acknowledgement-withheld", event)
                 } else {
                   log.warn?.("operation.acknowledgement-withheld", event)
@@ -5202,9 +5213,10 @@ export function withDispatcher<
           "error.type": code,
           "exception.type": err.name,
         }
-        // #43790 level row 2: EPIPE is the client closing its end first — ordinary; every other socket error stays
-        // a warning with its code. Type and code only, never the message (loggily 0.14), selective on purpose.
-        if (code === "EPIPE") {
+        // #43790 level row 2, hh 43797: the client closing its end first is ordinary, whether it surfaces as EPIPE
+        // or as a write after end; every other socket error stays a warning with its code. Type and code only, never
+        // the message (loggily 0.14), selective on purpose.
+        if (code !== undefined && CLIENT_CLOSED_FIRST_ERROR_CODES.has(code)) {
           log.debug?.("connection.error", event)
         } else {
           log.warn?.("connection.error", event)
