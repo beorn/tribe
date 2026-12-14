@@ -254,6 +254,7 @@ function startHost(root: string, options: { rescanMs?: number; pairing?: AhpHost
     },
     redue: () => {},
     settle: () => {},
+    wasRead: () => true,
     settleLeftover: () => 0,
   }
   const fetch: ReplyFetch = async (url, init) => {

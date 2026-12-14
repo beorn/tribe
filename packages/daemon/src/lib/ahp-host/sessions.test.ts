@@ -12,7 +12,7 @@
  * prove the behaviour: answers, the id-only wake, named refusals, the turn's end, and the token never leaving memory.
  */
 import { generateKeyPairSync } from "node:crypto"
-import { describe, expect, it } from "vitest"
+import { vi, describe, expect, it } from "vitest"
 import { installationSigner } from "./frames.ts"
 import {
   type AhpSeat,
@@ -221,6 +221,7 @@ function harness(
     poster?: ReplyPoster | null
     reader?: RoomReader | null
     wakeFails?: boolean
+    wasRead?: (requestId: string, owner: string) => boolean
     settleFails?: boolean
   } = {},
 ): Harness {
@@ -251,6 +252,7 @@ function harness(
         if (opts.wakeFails === true) throw new Error("SQLITE_FULL: database or disk is full")
         tribe.push(request)
       },
+      wasRead: opts.wasRead ?? (() => true),
       redue(requestId, owner, dueAtMs) {
         redues.push({ requestId, owner, dueAtMs })
         return true
@@ -695,6 +697,47 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     for (const h of [silent, deadline, gone]) expect(h.posts).toEqual([])
   })
 
+  it("ends an unread wake once at the first renewal and points the seat to its own thread for a late reply", async () => {
+    const wasRead = vi.fn(() => false)
+    const h = harness({ wasRead })
+    await h.openTurn()
+    const renewal = [...h.clock.pending.values()].find((one) => one.ms === TOKEN_RENEW_EVERY_MS)
+    h.clock.advance(TOKEN_RENEW_EVERY_MS - 1)
+    expect(h.settles).toHaveLength(0)
+    h.clock.advance(TOKEN_RENEW_EVERY_MS)
+    if (!renewal) throw new Error("missing first renewal")
+    renewal.fn()
+    expect(wasRead).toHaveBeenCalledExactlyOnceWith(h.tribe[0]?.requestId, SEAT.seat)
+    expect(h.settles).toHaveLength(1)
+    expect(h.sent.at(-1)).toMatchObject({
+      method: "action",
+      params: { action: { type: "chat/error", part: { error: { errorType: "SEAT_DID_NOT_ANSWER" } } } },
+    })
+    expect(h.clock.pending.size).toBe(0)
+    const late = await refusal(h.host.finishTurn({ caller: SEAT.seat, deliveryId: "d1", replyText: "late" }, "done"))
+    expect(late.code).toBe("AHP_TURN_ENDED_UNPOSTED")
+    expect(late.message).toContain("room_post")
+    expect(late.message).toContain("msg-1")
+    expect(h.posts).toHaveLength(0)
+    const other = await refusal(h.host.finishTurn({ caller: "dev/31", deliveryId: "d1" }, "done"))
+    expect(other.message).not.toContain("msg-1")
+  })
+
+  it("reports an unavailable read source and keeps renewing without repeating the read check", async () => {
+    const wasRead = vi.fn(() => {
+      throw new Error("receipt store busy")
+    })
+    const h = harness({ wasRead })
+    await h.openTurn()
+    h.clock.fireOnly(TOKEN_RENEW_EVERY_MS)
+    expect(h.errors.some((line) => line.includes("receipt store busy"))).toBe(true)
+    expect(h.sent.at(-1)?.method).toBe("auth/required")
+    await h.request(authenticateFrame(TOKEN))
+    h.clock.fireOnly(TOKEN_RENEW_EVERY_MS)
+    expect(wasRead).toHaveBeenCalledTimes(1)
+    expect(h.settles).toHaveLength(0)
+  })
+
   it("asks a fresh token every TOKEN_RENEW_EVERY_MS only while the turn runs, and stops at turnComplete", async () => {
     const h = harness()
     // A running turn has exactly three clocks: the renewal ask, the turn deadline and the long-turn page from its start.
@@ -803,7 +846,7 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
   })
 
   it("a seat out of presence that called hightea.turn.end for the delivery since the last ask still counts as alive", async () => {
-    const h = harness()
+    const h = harness({ wasRead: () => false })
     await h.openTurn({ authenticate: false })
     // Its reply came before the token: refused, but it is a sign of life for this delivery.
     expect(
