@@ -7,9 +7,11 @@
 import { describe, expect, test, vi } from "vitest"
 
 const { createMemorySeenStore, runInjectDelta } = await import("../../src/lib/inject-core.ts")
+const { createDeadlineRecall } = await import("../../src/lib/recall-deadline.ts")
 const { VaultDbError } = await import("../../src/history/vault-fts.ts")
 
 const SALIENT = "why does src/lib/inject-core.ts stall the prompt hook past thirty seconds tonight?"
+const VAULT_FAILS = new URL("../fixtures/recall-vault-fail.worker.ts", import.meta.url)
 const VAULT = "/fixture/vault/.km/state.db"
 
 function vaultOpenError(): InstanceType<typeof VaultDbError> {
@@ -81,4 +83,45 @@ describe("a vault that cannot be opened never fails the turn", () => {
       }),
     ).rejects.toThrow("boom")
   })
+})
+
+// @failure The 45149 skip keyed on VaultDbError, but the hook runs recall in the deadline Worker and the error
+// crossed that boundary as a plain Error, so a bad binding still exited 1 and the prompt lost its transcript
+// search. Proven through a real Worker, not an injected dep.
+describe("the vault error survives the deadline worker", () => {
+  test("a vault failure through the real Worker is a skipped leg, and the prompt search still answers", async () => {
+    const recall = createDeadlineRecall({ deadlineMs: 10_000, workerUrl: VAULT_FAILS })
+    try {
+      const result = await runInjectDelta(SALIENT, createMemorySeenStore(), {
+        vaultDb: VAULT,
+        deps: {
+          recall,
+          ensureProjectSourcesIndexed: () => {},
+          deriveVaultAnchor: () => ({ query: "inject-core stall", identifier: "inject-core" }),
+        },
+      })
+      expect(result.skipped).toBe(false)
+      if (!result.skipped) expect(result.skippedSteps?.recall_vault).toContain("could not be opened read-only")
+    } finally {
+      recall.close()
+    }
+  }, 15_000)
+
+  test("an unclassified worker failure still propagates", async () => {
+    const recall = createDeadlineRecall({ deadlineMs: 10_000, workerUrl: VAULT_FAILS })
+    try {
+      await expect(
+        runInjectDelta(SALIENT, createMemorySeenStore(), {
+          vaultDb: VAULT,
+          deps: {
+            recall,
+            ensureProjectSourcesIndexed: () => {},
+            deriveVaultAnchor: () => ({ query: "plain", identifier: "plain" }),
+          },
+        }),
+      ).rejects.toThrow("recall failed in its worker: boom")
+    } finally {
+      recall.close()
+    }
+  }, 15_000)
 })
