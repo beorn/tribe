@@ -7046,13 +7046,22 @@ function handleFetch(ctx: TribeContext, a: ToolArgs, opts?: HandlerOpts): ToolRe
         })
       }
     }
-  } else if (ids && ids.length > 0 && isReceipt && deliveryAlive()) {
+  }
+  if (isReceipt && deliveryAlive() && (attention !== null || (ids && ids.length > 0))) {
+    // A tracked request stays in attention until settlement, even after the owner has read it.
+    // Record the delivered body against this recipient, independent of the mailbox cursor (#44360).
+    const readRows =
+      attention === null
+        ? filtered
+        : [...attentionRows, ...filtered].filter(
+            (row) => row.type === "request" && row.request != null && row.recipient === currentName,
+          )
     // #38555 slice 3 (@cto 8c2f07eb): a receipt-bearing id-fetch marks each
     // returned actionable row read for its own recipient without moving the
     // high-water mailbox cursor (which would swallow older unread rows, #31840)
     // or touching last_attention_read_at. Open tracked balls still stay owed in
     // pending_balls / Branch 2 until TAKING or reply.
-    const readIds = filtered
+    const readIds = readRows
       .filter(
         (row) =>
           (row.recipient === currentName || (row.recipient === "*" && row.attention_required === 1)) &&
@@ -7065,7 +7074,7 @@ function handleFetch(ctx: TribeContext, a: ToolArgs, opts?: HandlerOpts): ToolRe
       const readAt = Date.now()
       deliver(() => {
         ctx.db.transaction(() => {
-          for (const messageId of readIds) {
+          for (const messageId of new Set(readIds)) {
             ctx.stmts.upsertMessageRead.run({ $recipient: currentName, $message_id: messageId, $read_at: readAt })
           }
         })()
