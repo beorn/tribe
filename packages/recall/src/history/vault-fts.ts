@@ -309,8 +309,16 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function vaultDbError(path: string, reason: string, cause?: unknown): Error {
-  return new Error(
+/** A bound vault Recall cannot use: the hook reports it as a skipped leg instead of failing the turn (45149). */
+export class VaultDbError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = "VaultDbError"
+  }
+}
+
+function vaultDbError(path: string, reason: string, cause?: unknown): VaultDbError {
+  return new VaultDbError(
     `Vault index ${path} (bound by --vault-db) ${reason}. ` +
       `Verify the vault index path, or drop the binding to disable vault search.`,
     cause === undefined ? undefined : { cause },
