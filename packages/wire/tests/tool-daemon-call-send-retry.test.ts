@@ -23,6 +23,10 @@ import { DEFAULT_INBOX_WAIT_READINESS_MS } from "../src/lib/inbox-wait-options.t
 const SEND_ARGS = { to: "@chief", message: "hello", type: "notify", summary: "hi" }
 const OK = { content: [{ type: "text", text: JSON.stringify({ sent: true, id: "daemon-id" }) }] }
 
+function reconnectingError(message = "daemon connection closed; reconnecting"): Error & { code: string } {
+  return Object.assign(new Error(message), { code: "TRIBE_RECONNECTING" })
+}
+
 function fakeClient(call: (...args: never[]) => Promise<unknown>): DaemonClient {
   return { call } as unknown as DaemonClient
 }
@@ -84,7 +88,7 @@ describe("callTribeTool send on a closed daemon connection (28900)", () => {
       const startedAt = Date.now()
       const call = vi.fn(async () => {
         if (Date.now() - startedAt < SEND_RETRY_DEADLINE_MS - 1_000) {
-          throw new Error("daemon connection closed; reconnecting")
+          throw reconnectingError()
         }
         return OK
       })
@@ -159,10 +163,7 @@ describe("callTribeTool send on a closed daemon connection (28900)", () => {
   // #44350: a list carries no message_id (daemon refuses ids there), so only a refusal raised BEFORE the write
   // may be retried: nothing was written, so nothing can duplicate.
   it("retries a recipient list only on the pre-write reconnecting refusal, never inventing a message_id", async () => {
-    const call = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("daemon connection closed; reconnecting"))
-      .mockResolvedValueOnce(OK)
+    const call = vi.fn().mockRejectedValueOnce(reconnectingError()).mockResolvedValueOnce(OK)
     await expect(
       callTribeTool(fakeClient(call), "send", { ...SEND_ARGS, to: ["@a", "@b"] }, { sendRetryDelayMs: 1 }),
     ).resolves.toEqual(OK)
@@ -178,8 +179,28 @@ describe("callTribeTool send on a closed daemon connection (28900)", () => {
     expect(call).toHaveBeenCalledTimes(1)
   })
 
-  it("fails a recipient list loud by name when the daemon never comes back within the bound", async () => {
+  // #44375: match the reconnecting proxy's pre-write refusal by code (TRIBE_RECONNECTING), not message text.
+  it("retries a recipient list when the pre-write refusal message is reworded but carries TRIBE_RECONNECTING (#44375)", async () => {
+    const call = vi
+      .fn()
+      .mockRejectedValueOnce(reconnectingError("wire proxy is reconnecting after daemon restart"))
+      .mockResolvedValueOnce(OK)
+    await expect(
+      callTribeTool(fakeClient(call), "send", { ...SEND_ARGS, to: ["@a", "@b"] }, { sendRetryDelayMs: 1 }),
+    ).resolves.toEqual(OK)
+    expect(call).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not retry a recipient list on a closed-connection error without TRIBE_RECONNECTING (#44375)", async () => {
     const call = vi.fn().mockRejectedValue(new Error("daemon connection closed; reconnecting"))
+    await expect(
+      callTribeTool(fakeClient(call), "send", { ...SEND_ARGS, to: ["@a", "@b"] }, { sendRetryDelayMs: 1 }),
+    ).rejects.toThrow("daemon connection closed; reconnecting")
+    expect(call).toHaveBeenCalledTimes(1)
+  })
+
+  it("fails a recipient list loud by name when the daemon never comes back within the bound", async () => {
+    const call = vi.fn().mockRejectedValue(reconnectingError())
     const failure = await callTribeTool(
       fakeClient(call),
       "send",
