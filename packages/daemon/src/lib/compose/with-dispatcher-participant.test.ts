@@ -49,11 +49,13 @@ function grantVerifier(): {
   verifier: LoadedIdentityVerifier
   grants: Map<string, Grant>
   setFault(fault: string | null): void
+  setDelay(ms: number): void
   now: { seconds: number }
   calls: () => number
 } {
   const grants = new Map<string, Grant>()
   let fault: string | null = null
+  let delayMs = 0
   let calls = 0
   const now = { seconds: Math.floor(Date.now() / 1000) }
   const verifier: LoadedIdentityVerifier = {
@@ -61,6 +63,7 @@ function grantVerifier(): {
     suppliesGen: true,
     verify: async (token) => {
       calls++
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
       if (fault !== null) throw new Error(fault)
       const claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as {
         sid: string
@@ -92,6 +95,9 @@ function grantVerifier(): {
     grants,
     setFault: (next) => {
       fault = next
+    },
+    setDelay: (ms) => {
+      delayMs = ms
     },
     now,
     calls: () => calls,
@@ -340,6 +346,10 @@ function testSocket(): NetSocket & { destroyed: boolean } {
     },
     once(event: string, handler: (...args: unknown[]) => void) {
       handlers.set(event, [...(handlers.get(event) ?? []), handler])
+      return this
+    },
+    emit(event: string, ...args: unknown[]) {
+      for (const handler of handlers.get(event) ?? []) handler(...args)
       return this
     },
   }
@@ -775,5 +785,60 @@ describe("a participant's send is an allowlist: request or response, to declared
     // A response citing no ball it owns is still refused.
     const forged = await h.tool(mac.connId, "tribe.send", { to: CHIEF, type: "response", message: "a", reply: "nope" })
     expect(refusedFor(forged).what).toContain("no participant seats declared")
+  })
+})
+
+/**
+ * @failure #44809 (@cto ruling eb6632f5): a request written back to back with register on one socket was dispatched
+ *   while the client was still a `pending-<connId>` and refused as an unidentified socket for a right it was about to
+ *   have. The live page refusals came from sockets with no register row at all, so this is the daemon-side cure: on an
+ *   unidentified connection the requests wait for the register that is still verifying.
+ * @level l2 — real dispatcher, real database, real line parser; the verifier is slowed, the socket is a stub.
+ * @consumer the wire client's register-then-send sequence, and #44809's page refusals.
+ */
+describe("#44809 — a request parsed before register settled waits for the identity", () => {
+  it("admits a request to a declared seat sent in the same chunk as register", async () => {
+    const h = harness()
+    const chief = h.connect()
+    expect((await h.registerChief(chief.connId)).error).toBeUndefined()
+    h.stub.setDelay(40)
+    const mac = h.connect()
+    const register = JSON.stringify({
+      jsonrpc: "2.0",
+      id: "reg",
+      method: "register",
+      params: {
+        name: PARTICIPANT,
+        role: "member",
+        pid: process.pid,
+        project: "/Users/beorn",
+        projectName: "beorn",
+        projectId: "test-project",
+        delivery: "pull",
+        protocolVersion: TRIBE_PROTOCOL_VERSION,
+        idToken: h.grant(1),
+        launchId: deriveTribePersonaLaunchIdentity(PARTICIPANT, GRANT_ID).providerLaunchKey,
+        launchParentPid: process.pid,
+      },
+    })
+    const send = JSON.stringify({
+      jsonrpc: "2.0",
+      id: "send",
+      method: "tribe.send",
+      params: { to: CHIEF, type: "request", summary: "sent while identifying", message: "this send waits for register" },
+    })
+    mac.socket.emit("data", Buffer.from(`${register}\n${send}\n`))
+    const writes = () => (mac.socket as unknown as { writes: string[] }).writes
+    await vi.waitFor(() => expect(writes().length).toBeGreaterThanOrEqual(2))
+    const responses = writes().map((line) => JSON.parse(line) as { id?: string; error?: RpcError })
+    expect(responses.map((one) => one.id).sort()).toEqual(["reg", "send"])
+    expect(responses.find((one) => one.id === "reg")?.error).toBeUndefined()
+    expect(responses.find((one) => one.id === "send")?.error).toBeUndefined()
+    // A tool answer is `{content:[{text}]}`; the body proves the send ran as the participant, not as a pending socket.
+    const answered = responses.find((one) => one.id === "send") as { result?: { content?: Array<{ text?: string }> } }
+    const body = JSON.parse(answered.result?.content?.[0]?.text ?? "{}") as { sent?: boolean; request_id?: string }
+    expect(body.sent).toBe(true)
+    expect(body.request_id).toEqual(expect.any(String))
+    expect(h.messagesTo(CHIEF)).toBe(1)
   })
 })
