@@ -359,10 +359,25 @@ async function registerLaunch(
         readonly protocolVersion?: unknown
         readonly transportDelivery?: unknown
         readonly delivery?: unknown
+        readonly identified?: unknown
+        readonly identificationRefusal?: unknown
       }
       if (registration.name !== request.name) {
         throw new Error(
           `Tribe registered ${JSON.stringify(registration.name)} instead of ${JSON.stringify(request.name)}`,
+        )
+      }
+      // #44809 (@cto ruling c8c81c33): a reply that says the socket is still an unidentified `pending-*` transport is
+      // not a registration, and a send issued on it is refused by the daemon (#38022). Fail loud here, naming what the
+      // daemon said, so the caller never sends on a socket the daemon has not identified. An absent field is a daemon
+      // that predates it (rolling restart): the name above is then the whole proof, as before.
+      if (registration.identified === false) {
+        const why =
+          typeof registration.identificationRefusal === "string" && registration.identificationRefusal !== ""
+            ? registration.identificationRefusal
+            : "the daemon answered register with the socket still pending identification"
+        throw new Error(
+          `${request.name}: registered at ${deps.socketPath()} as an unidentified socket (${why}); no message was sent`,
         )
       }
       if (request.principalClass === "service" && registration.principalClass !== "service") {

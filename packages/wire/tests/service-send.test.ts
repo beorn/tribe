@@ -51,6 +51,8 @@ function actorOf(token: string): string | undefined {
 async function fakeDaemon(
   registrationRefusal?: string,
   undecidedRegisters = 0,
+  /** #44809: answer register as an unidentified (`pending-*`) socket, refusing its sends as the daemon's #38022 gate does. */
+  identificationRefusal?: string,
 ): Promise<{
   socketPath: string
   calls: Array<{ method: string; params: Record<string, unknown> }>
@@ -62,6 +64,9 @@ async function fakeDaemon(
   let undecidedLeft = undecidedRegisters
   const server: Server = createServer((socket) => {
     let buffer = ""
+    /** #44809: this transport's `pending-*` name, until a register identifies it. */
+    let socketName = `pending-${Math.random().toString(16).slice(2)}`
+    let unidentified = true
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8")
       for (let newline = buffer.indexOf("\n"); newline >= 0; newline = buffer.indexOf("\n")) {
@@ -73,6 +78,24 @@ async function fakeDaemon(
         calls.push({ method: request.method, params })
         let result: unknown = { error: `unexpected call ${request.method}` }
         const actor = typeof params["idToken"] === "string" ? actorOf(params["idToken"]) : undefined
+        // #44809: the daemon's #38022 gate in miniature — a socket that has not registered is `pending-*` and may not
+        // send to a seat. An unidentified register reply leaves this transport under that name.
+        if (request.method === "tribe.send" && unidentified) {
+          result = {
+            content: [
+              {
+                text: JSON.stringify({
+                  error:
+                    `tribe.send refused: ${socketName} is an unidentified socket, and sending ${String(params["type"] ?? "notify")} ` +
+                    "to the seat @chief is not one of its rights; an unidentified socket may only send a notify or verdict " +
+                    "to a non-seat mailbox (#38022)",
+                }),
+              },
+            ],
+          }
+          socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`)
+          continue
+        }
         if (request.method === "register" && undecidedLeft > 0) {
           undecidedLeft--
           const error = {
@@ -108,12 +131,17 @@ async function fakeDaemon(
         }
         if (request.method === "register") {
           registered = params
+          socketName = String(params["name"])
+          unidentified = identificationRefusal !== undefined
           result = {
             name: params["name"],
             role: "member",
             principalClass: params["principalClass"],
             launchId: params["launchId"],
             launchParentPid: process.pid,
+            ...(identificationRefusal === undefined
+              ? { identified: true }
+              : { identified: false, identificationRefusal }),
           }
         } else if (request.method === "tribe.members") {
           const row = {
@@ -209,6 +237,49 @@ describe("the one sender registers as what its launch's token names (25074 3d-1c
     // #43260: a one-shot service ends its launch, so the next sender on the same token takes the name at once.
     expect(calls.map((call) => call.method)).toEqual(["register", "register", "tribe.members", "tribe.send", "leave"])
     expect(calls.at(-1)?.params).toEqual({ reason: "harness-exited" })
+  })
+
+  /**
+   * @failure #44809 (@cto ruling c8c81c33): registerLaunchSender returns while the daemon still holds the socket as a
+   *           `pending-*` transport, so the send that follows is refused (#38022) and the page is lost. The sender must
+   *           fail loud at the reply that says so, naming the socket and the daemon's reason, and never send.
+   * @level    l1
+   * @consumer the alert controller's page send (alertWireActuation) and every one-shot service producer.
+   * @testonly none
+   */
+  it("fails loud and sends nothing when the register reply says the socket is still unidentified", async () => {
+    const why = "identity verification is still running for this transport"
+    const { socketPath, calls } = await fakeDaemon(undefined, 0, why)
+    const outcome = await tribeDaemonCalls("hab-alert-controller", {
+      socketPath,
+      deadlineMs: 1000,
+      env: { HAB_ID_TOKEN: launchToken("hab-alert-controller:launch", "hab-alert-controller", "service") },
+    }).sendAs({ to: "@chief", message: "page", type: "request" })
+    expect(outcome.kind).toBe("error")
+    const message = outcome.kind === "error" ? outcome.message : ""
+    expect(message).toContain("unidentified socket")
+    expect(message).toContain(why)
+    expect(message).toContain(socketPath)
+    // The one-shot never sends on the socket the daemon left pending, and never tries the refused send either.
+    expect(calls.filter((call) => call.method === "tribe.send")).toEqual([])
+  })
+
+  /**
+   * @failure #44809: the first send after a register that identified the socket is admitted — the #38022 pending gate
+   *           must not see a socket the daemon has already named.
+   * @level    l1
+   * @consumer the alert controller's page send (alertWireActuation), every one-shot service producer.
+   * @testonly none
+   */
+  it("admits the first send after a register the daemon identified", async () => {
+    const { socketPath, calls } = await fakeDaemon()
+    const outcome = await tribeDaemonCalls("hab-alert-controller", {
+      socketPath,
+      deadlineMs: 1000,
+      env: { HAB_ID_TOKEN: launchToken("hab-alert-controller:launch", "hab-alert-controller", "service") },
+    }).sendAs({ to: "@chief", message: "page", type: "request" })
+    expect(outcome.kind).toBe("ok")
+    expect(calls.map((call) => call.method)).toEqual(["register", "tribe.members", "tribe.send", "leave"])
   })
 
   // One row per producer (@cto 6fd50bd0): the register name is the launch's own, the token's actor, never the

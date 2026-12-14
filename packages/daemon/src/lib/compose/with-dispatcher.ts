@@ -1871,6 +1871,8 @@ export function withDispatcher<
         role: client.role,
         principalClass: "participant",
         protocolVersion: fields.negotiatedProtocolVersion ?? TRIBE_PROTOCOL_VERSION,
+        // #44809: the socket this reply certifies is identified, never a `pending-*` transport.
+        identified: client.role !== "pending",
         transportDelivery: client.delivery,
         delivery: registry.getSessionDelivery(client.ctx.sessionId),
         supportedProtocolVersions: [...TRIBE_SUPPORTED_PROTOCOL_VERSIONS],
@@ -3312,6 +3314,8 @@ export function withDispatcher<
                 name: client.name,
                 role: client.role,
                 principalClass: client.principalClass,
+                // #44809: the socket this reply certifies is identified, never a `pending-*` transport.
+                identified: client.role !== "pending",
                 transportDelivery: client.delivery,
                 delivery: registry.getSessionDelivery(client.ctx.sessionId),
                 protocolVersion: negotiatedProtocolVersion ?? TRIBE_PROTOCOL_VERSION,
@@ -3810,6 +3814,8 @@ export function withDispatcher<
               role,
               principalClass,
               protocolVersion: negotiatedProtocolVersion ?? TRIBE_PROTOCOL_VERSION,
+              // #44809: the socket this reply certifies is identified, never a `pending-*` transport.
+              identified: client.role !== "pending",
               transportDelivery: client.delivery,
               delivery: registry.getSessionDelivery(client.ctx.sessionId),
               supportedProtocolVersions: [...TRIBE_SUPPORTED_PROTOCOL_VERSIONS],
