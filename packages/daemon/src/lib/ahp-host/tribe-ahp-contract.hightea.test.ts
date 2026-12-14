@@ -15,6 +15,7 @@
  * @consumer #44360 Tribe as an AHP host (plan GO condition 7)
  * @testonly none
  * @reach    fs-walk <fixture-only: lists Hightea's recorded host-frames*.json under HIGHTEA_ROOT, outside this repo>
+ * @source-grep cross-repo contract reads Hightea's plugin.ts and mcp-room-tools.ts source to pin alias derivation and turn defaults
  */
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto"
