@@ -4,7 +4,7 @@
 
 import { assertSingleStatement } from "@bearly/sqlite"
 import { createLogger } from "loggily"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import {
   ballFactKey,
   describeSettlementConflict,
@@ -1167,11 +1167,6 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   if (messageIdArg !== undefined && (typeof messageIdArg !== "string" || messageIdArg.trim().length === 0)) {
     return jsonResult({ error: "tribe.send: invalid message_id - must be a non-empty client-generated UUID" })
   }
-  if (messageIdArg !== undefined && Array.isArray(recipients)) {
-    return jsonResult({
-      error: "tribe.send: invalid message_id - recipient lists do not support message_id",
-    })
-  }
   // #41313 (@cto e4d5208c): a page's alarm identity, stored on the row and read back on the ball it opens.
   let alarm: MessageAlarm | undefined
   if (a.alarm !== undefined) {
@@ -1351,11 +1346,11 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   const transport = ownerTransportObservationProjector(ctx, opts, observedAt, true)
   const resolveRecipient = (recipient: string, tracked: boolean): DirectDeliveryResolution =>
     resolveDirectDelivery(recipient, transport, opts.resolveDelivery, tracked, delivery)
-  if (Array.isArray(recipients)) {
+  if (Array.isArray(recipients) || (Array.isArray(a.to) && recipients !== "*")) {
     return handleMultiSend({
       ctx,
       args: a,
-      recipients,
+      recipients: Array.isArray(recipients) ? recipients : [recipients],
       msgType,
       content: sanitized,
       classification,
@@ -1581,6 +1576,69 @@ function receiptRedue(
   return { requestId: ball.request_id, recipient: input.owner, previousExpiresAt: ball.expires_at, expiresAt }
 }
 
+/**
+ * #44370 (@cto 5a6008dc): deterministic RFC-4122 v5-shaped UUID derived from (message_id, recipient) for array
+ * recipient lists (including 1-element lists) so every recipient row keeps its own UNIQUE messages.id without a
+ * schema migration.
+ */
+function recipientListMessageId(messageId: string, recipient: string): string {
+  const digest = createHash("sha256")
+    .update("tribe:list-message-id:v1\0")
+    .update(messageId)
+    .update("\0")
+    .update(recipient)
+    .digest()
+  digest[6] = ((digest[6] ?? 0) & 0x0f) | 0x50
+  digest[8] = ((digest[8] ?? 0) & 0x3f) | 0x80
+  const hex = digest.subarray(0, 16).toString("hex")
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+}
+
+/**
+ * #44370 (@cto 5a6008dc): refuse loudly when a list send reuses a client message_id that was already committed for
+ * a different recipient set (or for a single-recipient send under that raw id). Uses indexed lookups on `id` and
+ * `request` only when `messageId` is provided.
+ */
+function listMessageIdConflictRefusal(
+  ctx: TribeContext,
+  messageId: string,
+  sharedRequestId: string | null,
+  recipients: readonly string[],
+): string | null {
+  const singleRow = ctx.db
+    .prepare(
+      assertSingleStatement(`
+        SELECT recipient FROM messages WHERE id = ?
+        UNION
+        SELECT recipient FROM messages_archive WHERE id = ?
+        ORDER BY recipient ASC
+      `),
+    )
+    .all(messageId, messageId) as Array<{ recipient: string }>
+  if (singleRow.length > 0) {
+    return `tribe.send: message_id ${messageId} was already used for recipients [${singleRow.map((r) => r.recipient).join(", ")}]`
+  }
+  if (sharedRequestId === null) return null
+  const existing = (
+    ctx.db
+      .prepare(
+        assertSingleStatement(`
+          SELECT DISTINCT recipient FROM messages WHERE kind = 'direct' AND request = ?
+          UNION
+          SELECT DISTINCT recipient FROM messages_archive WHERE kind = 'direct' AND request = ?
+          ORDER BY recipient ASC
+        `),
+      )
+      .all(sharedRequestId, sharedRequestId) as Array<{ recipient: string }>
+  ).map((row) => row.recipient)
+  if (existing.length === 0) return null
+  const incoming = new Set(recipients)
+  if (existing.some((recipient) => !incoming.has(recipient))) {
+    return `tribe.send: message_id ${messageId} was already used for recipients [${existing.join(", ")}]`
+  }
+  return null
+}
+
 function handleMultiSend(input: {
   ctx: TribeContext
   args: ToolArgs
@@ -1604,11 +1662,17 @@ function handleMultiSend(input: {
   observedAt: number
   willTrack: boolean
 }): ToolResult {
+  const listMessageId = input.classification.messageId
   const implicitlyTracked =
     AUTO_TRACK_TYPES_SET.has(input.msgType) && input.recipients.some((recipient) => recipient !== input.sender)
+  const generatedRequestId = listMessageId ?? randomUUID()
   const sharedRequestId = input.requestFlag
-    ? randomUUID()
-    : (input.requestId ?? (implicitlyTracked || input.solicitation ? randomUUID() : null))
+    ? generatedRequestId
+    : (input.requestId ?? (implicitlyTracked || input.solicitation ? generatedRequestId : null))
+  if (listMessageId !== undefined) {
+    const conflict = listMessageIdConflictRefusal(input.ctx, listMessageId, sharedRequestId, input.recipients)
+    if (conflict !== null) return jsonResult({ error: conflict })
+  }
   const explicitlyTracked = input.requestFlag || input.requestId !== null
   const resolutions = resolveDirectRecipients(input.recipients, (recipient) =>
     input.resolveRecipient(
@@ -1633,6 +1697,10 @@ function handleMultiSend(input: {
     })
   }
   const results = resolutions.map(({ recipient, resolution }) => {
+    const recipientClassification =
+      listMessageId === undefined
+        ? input.classification
+        : { ...input.classification, messageId: recipientListMessageId(listMessageId, recipient) }
     const result = sendMessage(
       input.ctx,
       recipient,
@@ -1641,7 +1709,7 @@ function handleMultiSend(input: {
       input.args.bead as string | undefined,
       input.args.ref as string | undefined,
       "direct",
-      input.classification,
+      recipientClassification,
       {
         // Implicit tracking still excludes self-directed rows. Explicit
         // request:true/string retains its existing ability to name any
@@ -1655,9 +1723,13 @@ function handleMultiSend(input: {
         expiresInMs: input.expiresInMs,
       },
     )
-    persistDeadLetter(input.ctx, resolution, input.content, input.args, input.classification, sharedRequestId)
+    if (!result.deduplicated) {
+      persistDeadLetter(input.ctx, resolution, input.content, input.args, recipientClassification, sharedRequestId)
+    }
     return { ...result, recipient, resolution }
   })
+  const allDeduplicated =
+    listMessageId !== undefined && results.length > 0 && results.every((result) => result.deduplicated === true)
   const replyReport = committedReplyReport(
     input.ctx,
     input.sender,
@@ -1686,19 +1758,24 @@ function handleMultiSend(input: {
       input.transport,
     ),
   )
-  const deliveries = deliveryReport(results, input.transport)
-  logEvent(input.ctx, `message.sent.${input.msgType}`, input.args.bead as string | undefined, {
-    to: input.recipients,
-    message_ids: results.map((result) => result.id),
-    ...(sharedRequestId ? { request_id: sharedRequestId } : {}),
-    deliveries,
-    ...(input.summaryDerived ? { summary_derived: true } : {}),
-  })
+  const deliveries = deliveryReport(results, input.transport).map((entry, index) =>
+    listMessageId === undefined ? entry : { ...entry, deduplicated: results[index]?.deduplicated === true },
+  )
+  if (!allDeduplicated) {
+    logEvent(input.ctx, `message.sent.${input.msgType}`, input.args.bead as string | undefined, {
+      to: input.recipients,
+      message_ids: results.map((result) => result.id),
+      ...(sharedRequestId ? { request_id: sharedRequestId } : {}),
+      deliveries,
+      ...(input.summaryDerived ? { summary_derived: true } : {}),
+    })
+  }
   return jsonResult({
     sent: true,
     id: results[0]?.id ?? null,
     ids: results.map((result) => result.id),
     ...(sharedRequestId ? { request_id: sharedRequestId } : {}),
+    ...(allDeduplicated ? { deduplicated: true } : {}),
     ...(replyReport.tracker ? { tracker: replyReport.tracker } : {}),
     ...replyReport.replyCloseFailed,
     deliveries,
