@@ -47,6 +47,8 @@ const managedVerifier: LoadedIdentityVerifier = {
 
 type TestSocket = NetSocket & {
   destroyedByDispatcher: boolean
+  /** The next write fails through its callback with this error, as a socket the peer already ended does. */
+  failNextWrite?: Error
   emitClose(hadError?: boolean): void
   emitError(error: Error): void
   /** Drive one inbound line through the socket's registered data handler, so
@@ -1110,6 +1112,32 @@ describe("dispatcher operational logging", () => {
     }
     expect(disconnected?.props).not.toHaveProperty("operations")
     expect(JSON.stringify(logs)).not.toContain(socketError.message)
+  })
+
+  // hh 43797 (level row from #43790): the live shape of "the client closed its end first" is a write after end, not
+  // only EPIPE, so a socket error that says so is the same ordinary event and logs at debug.
+  it("logs a write-after-end socket error at debug, and the client's close at info (hh 43797)", async () => {
+    const logs = captureDispatcherLogs()
+    const harness = createDispatcherHarness()
+    cleanup = harness.dispose
+    const client = harness.connectClient()
+    await harness.register(client.connId, {
+      name: "@agent/4",
+      pid: liveHolderPid,
+      project: "/tmp/km-wt4",
+      launchId: "launch-agent-4",
+      launchParentPid: 4004,
+    })
+    const socketError = Object.assign(new Error("write after end"), { code: "ERR_STREAM_WRITE_AFTER_END" })
+
+    client.socket.emitError(socketError)
+
+    expect(logs.find((event) => event.level === "debug" && event.message === "connection.error")?.props).toMatchObject({
+      connection_id: client.connId,
+      reason: "socket-error",
+      "error.type": "ERR_STREAM_WRITE_AFTER_END",
+    })
+    expect(logs.find((event) => event.level === "warn" && event.message === "connection.error")).toBeUndefined()
   })
 
   /** @failure One-shot clients discard an undecided refusal instead of consuming the late checked verdict;
@@ -3888,11 +3916,14 @@ function createTestSocket(): TestSocket {
     destroyed: false,
     writable: true,
     writes: [] as string[],
+    failNextWrite: undefined as Error | undefined,
     // A real socket reports the flush through the callback; the dispatcher
     // acknowledges the mailbox from there (39440), so the fake must honour it.
     write(payload: string | Uint8Array, callback?: (error?: Error | null) => void) {
       this.writes.push(String(payload))
-      callback?.()
+      const failure = this.failNextWrite
+      this.failNextWrite = undefined
+      callback?.(failure)
       return true
     },
     destroy() {
@@ -4044,6 +4075,28 @@ describe("24284 — a read whose response is not delivered must not acknowledge 
     expect(harness.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE recipient = '@dev/7'").get()).toMatchObject({
       n: 1,
     })
+  })
+
+  // hh 43797 (level row from #43790): a caller that closed first makes the response write fail with "write after
+  // end" (ERR_STREAM_WRITE_AFTER_END), which is the same ordinary event as a socket already gone; the withheld
+  // acknowledgement logs at debug, and the rows it carried still stay unread.
+  it("logs a write-after-end withheld acknowledgement at debug, and keeps the rows unread (hh 43797)", async () => {
+    const logs = captureDispatcherLogs()
+    const { harness, client } = build()
+    await registerSeat(harness, client.connId)
+    harness.sendActionable("@dev/7", "verdict for you", "req-43797-write-after-end")
+
+    client.socket.failNextWrite = Object.assign(new Error("write after end"), { code: "ERR_STREAM_WRITE_AFTER_END" })
+    client.socket.emitData(selfInboxRequest("inbox-write-after-end") + "\n")
+    await until(() => logs.some((event) => event.message === "operation.acknowledgement-withheld"))
+
+    expect(
+      logs.find((event) => event.level === "debug" && event.message === "operation.acknowledgement-withheld")?.props,
+    ).toMatchObject({ reason: "response write failed: write after end" })
+    expect(
+      logs.find((event) => event.level === "warn" && event.message === "operation.acknowledgement-withheld"),
+    ).toBeUndefined()
+    expect(harness.mailboxCursorSeq("@dev/7")).toBe(0)
   })
 
   it("acknowledges once the response is written to a live socket", async () => {

@@ -14,8 +14,9 @@ export type ResponseSocket = {
 }
 
 export type DeliveryHooks = {
-  /** The response could not be handed to the caller; the carried rows stay unread. */
-  onWithheld: (reason: string) => void
+  /** The response could not be handed to the caller; the carried rows stay unread. `writeErrorCode` is the socket
+   * error's code when the write itself failed (EPIPE, ERR_STREAM_WRITE_AFTER_END, …), absent otherwise. */
+  onWithheld: (reason: string, writeErrorCode?: string) => void
   /** An acknowledgement threw after delivery, so its rows stay unread but the response did reach the caller. */
   onAcknowledgeFailed?: (error: unknown) => void
 }
@@ -26,8 +27,8 @@ export function deliverResponseThenAcknowledge(
   acknowledgeOnDelivery: readonly (() => void)[],
   hooks: DeliveryHooks,
 ): void {
-  const withhold = (reason: string): void => {
-    if (acknowledgeOnDelivery.length > 0) hooks.onWithheld(reason)
+  const withhold = (reason: string, writeErrorCode?: string): void => {
+    if (acknowledgeOnDelivery.length > 0) hooks.onWithheld(reason, writeErrorCode)
   }
   if (socket.destroyed) {
     withhold("caller transport closed before the response")
@@ -35,7 +36,7 @@ export function deliverResponseThenAcknowledge(
   }
   socket.write(response, (writeError?: Error | null) => {
     if (writeError !== undefined && writeError !== null) {
-      withhold(`response write failed: ${writeError.message}`)
+      withhold(`response write failed: ${writeError.message}`, (writeError as NodeJS.ErrnoException).code)
       return
     }
     if (socket.destroyed) {
