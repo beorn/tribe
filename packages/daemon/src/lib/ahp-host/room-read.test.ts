@@ -186,9 +186,30 @@ describe("room-read: the request Tribe sends", () => {
       ok: true,
       olderUnread: false,
       messages: [
-        { at: "2026-12-11T22:00:00Z", author: "Ana", text: "@Scout can you look?" },
-        { at: "2026-12-11T22:00:05Z", author: "Bo", text: "(deleted)" },
-        { at: "2026-12-11T22:00:09Z", author: "Ana", text: "(activity) Ana asked Scout [+1 file]" },
+        {
+          at: "2026-12-11T22:00:00Z",
+          author: "Ana",
+          text: "@Scout can you look?",
+          id: "m1",
+          authorMemberId: "mem_Ana",
+          replyTo: null,
+        },
+        {
+          at: "2026-12-11T22:00:05Z",
+          author: "Bo",
+          text: "(deleted)",
+          id: "m2",
+          authorMemberId: "mem_Bo",
+          replyTo: null,
+        },
+        {
+          at: "2026-12-11T22:00:09Z",
+          author: "Ana",
+          text: "(activity) Ana asked Scout [+1 file]",
+          id: "m3",
+          authorMemberId: "mem_Ana",
+          replyTo: null,
+        },
       ],
     })
   })
@@ -244,6 +265,10 @@ describe("room-read: the request Tribe sends", () => {
     const value = { root: toolMessage("m1", "t", "Ana", "hi"), replies: [], more: true }
     expect(
       parseThreadRead({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(value) }] } }),
-    ).toEqual({ ok: true, olderUnread: true, messages: [{ at: "t", author: "Ana", text: "hi" }] })
+    ).toEqual({
+      ok: true,
+      olderUnread: true,
+      messages: [{ at: "t", author: "Ana", text: "hi", id: "m1", authorMemberId: "mem_Ana", replyTo: null }],
+    })
   })
 })

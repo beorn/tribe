@@ -91,6 +91,11 @@ export const AHP_WIRE_CODES = [
   // does not share (a Tribe host shares none) or a relay frame it cannot read.
   "NOT_A_MEMBER",
   "REQUEST_INVALID",
+  // #45361 signed-asks.ts: a signed wake this host cannot verify, or signed by a key it does not trust yet.
+  "ASK_UNSIGNED",
+  "ROOM_ASKS_UNTRUSTED",
+  "ASK_STALE",
+  "ASK_REPLAYED",
 ] as const
 /** The session host's own codes (sessions.ts): log lines, refusals to the seat, and a turn error's class. */
 export const AHP_SESSION_CODES = [

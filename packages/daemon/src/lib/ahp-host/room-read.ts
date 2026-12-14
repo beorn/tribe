@@ -54,6 +54,19 @@ export interface RoomMessage {
   readonly at: string
   readonly author: string
   readonly text: string
+  /** #45361: fields the signed-ask check needs, when thread_read carries them. */
+  readonly id?: string
+  readonly authorMemberId?: string
+  readonly replyTo?: string | null
+  readonly signed?: {
+    readonly keyId: string
+    readonly createdAt: string
+    readonly signature: string
+    readonly clientId: string
+    readonly attachmentIds: readonly string[]
+  }
+  /** The untransformed body a signature covers, when the message is signed. */
+  readonly signedText?: string
 }
 /** A read that answered the thread (oldest first), or failed by a named code. */
 export type RoomReadOutcome =
@@ -94,7 +107,33 @@ function messageOf(value: unknown, where: string): RoomMessage | string {
   if (Array.isArray(value.attachments) && value.attachments.length > 0) {
     text = `${text} [+${String(value.attachments.length)} file${value.attachments.length === 1 ? "" : "s"}]`
   }
-  return { at: value.at, author: from.name, text }
+  const signed = isRecord(value.signed) ? value.signed : undefined
+  return {
+    at: value.at,
+    author: from.name,
+    text,
+    ...(typeof value.id === "string" ? { id: value.id } : {}),
+    ...(typeof from.memberId === "string" ? { authorMemberId: from.memberId } : {}),
+    ...(typeof value.replyTo === "string" ? { replyTo: value.replyTo } : { replyTo: null }),
+    ...(signed !== undefined &&
+    typeof signed.keyId === "string" &&
+    typeof signed.signature === "string" &&
+    typeof signed.createdAt === "string" &&
+    typeof signed.clientId === "string"
+      ? {
+          signed: {
+            keyId: signed.keyId,
+            createdAt: signed.createdAt,
+            signature: signed.signature,
+            clientId: signed.clientId,
+            attachmentIds: Array.isArray(signed.attachmentIds)
+              ? signed.attachmentIds.filter((id): id is string => typeof id === "string")
+              : [],
+          },
+          signedText: value.text,
+        }
+      : {}),
+  }
 }
 
 /** A thread_read answer (JSON-RPC, already parsed): its root and replies, or why it could not be read. */
