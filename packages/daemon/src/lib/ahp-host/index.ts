@@ -74,6 +74,7 @@ import {
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
+import { loadTrustedKeys } from "./signed-asks.ts"
 import { registerHostLists } from "./host-lists.ts"
 import { registerVoiceMint, type VoiceMintPluginOptions } from "./voice-mint.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
@@ -659,6 +660,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         ...(options.sessions?.fetch === undefined ? {} : { fetch: options.sessions.fetch }),
       }),
       toolsResource: mcpDoorUrl(record.origin, record.workspaceId),
+      // #45361: signed wakes are verified against the keys this host's owner approved in its team folder.
+      workspaceId: record.workspaceId,
+      trustedKeys: () => loadTrustedKeys(folder.paths.dir),
       log: teamLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
       longTurn: (turn, state) => void alerts.emit(longTurnAlert(turn, state, owner)),
