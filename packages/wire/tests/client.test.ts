@@ -1617,15 +1617,20 @@ describe("createReconnectingClient transport recovery", () => {
       await vi.waitFor(() => expect(client.socket.destroyed).toBe(true))
 
       const callOutcome = client.call("echo", { after: "disconnect" }).then(
-        () => "unexpected response",
-        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+        () => ({ message: "unexpected response", code: undefined as unknown }),
+        (error: unknown) => ({
+          message: error instanceof Error ? error.message : String(error),
+          code: (error as { code?: unknown } | null)?.code,
+        }),
       )
       const observed = await Promise.race([
         callOutcome,
-        new Promise<string>((resolve) => setTimeout(() => resolve("hung on retired socket"), 100)),
+        new Promise<{ message: string; code: unknown }>((resolve) =>
+          setTimeout(() => resolve({ message: "hung on retired socket", code: undefined }), 100),
+        ),
       ])
 
-      expect(observed).toBe("daemon connection closed; reconnecting")
+      expect(observed).toEqual({ message: "daemon connection closed; reconnecting", code: "TRIBE_RECONNECTING" })
     } finally {
       client.close()
       for (const socket of clients) socket.destroy()

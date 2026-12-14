@@ -106,20 +106,22 @@ export function isClosedConnectionError(err: unknown): boolean {
   if (!(err instanceof Error)) return false
   if (err.message === "Connection closed" || err.message.includes("daemon connection closed")) return true
   const code = (err as { code?: unknown }).code
-  return code === "ECONNRESET" || code === "EPIPE"
+  return code === "ECONNRESET" || code === "EPIPE" || code === TRIBE_RECONNECTING_CODE
 }
 
 /** The reconnecting proxy's refusal while it has no live connection; raised BEFORE any write. */
 const RECONNECTING_REFUSAL = "daemon connection closed; reconnecting"
+const TRIBE_RECONNECTING_CODE = "TRIBE_RECONNECTING"
 
 /**
- * #44350: the one closed-connection rejection that proves the request was never written: the reconnecting proxy
- * refuses before the write while the daemon is gone (socket missing or refusing, as during a restart). A retry of
- * such a call cannot duplicate it, even with no message_id to dedupe by. Every other member of
+ * #44350 / #44375: the one closed-connection rejection that proves the request was never written: the reconnecting
+ * proxy refuses before the write while the daemon is gone (socket missing or refusing, as during a restart). Matched
+ * by error code (`TRIBE_RECONNECTING`), never message text, so rewording the message cannot silently end list-send
+ * retries. A retry of such a call cannot duplicate it, even with no message_id to dedupe by. Every other member of
  * {@link isClosedConnectionError} may follow a write that committed.
  */
 export function isUnwrittenClosedConnectionError(err: unknown): boolean {
-  return err instanceof Error && err.message === RECONNECTING_REFUSAL
+  return err instanceof Error && (err as { code?: unknown }).code === TRIBE_RECONNECTING_CODE
 }
 
 /** A per-call deadline expiry: which call, and how long it waited. */
@@ -1169,7 +1171,7 @@ export async function createReconnectingClient(opts: ReconnectingClientOpts): Pr
           // can retry. Never replay a call that was written before transport
           // death: a mutating request may already have committed remotely.
           if (current.socket.destroyed) {
-            return Promise.reject(new Error(RECONNECTING_REFUSAL))
+            return Promise.reject(Object.assign(new Error(RECONNECTING_REFUSAL), { code: TRIBE_RECONNECTING_CODE }))
           }
           return current.call(...args)
         }
