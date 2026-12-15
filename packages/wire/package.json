@@ -31,6 +31,7 @@
     "dist"
   ],
   "type": "module",
+  "//": "#43156 local-alert-store migrates with incident-send under ADR-0044",
   "exports": {
     ".": "./src/index.ts",
     "./launch-environment": "./src/launch-environment.ts",
@@ -43,6 +44,7 @@
     "./stdio": "./src/stdio-adapter.ts",
     "./lib/socket": "./src/lib/socket.ts",
     "./lib/incident-send": "./src/lib/incident-send.ts",
+    "./lib/local-alert-store": "./src/lib/local-alert-store.ts",
     "./lib/repeated-failure": "./src/lib/repeated-failure.ts",
     "./lib/incident-reconciler": "./src/lib/incident-reconciler.ts",
     "./lib/config": "./src/lib/config.ts",
@@ -129,6 +131,10 @@
       "./lib/socket": {
         "types": "./dist/lib/socket.d.mts",
         "import": "./dist/lib/socket.mjs"
+      },
+      "./lib/local-alert-store": {
+        "types": "./dist/lib/local-alert-store.d.mts",
+        "import": "./dist/lib/local-alert-store.mjs"
       },
       "./lib/incident-send": {
         "types": "./dist/lib/incident-send.d.mts",
@@ -338,6 +344,7 @@
       "src/stdio-adapter.ts",
       "src/lib/socket.ts",
       "src/lib/incident-send.ts",
+      "src/lib/local-alert-store.ts",
       "src/lib/repeated-failure.ts",
       "src/lib/incident-reconciler.ts",
       "src/lib/config.ts",
