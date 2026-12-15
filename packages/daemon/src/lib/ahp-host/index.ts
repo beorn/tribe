@@ -76,7 +76,6 @@ import {
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
-import { registerApprovalRows } from "./approval.ts"
 import { loadTrustedKeys, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
 import { registerHostLists } from "./host-lists.ts"
 import { registerVoiceMint, type VoiceMintPluginOptions } from "./voice-mint.ts"
@@ -619,8 +618,6 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     alert(subject, "AHP_HOST_NOT_JOINED", "resolved", `team ${label} holds a usable host secret and join record`)
     const tables = createHostTables()
     registerLinkRows(tables)
-    // #45361: this registration answers owner approve, trusted list and signed revoke on its own tables.
-    registerApprovalRows(tables, { dir: folder.paths.dir, workspaceId: record.workspaceId, hostId: record.hostId })
     const lane = options.lane?.(info)
     if (lane?.roster === undefined) {
       teamLog.error(
