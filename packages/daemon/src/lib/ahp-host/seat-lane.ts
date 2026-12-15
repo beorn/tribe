@@ -104,7 +104,7 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
       seats.onChange(() => {
         if (!unfiltered || seats.reading().state !== "ok") return
         unfiltered = false
-        dropUnlistedBindings({ store, roster: seats, log: say })
+        dropUnlistedBindings({ store, roster: seats, presence, log: say })
       })
       return roster
     },
@@ -126,7 +126,7 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
       return bindings
     },
     reconcileBindings: (raw) => {
-      unfiltered = reconcileAgentBindings(raw, { ...started(), log: say }).unfiltered
+      unfiltered = reconcileAgentBindings(raw, { ...started(), presence, log: say }).unfiltered
     },
     aliasMembers: () => {
       const { store, roster: seats } = started()
