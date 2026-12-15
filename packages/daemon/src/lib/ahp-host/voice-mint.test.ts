@@ -21,7 +21,6 @@ import { createHostTables } from "./tables.ts"
 import {
   RETIRED_VOICE_CLOSE_METHOD,
   RETIRED_VOICE_MINT_METHOD,
-  VOICE_CLIENT_CAPABILITY,
   VOICE_CLOSED_RETENTION_MAX,
   VOICE_CLOSED_TTL_MS,
   VOICE_CLOSE_METHOD,
@@ -269,7 +268,6 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
 
     // Repeated capability checks while state is unchanged do not spam the log.
     expect(tables.capabilities()).not.toContain(VOICE_MINT_CAPABILITY)
-    expect(tables.capabilities()).not.toContain(VOICE_CLIENT_CAPABILITY)
     expect(errors).toHaveLength(1)
 
     const handler = tables.handler(VOICE_MINT_METHOD)!
@@ -288,7 +286,7 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
 
     // Transition missing -> present: key added to declared file -> loud READY line + capabilities turn ON.
     writeFileSync(declaredPath, `OPENAI_API_KEY=${SYNTHETIC_KEY}\n`, "utf8")
-    expect(tables.capabilities()).toEqual([VOICE_MINT_CAPABILITY, VOICE_CLIENT_CAPABILITY])
+    expect(tables.capabilities()).toEqual([VOICE_MINT_CAPABILITY])
     expect(infos).toHaveLength(1)
     expect(infos[0]).toContain("AHP_VOICE_MINT_READY")
     expect(infos[0]).toContain(declaredPath)
@@ -353,7 +351,7 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
     expect(infos[0]).toContain("AHP_VOICE_MINT_READY")
   })
 
-  it("mints once per call, supports client delegation, refuses a second mint (sequential, concurrent, and post-close), and double close is harmless", async () => {
+  it("mints once per call with responses delegation and makes double close harmless", async () => {
     const envFile = tempEnvFile(`OPENAI_API_KEY=${SYNTHETIC_KEY}\n`)
     const infos: string[] = []
     const errors: string[] = []
@@ -396,12 +394,11 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
     const mint = tables.handler(VOICE_MINT_METHOD)!
     const close = tables.handler(VOICE_CLOSE_METHOD)!
 
-    // Start first mint (in-flight) with delegation: "client"
-    const firstPromise = mint(makeMintParams({ delegation: "client" }), makeCtx()) as Promise<HostVoiceMintResult>
+    const firstPromise = mint(makeMintParams(), makeCtx()) as Promise<HostVoiceMintResult>
     await firstFetchStarted
 
     // Concurrent second mint for the SAME call must be refused immediately without a second provider call.
-    const concurrentSecond = (await mint(makeMintParams({ delegation: "client" }), makeCtx())) as HostVoiceMintResult
+    const concurrentSecond = (await mint(makeMintParams(), makeCtx())) as HostVoiceMintResult
     expect(concurrentSecond).toEqual({
       kind: "refused",
       code: "VOICE_NOT_PERMITTED",
@@ -419,7 +416,7 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
       connect: { kind: "sdp", answerSdp: ANSWER_SDP },
     })
     expect(requests[0]?.auth).toBe(`Bearer ${SYNTHETIC_KEY}`)
-    expect(requests[0]?.body.session.delegation).toEqual({ type: "client" })
+    expect(requests[0]?.body.session.delegation.type).toBe("responses")
     expect(requests[0]?.body.transport).toEqual({ type: "webrtc", sdp: OFFER_SDP })
 
     // Sequential second mint for the SAME call is also refused with zero extra provider calls.
@@ -754,7 +751,6 @@ describe("#44360: tribe-daemon x-hh/voice/mint and x-hh/voice/close", () => {
 
     const init = await ask({ id: "init", method: "initialize", params: { protocolVersions: ["1.1.0"] } })
     expect(init.result._meta.capabilities).toContain(VOICE_MINT_CAPABILITY)
-    expect(init.result._meta.capabilities).toContain(VOICE_CLIENT_CAPABILITY)
 
     const minted = await ask({
       id: "host-request:m1",

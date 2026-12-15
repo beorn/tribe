@@ -32,13 +32,7 @@ import { type LinkSocket, startHostLink } from "./link.ts"
 import { parseThreadRead, THREAD_READ_ARGUMENTS, threadReadRequest } from "./room-read.ts"
 import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
 import { createOwnTurnClient, OWN_TURN_METHOD, parseOwnTurnEndResult, parseOwnTurnOpenResult } from "./own-turn.ts"
-import {
-  VOICE_CLIENT_CAPABILITY,
-  VOICE_CLOSE_METHOD,
-  VOICE_MINT_CAPABILITY,
-  VOICE_MINT_METHOD,
-  registerVoiceMint,
-} from "./voice-mint.ts"
+import { VOICE_CLOSE_METHOD, VOICE_MINT_CAPABILITY, VOICE_MINT_METHOD, registerVoiceMint } from "./voice-mint.ts"
 import { createHostTables } from "./tables.ts"
 import {
   AHP_PROTOCOL_VERSION,
@@ -88,7 +82,6 @@ const HIGHTEA_SYMBOLS = [
   "VOICE_MINT_METHOD",
   "VOICE_CLOSE_METHOD",
   "VOICE_MINT_CAPABILITY",
-  "VOICE_CLIENT_CAPABILITY",
   "HostVoiceMintRequestSchema",
   "HostVoiceMintResultSchema",
   "HostVoiceCloseRequestSchema",
@@ -160,7 +153,6 @@ type Hightea = {
   VOICE_MINT_METHOD: string
   VOICE_CLOSE_METHOD: string
   VOICE_MINT_CAPABILITY: string
-  VOICE_CLIENT_CAPABILITY: string
   HostVoiceMintRequestSchema: { safeParse: (value: unknown) => { success: boolean } }
   HostVoiceMintResultSchema: { safeParse: (value: unknown) => { success: boolean } }
   HostVoiceCloseRequestSchema: { safeParse: (value: unknown) => { success: boolean } }
@@ -1121,19 +1113,14 @@ describe("#44360: Tribe x-hh/voice/mint and x-hh/voice/close match Hightea's sch
     expect(VOICE_MINT_METHOD, at("VOICE_MINT_METHOD")).toBe(hi.VOICE_MINT_METHOD)
     expect(VOICE_CLOSE_METHOD, at("VOICE_CLOSE_METHOD")).toBe(hi.VOICE_CLOSE_METHOD)
     expect(VOICE_MINT_CAPABILITY, at("VOICE_MINT_CAPABILITY")).toBe(hi.VOICE_MINT_CAPABILITY)
-    expect(VOICE_CLIENT_CAPABILITY, at("VOICE_CLIENT_CAPABILITY")).toBe(hi.VOICE_CLIENT_CAPABILITY)
 
     const withVoice = {
       ...TRIBE_HOST_SERVER_INFO,
-      capabilities: [VOICE_MINT_CAPABILITY, VOICE_CLIENT_CAPABILITY],
+      capabilities: [VOICE_MINT_CAPABILITY],
     }
     expect(hi.hostCan(withVoice, "voiceMint"), at("tribe-wire declaring voice-mint@1 passes hostCan(voiceMint)")).toBe(
       true,
     )
-    expect(
-      hi.hostCan(withVoice, "voiceClient"),
-      at("tribe-wire declaring voice-client@1 passes hostCan(voiceClient)"),
-    ).toBe(true)
     expect(
       hi.hostCan({ ...TRIBE_HOST_SERVER_INFO, capabilities: [] }, "voiceMint"),
       at("tribe-wire without voice-mint@1 fails hostCan(voiceMint)"),
@@ -1162,16 +1149,24 @@ describe("#44360: Tribe x-hh/voice/mint and x-hh/voice/close match Hightea's sch
         instructions: "",
         tools: [],
         offer: { sdp: "v=0\r\n" },
-        delegation: "client",
       }
       expect(hi.HostVoiceMintRequestSchema.safeParse(mintReq).success, at("mint request shape")).toBe(true)
-      const mintReply = await tables.handler(VOICE_MINT_METHOD)!(mintReq, {
+      const context = {
         notify: () => {},
         linkUp: () => true,
         meta: { agentMemberId: "mem_agent_1" },
         requestId: "host-request:1",
-      })
+      }
+      const mint = tables.handler(VOICE_MINT_METHOD)!
+      const mintReply = await mint(mintReq, context)
       expect(hi.HostVoiceMintResultSchema.safeParse(mintReply).success, at("mint refusal result shape")).toBe(true)
+
+      const retired = { ...mintReq, delegation: "client" }
+      expect(hi.HostVoiceMintRequestSchema.safeParse(retired).success, at("retired delegation field")).toBe(false)
+      expect(await mint(retired, context)).toMatchObject({
+        kind: "refused",
+        reason: "Voice mint contains an unrecognized field.",
+      })
 
       const closeReq = {
         workspaceId: "ws_contract",
