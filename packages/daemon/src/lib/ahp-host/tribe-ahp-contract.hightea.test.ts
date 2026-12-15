@@ -94,8 +94,10 @@ const repository = resolve(process.env.HIGHTEA_ROOT ?? "/hh/hightea")
 const repositoryArg = "'" + repository.replaceAll("'", "'\"'\"'") + "'"
 const CURE =
   `From a Hightea checkout containing ${HEAD}, provision the local store with ` +
-  `git -C ${repositoryArg} fetch /path/to/hightea ${HEAD}. To use that checkout directly, run ` +
-  `HIGHTEA_ROOT=/path/to/hightea bun run test packages/daemon/src/lib/ahp-host/tribe-ahp-contract.hightea.test.ts. ` +
+  `git -C ${repositoryArg} fetch /path/to/hightea ${HEAD}. If the store is absent, first run ` +
+  `git clone --no-checkout -- /path/to/hightea ${repositoryArg}. To use that checkout directly, run from hh-dev: ` +
+  `@in -- env HIGHTEA_ROOT=/path/to/hightea bun vitest run --project vendor ` +
+  `vendor/tribe/packages/daemon/src/lib/ahp-host/tribe-ahp-contract.hightea.test.ts. ` +
   `For a dependency failure, run bun install --frozen-lockfile --ignore-scripts in a checkout at ${HEAD}. ` +
   `If a required input is absent from that exact revision, update the pin together with the matching inputs.`
 
@@ -226,7 +228,17 @@ const recordings = readdirSync(FIXTURES)
   .map((name) => {
     const file = join(FIXTURES, name)
     try {
-      return { file, record: JSON.parse(readFileSync(file, "utf8")) as Recorded }
+      const record = JSON.parse(readFileSync(file, "utf8")) as Recorded | null
+      if (
+        !Array.isArray(record?.capabilities) ||
+        record.capabilities.some((capability) => typeof capability !== "string") ||
+        !record.frames ||
+        typeof record.frames !== "object" ||
+        Array.isArray(record.frames)
+      ) {
+        throw new Error("expected a recording with string capabilities and a frame map")
+      }
+      return { file, record }
     } catch (error) {
       throw new Error(`tribe-ahp contract: could not read ${file} at Hightea ${HEAD}; ${CURE}`, { cause: error })
     }
@@ -757,7 +769,6 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
       })
       const signedPost = join(HIGHTEA_ROOT, "packages/hi-ahp-ext/src/signed-post.ts")
       if (!existsSync(signedPost)) throw new Error(at(`missing ${signedPost}; ${CURE}`))
-      const { signedPostBytes } = await import(signedPost)
       const fields = {
         workspaceId: "hf-44360",
         roomId: "room-1",
@@ -767,6 +778,12 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
         body: "answered",
         attachmentIds: [],
         createdAt: args.sig.createdAt,
+      }
+      const { signedPostBytes } = (await importHightea(signedPost)) as {
+        signedPostBytes?: (value: typeof fields) => Uint8Array
+      }
+      if (typeof signedPostBytes !== "function") {
+        throw new Error(at(`${signedPost} no longer exports signedPostBytes; ${CURE}`))
       }
       const signature = Buffer.from(args.sig.signature, "base64url")
       expect(verify(null, signedPostBytes(fields), publicKey, signature), at("the selected agent's signed reply")).toBe(
