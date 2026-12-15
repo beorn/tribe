@@ -2,10 +2,9 @@
  * #44360 lane 3 (@cto plan GO condition 7; @cto 0757c4d6 option A): Tribe's AHP host frames, pinned against Hightea's
  * own validators, so a Gateway change to a frame Tribe uses fails here.
  *
- * Cross-repo by name: this test reads the Hightea checkout at HIGHTEA_ROOT (default /hh/hightea) and imports, by path,
- * only the exported validators and constants of `@hi/ahp-ext` (packages/hi-ahp-ext/src/index.ts), never Gateway
- * internals. Nothing here is a package dependency of the daemon. A missing checkout or a missing export fails by name
- * with the cure; it never skips. The Hightea HEAD it read is in every failure and in the one-line pass log.
+ * Cross-repo by name: this test reads an exact Hightea revision from the Git store at HIGHTEA_ROOT (default /hh/hightea).
+ * Validators, source checks and recordings all come from the same disposable checkout and frozen lockfile. A missing
+ * revision, dependency or export fails by name. The revision appears in failures and in the one-line pass log.
  *
  * Direction (@cto 0757c4d6 3): it catches a Gateway change when Tribe's suite runs (hab1's full suite, Tribe heads).
  *
@@ -19,8 +18,10 @@
  */
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto"
-import { existsSync, readdirSync, readFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, test } from "vitest"
 import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
 import { HostRefusal, type SeatRoster, type SeatWaker } from "./contract.ts"
@@ -88,22 +89,34 @@ const HIGHTEA_SYMBOLS = [
   "HostVoiceCloseResultSchema",
 ] as const
 
-const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
+const HEAD = "e310451027ee74381add1cd4d958a267db4275db"
+const repository = resolve(process.env.HIGHTEA_ROOT ?? "/hh/hightea")
+const CURE = `make Hightea ${HEAD} available in the local Git store at ${repository} (or set HIGHTEA_ROOT), then warm Bun's cache from that revision with bun install --frozen-lockfile --ignore-scripts`
+
+function checkoutHightea(): string {
+  const temp = realpathSync(tmpdir())
+  const directory = mkdtempSync(join(temp, "tribe-hightea-contract-"))
+  const remove = () => safeRemoveSync(directory, { within: temp, allowMissing: true })
+  try {
+    execFileSync("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", repository, directory])
+    execFileSync("git", ["switch", "--quiet", "--detach", HEAD], { cwd: directory })
+    execFileSync("bun", ["install", "--frozen-lockfile", "--prefer-offline", "--ignore-scripts"], { cwd: directory })
+  } catch (error) {
+    remove()
+    throw new Error(`tribe-ahp contract: failed to prepare Hightea ${HEAD} from ${repository}; ${CURE}`, {
+      cause: error,
+    })
+  }
+  afterAll(remove)
+  return directory
+}
+
+const HIGHTEA_ROOT = checkoutHightea()
 const ENTRY = join(HIGHTEA_ROOT, "packages/hi-ahp-ext/src/index.ts")
 /** Hightea keeps one recording per capability set Tribe has declared (host-frames*.json), so a new one can land first. */
 const FIXTURES = join(HIGHTEA_ROOT, "packages/hicloud-cf-gw/tests/fixtures")
-const CURE = `clone the Hightea repo at ${HIGHTEA_ROOT}, or set HIGHTEA_ROOT to a checkout that has packages/hi-ahp-ext`
-
-function highteaHead(): string {
-  try {
-    return execFileSync("git", ["-C", HIGHTEA_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()
-  } catch (error) {
-    throw new Error(`tribe-ahp contract: no Hightea git checkout at ${HIGHTEA_ROOT} (${String(error)}); ${CURE}`)
-  }
-}
 
 if (!existsSync(ENTRY)) throw new Error(`tribe-ahp contract: Hightea's @hi/ahp-ext entry ${ENTRY} is missing; ${CURE}`)
-const HEAD = highteaHead()
 const loaded = (await import(ENTRY)) as Record<string, unknown>
 const missing = HIGHTEA_SYMBOLS.filter((name) => loaded[name] === undefined)
 if (missing.length > 0) {
