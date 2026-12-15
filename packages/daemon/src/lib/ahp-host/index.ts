@@ -81,7 +81,7 @@ import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
 import { publishTurnEnder } from "./turn-end.ts"
 import { createOwnTurnClient, type OwnTurnClient } from "./own-turn.ts"
-import { publishChatReader } from "./chat-read.ts"
+import { type ChatReaderBindings, publishChatReader } from "./chat-read.ts"
 
 /** Requests carry no workspaceId/hostId in `_meta` (hi-ahp-ext META_ROUTING_IDS_CAPABILITY). */
 export const META_ROUTING_IDS = "meta-routing-ids@1"
@@ -168,6 +168,8 @@ export interface TeamLane {
   readonly registrations?: readonly HostRegistration[]
   /** #40107: an initialize's agentBindings, handed on by the team's link (seat-lane.ts reconcileBindings). */
   readonly reconcileBindings?: (agentBindings: unknown) => void
+  /** #45350: the team's Hightea bindings; a seat the seat file does not list reads as its bound member. */
+  readonly bindings?: ChatReaderBindings
   /**
    * #40107: the members the installation proof aliases (seat-lane.ts aliasMembers), read by the link after the bindings
    * on each initialize. Absent: none. Hightea proves a share by its own row and reconnects nobody for a bind, so only an
@@ -755,11 +757,14 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         log: teamLog,
         ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
       })
+      // #45350: a moved seat the seat file does not list reads as the member Hightea bound to it.
+      const readerBindings = lane?.bindings
       withdrawChatRead = publishChatReader({
         workspaceId: record.workspaceId,
         ...(record.slug === undefined ? {} : { slug: record.slug }),
         label,
         roster: roster ?? NO_SEATS,
+        ...(readerBindings === undefined ? {} : { bindings: readerBindings }),
         linkUp: () => teamLink.linkUp(),
         ownTurn,
         doorUrl: mcpDoorUrl(record.origin, record.workspaceId),
