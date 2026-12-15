@@ -32,12 +32,7 @@ import { type LinkSocket, startHostLink } from "./link.ts"
 import { parseThreadRead, THREAD_READ_ARGUMENTS, threadReadRequest } from "./room-read.ts"
 import { createSessionHost, MEMBER_REMOVAL, TRIBE_TOOLS_CUSTOMIZATION_ID } from "./sessions.ts"
 import { createOwnTurnClient, OWN_TURN_METHOD, parseOwnTurnEndResult, parseOwnTurnOpenResult } from "./own-turn.ts"
-import {
-  VOICE_CLOSE_METHOD,
-  VOICE_MINT_CAPABILITY,
-  VOICE_MINT_METHOD,
-  registerVoiceMint,
-} from "./voice-mint.ts"
+import { VOICE_CLOSE_METHOD, VOICE_MINT_CAPABILITY, VOICE_MINT_METHOD, registerVoiceMint } from "./voice-mint.ts"
 import { createHostTables } from "./tables.ts"
 import {
   AHP_PROTOCOL_VERSION,
