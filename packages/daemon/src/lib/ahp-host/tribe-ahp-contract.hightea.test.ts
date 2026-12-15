@@ -289,6 +289,17 @@ const frame = (kind: string) => {
   if (one === undefined) {
     throw new Error(`tribe-ahp contract: no recorded ${kind} frame in ${FRAMES} at Hightea ${HEAD}; ${CURE}`)
   }
+  if (
+    !one ||
+    typeof one.method !== "string" ||
+    !one.params ||
+    typeof one.params !== "object" ||
+    Array.isArray(one.params)
+  ) {
+    throw new Error(
+      `tribe-ahp contract: expected a recorded ${kind} frame with method and params in ${FRAMES} at Hightea ${HEAD}; ${CURE}`,
+    )
+  }
   return one
 }
 /** Every assertion names the Hightea revision it read, so a red says which Gateway it disagrees with. */
