@@ -226,6 +226,8 @@ function harness(
     settleFails?: boolean
     /** #45361: enrolled keys and the workspace the signed gate checks against. */
     trustedKeys?: readonly { keyId: string; publicKey: string }[]
+    /** #45361: configured for signed verification even with no key left. */
+    signedAsksConfigured?: boolean
     workspaceId?: string
   } = {},
 ): Harness {
@@ -291,6 +293,7 @@ function harness(
     roster,
     waker: tribeSeatWaker(api),
     ...(opts.trustedKeys === undefined ? {} : { trustedKeys: () => opts.trustedKeys! }),
+    ...(opts.signedAsksConfigured === undefined ? {} : { signedAsksConfigured: () => opts.signedAsksConfigured! }),
     ...(opts.workspaceId === undefined ? {} : { workspaceId: opts.workspaceId }),
     ...(poster === undefined ? {} : { poster }),
     ...(reader === undefined ? {} : { reader }),
@@ -1480,6 +1483,16 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     const h = harness({ ...enrolled, reader: reader([unsigned, valid]) })
     await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ids } })
     expectRefusal(h)
+  })
+
+  it("refuses a signed wake when the last eligible key was revoked but the registration stays configured", async () => {
+    const h = harness({ trustedKeys: [], signedAsksConfigured: true, workspaceId: WORKSPACE, reader: reader([valid]) })
+    await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-1"] } })
+    expect(h.tribe).toHaveLength(0)
+    expect(h.host.stats().turns).toBe(0)
+    expect(h.sent.at(-1)).toMatchObject({
+      params: { action: { type: "chat/error", part: { error: { errorType: "ROOM_ASKS_UNTRUSTED" } } } },
+    })
   })
 
   it("refuses an unreadable trigger instead of sending a wake without the room", async () => {
