@@ -281,8 +281,8 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   const sessions = new Map<string, SessionRecord>()
   const chats = new Map<string, string>()
   const turns = new Map<string, OpenTurn>()
-  /** #45361: client ids of signed asks this host already accepted; a repeat is a replay. */
-  const acceptedSignedClients = new Set<string>()
+  /** Signed wake storage outlives the connection and the bounded finish-reply cache. */
+  const acceptedSignedClients = new Map<string, { deliveryId: string; retryable: boolean }>()
   /** session → delivery token. Memory only (plan condition 5). */
   const tokens = new Map<string, string>()
   /**
@@ -705,6 +705,60 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     items: [...sessions.values()].map((record) => sessionRow(record.session, record.memberId, server)),
   })
 
+  // The Gateway freezes the triggers for this delivery. Later messages in the same room are unrelated.
+  const checkTriggers = (
+    { threadRef, seat, deliveryId }: OpenTurn,
+    triggeringMessageIds: unknown,
+    room: RoomReadOutcome,
+    trustedKeys: readonly TrustedKey[],
+  ) => {
+    const unsigned = (why: string) => ({ ok: false, code: "ASK_UNSIGNED", why }) as const
+    const thread = threadOfRef(threadRef)
+    if (thread === undefined || !options.workspaceId) {
+      return unsigned("the team or thread needed to verify the trigger is missing")
+    }
+    if (
+      !Array.isArray(triggeringMessageIds) ||
+      triggeringMessageIds.length === 0 ||
+      !triggeringMessageIds.every((id): id is string => str(id) !== undefined) ||
+      new Set(triggeringMessageIds).size !== triggeringMessageIds.length
+    ) {
+      return unsigned("the wake has missing or invalid triggering message ids")
+    }
+    if (!room.ok) return unsigned(`the triggering messages could not be read (${room.code})`)
+    const admitted: string[] = []
+    for (const triggerId of triggeringMessageIds) {
+      const trigger = room.messages.find((message) => message.id === triggerId)
+      if (trigger === undefined || trigger.authorMemberId === undefined) {
+        return unsigned(`triggering message ${triggerId} is absent from the room read`)
+      }
+      if (trigger.authorMemberId === seat.memberId) continue
+      if (trigger.signed === undefined) {
+        return unsigned(`message ${trigger.id} woke ${seat.seat} with no signature from an enrolled key`)
+      }
+      const check = checkSignedMessage(
+        {
+          id: triggerId,
+          text: trigger.signedText ?? trigger.text,
+          authorMemberId: trigger.authorMemberId,
+          replyTo: trigger.replyTo ?? null,
+          signed: trigger.signed,
+        },
+        {
+          workspaceId: options.workspaceId,
+          roomId: thread.roomId,
+          keys: trustedKeys,
+          nowMs: now(),
+          seenDeliveries: acceptedSignedClients,
+          deliveryId,
+        },
+      )
+      if (!check.ok) return check
+      admitted.push(trigger.signed.clientId)
+    }
+    return { ok: true, admitted } as const
+  }
+
   /** The id-less wake (wake-notification@1). Every path answers the Gateway: an ack, a refusal, or a turn error. */
   const turnStarted = async (params: Record<string, unknown>, action: Record<string, unknown>, ctx: HostContext) => {
     const chat = str(params.channel)
@@ -736,6 +790,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         `delivery ${deliveryId}: chat ${chat} is not one this host holds; refused FOREIGN_SESSION`,
       )
       ctx.notify("action", turnRefusedAction(ids, clientSeq, "FOREIGN_SESSION"))
+      return
+    }
+    if (finished.has(deliveryId)) {
+      say("info", "AHP_TURN_ENDED", `delivery ${deliveryId} already ended; refused a repeated wake`)
+      ctx.notify("action", turnRefusedAction(ids, clientSeq, "WAKE_NOT_SENT"))
       return
     }
     const open = turns.get(deliveryId)
@@ -791,41 +850,24 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       say("info", "AHP_ROOM_READ_ABANDONED", `delivery ${deliveryId}: the turn ended while its room was read; no wake`)
       return
     }
-    if (!room.ok) {
+    const dispatch = { deliveryId, retryable: false }
+    const trustedKeys = options.trustedKeys?.() ?? []
+    if (trustedKeys.length > 0) {
+      const check = checkTriggers(turn, meta.triggeringMessageIds, room, trustedKeys)
+      if (!check.ok) {
+        endTracking(turn, check.code, false)
+        say("error", check.code, `delivery ${deliveryId}: ${check.why}; wake refused`)
+        ctx.notify("action", turnErrorAction(ids, Math.max(0, now() - startedAtMs), check.code, check.why))
+        return
+      }
+      // Reserve the whole batch before awaiting storage. Success keeps it closed even if the link drops.
+      for (const clientId of check.admitted) acceptedSignedClients.set(clientId, dispatch)
+    } else if (!room.ok) {
       say(
         "error",
         "AHP_ROOM_READ_FAILED",
         `delivery ${deliveryId}: the room was not read (${room.code}: ${room.detail}); the wake goes on without it`,
       )
-    }
-    // #45361: with keys enrolled, every signed message in the read thread is checked before the seat is woken; a
-    // bad or untrusted signature refuses the wake by name. Unsigned messages keep today's behaviour.
-    const trustedKeys = options.trustedKeys?.() ?? []
-    if (room.ok && trustedKeys.length > 0 && options.workspaceId !== undefined) {
-      const thread = threadOfRef(threadRef)
-      for (const message of room.messages) {
-        if (message.signed === undefined || message.id === undefined || message.authorMemberId === undefined) continue
-        const check = checkSignedMessage(
-          {
-            id: message.id,
-            text: message.signedText ?? message.text,
-            authorMemberId: message.authorMemberId,
-            replyTo: message.replyTo ?? null,
-            signed: message.signed,
-          },
-          {
-            workspaceId: options.workspaceId, roomId: thread?.roomId ?? "", keys: trustedKeys,
-            nowMs: now(), seenClientIds: acceptedSignedClients,
-          },
-        )
-        if (!check.ok) {
-          turns.delete(deliveryId)
-          say("error", check.code, `delivery ${deliveryId}: ${check.why}; wake refused`)
-          ctx.notify("action", turnErrorAction(ids, Math.max(0, now() - startedAtMs), check.code, check.why))
-          return
-        }
-        acceptedSignedClients.add(message.signed.clientId)
-      }
     }
     let ballId: string
     try {
@@ -836,6 +878,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
         startedAtMs + TURN_QUIET_DEADLINE_MS,
       )
     } catch (error) {
+      dispatch.retryable = true
       const why = error instanceof Error ? error.message : String(error)
       if (turns.get(deliveryId) === turn) turns.delete(deliveryId)
       say(
@@ -1068,7 +1111,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       // #45361: declared only while owner-approved keys are enrolled and the wake check above runs.
       tables.capability({
         capability: MEMBER_SIGNED_ASKS_CAPABILITY,
-        enabled: () => (options.trustedKeys?.() ?? []).length > 0,
+        enabled: () => !!options.workspaceId && (options.trustedKeys?.() ?? []).length > 0,
       })
       tables.method("createSession", createSession)
       tables.method("subscribe", subscribe)

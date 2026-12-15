@@ -1,0 +1,15 @@
+{
+  "keyId": "golden-key-1",
+  "publicKey": "YF_wc8r_odIfLHTlHoJTODmHqjX323E8Y7RHAkJpA6g",
+  "fields": {
+    "workspaceId": "ws_golden",
+    "roomId": "r_golden",
+    "rootMessageId": null,
+    "authorMemberId": "m_golden",
+    "clientId": "golden-1",
+    "body": "golden vector: what did you work on last?",
+    "attachmentIds": [],
+    "createdAt": "2026-12-14T12:00:00.000Z"
+  },
+  "signature": "6Zq-mbWGoZmThZC9iOv-gdKRuQ7VBs9orXFBDmHX2VTCTg59iU_cw-UnMTyTF0d1IRNWneuoNp8ApCQEdfB3Ag"
+}

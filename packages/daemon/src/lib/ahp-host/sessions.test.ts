@@ -11,7 +11,7 @@
  * Hightea 5eec4d9fa5), with their placeholders filled. The pinned contract test against that file is lane 3's; these
  * prove the behaviour: answers, the id-only wake, named refusals, the turn's end, and the token never leaving memory.
  */
-import { generateKeyPairSync } from "node:crypto"
+import { generateKeyPairSync, sign } from "node:crypto"
 import { vi, describe, expect, it } from "vitest"
 import { installationSigner } from "./frames.ts"
 import {
@@ -55,6 +55,7 @@ import {
   type RoomReadOutcome,
 } from "./room-read.ts"
 import { createHostTables, type HostTablesView } from "./tables.ts"
+import { signedPostBytes } from "./signed-asks.ts"
 
 const TOKEN = "tok-1-AAAABBBBCCCCDDDDEEEEFFFF"
 const SESSION = "ahp-session:/7d1c2f8e-0000-4000-8000-000000000001"
@@ -123,7 +124,7 @@ const turnStartedFrame = (chat: string, meta: Record<string, unknown> = ROUTING)
       type: "chat/turnStarted",
       turnId: TURN,
       message: { text: `wake ${THREAD}`, origin: { kind: "user" } },
-      _meta: { ...meta, triggeringMessageIds: ["msg-1"] },
+      _meta: { triggeringMessageIds: ["msg-1"], ...meta },
     },
   },
 })
@@ -200,7 +201,7 @@ interface Harness {
   request(frame: { id?: unknown; method: string; params?: unknown; _meta?: unknown }): Promise<unknown>
   notification(frame: { method: string; params?: unknown }): Promise<void>
   /** createSession → subscribe → listSessions → authenticate → turnStarted, as the Gateway drives one turn. */
-  openTurn(opts?: { authenticate?: boolean }): Promise<{ chat: string }>
+  openTurn(opts?: { authenticate?: boolean; meta?: Record<string, unknown> }): Promise<{ chat: string }>
   /** While true, every frame the host sends throws (a socket that broke under a timer). */
   notifyFails: { value: boolean }
   /** The long-turn pages the host raised and resolved (@cto 8782f679 row 5). */
@@ -223,6 +224,9 @@ function harness(
     wakeFails?: boolean
     wasRead?: (requestId: string, owner: string) => boolean
     settleFails?: boolean
+    /** #45361: enrolled keys and the workspace the signed gate checks against. */
+    trustedKeys?: readonly { keyId: string; publicKey: string }[]
+    workspaceId?: string
   } = {},
 ): Harness {
   const sent: Harness["sent"] = []
@@ -286,6 +290,8 @@ function harness(
   const host = createSessionHost({
     roster,
     waker: tribeSeatWaker(api),
+    ...(opts.trustedKeys === undefined ? {} : { trustedKeys: () => opts.trustedKeys! }),
+    ...(opts.workspaceId === undefined ? {} : { workspaceId: opts.workspaceId }),
     ...(poster === undefined ? {} : { poster }),
     ...(reader === undefined ? {} : { reader }),
     toolsResource: DOOR,
@@ -351,7 +357,7 @@ function harness(
       const chat = snapshot.snapshot.state.defaultChat
       await h.request(listSessionsFrame)
       if (turnOpts.authenticate !== false) await h.request(authenticateFrame(TOKEN))
-      await h.notification(turnStartedFrame(chat))
+      await h.notification(turnStartedFrame(chat, turnOpts.meta))
       return { chat }
     },
   }
@@ -1019,7 +1025,9 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expect(h.clock.pending.size).toBe(0)
     // The host goes on: the next turn opens and runs.
     h.notifyFails.value = false
-    await h.openTurn()
+    await h.openTurn({ meta: { ...ROUTING, deliveryId: "d2" } })
+    expect(h.host.holds("d1")).toBe("ended")
+    expect(h.host.holds("d2")).toBe("open")
     expect(h.host.stats().turns).toBe(1)
   })
 
@@ -1406,6 +1414,163 @@ describe("ahp-host sessions: member removal reads of a forgotten session (option
       }
     }
     expect(h.logs.some((line) => line.startsWith("ahp-host: AHP_SESSION_FORGOTTEN"))).toBe(false)
+  })
+})
+
+describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#45361)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519")
+  const rawPublic = Buffer.from(publicKey.export({ format: "der", type: "spki" }).subarray(-32)).toString("base64url")
+  const keys = [{ keyId: "k1", publicKey: rawPublic }]
+  const signedTrigger = (id: string, body: string, clientId: string) => {
+    const createdAt = new Date(1_000).toISOString()
+    const signature = sign(
+      null,
+      signedPostBytes({
+        workspaceId: WORKSPACE,
+        roomId: "room-1",
+        rootMessageId: null,
+        authorMemberId: "mem_ana",
+        clientId,
+        body,
+        attachmentIds: [],
+        createdAt,
+      }),
+      privateKey,
+    ).toString("base64url")
+    return {
+      at: createdAt,
+      author: "Ana",
+      text: body,
+      id,
+      authorMemberId: "mem_ana",
+      replyTo: null,
+      signed: { keyId: "k1", createdAt, signature, clientId, attachmentIds: [] as string[] },
+      signedText: body,
+    }
+  }
+  type ReadMessages = Extract<RoomReadOutcome, { ok: true }>["messages"]
+  const reader = (messages: ReadMessages): RoomReader => ({
+    read: async () => ({ ok: true, olderUnread: false, messages }),
+  })
+  const enrolled = { trustedKeys: keys, workspaceId: WORKSPACE }
+  const unsigned = {
+    at: "2026-12-11T22:01:03Z",
+    author: "Ana",
+    text: "unsigned",
+    id: "msg-2",
+    authorMemberId: "mem_ana",
+    replyTo: "msg-1",
+  }
+  const valid = signedTrigger("msg-1", "first ask", "c-one")
+  const expectRefusal = (h: Harness) => {
+    expect(h.tribe).toHaveLength(0)
+    expect(h.host.stats().turns).toBe(0)
+    expect(h.sent.at(-1)).toMatchObject({
+      params: { action: { type: "chat/error", part: { error: { errorType: "ASK_UNSIGNED" } } } },
+    })
+  }
+
+  it.each([
+    { name: "missing IDs", ids: undefined },
+    { name: "duplicate IDs", ids: ["msg-1", "msg-1"] },
+    { name: "incomplete IDs", ids: ["msg-1", ""] },
+    { name: "absent message", ids: ["missing"] },
+    { name: "unsigned trigger before a signed row", ids: ["msg-2"] },
+  ])("refuses $name before dispatch", async ({ ids }) => {
+    const h = harness({ ...enrolled, reader: reader([unsigned, valid]) })
+    await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ids } })
+    expectRefusal(h)
+  })
+
+  it("refuses an unreadable trigger instead of sending a wake without the room", async () => {
+    const h = harness({ ...enrolled, reader: null })
+    await h.openTurn()
+    expectRefusal(h)
+    expect(h.logs.join(" ")).not.toContain("wake goes on")
+  })
+
+  it("accepts the authenticated seat's own message", async () => {
+    const h = harness({ ...enrolled, reader: reader([{ ...unsigned, id: "msg-1", authorMemberId: SEAT.memberId }]) })
+    await h.openTurn()
+    expect(h.tribe).toHaveLength(1)
+  })
+
+  it("admits a second wake in the same thread without checking unrelated history", async () => {
+    const second = signedTrigger("msg-2", "second ask", "c-two")
+    let rows: ReadMessages = [valid]
+    const h = harness({ ...enrolled, reader: { read: async () => ({ ok: true, olderUnread: false, messages: rows }) } })
+    const { chat } = await h.openTurn()
+    expect(h.tribe).toHaveLength(1)
+    await h.host.finishTurn({ caller: SEAT.seat, deliveryId: "d1" }, "done")
+    await h.request(authenticateFrame(TOKEN))
+    rows = [valid, second, { ...unsigned, id: "msg-3" }]
+    await h.notification(turnStartedFrame(chat, { ...ROUTING, deliveryId: "d2", triggeringMessageIds: ["msg-2"] }))
+    expect(h.tribe).toHaveLength(2)
+  })
+
+  it("retries a signed delivery when the seat wake was never stored", async () => {
+    const options = { ...enrolled, reader: reader([valid]), wakeFails: true }
+    const h = harness(options)
+    const { chat } = await h.openTurn()
+    expect(h.tribe).toHaveLength(0)
+    expect(h.host.holds("d1")).toBeUndefined()
+    options.wakeFails = false
+    await h.notification(turnStartedFrame(chat))
+    expect(h.tribe).toHaveLength(1)
+    expect(h.host.holds("d1")).toBe("open")
+  })
+
+  it("refuses a repeated signed wake once the delivery has finished", async () => {
+    const h = harness({ ...enrolled, reader: reader([valid]) })
+    const { chat } = await h.openTurn()
+    await h.host.finishTurn({ caller: SEAT.seat, deliveryId: "d1" }, "done")
+    await h.request(authenticateFrame(TOKEN))
+    await h.notification(turnStartedFrame(chat))
+    expect(h.tribe).toHaveLength(1)
+    expect(h.host.holds("d1")).toBe("ended")
+    expect(h.reads).toHaveLength(1)
+    expect(h.sent.at(-1)).toMatchObject({ params: { rejectionReason: "WAKE_NOT_SENT" } })
+  })
+
+  it("acknowledges an active signed turn again but never stores it again after reconnect", async () => {
+    const h = harness({ ...enrolled, reader: reader([valid]) })
+    const { chat } = await h.openTurn()
+    await h.notification(turnStartedFrame(chat))
+    expect(h.sent.at(-1)).toMatchObject({ params: { action: { type: "chat/turnStarted", turnId: TURN } } })
+    expect(h.tribe).toHaveLength(1)
+    h.host.linkChanged(false)
+    h.host.linkChanged(true)
+    await h.openTurn()
+    expect(h.tribe).toHaveLength(1)
+    expect(h.sent.at(-1)).toMatchObject({ params: { action: { part: { error: { errorType: "ASK_REPLAYED" } } } } })
+  })
+
+  it("keeps a stored signed wake closed after the finish-reply cache rolls over", async () => {
+    const own = { ...unsigned, authorMemberId: SEAT.memberId }
+    const h = harness({ ...enrolled, reader: reader([valid, own]) })
+    const { chat } = await h.openTurn()
+    await h.host.finishTurn({ caller: SEAT.seat, deliveryId: "d1" }, "done")
+    for (let i = 0; i < 512; i++) {
+      const deliveryId = `later-${i}`
+      await h.request(authenticateFrame(TOKEN))
+      await h.notification(turnStartedFrame(chat, { ...ROUTING, deliveryId, triggeringMessageIds: [own.id] }))
+      await h.host.finishTurn({ caller: SEAT.seat, deliveryId }, "done")
+    }
+    expect(h.host.holds("d1")).toBeUndefined()
+    const before = h.tribe.length
+    await h.request(authenticateFrame(TOKEN))
+    await h.notification(turnStartedFrame(chat))
+    expect(h.tribe).toHaveLength(before)
+    expect(h.sent.at(-1)).toMatchObject({ params: { action: { part: { error: { errorType: "ASK_REPLAYED" } } } } })
+  })
+
+  it("refuses the entire batch without recording an admission for its first trigger", async () => {
+    const h = harness({ ...enrolled, reader: reader([valid, unsigned]) })
+    const { chat } = await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-1", "msg-2"] } })
+    expectRefusal(h)
+    await h.request(authenticateFrame(TOKEN))
+    await h.notification(turnStartedFrame(chat, { ...ROUTING, deliveryId: "d2" }))
+    expect(h.tribe).toHaveLength(1)
   })
 })
 

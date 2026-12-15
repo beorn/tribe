@@ -1015,8 +1015,22 @@ describe("#40107: the room read at wake is the thread_read Hightea answers for t
       ok: true,
       olderUnread: false,
       messages: [
-        { at: "2026-12-11T22:01:00.000Z", author: "Ana", text: "@Scout can you check the deploy?" },
-        { at: "2026-12-11T22:02:00.000Z", author: "Bo", text: "seconded" },
+        {
+          id: "msg_1",
+          authorMemberId: "mem_ana",
+          replyTo: null,
+          at: "2026-12-11T22:01:00.000Z",
+          author: "Ana",
+          text: "@Scout can you check the deploy?",
+        },
+        {
+          id: "msg_2",
+          authorMemberId: "mem_bo",
+          replyTo: TURN_ROOT,
+          at: "2026-12-11T22:02:00.000Z",
+          author: "Bo",
+          text: "seconded",
+        },
       ],
     })
     // The text form alone (a door that drops structuredContent) reads the same.
