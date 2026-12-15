@@ -108,6 +108,8 @@ export interface SessionHostOptions {
   readonly workspaceId?: string
   /** #45361: the owner-approved keys this host verifies signed wakes against; absent enrols none. */
   readonly trustedKeys?: () => readonly TrustedKey[]
+  /** #45361: this registration is configured for signed verification, so an empty key set still refuses a signed wake. */
+  readonly signedAsksConfigured?: () => boolean
   /** Absent: a finishTurn with reply text is refused AHP_REPLY_POST_UNWIRED. */
   readonly poster?: ReplyPoster
   /**
@@ -852,7 +854,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     const dispatch = { deliveryId, retryable: false }
     const trustedKeys = options.trustedKeys?.() ?? []
-    if (trustedKeys.length > 0) {
+    if (trustedKeys.length > 0 || options.signedAsksConfigured?.() === true) {
       const check = checkTriggers(turn, meta.triggeringMessageIds, room, trustedKeys)
       if (!check.ok) {
         endTracking(turn, check.code, false)
