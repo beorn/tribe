@@ -91,7 +91,13 @@ const HIGHTEA_SYMBOLS = [
 
 const HEAD = "e310451027ee74381add1cd4d958a267db4275db"
 const repository = resolve(process.env.HIGHTEA_ROOT ?? "/hh/hightea")
-const CURE = `make Hightea ${HEAD} available in the local Git store at ${repository} (or set HIGHTEA_ROOT), then warm Bun's cache from that revision with bun install --frozen-lockfile --ignore-scripts`
+const repositoryArg = "'" + repository.replaceAll("'", "'\"'\"'") + "'"
+const CURE =
+  `From a Hightea checkout containing ${HEAD}, provision the local store with ` +
+  `git -C ${repositoryArg} fetch /path/to/hightea ${HEAD}. To use that checkout directly, run ` +
+  `HIGHTEA_ROOT=/path/to/hightea bun run test packages/daemon/src/lib/ahp-host/tribe-ahp-contract.hightea.test.ts. ` +
+  `For a dependency failure, run bun install --frozen-lockfile --ignore-scripts in a checkout at ${HEAD}. ` +
+  `If a required input is absent from that exact revision, update the pin together with the matching inputs.`
 
 function checkoutHightea(): string {
   const temp = realpathSync(tmpdir())
@@ -117,11 +123,19 @@ const ENTRY = join(HIGHTEA_ROOT, "packages/hi-ahp-ext/src/index.ts")
 const FIXTURES = join(HIGHTEA_ROOT, "packages/hicloud-cf-gw/tests/fixtures")
 
 if (!existsSync(ENTRY)) throw new Error(`tribe-ahp contract: Hightea's @hi/ahp-ext entry ${ENTRY} is missing; ${CURE}`)
-const loaded = (await import(ENTRY)) as Record<string, unknown>
+async function importHightea(path: string): Promise<unknown> {
+  try {
+    return await import(path)
+  } catch (error) {
+    throw new Error(`tribe-ahp contract: could not import ${path} at Hightea ${HEAD}; ${CURE}`, { cause: error })
+  }
+}
+
+const loaded = (await importHightea(ENTRY)) as Record<string, unknown>
 const missing = HIGHTEA_SYMBOLS.filter((name) => loaded[name] === undefined)
 if (missing.length > 0) {
   throw new Error(
-    `tribe-ahp contract: @hi/ahp-ext at Hightea ${HEAD} no longer exports ${missing.join(", ")} (${ENTRY})`,
+    `tribe-ahp contract: @hi/ahp-ext at Hightea ${HEAD} no longer exports ${missing.join(", ")} (${ENTRY}); ${CURE}`,
   )
 }
 type Hightea = {
@@ -209,10 +223,14 @@ if (!existsSync(FIXTURES)) {
 const recordings = readdirSync(FIXTURES)
   .filter((name) => /^host-frames.*\.json$/u.test(name))
   .sort()
-  .map((name) => ({
-    file: join(FIXTURES, name),
-    record: JSON.parse(readFileSync(join(FIXTURES, name), "utf8")) as Recorded,
-  }))
+  .map((name) => {
+    const file = join(FIXTURES, name)
+    try {
+      return { file, record: JSON.parse(readFileSync(file, "utf8")) as Recorded }
+    } catch (error) {
+      throw new Error(`tribe-ahp contract: could not read ${file} at Hightea ${HEAD}; ${CURE}`, { cause: error })
+    }
+  })
 const sameSet = (left: readonly string[], right: readonly string[]) =>
   JSON.stringify([...left].sort()) === JSON.stringify([...right].sort())
 const chosen = recordings.find((one) => sameSet(one.record.capabilities, TRIBE_CAPABILITIES))
@@ -257,7 +275,7 @@ const GATEWAY_FRAME_KINDS = [
 const frame = (kind: string) => {
   const one = recorded.frames[kind]
   if (one === undefined) {
-    throw new Error(`tribe-ahp contract: no recorded ${kind} frame in ${FRAMES} at Hightea ${HEAD}`)
+    throw new Error(`tribe-ahp contract: no recorded ${kind} frame in ${FRAMES} at Hightea ${HEAD}; ${CURE}`)
   }
   return one
 }
@@ -482,7 +500,7 @@ function highteaAgentAliases(): (
     )
   if (found === null) {
     throw new Error(
-      `tribe-ahp contract: ${PLUGIN} at Hightea ${HEAD} no longer has \`function agentAliases(key: HostSigningKey, members: Iterable<string>)\`; read how it now derives a local agent id and update frames.ts localAgentId`,
+      `tribe-ahp contract: ${PLUGIN} at Hightea ${HEAD} no longer has \`function agentAliases(key: HostSigningKey, members: Iterable<string>)\`; ${CURE} Read how it derives a local agent id and update frames.ts localAgentId.`,
     )
   }
   return new Function("createHash", "sign", `return (key, members) => {\n${found[1]}\n}`)(createHash, sign) as never
@@ -890,7 +908,7 @@ const ROOM_TOOLS = join(HIGHTEA_ROOT, "packages/hicloud-cf-chat/src/mcp-room-too
 if (!existsSync(ROOM_TOOLS)) {
   throw new Error(`tribe-ahp contract: Hightea's room tools ${ROOM_TOOLS} are missing; ${CURE}`)
 }
-const roomTools = (await import(ROOM_TOOLS)) as {
+const roomTools = (await importHightea(ROOM_TOOLS)) as {
   createChatMcpTools?: (ports: unknown) => ReadonlyArray<{
     name: string
     inputSchema: {
@@ -905,7 +923,7 @@ const roomTools = (await import(ROOM_TOOLS)) as {
   }>
 }
 if (roomTools.createChatMcpTools === undefined) {
-  throw new Error(`tribe-ahp contract: ${ROOM_TOOLS} at Hightea ${HEAD} no longer exports createChatMcpTools`)
+  throw new Error(`tribe-ahp contract: ${ROOM_TOOLS} at Hightea ${HEAD} no longer exports createChatMcpTools; ${CURE}`)
 }
 const TURN_ROOM = "room_turn"
 const TURN_ROOT = "msg_root"
@@ -968,7 +986,7 @@ const ports = new Proxy(
   },
 )
 const threadRead = roomTools.createChatMcpTools(ports).find((tool) => tool.name === "thread_read")
-if (threadRead === undefined) throw new Error(`tribe-ahp contract: Hightea ${HEAD} serves no thread_read tool`)
+if (threadRead === undefined) throw new Error(`tribe-ahp contract: Hightea ${HEAD} serves no thread_read tool; ${CURE}`)
 const principal = {
   workspaceId: "ws",
   memberId: "mem_scout",
@@ -1061,13 +1079,13 @@ const HOST_JOIN_TYPES = join(HIGHTEA_ROOT, "packages/hicloud-cf-team/src/host-jo
 if (!existsSync(HOST_JOIN_TYPES)) {
   throw new Error(`tribe-ahp contract: Hightea's ${HOST_JOIN_TYPES} is missing; ${CURE}`)
 }
-const hostJoinTypes = (await import(HOST_JOIN_TYPES)) as {
+const hostJoinTypes = (await importHightea(HOST_JOIN_TYPES)) as {
   HostNameSchema?: { safeParse: (value: unknown) => { success: boolean; data?: unknown } }
 }
 describe("#44360: the host's name reads as Hightea's Gateway records it", () => {
   test("initialize's _meta.hostName name and machine each pass Hightea's HostNameSchema, unchanged", () => {
     const schema = hostJoinTypes.HostNameSchema
-    if (schema === undefined) throw new Error(at(`${HOST_JOIN_TYPES} no longer exports HostNameSchema`))
+    if (schema === undefined) throw new Error(at(`${HOST_JOIN_TYPES} no longer exports HostNameSchema; ${CURE}`))
     for (const machineName of ["hab1.example.lan", "m".repeat(100), " box\t7 "]) {
       const meta = initializeResult({
         name: "tribe-wire",
