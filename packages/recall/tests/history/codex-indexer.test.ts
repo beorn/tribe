@@ -56,6 +56,12 @@ const realProducerEntry = process.env.AG_REAL_PRODUCER_ENTRY || process.env.AG_B
 const nativeFixtures = process.env.AG_TRANSCRIPT_FIXTURES
 const nativeReady = runReal && Boolean(realProducerEntry && nativeFixtures)
 
+// Fixtures passed to the Recall CLI must match its on-disk permission contract.
+function privateIndex(file: string): Database {
+  writeFileSync(file, "", { mode: 0o600, flag: "wx" })
+  return new Database(file)
+}
+
 describe("Codex Transcript Indexer", () => {
   let tempDir: string
   let db: Database
@@ -131,7 +137,7 @@ ${content}
     const older = [header, turn("queryrefresholdercontrol")].join("\n") + "\n"
     writeFileSync(transcript, older)
     const agBin = makeFixtureProducer()
-    using queryDb = new Database(join(tempDir, "query-index.db"))
+    using queryDb = privateIndex(join(tempDir, "query-index.db"))
     initSchema(queryDb)
 
     await indexCodexTranscripts(queryDb, { agBin, incremental: true })
@@ -149,7 +155,7 @@ ${content}
 if (!process.argv.includes("--changed-since")) throw new Error("expected bounded catalog")
 await Bun.sleep(30_000)
 `)
-    using queryDb = new Database(join(tempDir, "query-index.db"))
+    using queryDb = privateIndex(join(tempDir, "query-index.db"))
     initSchema(queryDb)
 
     const refreshed = await refreshIndexForQuery(queryDb, {
@@ -187,7 +193,7 @@ if (args.includes("export") && args.includes(${JSON.stringify(blocked)})) await 
 const child = Bun.spawn([${JSON.stringify(fixtureAg)}, ...args], { stdio: ["ignore", "inherit", "inherit"] })
 process.exit(await child.exited)
 `)
-    using queryDb = new Database(join(tempDir, "query-index.db"))
+    using queryDb = privateIndex(join(tempDir, "query-index.db"))
     initSchema(queryDb)
 
     const refreshed = await refreshIndexForQuery(queryDb, {
@@ -654,7 +660,7 @@ for (const row of [
   { kind: "done", discovered: 1, canonical: 1, ambiguous: 0, stale: 0, invalid: 0 },
 ]) console.log(JSON.stringify(row))
 `)
-        using queryDb = new Database(join(tempDir, "query-index.db"))
+        using queryDb = privateIndex(join(tempDir, "query-index.db"))
         initSchema(queryDb)
 
         await indexCodexTranscripts(queryDb, { agBin, incremental: true })
@@ -3174,7 +3180,7 @@ if (args.includes("list")) {
       try {
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-shrink-exit0-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -3648,7 +3654,7 @@ if (process.argv.includes("list")) {
       try {
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -3717,7 +3723,7 @@ if (process.argv.includes("list")) {
       try {
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-skipped-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -3785,7 +3791,7 @@ if (process.argv.includes("list")) {
       try {
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-clean-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -3856,7 +3862,7 @@ if (process.argv.includes("list")) {
         closeDb()
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-bad-skip-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -4280,7 +4286,7 @@ if (process.argv.includes("list")) {
       try {
         process.env.HOME = fakeHome
         const isolatedDbPath = join(tempDir, "sessions-cmd.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -4320,7 +4326,7 @@ if (process.argv.includes("list")) {
       try {
         closeDb()
         process.env.RECALL_DB_PATH = isolatedDbPath
-        const sdb = new Database(isolatedDbPath)
+        const sdb = privateIndex(isolatedDbPath)
         initSchema(sdb)
         setIndexMeta(sdb, "last_rebuild", new Date().toISOString())
         const now = Date.now()

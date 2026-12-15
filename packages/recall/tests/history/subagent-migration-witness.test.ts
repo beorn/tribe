@@ -51,6 +51,7 @@ beforeEach(() => {
   // Copy legacy database written by the old indexer
   dbPath = path.join(root, "witness.db")
   fs.copyFileSync(path.join(FIXTURES_DIR, "clobbered-legacy.db"), dbPath)
+  fs.chmodSync(dbPath, 0o600)
 
   db = new Database(dbPath)
   vi.stubEnv("RECALL_DB_PATH", dbPath)

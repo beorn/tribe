@@ -12,7 +12,7 @@
  * version number, not that this index exists on a database that predates it.
  */
 import { Database } from "bun:sqlite"
-import { mkdtempSync } from "node:fs"
+import { chmodSync, mkdtempSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { safeRemoveSync } from "removely"
@@ -29,6 +29,7 @@ const hasIndex = (db: Database) =>
 /** A current-schema file taken back to version 6: the v7 index dropped, as on the live database before migration. */
 function versionSixFile(dir: string): string {
   const file = join(dir, "v6.db")
+  writeFileSync(file, "", { mode: 0o600 })
   const db = new Database(file)
   db.exec("PRAGMA journal_mode = WAL")
   initSchema(db)
@@ -40,7 +41,7 @@ function versionSixFile(dir: string): string {
   return file
 }
 
-describe("v7 covering index and writer admission before migration (CTO 441e80f5)", () => {
+describe("Recall database access and migration", () => {
   let dir: string
   let saved: string | undefined
   beforeEach(() => {
@@ -53,6 +54,28 @@ describe("v7 covering index and writer admission before migration (CTO 441e80f5)
     if (saved === undefined) delete process.env.RECALL_DB_PATH
     else process.env.RECALL_DB_PATH = saved
     safeRemoveSync(dir, { within: tmpdir() })
+  })
+
+  // #45497: migration checks inspect rows and locks, never the permissions SQLite gives a new file or its siblings.
+  test("a fresh index and its active WAL and shared memory are private", () => {
+    const file = join(dir, "private", "index.db")
+    process.env.RECALL_DB_PATH = file
+    getDb()
+    for (const suffix of ["", "-wal", "-shm"]) {
+      expect(statSync(file + suffix).mode & 0o777, suffix || "database").toBe(0o600)
+    }
+    expect(statSync(join(dir, "private")).mode & 0o777).toBe(0o700)
+  })
+
+  test.each(["", "-wal", "-shm"])("refuses a wide index.db%s before SQLite touches it", (suffix) => {
+    const file = join(dir, "index.db")
+    process.env.RECALL_DB_PATH = file
+    writeFileSync(file, "", { mode: 0o600 })
+    const wide = file + suffix
+    if (suffix) writeFileSync(wide, "")
+    chmodSync(wide, 0o644)
+    expect(() => getDb()).toThrow(`${wide} with mode 0644`)
+    expect(statSync(wide).mode & 0o777).toBe(0o644)
   })
 
   test("a held writer admission refuses the migrating open and leaves the file at version 6", () => {

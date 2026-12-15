@@ -46,6 +46,20 @@ function currentDbPath(): string {
   return process.env.RECALL_DB_PATH?.trim() || DB_PATH
 }
 
+function checkPrivateIndex(file: string): void {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const name = file + suffix
+    const stat = fs.statSync(name, { throwIfNoEntry: false })
+    if (!stat) continue
+    const mode = stat.mode & 0o777
+    if (mode & 0o177) {
+      throw new Error(
+        `Recall refuses ${name} with mode 0${mode.toString(8).padStart(3, "0")}. Restrict it to 0600 before opening.`,
+      )
+    }
+  }
+}
+
 export interface GetDbOptions {
   allowMigration?: boolean
 }
@@ -54,6 +68,7 @@ export function getDb(options?: GetDbOptions): Database {
   if (dbInstance) return dbInstance
 
   if (snapshotPath !== null) {
+    checkPrivateIndex(snapshotPath)
     for (const suffix of ["-wal", "-journal"]) {
       const sidecar = `${snapshotPath}${suffix}`
       if (fs.existsSync(sidecar)) {
@@ -83,10 +98,16 @@ export function getDb(options?: GetDbOptions): Database {
 
   const dbPath = currentDbPath()
 
-  // Ensure .claude directory exists
-  const claudeDir = path.dirname(dbPath)
-  if (!fs.existsSync(claudeDir)) {
-    fs.mkdirSync(claudeDir, { recursive: true })
+  if (dbPath !== ":memory:") {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 })
+    // SQLite derives WAL and SHM permissions from the database. Set its mode at creation,
+    // without changing the umask of concurrent work or repairing a pre-existing wide file.
+    try {
+      fs.closeSync(fs.openSync(dbPath, "wx", 0o600))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+    }
+    checkPrivateIndex(dbPath)
   }
 
   const db = new Database(dbPath)
