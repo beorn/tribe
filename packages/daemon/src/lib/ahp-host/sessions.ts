@@ -791,51 +791,71 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       say("info", "AHP_ROOM_READ_ABANDONED", `delivery ${deliveryId}: the turn ended while its room was read; no wake`)
       return
     }
-    if (!room.ok) {
-      say(
-        "error",
-        "AHP_ROOM_READ_FAILED",
-        `delivery ${deliveryId}: the room was not read (${room.code}: ${room.detail}); the wake goes on without it`,
-      )
-    }
-    // #45361 (repair, @cto/hightea 6da642fe): with keys enrolled, only the wake's triggering message is checked:
-    // the newest message not written by the waking seat. History is never checked, so an old signed message or an
-    // earlier wake in the same thread blocks nothing. An unsigned member trigger is refused; that refusal is the
-    // point of declaring member-signed-asks. The seat's own messages are its own path and are skipped.
+    // The Gateway freezes the triggers for this delivery. Later messages in the same room are unrelated.
     const trustedKeys = options.trustedKeys?.() ?? []
-    if (room.ok && trustedKeys.length > 0 && options.workspaceId !== undefined) {
+    if (trustedKeys.length > 0) {
+      const refuse = (code: "ASK_UNSIGNED" | "ROOM_ASKS_UNTRUSTED" | "ASK_STALE" | "ASK_REPLAYED", why: string) => {
+        endTracking(turn, code, false)
+        say("error", code, `delivery ${deliveryId}: ${why}; wake refused`)
+        ctx.notify("action", turnErrorAction(ids, Math.max(0, now() - startedAtMs), code, why))
+      }
       const thread = threadOfRef(threadRef)
-      const trigger = [...room.messages].reverse()
-        .find((message) => message.authorMemberId !== undefined && message.authorMemberId !== seat.memberId)
-      if (trigger !== undefined && trigger.id !== undefined && trigger.authorMemberId !== undefined) {
-        const refuse = (code: "ASK_UNSIGNED" | "ROOM_ASKS_UNTRUSTED" | "ASK_STALE" | "ASK_REPLAYED", why: string) => {
-          turns.delete(deliveryId)
-          say("error", code, `delivery ${deliveryId}: ${why}; wake refused`)
-          ctx.notify("action", turnErrorAction(ids, Math.max(0, now() - startedAtMs), code, why))
+      if (thread === undefined || !options.workspaceId) {
+        return refuse("ASK_UNSIGNED", "the team or thread needed to verify the trigger is missing")
+      }
+      const triggeringMessageIds = meta.triggeringMessageIds
+      if (
+        !Array.isArray(triggeringMessageIds) ||
+        triggeringMessageIds.length === 0 ||
+        !triggeringMessageIds.every((id): id is string => str(id) !== undefined) ||
+        new Set(triggeringMessageIds).size !== triggeringMessageIds.length
+      ) {
+        return refuse("ASK_UNSIGNED", "the wake has missing or invalid triggering message ids")
+      }
+      if (!room.ok) return refuse("ASK_UNSIGNED", `the triggering messages could not be read (${room.code})`)
+      const admitted: string[] = []
+      for (const triggerId of triggeringMessageIds) {
+        const trigger = room.messages.find((message) => message.id === triggerId)
+        if (trigger === undefined || trigger.authorMemberId === undefined) {
+          refuse("ASK_UNSIGNED", `triggering message ${triggerId} is absent from the room read`)
+          return
         }
+        if (trigger.authorMemberId === seat.memberId) continue
         if (trigger.signed === undefined) {
           refuse("ASK_UNSIGNED", `message ${trigger.id} woke ${seat.seat} with no signature from an enrolled key`)
           return
         }
         const check = checkSignedMessage(
           {
-            id: trigger.id,
+            id: triggerId,
             text: trigger.signedText ?? trigger.text,
             authorMemberId: trigger.authorMemberId,
             replyTo: trigger.replyTo ?? null,
             signed: trigger.signed,
           },
           {
-            workspaceId: options.workspaceId, roomId: thread?.roomId ?? "", keys: trustedKeys,
-            nowMs: now(), seenDeliveries: acceptedSignedClients, deliveryId,
+            workspaceId: options.workspaceId,
+            roomId: thread.roomId,
+            keys: trustedKeys,
+            nowMs: now(),
+            seenDeliveries: acceptedSignedClients,
+            deliveryId,
           },
         )
         if (!check.ok) {
           refuse(check.code, check.why)
           return
         }
-        acceptedSignedClients.set(trigger.signed.clientId, deliveryId)
+        admitted.push(trigger.signed.clientId)
       }
+      // Only a fully admitted delivery counts for replay checks.
+      for (const clientId of admitted) acceptedSignedClients.set(clientId, deliveryId)
+    } else if (!room.ok) {
+      say(
+        "error",
+        "AHP_ROOM_READ_FAILED",
+        `delivery ${deliveryId}: the room was not read (${room.code}: ${room.detail}); the wake goes on without it`,
+      )
     }
     let ballId: string
     try {
@@ -1078,7 +1098,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       // #45361: declared only while owner-approved keys are enrolled and the wake check above runs.
       tables.capability({
         capability: MEMBER_SIGNED_ASKS_CAPABILITY,
-        enabled: () => (options.trustedKeys?.() ?? []).length > 0,
+        enabled: () => !!options.workspaceId && (options.trustedKeys?.() ?? []).length > 0,
       })
       tables.method("createSession", createSession)
       tables.method("subscribe", subscribe)
