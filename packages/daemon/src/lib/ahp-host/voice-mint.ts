@@ -7,7 +7,7 @@
  * Security & custody invariants (conditions a-e, @cto 8634dc29):
  * - (a) Reads `OPENAI_API_KEY` by name from the consumer's own declared fleet env file (passed via `--voice-env-file`,
  *   e.g. `/hh/main.hab/run/fleet-env/voice`; never a root `.env` default, never `process.env`, never into any seat
- *   environment, message, reply or log). Advertises `voice-mint@1` and `voice-client@1` only while that file holds a
+ *   environment, message, reply or log). Advertises `voice-mint@1` only while that file holds a
  *   non-empty `OPENAI_API_KEY`, and logs one loud line naming the file whenever the key is missing at startup or on any
  *   state change (`AHP_VOICE_MINT_OFF` / `AHP_VOICE_MINT_READY`).
  * - (b) Mint returns only the short-lived WebRTC session answer (`providerSessionId`, optional `expiresAt`, `answerSdp`)
@@ -29,8 +29,6 @@ export const RETIRED_VOICE_MINT_METHOD = "x-ahpd/voice/mint"
 export const RETIRED_VOICE_CLOSE_METHOD = "x-ahpd/voice/close"
 /** hi-ahp-ext VOICE_MINT_CAPABILITY: declared only while the fleet env file has a non-empty OPENAI_API_KEY. */
 export const VOICE_MINT_CAPABILITY = "voice-mint@1"
-/** hi-ahp-ext VOICE_CLIENT_CAPABILITY: this host supports GPT-Live `"client"` delegation as well as `"responses"`. */
-export const VOICE_CLIENT_CAPABILITY = "voice-client@1"
 
 export const OPENAI_API_KEY_NAME = "OPENAI_API_KEY"
 
@@ -106,7 +104,6 @@ const MINT_ALLOWED_KEYS = new Set([
   "instructions",
   "tools",
   "offer",
-  "delegation",
   "resumeHandle",
 ])
 const CLOSE_ALLOWED_KEYS = new Set(["workspaceId", "roomId", "callerMemberId", "sessionKey", "agentMemberId"])
@@ -184,7 +181,6 @@ interface ParsedMintRequest {
   readonly voice: string
   readonly instructions: string
   readonly offerSdp?: string
-  readonly delegation?: "client"
 }
 
 type SessionRecord =
@@ -422,7 +418,6 @@ function parseMintRequest(
     }
   }
   let offerSdp: string | undefined
-  let delegation: "client" | undefined
   if (params.provider === "openai") {
     if (params.resumeHandle !== undefined) {
       return {
@@ -443,18 +438,6 @@ function parseMintRequest(
       }
     }
     offerSdp = params.offer.sdp
-    if (params.delegation !== undefined) {
-      if (params.delegation !== "client") {
-        return {
-          ok: false,
-          reasonCode: "invalid-delegation",
-          reason: "OpenAI voice mint delegation must be client when specified.",
-          workspaceId,
-          sessionKey,
-        }
-      }
-      delegation = "client"
-    }
   }
   return {
     ok: true,
@@ -471,7 +454,6 @@ function parseMintRequest(
       voice: params.voice,
       instructions: params.instructions,
       ...(offerSdp === undefined ? {} : { offerSdp }),
-      ...(delegation === undefined ? {} : { delegation }),
     },
   }
 }
@@ -541,7 +523,7 @@ function parseUpgradeStatus(event: unknown): number | undefined {
 }
 
 /**
- * Register `x-hh/voice/mint`, `x-hh/voice/close`, and the `voice-mint@1` / `voice-client@1` capabilities on one team's
+ * Register `x-hh/voice/mint`, `x-hh/voice/close`, and the `voice-mint@1` capability on one team's
  * host tables. Returns a cleanup hook to abort pending close timers when the team stops.
  */
 export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistrationOptions): { close(): void } {
@@ -649,7 +631,7 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
       lastKeyState = state
       if (read.ok) {
         log.info(
-          `ahp-host: AHP_VOICE_MINT_READY: ${envFile} holds ${OPENAI_API_KEY_NAME}; voice-mint is on (voice-mint@1, voice-client@1)`,
+          `ahp-host: AHP_VOICE_MINT_READY: ${envFile} holds ${OPENAI_API_KEY_NAME}; voice-mint is on (voice-mint@1)`,
         )
       } else {
         log.error(
@@ -666,7 +648,6 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
   const hasKey = () => checkKeyState().ok
 
   tables.capability({ capability: VOICE_MINT_CAPABILITY, enabled: hasKey })
-  tables.capability({ capability: VOICE_CLIENT_CAPABILITY, enabled: hasKey })
 
   async function mintWithOpenAi(
     key: string,
@@ -690,18 +671,15 @@ export function registerVoiceMint(tables: HostTables, options: VoiceMintRegistra
             model: request.model,
             instructions: request.instructions,
             audio: { output: { voice: request.voice } },
-            delegation:
-              request.delegation === "client"
-                ? { type: "client" }
-                : {
-                    type: "responses",
-                    responses: {
-                      model: "gpt-6-luna",
-                      instructions:
-                        "Use the tools the Hightea browser offers for work in the current tab. Use delegate_work for other work. Report refusals and pending work accurately.",
-                      parallel_tool_calls: false,
-                    },
-                  },
+            delegation: {
+              type: "responses",
+              responses: {
+                model: "gpt-6-luna",
+                instructions:
+                  "Use the tools the Hightea browser offers for work in the current tab. Use delegate_work for other work. Report refusals and pending work accurately.",
+                parallel_tool_calls: false,
+              },
+            },
           },
           transport: { type: "webrtc", sdp: request.offerSdp },
         }),
