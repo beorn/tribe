@@ -64,6 +64,7 @@ beforeEach(() => {
   corpus.todos = []
   corpus.legacyEntries = []
   dbPath = join(root, "index.db")
+  writeFileSync(dbPath, "", { mode: 0o600 })
   db = new Database(dbPath)
   initSchema(db)
   setIndexMeta(db, "last_rebuild", new Date().toISOString())

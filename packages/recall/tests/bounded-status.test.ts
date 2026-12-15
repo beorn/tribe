@@ -235,6 +235,7 @@ describe("recall status (bounded by default)", () => {
     const claudeDir = join(home, ".claude")
     mkdirSync(claudeDir, { recursive: true })
     const dbPath = join(claudeDir, "session-index.db")
+    writeFileSync(dbPath, "", { mode: 0o600 })
     const db = new Database(dbPath)
     for (const sql of [
       `

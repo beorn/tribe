@@ -55,6 +55,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
 
     dbPath = join(tempDir, "test.db")
     process.env.RECALL_DB_PATH = dbPath
+    writeFileSync(dbPath, "", { mode: 0o600 })
     db = new Database(dbPath)
     initSchema(db)
     process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = "1"
