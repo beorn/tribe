@@ -53,7 +53,9 @@ function checkPrivateIndex(file: string): void {
     if (!stat) continue
     const mode = stat.mode & 0o777
     if (mode & 0o177) {
-      throw new Error(`Recall refuses ${name} with mode 0${mode.toString(8).padStart(3, "0")}. Restrict it to 0600 before opening.`)
+      throw new Error(
+        `Recall refuses ${name} with mode 0${mode.toString(8).padStart(3, "0")}. Restrict it to 0600 before opening.`,
+      )
     }
   }
 }
