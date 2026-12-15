@@ -1108,7 +1108,7 @@ describe("recall search output", () => {
         JSON.stringify({
           sessionId: "sess-partialhit",
           type: "user",
-          timestamp: "2026-11-21T12:00:00.000Z",
+          timestamp: "2025-11-21T12:00:00.000Z",
           message: { role: "user", content: "partialhitneedle survives a partial refresh" },
         }) + "\n",
         "utf8",
@@ -1144,7 +1144,9 @@ describe("recall search output", () => {
       )
       const env = { ...baseEnv, AG_BIN: agStub }
 
-      const json = await runRecallCli(["partialhitneedle", "--raw", "--json", "-i", "m"], env)
+      // The fixed transcript must remain a hit outside the default 30-day window.
+      const args = ["partialhitneedle", "--raw", "-i", "m", "--since", "all"]
+      const json = await runRecallCli([...args, "--json"], env)
       const payload = JSON.parse(json.stdout) as {
         provenance: string
         total: number | null
@@ -1156,7 +1158,7 @@ describe("recall search output", () => {
       expect(payload.total).not.toBeNull()
       expect(json.code, json.stderr).toBe(0)
 
-      const human = await runRecallCli(["partialhitneedle", "--raw", "-i", "m"], env)
+      const human = await runRecallCli(args, env)
       expect(human.code, human.stderr).toBe(0)
       expect(human.stdout).toContain("UNPROVEN (partial refresh")
       expect(human.stdout).not.toMatch(/No matches found/)
