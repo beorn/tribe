@@ -58,17 +58,40 @@ test("an already accepted client id under another delivery is ASK_REPLAYED; unde
   const replayed = checkSignedMessage(message, { ...ctx, seenDeliveries: new Map([["c1", "d1"]]), deliveryId: "d2" })
   expect(replayed.ok).toBe(false)
   if (!replayed.ok) expect(replayed.code).toBe("ASK_REPLAYED")
-  expect(checkSignedMessage(message, { ...ctx, seenDeliveries: new Map([["c1", "d1"]]), deliveryId: "d1" })).toEqual({ ok: true })
+  expect(checkSignedMessage(message, { ...ctx, seenDeliveries: new Map([["c1", "d1"]]), deliveryId: "d1" })).toEqual({
+    ok: true,
+  })
 })
 
 test("the shared golden vector (signed by Hightea's signer) verifies", async () => {
   const vector = JSON.parse(await Bun.file(new URL("./signed-ask-vector.json", import.meta.url)).text()) as {
-    keyId: string; publicKey: string; fields: Record<string, unknown>; signature: string
+    keyId: string
+    publicKey: string
+    fields: Record<string, unknown>
+    signature: string
   }
-  const f = vector.fields as { workspaceId: string; roomId: string; authorMemberId: string; clientId: string; body: string; createdAt: string }
+  const f = vector.fields as {
+    workspaceId: string
+    roomId: string
+    authorMemberId: string
+    clientId: string
+    body: string
+    createdAt: string
+  }
   const check = checkSignedMessage(
-    { id: "golden", text: f.body, authorMemberId: f.authorMemberId, replyTo: null,
-      signed: { keyId: vector.keyId, createdAt: f.createdAt, signature: vector.signature, clientId: f.clientId, attachmentIds: [] } },
+    {
+      id: "golden",
+      text: f.body,
+      authorMemberId: f.authorMemberId,
+      replyTo: null,
+      signed: {
+        keyId: vector.keyId,
+        createdAt: f.createdAt,
+        signature: vector.signature,
+        clientId: f.clientId,
+        attachmentIds: [],
+      },
+    },
     { workspaceId: f.workspaceId, roomId: f.roomId, keys: [{ keyId: vector.keyId, publicKey: vector.publicKey }] },
   )
   expect(check).toEqual({ ok: true })

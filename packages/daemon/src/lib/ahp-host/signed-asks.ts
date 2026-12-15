@@ -78,7 +78,11 @@ export function loadTrustedKeys(stateDir: string): readonly TrustedKey[] {
 
 export type SignatureCheck =
   | { readonly ok: true }
-  | { readonly ok: false; readonly code: "ASK_UNSIGNED" | "ROOM_ASKS_UNTRUSTED" | "ASK_STALE" | "ASK_REPLAYED"; readonly why: string }
+  | {
+      readonly ok: false
+      readonly code: "ASK_UNSIGNED" | "ROOM_ASKS_UNTRUSTED" | "ASK_STALE" | "ASK_REPLAYED"
+      readonly why: string
+    }
 
 /** A signed ask older than this is stale (the same 10 minutes as ahpd-ext-hi's ask-gate). */
 export const SIGNED_ASK_MAX_AGE_MS = 10 * 60_000
@@ -143,11 +147,19 @@ export function checkSignedMessage(
     }
   }
   if (context.nowMs !== undefined && context.nowMs - Date.parse(signed.createdAt) > SIGNED_ASK_MAX_AGE_MS) {
-    return { ok: false, code: "ASK_STALE", why: `message ${message.id} was signed at ${signed.createdAt}, over 10 minutes ago` }
+    return {
+      ok: false,
+      code: "ASK_STALE",
+      why: `message ${message.id} was signed at ${signed.createdAt}, over 10 minutes ago`,
+    }
   }
   const seenAt = context.seenDeliveries?.get(signed.clientId)
   if (seenAt !== undefined && seenAt !== context.deliveryId) {
-    return { ok: false, code: "ASK_REPLAYED", why: `message ${message.id}'s client id ${signed.clientId} already acted under delivery ${seenAt}` }
+    return {
+      ok: false,
+      code: "ASK_REPLAYED",
+      why: `message ${message.id}'s client id ${signed.clientId} already acted under delivery ${seenAt}`,
+    }
   }
   return { ok: true }
 }

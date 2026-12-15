@@ -738,6 +738,11 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       ctx.notify("action", turnRefusedAction(ids, clientSeq, "FOREIGN_SESSION"))
       return
     }
+    if (finished.has(deliveryId)) {
+      say("info", "AHP_TURN_ENDED", `delivery ${deliveryId} already ended; refused a repeated wake`)
+      ctx.notify("action", turnRefusedAction(ids, clientSeq, "WAKE_NOT_SENT"))
+      return
+    }
     const open = turns.get(deliveryId)
     if (open !== undefined && open.turnId === turnId) {
       // A re-sent wake after a lost acknowledgement: acknowledge again once it runs, never wake the seat twice.

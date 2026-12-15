@@ -1025,7 +1025,9 @@ describe("ahp-host sessions: the seat ends its turn (finishTurn)", () => {
     expect(h.clock.pending.size).toBe(0)
     // The host goes on: the next turn opens and runs.
     h.notifyFails.value = false
-    await h.openTurn()
+    await h.openTurn({ meta: { ...ROUTING, deliveryId: "d2" } })
+    expect(h.host.holds("d1")).toBe("ended")
+    expect(h.host.holds("d2")).toBe("open")
     expect(h.host.stats().turns).toBe(1)
   })
 
@@ -1504,6 +1506,30 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     rows = [valid, second, { ...unsigned, id: "msg-3" }]
     await h.notification(turnStartedFrame(chat, { ...ROUTING, deliveryId: "d2", triggeringMessageIds: ["msg-2"] }))
     expect(h.tribe).toHaveLength(2)
+  })
+
+  it("retries a signed delivery when the seat wake was never stored", async () => {
+    const options = { ...enrolled, reader: reader([valid]), wakeFails: true }
+    const h = harness(options)
+    const { chat } = await h.openTurn()
+    expect(h.tribe).toHaveLength(0)
+    expect(h.host.holds("d1")).toBeUndefined()
+    options.wakeFails = false
+    await h.notification(turnStartedFrame(chat))
+    expect(h.tribe).toHaveLength(1)
+    expect(h.host.holds("d1")).toBe("open")
+  })
+
+  it("refuses a repeated signed wake once the delivery has finished", async () => {
+    const h = harness({ ...enrolled, reader: reader([valid]) })
+    const { chat } = await h.openTurn()
+    await h.host.finishTurn({ caller: SEAT.seat, deliveryId: "d1" }, "done")
+    await h.request(authenticateFrame(TOKEN))
+    await h.notification(turnStartedFrame(chat))
+    expect(h.tribe).toHaveLength(1)
+    expect(h.host.holds("d1")).toBe("ended")
+    expect(h.reads).toHaveLength(1)
+    expect(h.sent.at(-1)).toMatchObject({ params: { rejectionReason: "WAKE_NOT_SENT" } })
   })
 
   it("refuses the entire batch without recording an admission for its first trigger", async () => {
