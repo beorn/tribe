@@ -33,6 +33,8 @@
  * and every ALERT_SYNC_INTERVAL_MS while it runs. Hab clears every tribe-ahp-host alarm such a row leaves out.
  */
 import type { KeyObject } from "node:crypto"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
 import { createLogger } from "loggily"
 import {
   ALERT_SYNC_INTERVAL_MS,
@@ -74,7 +76,8 @@ import {
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
-import { loadTrustedKeys } from "./signed-asks.ts"
+import { registerApprovalRows } from "./approval.ts"
+import { loadTrustedKeys, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
 import { registerHostLists } from "./host-lists.ts"
 import { registerVoiceMint, type VoiceMintPluginOptions } from "./voice-mint.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
@@ -616,6 +619,8 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     alert(subject, "AHP_HOST_NOT_JOINED", "resolved", `team ${label} holds a usable host secret and join record`)
     const tables = createHostTables()
     registerLinkRows(tables)
+    // #45361: this registration answers owner approve, trusted list and signed revoke on its own tables.
+    registerApprovalRows(tables, { dir: folder.paths.dir, workspaceId: record.workspaceId, hostId: record.hostId })
     const lane = options.lane?.(info)
     if (lane?.roster === undefined) {
       teamLog.error(
@@ -663,6 +668,8 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       // #45361: signed wakes are verified against the keys this host's owner approved in its team folder.
       workspaceId: record.workspaceId,
       trustedKeys: () => loadTrustedKeys(folder.paths.dir),
+      // A trusted-keys file, even an emptied one, means this registration verifies signed wakes.
+      signedAsksConfigured: () => existsSync(join(folder.paths.dir, TRUSTED_KEYS_FILE)),
       log: teamLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
       longTurn: (turn, state) => void alerts.emit(longTurnAlert(turn, state, owner)),

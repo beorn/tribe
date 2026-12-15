@@ -5,12 +5,13 @@
  * @testonly a disposable team folder, test-only Ed25519 keys, and a seeded owner key; no live grant.
  */
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, test } from "vitest"
-import { applyOwnerApprove, applyOwnerRevoke, ownerApproveBytes } from "./approval.ts"
-import { checkSignedMessage, loadTrustedKeys, signedPostBytes } from "./signed-asks.ts"
+import { applyOwnerApprove, applyOwnerRevoke, ownerApproveBytes, ownerRevokeBytes, registerApprovalRows } from "./approval.ts"
+import { checkSignedMessage, loadTrustedKeys, signedPostBytes, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
+import { createHostTables } from "./tables.ts"
 
 function keyPair() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519")
@@ -66,6 +67,45 @@ test("45361: owner approval joins wake verification, and revoke refuses the next
     expect(wake(dir)).toEqual({ ok: true })
     expect(applyOwnerRevoke(dir, { workspaceId: "ws_1", keyId: createHash("sha256").update(Buffer.from(browser.raw, "base64url")).digest("base64url") })).toEqual({ ok: true })
     expect(loadTrustedKeys(dir)).toEqual([])
+    expect(wake(dir).ok).toBe(false)
+  } finally {
+    cleanup()
+  }
+})
+
+test("45361: dispatch through the host tables joins approval, trusted list and signed revoke on one registration", async () => {
+  const { dir, cleanup } = fixture()
+  try {
+    const fingerprint = (raw: string) => createHash("sha256").update(Buffer.from(raw, "base64url")).digest("base64url")
+    writeFileSync(join(dir, TRUSTED_KEYS_FILE), JSON.stringify([{ keyId: fingerprint(owner.raw), publicKey: owner.raw, owner: true }]) + "\n")
+    const tables = createHostTables()
+    registerApprovalRows(tables, {
+      dir, workspaceId: "ws_1", hostId: "host_1",
+      pinnedCheck: (approvalId) => (approvalId === "ap_1" ? "K7Q2" : undefined),
+      now: () => NOW,
+    })
+    const ctx = { notify: () => {}, linkUp: () => true, meta: undefined }
+    const fields = {
+      workspaceId: "ws_1", hostId: "host_1", approvalId: "ap_1", keyFingerprint: fingerprint(browser.raw),
+      publicKey: browser.raw, memberId: "m_ana", check: "K7Q2", approverAccountId: "acct_owner", issuedAt: "2026-12-14T00:00:00.000Z",
+    }
+    const approveParams = { fields, signature: { keyId: fingerprint(owner.raw), signature: sign(null, ownerApproveBytes(fields), owner.privateKey).toString("base64url") } }
+    // Wrong registration: this team's handler refuses another workspace's approval and trusts nothing.
+    const wrong = await tables.handler("x-hh/browserApprovals/ownerApprove")!({ ...approveParams, fields: { ...fields, workspaceId: "ws_2" } }, ctx) as { kind: string }
+    expect(wrong.kind).toBe("refused")
+    expect(loadTrustedKeys(dir)).toHaveLength(1)
+    const approved = await tables.handler("x-hh/browserApprovals/ownerApprove")!(approveParams, ctx) as { kind: string }
+    expect(approved.kind).toBe("approved")
+    expect(wake(dir)).toEqual({ ok: true })
+    const trusted = await tables.handler("x-hh/browserApprovals/trusted")!({ workspaceId: "ws_1", hostId: "host_1" }, ctx) as { browsers: Array<{ keyId: string }> }
+    expect(trusted.browsers.map((row) => row.keyId)).toContain(fingerprint(browser.raw))
+    const revokeFields = { workspaceId: "ws_1", hostId: "host_1", keyId: fingerprint(browser.raw), approverAccountId: "acct_owner", issuedAt: "2026-12-14T00:00:00.000Z" }
+    const revoked = await tables.handler("x-hh/browserApprovals/ownerRevoke")!({
+      fields: revokeFields,
+      signature: { keyId: fingerprint(owner.raw), signature: sign(null, ownerRevokeBytes(revokeFields), owner.privateKey).toString("base64url") },
+    }, ctx) as { kind: string }
+    expect(revoked.kind).toBe("revoked")
+    // The last eligible key is gone: a signed wake is refused, with no restart.
     expect(wake(dir).ok).toBe(false)
   } finally {
     cleanup()

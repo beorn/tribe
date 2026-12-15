@@ -86,7 +86,7 @@ export function applyOwnerApprove(
   }
   const keys = loadTrustedKeys(dir)
   if (keys.some((key) => key.keyId === input.keyFingerprint)) return { ok: true }
-  writeTrustedKeys(dir, [...keys, { keyId: input.keyFingerprint, publicKey: input.publicKey, memberId: input.memberId }])
+  writeTrustedKeys(dir, [...keys, { keyId: input.keyFingerprint, publicKey: input.publicKey, memberId: input.memberId, addedAt: input.issuedAt }])
   return { ok: true }
 }
 
@@ -98,5 +98,132 @@ export function applyOwnerRevoke(dir: string, input: { readonly workspaceId: str
   if (next.length === keys.length) return { ok: false, code: "OWNER_REVOKE_NOT_TRUSTED", why: "no browser with that key is trusted here" }
   writeTrustedKeys(dir, next)
   return { ok: true }
+}
+
+export const OWNER_REVOKE_METHOD = "x-hh/browserApprovals/ownerRevoke"
+export const TRUSTED_METHOD = "x-hh/browserApprovals/trusted"
+
+export interface OwnerRevokeFields {
+  readonly workspaceId: string
+  readonly hostId: string
+  readonly keyId: string
+  readonly approverAccountId: string
+  readonly issuedAt: string
+}
+
+/** Canonical bytes the owner signs for a revoke: its own method first, as in Hightea's ownerRevokeText. */
+export function ownerRevokeBytes(fields: OwnerRevokeFields): Uint8Array {
+  return new TextEncoder().encode(
+    JSON.stringify({
+      v: 1,
+      method: OWNER_REVOKE_METHOD,
+      workspaceId: fields.workspaceId,
+      hostId: fields.hostId,
+      keyId: fields.keyId,
+      approverAccountId: fields.approverAccountId,
+      issuedAt: fields.issuedAt,
+    }),
+  )
+}
+
+function ownerKey(dir: string) {
+  return loadTrustedKeys(dir).find((key) => key.owner === true)
+}
+
+function fresh(issuedAt: string, nowMs: number): boolean {
+  const issuedMs = Date.parse(issuedAt)
+  return Number.isFinite(issuedMs) && Math.abs(nowMs - issuedMs) <= APPROVE_MAX_AGE_MS
+}
+
+interface ApprovalRowsOptions {
+  readonly dir: string
+  readonly workspaceId: string
+  readonly hostId: string
+  /** The host-pinned check characters for a waiting approval; undefined refuses as not waiting. */
+  readonly pinnedCheck?: (approvalId: string) => string | undefined
+  readonly now?: () => number
+}
+
+/**
+ * The registration's approval rows on the host tables: owner approve, trusted list and signed revoke,
+ * under the existing cloud-to-host method names. Dispatch goes through tables.handler like every row.
+ */
+export function registerApprovalRows(
+  tables: { method(name: string, handler: (params: unknown, ctx: unknown) => unknown): void },
+  options: ApprovalRowsOptions,
+): void {
+  const now = options.now ?? (() => Date.now())
+  tables.method(OWNER_APPROVE_METHOD, (params) => {
+    const request = params as { fields?: OwnerApproveFields & { publicKey?: string; memberId?: string }; signature?: { keyId?: string; signature?: string } }
+    const fields = request?.fields
+    const owner = ownerKey(options.dir)
+    if (fields === undefined || request?.signature?.signature === undefined) {
+      return { kind: "refused", code: "OWNER_APPROVE_UNSIGNED", reason: "the approve carries no signed fields" }
+    }
+    if (owner === undefined || request.signature.keyId !== owner.keyId) {
+      return { kind: "refused", code: "OWNER_APPROVE_KEY_UNTRUSTED", reason: "the signer is not this host's trusted owner key" }
+    }
+    const check = options.pinnedCheck?.(fields.approvalId)
+    if (check === undefined) {
+      return { kind: "refused", code: "OWNER_APPROVE_NOT_WAITING", reason: "no browser approval is waiting with a pinned check here" }
+    }
+    const result = applyOwnerApprove(options.dir, {
+      ...fields,
+      publicKey: fields.publicKey ?? "",
+      memberId: fields.memberId ?? "",
+      signature: request.signature.signature,
+      ownerPublicKey: owner.publicKey,
+      expectedWorkspaceId: options.workspaceId,
+      expectedHostId: options.hostId,
+      expectedCheck: check,
+      nowMs: now(),
+    })
+    return result.ok
+      ? { kind: "approved", browser: fields.memberId ?? "", keyId: fields.keyFingerprint }
+      : { kind: "refused", code: result.code, reason: result.why }
+  })
+  tables.method(TRUSTED_METHOD, (params) => {
+    const request = params as { workspaceId?: string; hostId?: string }
+    if (request?.workspaceId !== options.workspaceId || request?.hostId !== options.hostId) {
+      return { browsers: [] }
+    }
+    return {
+      browsers: loadTrustedKeys(options.dir).map((key) => ({
+        keyId: key.keyId,
+        name: key.name ?? "",
+        personName: null,
+        addedAt: key.addedAt ?? "",
+        everyTeam: key.owner === true,
+        web: null,
+      })),
+    }
+  })
+  tables.method(OWNER_REVOKE_METHOD, (params) => {
+    const request = params as { fields?: OwnerRevokeFields; signature?: { keyId?: string; signature?: string } }
+    const fields = request?.fields
+    const owner = ownerKey(options.dir)
+    if (fields === undefined || request?.signature?.signature === undefined) {
+      return { kind: "refused", code: "OWNER_REVOKE_UNSIGNED", reason: "the revoke carries no signed fields" }
+    }
+    if (owner === undefined || request.signature.keyId !== owner.keyId) {
+      return { kind: "refused", code: "OWNER_REVOKE_KEY_UNTRUSTED", reason: "the signer is not this host's trusted owner key" }
+    }
+    if (fields.workspaceId !== options.workspaceId || fields.hostId !== options.hostId) {
+      return { kind: "refused", code: "OWNER_REVOKE_WRONG_HOST", reason: "the revoke names another workspace or host" }
+    }
+    if (!fresh(fields.issuedAt, now())) {
+      return { kind: "refused", code: "OWNER_REVOKE_STALE", reason: "the revoke is not fresh" }
+    }
+    if (fields.keyId === owner.keyId) {
+      return { kind: "refused", code: "OWNER_REVOKE_OWNER_KEY", reason: "an owner key is removed only at the host" }
+    }
+    if (!verifySignature(owner.publicKey, ownerRevokeBytes(fields), request.signature.signature)) {
+      return { kind: "refused", code: "OWNER_REVOKE_BAD_SIGNATURE", reason: "the signature is not the trusted owner key's" }
+    }
+    const result = applyOwnerRevoke(options.dir, { workspaceId: fields.workspaceId, keyId: fields.keyId })
+    return result.ok
+      ? { kind: "revoked", browser: "", keyId: fields.keyId }
+      : { kind: "refused", code: result.code, reason: result.why }
+  })
 }
 
