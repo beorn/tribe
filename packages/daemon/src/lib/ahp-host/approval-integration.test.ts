@@ -4,7 +4,7 @@
  * @consumer #45361 first disposable fixture: approval -> trusted list -> signed wake -> revoke -> refused wake.
  * @testonly a disposable team folder, test-only Ed25519 keys, and a seeded owner key; no live grant.
  */
-import { generateKeyPairSync, sign } from "node:crypto"
+import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -33,15 +33,16 @@ function approve(dir: string, over: Partial<Parameters<typeof applyOwnerApprove>
     workspaceId: "ws_1",
     hostId: "host_1",
     approvalId: "ap_1",
-    keyId: "browser-key",
+    keyFingerprint: createHash("sha256").update(Buffer.from(browser.raw, "base64url")).digest("base64url"),
     publicKey: browser.raw,
     memberId: "m_ana",
     check: "K7Q2",
+    approverAccountId: "acct_owner",
     issuedAt: "2026-12-14T00:00:00.000Z",
     ...over,
   }
   const signature = sign(null, ownerApproveBytes(fields), owner.privateKey).toString("base64url")
-  return applyOwnerApprove(dir, { ...fields, signature, ownerKeyId: "owner-key", ownerPublicKey: owner.raw, expectedCheck: "K7Q2", nowMs: NOW })
+  return applyOwnerApprove(dir, { ...fields, signature, ownerPublicKey: owner.raw, expectedWorkspaceId: "ws_1", expectedHostId: "host_1", expectedCheck: "K7Q2", nowMs: NOW })
 }
 
 function wake(dir: string) {
@@ -51,7 +52,7 @@ function wake(dir: string) {
   }
   const signature = sign(null, signedPostBytes(fields), browser.privateKey).toString("base64url")
   return checkSignedMessage(
-    { id: "msg_1", text: "hello", authorMemberId: "m_ana", replyTo: null, signed: { keyId: "browser-key", createdAt: fields.createdAt, signature, clientId: "c1", attachmentIds: [] } },
+    { id: "msg_1", text: "hello", authorMemberId: "m_ana", replyTo: null, signed: { keyId: createHash("sha256").update(Buffer.from(browser.raw, "base64url")).digest("base64url"), createdAt: fields.createdAt, signature, clientId: "c1", attachmentIds: [] } },
     { workspaceId: "ws_1", roomId: "r_1", keys: loadTrustedKeys(dir), nowMs: NOW },
   )
 }
@@ -61,9 +62,9 @@ test("45361: owner approval joins wake verification, and revoke refuses the next
   try {
     expect(wake(dir).ok).toBe(false)
     expect(approve(dir)).toEqual({ ok: true })
-    expect(loadTrustedKeys(dir).map((key) => key.keyId)).toEqual(["browser-key"])
+    expect(loadTrustedKeys(dir)).toHaveLength(1)
     expect(wake(dir)).toEqual({ ok: true })
-    expect(applyOwnerRevoke(dir, { workspaceId: "ws_1", keyId: "browser-key" })).toEqual({ ok: true })
+    expect(applyOwnerRevoke(dir, { workspaceId: "ws_1", keyId: createHash("sha256").update(Buffer.from(browser.raw, "base64url")).digest("base64url") })).toEqual({ ok: true })
     expect(loadTrustedKeys(dir)).toEqual([])
     expect(wake(dir).ok).toBe(false)
   } finally {
@@ -77,11 +78,12 @@ test("45361: wrong team, wrong check and a non-owner signature trust nothing", (
     expect(approve(dir, { workspaceId: "ws_2" }).ok).toBe(false)
     expect(approve(dir, { check: "XXXX", expectedCheck: "K7Q2" }).ok).toBe(false)
     const fields = {
-      workspaceId: "ws_1", hostId: "host_1", approvalId: "ap_1", keyId: "browser-key",
-      publicKey: browser.raw, memberId: "m_ana", check: "K7Q2", issuedAt: "2026-12-14T00:00:00.000Z",
+      workspaceId: "ws_1", hostId: "host_1", approvalId: "ap_1",
+      keyFingerprint: createHash("sha256").update(Buffer.from(browser.raw, "base64url")).digest("base64url"),
+      publicKey: browser.raw, memberId: "m_ana", check: "K7Q2", approverAccountId: "acct_owner", issuedAt: "2026-12-14T00:00:00.000Z",
     }
     const forged = sign(null, ownerApproveBytes(fields), browser.privateKey).toString("base64url")
-    expect(applyOwnerApprove(dir, { ...fields, signature: forged, ownerKeyId: "owner-key", ownerPublicKey: owner.raw, expectedCheck: "K7Q2", nowMs: NOW }).ok).toBe(false)
+    expect(applyOwnerApprove(dir, { ...fields, signature: forged, ownerPublicKey: owner.raw, expectedWorkspaceId: "ws_1", expectedHostId: "host_1", expectedCheck: "K7Q2", nowMs: NOW }).ok).toBe(false)
     expect(loadTrustedKeys(dir)).toEqual([])
   } finally {
     cleanup()
