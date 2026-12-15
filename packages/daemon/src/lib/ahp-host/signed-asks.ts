@@ -102,8 +102,8 @@ export function checkSignedMessage(
     readonly keys: readonly TrustedKey[]
     /** Now in ms; an ask signed earlier than SIGNED_ASK_MAX_AGE_MS ago is stale. */
     readonly nowMs?: number
-    /** Client ids this host already accepted, by delivery; a repeat under a different delivery is a replay. */
-    readonly seenDeliveries?: ReadonlyMap<string, string>
+    /** Only the original delivery can retry a failed wake write. */
+    readonly seenDeliveries?: ReadonlyMap<string, { readonly deliveryId: string; readonly retryable: boolean }>
     readonly deliveryId?: string
   },
 ): SignatureCheck {
@@ -154,11 +154,11 @@ export function checkSignedMessage(
     }
   }
   const seenAt = context.seenDeliveries?.get(signed.clientId)
-  if (seenAt !== undefined && seenAt !== context.deliveryId) {
+  if (seenAt !== undefined && (!seenAt.retryable || seenAt.deliveryId !== context.deliveryId)) {
     return {
       ok: false,
       code: "ASK_REPLAYED",
-      why: `message ${message.id}'s client id ${signed.clientId} already acted under delivery ${seenAt}`,
+      why: `message ${message.id}'s client id ${signed.clientId} was already admitted under delivery ${seenAt.deliveryId}`,
     }
   }
   return { ok: true }

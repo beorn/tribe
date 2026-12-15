@@ -1532,6 +1532,38 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     expect(h.sent.at(-1)).toMatchObject({ params: { rejectionReason: "WAKE_NOT_SENT" } })
   })
 
+  it("acknowledges an active signed turn again but never stores it again after reconnect", async () => {
+    const h = harness({ ...enrolled, reader: reader([valid]) })
+    const { chat } = await h.openTurn()
+    await h.notification(turnStartedFrame(chat))
+    expect(h.sent.at(-1)).toMatchObject({ params: { action: { type: "chat/turnStarted", turnId: TURN } } })
+    expect(h.tribe).toHaveLength(1)
+    h.host.linkChanged(false)
+    h.host.linkChanged(true)
+    await h.openTurn()
+    expect(h.tribe).toHaveLength(1)
+    expect(h.sent.at(-1)).toMatchObject({ params: { action: { part: { error: { errorType: "ASK_REPLAYED" } } } } })
+  })
+
+  it("keeps a stored signed wake closed after the finish-reply cache rolls over", async () => {
+    const own = { ...unsigned, authorMemberId: SEAT.memberId }
+    const h = harness({ ...enrolled, reader: reader([valid, own]) })
+    const { chat } = await h.openTurn()
+    await h.host.finishTurn({ caller: SEAT.seat, deliveryId: "d1" }, "done")
+    for (let i = 0; i < 512; i++) {
+      const deliveryId = `later-${i}`
+      await h.request(authenticateFrame(TOKEN))
+      await h.notification(turnStartedFrame(chat, { ...ROUTING, deliveryId, triggeringMessageIds: [own.id] }))
+      await h.host.finishTurn({ caller: SEAT.seat, deliveryId }, "done")
+    }
+    expect(h.host.holds("d1")).toBeUndefined()
+    const before = h.tribe.length
+    await h.request(authenticateFrame(TOKEN))
+    await h.notification(turnStartedFrame(chat))
+    expect(h.tribe).toHaveLength(before)
+    expect(h.sent.at(-1)).toMatchObject({ params: { action: { part: { error: { errorType: "ASK_REPLAYED" } } } } })
+  })
+
   it("refuses the entire batch without recording an admission for its first trigger", async () => {
     const h = harness({ ...enrolled, reader: reader([valid, unsigned]) })
     const { chat } = await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-1", "msg-2"] } })

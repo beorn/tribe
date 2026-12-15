@@ -54,11 +54,12 @@ test("an ask signed over 10 minutes ago is ASK_STALE", () => {
   if (!check.ok) expect(check.code).toBe("ASK_STALE")
 })
 
-test("an already accepted client id under another delivery is ASK_REPLAYED; under the same delivery it is not", () => {
-  const replayed = checkSignedMessage(message, { ...ctx, seenDeliveries: new Map([["c1", "d1"]]), deliveryId: "d2" })
+test("a failed wake write permits only its original delivery to retry", () => {
+  const seenDeliveries = new Map([["c1", { deliveryId: "d1", retryable: true }]])
+  const replayed = checkSignedMessage(message, { ...ctx, seenDeliveries, deliveryId: "d2" })
   expect(replayed.ok).toBe(false)
   if (!replayed.ok) expect(replayed.code).toBe("ASK_REPLAYED")
-  expect(checkSignedMessage(message, { ...ctx, seenDeliveries: new Map([["c1", "d1"]]), deliveryId: "d1" })).toEqual({
+  expect(checkSignedMessage(message, { ...ctx, seenDeliveries, deliveryId: "d1" })).toEqual({
     ok: true,
   })
 })
