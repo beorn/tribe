@@ -4027,7 +4027,8 @@ export function withDispatcher<
           case TRIBE_COORD_METHODS.lifecycle:
           case TRIBE_COORD_METHODS.pending:
           case TRIBE_COORD_METHODS.highteaTurnEnd:
-          case TRIBE_COORD_METHODS.highteaChatRead: {
+          case TRIBE_COORD_METHODS.highteaChatRead:
+          case TRIBE_COORD_METHODS.highteaChatPost: {
             const client = clients.get(connId)
             let ctx = client?.ctx ?? daemonCtx
             const sessionlessAuth = Object.hasOwn(p, "idToken")
