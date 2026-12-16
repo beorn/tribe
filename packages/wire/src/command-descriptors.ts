@@ -1689,7 +1689,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       description:
         "Post in a Hightea chat as your bound seat, without being woken: a room (roomId), or a thread in it (roomId, " +
         "threadRootId). Hightea decides whether you may post there and says why not by its code. A wake's reply goes " +
-        "through hightea.turn.end instead.",
+        "through hightea.turn.end instead. Thread replies are refused until Hightea's next release; post in the room.",
       inputSchema: {
         type: "object",
         properties: {
