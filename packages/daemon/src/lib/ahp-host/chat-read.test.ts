@@ -567,7 +567,7 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     expect(thread).toMatchObject({ ok: true, threadRootId: "msg_1" })
     expect(calls.map((call) => [call.tool, call.args])).toEqual([
       ["room_post", { roomId: "room_1", text: "Ready for review" }],
-      ["room_post", { roomId: "room_1", threadRootId: "msg_1", text: "Done" }],
+      ["room_post", { roomId: "room_1", threadId: "msg_1", text: "Done" }],
     ])
     expect(calls.every((call) => call.auth === `Bearer ${token}`)).toBe(true)
     expect(getOpens(), "one own turn, reused within its idle time").toBe(1)

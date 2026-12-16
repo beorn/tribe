@@ -652,12 +652,14 @@ export async function postHighteaChat(
   if (!reader.linkUp()) {
     return refused("AHP_LINK_DOWN", `Gateway link for team ${reader.label} (${reader.workspaceId}) is down`)
   }
-  const toolArgs = { roomId, text: args.text, ...(threadRootId === undefined ? {} : { threadRootId }) }
+  // The door's room_post names the thread threadId (hicloud-cf-chat mcp-room-tools.ts postMessage).
+  const toolArgs = { roomId, text: args.text, ...(threadRootId === undefined ? {} : { threadId: threadRootId }) }
   const attempt = await callAsSeat(reader, caller, memberId, "room_post", toolArgs)
   if (!attempt.ok) return attempt
   if (!attempt.outcome.ok) return refused(attempt.outcome.code, attempt.outcome.detail)
   const value = attempt.outcome.value
-  const posted = isRecord(value) ? (isRecord(value.message) ? value.message.id : value.messageId ?? value.id) : undefined
+  // room_post answers { message, duplicate, addressed, mentions } (mcp-room-tools.ts postMessage).
+  const posted = isRecord(value) && isRecord(value.message) ? value.message.id : undefined
   const where = threadRootId === undefined ? `room ${roomId}` : `thread ${threadRootId} of room ${roomId}`
   return {
     ok: true,
