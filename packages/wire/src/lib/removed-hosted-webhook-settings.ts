@@ -12,7 +12,7 @@ export function refuseRemovedHostedWebhookSettings(env: NodeJS.ProcessEnv): void
     const value = env[name]
     if (value === undefined || value.trim() === "") continue
     throw new Error(
-      `tribe hosted webhook wake removed (#45661): ${name} is set; Hab's route is the only way to wake a hosted agent`,
+      `tribe hosted webhook wake removed (#45661): ${name} is set; remove it. Hab's route is the only way to wake a hosted agent`,
     )
   }
 }

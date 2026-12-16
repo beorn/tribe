@@ -18,5 +18,6 @@ test("neither removed setting: launch continues", () => {
 
 test.each(REMOVED_HOSTED_WEBHOOK_SETTINGS)("a leftover %s refuses by name at launch", (name) => {
   expect(() => refuseRemovedHostedWebhookSettings({ [name]: "leftover" })).toThrow(name)
+  expect(() => refuseRemovedHostedWebhookSettings({ [name]: "leftover" })).toThrow(/remove it/u)
   expect(() => refuseRemovedHostedWebhookSettings({ [name]: "leftover" })).toThrow(/Hab's route is the only way/u)
 })

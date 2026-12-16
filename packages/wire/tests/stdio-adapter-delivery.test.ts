@@ -1110,6 +1110,7 @@ process.exit(6);\n`,
     const exit = await waitForExit(child, { timeoutMs: 10_000 })
     expect(exit.code).not.toBe(0)
     expect(stderr()).toContain("TRIBE_HOSTED_WEBHOOK_URL")
+    expect(stderr()).toContain("remove it")
     expect(stderr()).toContain("Hab's route is the only way to wake a hosted agent")
   })
 
