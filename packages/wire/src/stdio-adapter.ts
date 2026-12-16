@@ -77,11 +77,7 @@ import { createTimers } from "./timers.ts"
 import { defangModelInput } from "./lib/defang.ts"
 import { composeForwardedRowContent, isWakeReadDirectiveId, wakeReadDirective } from "./lib/wake-read-directive.ts"
 import { FOREIGN_REFUSAL_KINDS } from "./lib/foreign-refusal-kinds.ts"
-import {
-  createHostedWebhookWake,
-  HOSTED_WEBHOOK_CAUSE_PREFIX,
-  readHostedWebhookConfig,
-} from "./lib/hosted-webhook-wake.ts"
+import { refuseRemovedHostedWebhookSettings } from "./lib/removed-hosted-webhook-settings.ts"
 import {
   createDeliveryCounter,
   createForwardedAttentionTracker,
@@ -97,7 +93,6 @@ import {
   type PendingBallSummaryState,
 } from "./lib/replay-cap.ts"
 import {
-  cureDeliveryWakeFailures,
   DELIVERY_LEDGER_WINDOW_MS,
   openDeliveryLedgerWindow,
   recordDeliveryWakeFailure,
@@ -192,45 +187,24 @@ let hostedWakeInFlight: string | undefined
 // duplicate this record exists to stop (`hostedWakePending` only holds CONCURRENT repeats).
 const hostedWoken = new Set<string>()
 
-// #41281 - the hosted seat's wake as ONE signed webhook POST per drain, beside
-// (never instead of) the argv wake above. Misconfiguration throws here, at
-// launch, naming the variable: a seat that was meant to be woken must not start
-// silently unwakeable.
-const hostedWebhookConfig = readHostedWebhookConfig(process.env)
-const hostedWebhookWake =
-  hostedWebhookConfig === undefined
-    ? undefined
-    : createHostedWebhookWake({
-        config: hostedWebhookConfig,
-        thread: () => myName,
-        recordFailure: (rowId, cause, atMs) => recordHostedWakeFailure(rowId, cause, atMs),
-        cureFailures: (rowIds) => cureHostedWebhookWakeFailures(rowIds),
-        warn: (line) => process.stderr.write(`${line}\n`),
-        setTimer: (fn, ms) => timers.setTimeout(fn, ms),
-        clearTimer: (timer) => timers.clearTimeout(timer as ReturnType<typeof setTimeout>),
-        signal: proxyAc.signal,
-      })
+// #45661 - the hosted webhook wake is gone; Hab's route is the only way to wake
+// a hosted agent. A leftover TRIBE_HOSTED_WEBHOOK_* setting throws here, at
+// launch, naming the variable: a seat must not start silently configured for a
+// route that no longer exists.
+refuseRemovedHostedWebhookSettings(process.env)
 
 /** The row types a hosted wake may name: the ones that open or settle a ball for their recipient. */
 const HOSTED_WAKE_TYPES: ReadonlySet<string> = new Set(["request", "query", "assign", "verdict"])
 
 /**
  * The row id a hosted wake may name, or undefined: only this joined seat's
- * unsettled request/query/assign/verdict rows with a nameable id qualify. The
- * argv wake and the #41281 webhook wake share this one predicate.
+ * unsettled request/query/assign/verdict rows with a nameable id qualify.
  */
 function hostedWakeRowId(row: NonNullable<TribeFetchResult["events"]>[number]): string | undefined {
   if (!joined || proxyAc.signal.aborted || row.settled === true) return undefined
   if (!HOSTED_WAKE_TYPES.has(String(row.type))) return undefined
   const id = typeof row.id === "string" ? row.id.trim() : ""
   return isWakeReadDirectiveId(id) ? id : undefined
-}
-
-/** #41281 - add a row that qualifies for a hosted wake to this drain's one webhook POST. */
-function collectHostedWebhookRow(row: NonNullable<TribeFetchResult["events"]>[number], into: string[]): void {
-  if (hostedWebhookWake === undefined) return
-  const id = hostedWakeRowId(row)
-  if (id !== undefined) into.push(id)
 }
 
 function wakeHostedSeat(row: NonNullable<TribeFetchResult["events"]>[number]): void {
@@ -2056,21 +2030,6 @@ function recordHostedWakeFailure(rowId: string, cause: string, atMs = Date.now()
   persistDeliveryLedger(atMs)
 }
 
-/** #41281 - a webhook wake that landed clears its rows' webhook failures; argv failures stay. */
-function cureHostedWebhookWakeFailures(rowIds: readonly string[]): void {
-  const now = Date.now()
-  ensureDeliveryLedger(now)
-  if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
-  const cured = new Set(rowIds)
-  const next = cureDeliveryWakeFailures(
-    deliveryLedgerState,
-    (failure) => cured.has(failure.rowId) && failure.cause.startsWith(HOSTED_WEBHOOK_CAUSE_PREFIX),
-  )
-  if (next === deliveryLedgerState) return
-  deliveryLedgerState = next
-  persistDeliveryLedger(now)
-}
-
 /**
  * #27488 phase 0 - the ONE set of MCP tools whose result is model-requested
  * CONTEXT. Named once so the read cost and the "count every read tool" rule
@@ -2129,8 +2088,6 @@ function drainDaemonInbox(): void {
     return
   }
   drainInFlight = true
-  // #41281 - every row this drain qualified for a hosted wake; the webhook gets ONE POST for all of them.
-  const webhookRowIds: string[] = []
   void (async () => {
     try {
       if (registrationInFlight) {
@@ -2186,7 +2143,6 @@ function drainDaemonInbox(): void {
         for (const event of attentionEvents) {
           // Only this recipient's authenticated attention can initiate a hosted turn.
           wakeHostedSeat(event)
-          collectHostedWebhookRow(event, webhookRowIds)
           const eventId = event.id ? String(event.id) : undefined
           try {
             if (!(await forwardFetchedEvent(event))) continue
@@ -2263,7 +2219,6 @@ function drainDaemonInbox(): void {
           // recipient's authenticated mail may start a turn; `hostedWakeRowId` keeps the type/id/settled guards.
           if (event.to === myName) {
             wakeHostedSeat(event)
-            collectHostedWebhookRow(event, webhookRowIds)
           }
           try {
             if (!(await forwardFetchedEvent(event))) continue
@@ -2288,7 +2243,6 @@ function drainDaemonInbox(): void {
     } catch (err) {
       log.warn?.(`Failed to drain tribe inbox after wakeup: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      hostedWebhookWake?.wake(webhookRowIds)
       drainInFlight = false
       if (drainAgain) drainDaemonInbox()
     }

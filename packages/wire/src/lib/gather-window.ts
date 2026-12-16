@@ -3,13 +3,12 @@
  *
  * `arm()` (re)schedules `fire` for `quietMs` after the latest arm, but never
  * later than `maxMs` after the first arm of this window; absent `maxMs` means
- * no cap. Two callers, two settings (@cto a54f8c54):
+ * no cap. One caller (@cto a54f8c54):
  *   - the daemon's broadcast coalescer, `{ quietMs: batchMs, maxMs: batchMs }`:
  *     the window opens on the first event and closes `batchMs` later, whatever
  *     arrives in between (its 400 ms behaviour, unchanged);
- *   - the stdio adapter's hosted webhook wake (#41281), `{ quietMs: 2000,
- *     maxMs: 5000 }`: rows a second apart share one POST, and a steady stream
- *     still POSTs at least every 5 s.
+ * the stdio adapter's hosted webhook wake (#41281) was the second and is gone
+ * (#45661).
  *
  * A re-arm that would not move the deadline leaves the timer alone, so a fixed
  * window schedules exactly one timer, as the coalescer always did. The timers
