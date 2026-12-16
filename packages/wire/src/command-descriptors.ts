@@ -1674,6 +1674,54 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       ],
     }),
   },
+  {
+    // #45196 (@cto cbc433af): post in a Hightea chat as this seat without a wake, beside the read, via x-hh/ownTurn.
+    id: "tribe.hightea.chat.post",
+    title: "Hightea chat post",
+    description:
+      "Post a message in a Hightea room or thread this seat sits in, without a wake. Uses this seat's own bound Hightea " +
+      "identity; whether it may post there is Hightea's answer, returned by its code.",
+    lifetime: "live-session",
+    mcpList: "listed",
+    effect: "write",
+    mcp: {
+      name: "hightea.chat.post",
+      description:
+        "Post in a Hightea chat as your bound seat, without being woken: a room (roomId), or a thread in it (roomId, " +
+        "threadRootId). Hightea decides whether you may post there and says why not by its code. A wake's reply goes " +
+        "through hightea.turn.end instead.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          roomId: { type: "string", description: "The room's id." },
+          threadRootId: { type: "string", description: "To reply in a thread: its first message's id." },
+          text: { type: "string", description: "The message, in Markdown." },
+          team: {
+            type: "string",
+            description: "Team slug or workspace id. Required when this seat belongs to more than one joined team.",
+          },
+        },
+        required: ["roomId", "text"],
+      },
+      outputSchema: OBJ(
+        {
+          ok: { type: "boolean", description: "True when Hightea took the post." },
+          team: { type: "string", description: "Team label (slug or workspace id) posted in." },
+          workspaceId: { type: "string", description: "Workspace id of that team." },
+          seat: { type: "string", description: "Authenticated Tribe seat that posted." },
+          memberId: { type: "string", description: "Bound Hightea member id the post was made as." },
+          roomId: { type: "string", description: "Room posted in." },
+          threadRootId: { type: ["string", "null"], description: "Thread replied in, or null for the room." },
+          messageId: { type: ["string", "null"], description: "The posted message's id, where Hightea names it." },
+          summary: { type: "string", description: "Who posted where." },
+          code: { type: "string", description: "Refusal code when the post was refused." },
+          ...ERROR_SHAPE,
+        },
+        "The post as Hightea took it, or { error, code } when refused.",
+      ),
+    },
+    cli: hidden("MCP-only: an agent's post in a chat it sits in; no one-shot CLI projection in this slice."),
+  },
 ] satisfies readonly TribeCommandDescriptor[]
 
 export function commandDescriptorByMcpName(name: string): TribeCommandDescriptor | undefined {

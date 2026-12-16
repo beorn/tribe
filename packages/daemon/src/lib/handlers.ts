@@ -98,7 +98,7 @@ import { isUnidentifiedSessionName } from "./resolve-name.ts"
 import { readActedAfterBind } from "./acted-after.ts"
 import { WAKE_TOPIC as HIGHTEA_WAKE_TOPIC } from "./ahp-host/sessions.ts"
 import { activeTurnEnder, endHighteaTurn } from "./ahp-host/turn-end.ts"
-import { readHighteaChat } from "./ahp-host/chat-read.ts"
+import { postHighteaChat, readHighteaChat } from "./ahp-host/chat-read.ts"
 
 // ---------------------------------------------------------------------------
 // Canonical tribe-coordination daemon RPC method names.
@@ -126,6 +126,7 @@ export const TRIBE_COORD_METHODS = {
   highteaTurnEnd: "tribe.hightea.turn.end",
   /** #44921: the seat reads its Hightea rooms/messages/threads without a mention (ahp-host/chat-read.ts). */
   highteaChatRead: "tribe.hightea.chat.read",
+  highteaChatPost: "tribe.hightea.chat.post",
 } as const
 
 /**
@@ -818,6 +819,8 @@ export function handleToolCall(
       return handleHighteaTurnEnd(ctx, a)
     case TRIBE_COORD_METHODS.highteaChatRead:
       return handleHighteaChatRead(ctx, a)
+    case TRIBE_COORD_METHODS.highteaChatPost:
+      return handleHighteaChatPost(ctx, a)
     default:
       if (REMOVED_TRIBE_METHODS.has(name)) {
         throw new Error(removedTribeMethodMessage(name))
@@ -1013,6 +1016,19 @@ async function handleHighteaChatRead(ctx: TribeContext, a: ToolArgs): Promise<To
   if (!answer.ok) {
     // Log code only (never token or untrusted door body).
     log.warn?.(`tribe.hightea.chat.read refused for ${caller ?? "(no seat)"}: ${answer.code}`)
+    return jsonResult({ error: answer.error, code: answer.code }, { isError: true })
+  }
+  return jsonResult(answer)
+}
+
+/** #45196 (@cto cbc433af): post in a Hightea chat as this seat, without a wake. Caller is strictly ctx.getName(). */
+async function handleHighteaChatPost(ctx: TribeContext, a: ToolArgs): Promise<ToolResult> {
+  const role = ctx.getRole()
+  const caller = role === "daemon" || role === "pending" || role === "watch" ? null : ctx.getName()
+  const answer = await postHighteaChat(caller, a)
+  if (!answer.ok) {
+    // Code only: never the token, the text or the door's body.
+    log.warn?.(`tribe.hightea.chat.post refused for ${caller ?? "(no seat)"}: ${answer.code}`)
     return jsonResult({ error: answer.error, code: answer.code }, { isError: true })
   }
   return jsonResult(answer)

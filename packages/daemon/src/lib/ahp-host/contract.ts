@@ -167,6 +167,12 @@ export const AHP_SESSION_CODES = [
   "AHP_CHAT_READ_TIMEOUT",
   "AHP_CHAT_READ_UNREACHABLE",
   "AHP_CHAT_READ_UNREADABLE",
+  // #45196 (@cto cbc433af): the seat's hightea.chat.post call, beside the read (chat-read.ts postHighteaChat).
+  "AHP_CHAT_POST_INVALID",
+  "AHP_CHAT_POST_TIMEOUT",
+  "AHP_CHAT_POST_UNREACHABLE",
+  "AHP_CHAT_POST_FAILED",
+  "AHP_CHAT_POST_UNREADABLE",
   // #44360 (@cto 12281821 / 8634dc29): sanitized per-mint/close lines and loud voice-mint ready/off state lines (voice-mint.ts).
   "AHP_VOICE_MINT",
   "AHP_VOICE_CLOSE",

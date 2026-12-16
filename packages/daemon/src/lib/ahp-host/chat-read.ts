@@ -124,7 +124,7 @@ export type ChatReadAnswer =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
-const refused = (code: string, message: string): ChatReadAnswer => ({
+const refused = (code: string, message: string): Extract<ChatReadAnswer, { ok: false }> => ({
   ok: false,
   code,
   error: `${code}: ${message}`,
@@ -244,9 +244,10 @@ type DoorCallOutcome =
 async function callMcpTool(
   reader: ActiveChatReader,
   token: string,
-  toolName: "room_list" | "room_read" | "thread_read",
+  toolName: "room_list" | "room_read" | "thread_read" | "room_post",
   toolArgs: Readonly<Record<string, unknown>>,
 ): Promise<DoorCallOutcome> {
+  const verb = toolName === "room_post" ? "POST" : "READ"
   const send: ReplyFetch = reader.fetch ?? ((target, init) => fetch(target, init))
   const timeoutMs = reader.timeoutMs ?? CHAT_READ_TIMEOUT_MS
   const body = JSON.stringify({
@@ -277,13 +278,13 @@ async function callMcpTool(
     if (name === "TimeoutError" || name === "AbortError") {
       return {
         ok: false,
-        code: "AHP_CHAT_READ_TIMEOUT",
+        code: `AHP_CHAT_${verb}_TIMEOUT`,
         detail: `Hightea MCP door did not answer ${toolName} within ${String(timeoutMs)} ms`,
       }
     }
     return {
       ok: false,
-      code: "AHP_CHAT_READ_UNREACHABLE",
+      code: `AHP_CHAT_${verb}_UNREACHABLE`,
       detail: `Hightea MCP door could not be reached for ${toolName} (${name || "error"})`,
     }
   }
@@ -302,7 +303,7 @@ async function callMcpTool(
   if (answer === undefined) {
     return {
       ok: false,
-      code: "AHP_CHAT_READ_UNREADABLE",
+      code: `AHP_CHAT_${verb}_UNREADABLE`,
       detail: `Hightea MCP door answered HTTP ${String(status)} with non-JSON for ${toolName}`,
     }
   }
@@ -310,10 +311,10 @@ async function callMcpTool(
     return { ok: false, code, detail: `Hightea MCP door refused ${toolName} (${code})`, authExpired }
   }
   if (isRecord(answer) && isRecord(answer.result) && answer.result.isError === true) {
-    return { ok: false, code: "AHP_CHAT_READ_FAILED", detail: `Hightea MCP door returned a tool error for ${toolName}` }
+    return { ok: false, code: `AHP_CHAT_${verb}_FAILED`, detail: `Hightea MCP door returned a tool error for ${toolName}` }
   }
   const payload = extractToolPayload(answer)
-  if (!payload.ok) return { ok: false, code: "AHP_CHAT_READ_UNREADABLE", detail: payload.detail }
+  if (!payload.ok) return { ok: false, code: `AHP_CHAT_${verb}_UNREADABLE`, detail: payload.detail }
   return { ok: true, value: payload.value }
 }
 
@@ -468,37 +469,14 @@ export async function readHighteaChat(
         ? { roomId, limit, ...(before === undefined ? {} : { before }) }
         : { roomId, messageId, limit, ...(before === undefined ? {} : { before }) }
 
-  const runOnce = async (): Promise<{ readonly outcome: DoorCallOutcome; readonly cached: boolean }> => {
-    const lease = await reader.ownTurn.acquire(memberId)
-    try {
-      const outcome = await callMcpTool(reader, lease.token, toolName, toolArgs)
-      if (!outcome.ok && outcome.authExpired) {
-        reader.ownTurn.invalidate(memberId, lease.deliveryId)
-      }
-      return { outcome, cached: lease.cached }
-    } finally {
-      lease.release()
-    }
+  const attempt = await callAsSeat(reader, caller, memberId, toolName, toolArgs)
+  if (!attempt.ok) return attempt
+  const outcome = attempt.outcome
+  if (!outcome.ok) {
+    return refused(outcome.code, outcome.detail)
   }
 
-  let attempt: { readonly outcome: DoorCallOutcome; readonly cached: boolean }
-  try {
-    attempt = await runOnce()
-    // If a cached own-turn token expired or was stopped on the server, open one fresh own turn and retry once.
-    if (!attempt.outcome.ok && attempt.outcome.authExpired && attempt.cached) {
-      attempt = await runOnce()
-    }
-  } catch (error) {
-    if (error instanceof HostRefusal) return refused(error.code, error.message)
-    const why = error instanceof Error ? error.name : "error"
-    return refused("AHP_OWN_TURN_UNAVAILABLE", `could not open own turn for ${caller} in team ${reader.label} (${why})`)
-  }
-
-  if (!attempt.outcome.ok) {
-    return refused(attempt.outcome.code, attempt.outcome.detail)
-  }
-
-  const payload = attempt.outcome.value
+  const payload = outcome.value
   if (op === "rooms") {
     if (!isRecord(payload) || !Array.isArray(payload.rooms)) {
       return refused("AHP_CHAT_READ_UNREADABLE", `room_list in team ${reader.label} returned no rooms array`)
@@ -593,5 +571,105 @@ export async function readHighteaChat(
     older: typeof payload.older === "string" ? payload.older : null,
     truncatedByTotalBudget,
     summary: `root + ${String(kept.length)} reply/replies in thread ${messageId} of room ${roomId} in team ${reader.label} (${reader.workspaceId})`,
+  }
+}
+
+/**
+ * One door call as the seat: its own turn's token (a held one, or one opened now, so the call is in the audit with a run),
+ * and, if a cached token was expired or stopped on the server, one fresh own turn and one more try (a refused bearer
+ * did nothing, so a post is not made twice).
+ */
+async function callAsSeat(
+  reader: ActiveChatReader,
+  caller: string,
+  memberId: string,
+  toolName: "room_list" | "room_read" | "thread_read" | "room_post",
+  toolArgs: Readonly<Record<string, unknown>>,
+): Promise<{ readonly ok: true; readonly outcome: DoorCallOutcome } | Extract<ChatReadAnswer, { ok: false }>> {
+  const runOnce = async (): Promise<{ readonly outcome: DoorCallOutcome; readonly cached: boolean }> => {
+    const lease = await reader.ownTurn.acquire(memberId)
+    try {
+      const outcome = await callMcpTool(reader, lease.token, toolName, toolArgs)
+      if (!outcome.ok && outcome.authExpired) {
+        reader.ownTurn.invalidate(memberId, lease.deliveryId)
+      }
+      return { outcome, cached: lease.cached }
+    } finally {
+      lease.release()
+    }
+  }
+  try {
+    let attempt = await runOnce()
+    if (!attempt.outcome.ok && attempt.outcome.authExpired && attempt.cached) attempt = await runOnce()
+    return { ok: true, outcome: attempt.outcome }
+  } catch (error) {
+    if (error instanceof HostRefusal) return refused(error.code, error.message)
+    const why = error instanceof Error ? error.name : "error"
+    return refused("AHP_OWN_TURN_UNAVAILABLE", `could not open own turn for ${caller} in team ${reader.label} (${why})`)
+  }
+}
+
+export const HIGHTEA_CHAT_POST_TOOL = "hightea.chat.post"
+
+export type ChatPostAnswer =
+  | {
+      readonly ok: true
+      readonly team: string
+      readonly workspaceId: string
+      readonly seat: string
+      readonly memberId: string
+      readonly roomId: string
+      readonly threadRootId: string | null
+      /** The posted message's id, where Hightea's answer names it. */
+      readonly messageId: string | null
+      readonly summary: string
+    }
+  | Extract<ChatReadAnswer, { ok: false }>
+
+/**
+ * #45196 (@cto cbc433af): post in a Hightea chat as this seat, without a wake. One tool beside the read, with the read's
+ * seat check and own-turn token and no rules of its own: whether this seat may post there is Hightea's answer
+ * (mcp-room-tools.ts room_post), passed back unchanged by its code. A threadRootId replies in that thread.
+ */
+export async function postHighteaChat(
+  caller: string | null,
+  args: Readonly<Record<string, unknown>>,
+  readers: readonly ActiveChatReader[] = activeChatReaders(),
+): Promise<ChatPostAnswer> {
+  if (caller === null || caller.trim() === "") {
+    return refused("AHP_CALLER_NOT_JOINED", "this connection has joined Tribe as no seat; join, then post in Hightea chat")
+  }
+  const given = (name: string): string | undefined | null =>
+    args[name] === undefined ? undefined : typeof args[name] === "string" && args[name].trim() !== "" ? args[name].trim() : null
+  const roomId = given("roomId"), threadRootId = given("threadRootId"), teamArg = given("team")
+  if (roomId === undefined || roomId === null) return refused("AHP_CHAT_POST_INVALID", "roomId must be the room's id")
+  if (threadRootId === null) return refused("AHP_CHAT_POST_INVALID", "threadRootId, when given, must be the thread's first message id")
+  if (teamArg === null) return refused("AHP_CHAT_POST_INVALID", "team, when given, must be a non-empty team slug or workspace id")
+  if (typeof args.text !== "string" || args.text.trim() === "") return refused("AHP_CHAT_POST_INVALID", "text must be the message to post")
+  const target = resolveTeamForCaller(caller, teamArg, readers)
+  if (!target.ok) return refused(target.code, target.message)
+  const { reader, memberId } = target
+  if (!reader.linkUp()) {
+    return refused("AHP_LINK_DOWN", `Gateway link for team ${reader.label} (${reader.workspaceId}) is down`)
+  }
+  // The door's room_post names the thread threadId (hicloud-cf-chat mcp-room-tools.ts postMessage).
+  const toolArgs = { roomId, text: args.text, ...(threadRootId === undefined ? {} : { threadId: threadRootId }) }
+  const attempt = await callAsSeat(reader, caller, memberId, "room_post", toolArgs)
+  if (!attempt.ok) return attempt
+  if (!attempt.outcome.ok) return refused(attempt.outcome.code, attempt.outcome.detail)
+  const value = attempt.outcome.value
+  // room_post answers { message, duplicate, addressed, mentions } (mcp-room-tools.ts postMessage).
+  const posted = isRecord(value) && isRecord(value.message) ? value.message.id : undefined
+  const where = threadRootId === undefined ? `room ${roomId}` : `thread ${threadRootId} of room ${roomId}`
+  return {
+    ok: true,
+    team: reader.label,
+    workspaceId: reader.workspaceId,
+    seat: caller,
+    memberId,
+    roomId,
+    threadRootId: threadRootId ?? null,
+    messageId: typeof posted === "string" ? posted : null,
+    summary: `${caller} posted in ${where} of team ${reader.label} (${reader.workspaceId})`,
   }
 }
