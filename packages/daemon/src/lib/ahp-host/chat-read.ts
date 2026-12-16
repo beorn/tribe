@@ -646,6 +646,11 @@ export async function postHighteaChat(
   if (threadRootId === null) return refused("AHP_CHAT_POST_INVALID", "threadRootId, when given, must be the thread's first message id")
   if (teamArg === null) return refused("AHP_CHAT_POST_INVALID", "team, when given, must be a non-empty team slug or workspace id")
   if (typeof args.text !== "string" || args.text.trim() === "") return refused("AHP_CHAT_POST_INVALID", "text must be the message to post")
+  // @cto bb7100a9: not shipped yet, not a permission rule. Until Hightea's e63c9c30 is live, an unwoken reply in a thread
+  // would take its own turn's depth and could restart the agent-to-agent chain. Removed with #45196's follow-up.
+  if (threadRootId !== undefined) {
+    return refused("AHP_CHAT_POST_THREAD_NOT_YET", "thread replies wait for Hightea e63c9c30 (thread depth); post in the room")
+  }
   const target = resolveTeamForCaller(caller, teamArg, readers)
   if (!target.ok) return refused(target.code, target.message)
   const { reader, memberId } = target

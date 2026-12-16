@@ -563,11 +563,11 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     })
     const room = await postHighteaChat("@xpilot/pm", { roomId: "room_1", text: "Ready for review" }, [reader])
     expect(room).toMatchObject({ ok: true, seat: "@xpilot/pm", memberId: "mem_xpilot", roomId: "room_1", threadRootId: null, messageId: "msg_9" })
+    // Until Hightea e63c9c30 is live, a thread reply is refused before the door (@cto bb7100a9).
     const thread = await postHighteaChat("@xpilot/pm", { roomId: "room_1", threadRootId: "msg_1", text: "Done" }, [reader])
-    expect(thread).toMatchObject({ ok: true, threadRootId: "msg_1" })
+    expect(thread).toMatchObject({ ok: false, code: "AHP_CHAT_POST_THREAD_NOT_YET" })
     expect(calls.map((call) => [call.tool, call.args])).toEqual([
       ["room_post", { roomId: "room_1", text: "Ready for review" }],
-      ["room_post", { roomId: "room_1", threadId: "msg_1", text: "Done" }],
     ])
     expect(calls.every((call) => call.auth === `Bearer ${token}`)).toBe(true)
     expect(getOpens(), "one own turn, reused within its idle time").toBe(1)
