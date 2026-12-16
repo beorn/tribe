@@ -727,7 +727,10 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     ) {
       return unsigned("the wake has missing or invalid triggering message ids")
     }
-    if (!room.ok) return unsigned(`the triggering messages could not be read (${room.code})`)
+    // #45796 (@fixer/hightea fb9e2cf5): the sender reads this line under their message, so it says plainly what failed.
+    if (!room.ok) {
+      return unsigned(`${seat.seat} couldn't read this chat to check your message, because the read failed (${room.code}), not because the chat is empty; please send it again`)
+    }
     const admitted: string[] = []
     for (const triggerId of triggeringMessageIds) {
       const trigger = room.messages.find((message) => message.id === triggerId)

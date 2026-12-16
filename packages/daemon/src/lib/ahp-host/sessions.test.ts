@@ -1495,11 +1495,15 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     })
   })
 
-  it("refuses an unreadable trigger instead of sending a wake without the room", async () => {
+  it("refuses an unreadable trigger instead of sending a wake without the room, and tells the sender in one plain sentence", async () => {
     const h = harness({ ...enrolled, reader: null })
     await h.openTurn()
     expectRefusal(h)
     expect(h.logs.join(" ")).not.toContain("wake goes on")
+    // #45796 (@fixer/hightea fb9e2cf5): the sender reads that the read failed, never that the chat was empty.
+    const said = (h.sent.at(-1) as { params: { action: { part: { error: { message: string } } } } }).params.action.part.error.message
+    expect(said).toContain(`${SEAT.seat} couldn't read this chat to check your message, because the read failed (`)
+    expect(said.endsWith("), not because the chat is empty; please send it again"), said).toBe(true)
   })
 
   it("accepts the authenticated seat's own message", async () => {
