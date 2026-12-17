@@ -1988,7 +1988,7 @@ function containerProseRoots(containerRoot: string): readonly ProjectDocumentati
 /** Index code-owned and enclosing-container documentation without source-id collisions. */
 function indexDocs(db: Database, projectRoot: string, projectPath: string): number {
   let count = 0
-  const walked = new Map<string, { active: Set<string>; prefixes: Set<string> }>()
+  const walked = new Map<string, { active: Set<string>; prefixes: Set<string>; shared: Set<string> }>()
   const docRowExists = db.prepare("SELECT 1 AS one FROM content WHERE content_type = 'doc' AND source_id = ?")
 
   function indexOne(source: ProjectDocumentationRoot, filePath: string, relPath: string): void {
@@ -2003,11 +2003,12 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     const metaKey = `mtime:doc:${sourceId}`
     let entry = walked.get(scope)
     if (entry === undefined) {
-      entry = { active: new Set<string>(), prefixes: new Set<string>() }
+      entry = { active: new Set<string>(), prefixes: new Set<string>(), shared: new Set<string>() }
       walked.set(scope, entry)
     }
     entry.active.add(sourceId)
     entry.prefixes.add(source.sourcePrefix)
+    if (source.scopeRoot !== undefined) entry.shared.add(source.sourcePrefix)
 
     if (!hasChanged(db, metaKey, stats.mtime.getTime()) && docRowExists.get(sourceId) !== null) return
 
@@ -2049,8 +2050,9 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
   // Incremental indexing used to leave deleted/moved docs searchable forever.
   // Reconcile only the scopes and prefixes this walk actually covered, after a complete walk.
   const remove = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND source_id = ? AND project_path = ?")
+  const removeAnywhere = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND source_id = ?")
   const forgetMtime = db.prepare("DELETE FROM index_meta WHERE key = ?")
-  for (const [scope, { active, prefixes }] of walked) {
+  for (const [scope, { active, prefixes, shared }] of walked) {
     const existing = db
       .query("SELECT source_id FROM content WHERE content_type = 'doc' AND project_path = ?")
       .all(scope) as Array<{ source_id: string }>
@@ -2059,6 +2061,16 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
       if (active.has(sourceId)) continue
       remove.run(sourceId, scope)
       forgetMtime.run(`mtime:doc:${sourceId}`)
+    }
+    for (const prefix of shared) {
+      const stray = db
+        .query("SELECT source_id FROM content WHERE content_type = 'doc' AND project_path <> ? AND source_id LIKE ?")
+        .all(scope, `${prefix}%`) as Array<{ source_id: string }>
+      for (const { source_id: sourceId } of stray) {
+        if (active.has(sourceId)) continue
+        removeAnywhere.run(sourceId)
+        forgetMtime.run(`mtime:doc:${sourceId}`)
+      }
     }
   }
   if (discovered.containerRoot === null) {
