@@ -1870,11 +1870,7 @@ interface ProjectDocumentationRoot {
   readonly displayPrefix: string
   /** Single files under `root`, when the source is a list of documents instead of a tree. */
   readonly files?: readonly string[]
-  /**
-   * The project whose scope owns these rows. The container's prose is one copy for the whole
-   * container (#45976): its rows and source ids hash the container root, not whichever worktree
-   * happened to run the pass, so 158 worktrees no longer carry 158 copies of the hub.
-   */
+  /** The project whose scope owns these rows; absent means the project being indexed. */
   readonly scopeRoot?: string
 }
 
@@ -1887,11 +1883,7 @@ function projectDocumentationSourceId(
   return `${sourcePrefix}${projectScope}:${relativePath}`
 }
 
-/**
- * The kind of one doc row, from its source id. `doc:` is a textual prefix of every named kind
- * (`doc:hub:`, `doc:standing:`, …), so a reconcile that matched on `startsWith` would treat the
- * container's prose as the root project's own docs and delete it (#45976).
- */
+// `doc:` is a textual prefix of `doc:hub:` and the other named kinds, so a reconcile classifies.
 const NAMED_DOC_PREFIXES = new Set(["container", "hub", "arch-decisions", "standing", "operator-answers"])
 function docSourcePrefix(sourceId: string): ProjectDocumentationRoot["sourcePrefix"] {
   const named = /^doc:([^:]+):/.exec(sourceId)?.[1]
@@ -1946,10 +1938,13 @@ function projectDocumentationRoots(projectRoot: string): {
     fs.existsSync(containerDocs) &&
     path.resolve(containerDocs) !== path.resolve(projectDocs)
   ) {
-    roots.push({ root: containerDocs, sourcePrefix: "doc:container:", displayPrefix: "container:" })
+    roots.push({
+      root: containerDocs,
+      sourcePrefix: "doc:container:",
+      displayPrefix: "container:",
+      scopeRoot: containerRoot,
+    })
   }
-  // The container's prose is read only where the enclosing directory is itself a Git root;
-  // otherwise there is no container to share, and no mapping for a filtered search to read.
   if (containerGitRoot === null || path.resolve(containerGitRoot) !== path.resolve(containerRoot)) {
     return { roots, containerRoot: null }
   }
@@ -1993,10 +1988,6 @@ function containerProseRoots(containerRoot: string): readonly ProjectDocumentati
 /** Index code-owned and enclosing-container documentation without source-id collisions. */
 function indexDocs(db: Database, projectRoot: string, projectPath: string): number {
   let count = 0
-  // One active set per scope and kind: the project's own rows reconcile under its path, the
-  // container's prose under the container root. The container root is also a project path in hh
-  // (the root repo), so a reconcile must only judge the prefixes this walk covered, or it would
-  // delete that project's own docs.
   const walked = new Map<string, { active: Set<string>; prefixes: Set<string> }>()
   const docRowExists = db.prepare("SELECT 1 AS one FROM content WHERE content_type = 'doc' AND source_id = ?")
 
@@ -2005,8 +1996,8 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     // The content table's identity is globally unique on
     // (content_type, source_id), while project_path is only searchable
     // metadata. Scope every doc identity (and therefore its mtime key) to the
-    // project that owns it: a worktree's own docs to the worktree, and the
-    // container's prose to the container root so every worktree shares one copy.
+    // project that owns it so two worktrees/projects that share one
+    // container docs tree cannot steal each other's rows.
     const scope = source.scopeRoot ?? projectPath
     const sourceId = projectDocumentationSourceId(source.sourcePrefix, scope, relPath)
     const metaKey = `mtime:doc:${sourceId}`
@@ -2018,8 +2009,6 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     entry.active.add(sourceId)
     entry.prefixes.add(source.sourcePrefix)
 
-    // The mtime alone is not enough: a row deleted outside this pass (a cleanup, a reconcile that
-    // removed it while its key survived) would otherwise never come back.
     if (!hasChanged(db, metaKey, stats.mtime.getTime()) && docRowExists.get(sourceId) !== null) return
 
     try {
@@ -2068,15 +2057,13 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     for (const { source_id: sourceId } of existing) {
       if (!prefixes.has(docSourcePrefix(sourceId))) continue
       if (active.has(sourceId)) continue
-      // The mtime key goes with the row: a row removed here and left "unchanged" would never return.
       remove.run(sourceId, scope)
       forgetMtime.run(`mtime:doc:${sourceId}`)
     }
   }
-  // Search needs the container root of a filtered project without running Git per query (#45976).
-  // A pass that saw no container leaves an existing mapping alone: a path does not move, and the
-  // pass that does verify the container writes the same value.
-  if (discovered.containerRoot !== null) {
+  if (discovered.containerRoot === null) {
+    db.prepare("DELETE FROM index_meta WHERE key = ?").run(containerRootKey(projectPath))
+  } else {
     setIndexMeta(db, containerRootKey(projectPath), discovered.containerRoot)
   }
   return count
