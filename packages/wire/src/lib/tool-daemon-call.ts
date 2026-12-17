@@ -41,6 +41,27 @@ export const SEND_RETRY_DEADLINE_MS = DEFAULT_INBOX_WAIT_READINESS_MS + SEND_RET
 const SEND_RETRY_DELAY_MS = 250
 
 /**
+ * A chat post waits on two steps in the daemon, each up to 10 s: opening the seat's own turn, then Hightea's answer to
+ * the post. The client's usual 10 s ends the call while the second step can still post, so the post gets the two steps
+ * together plus room to answer.
+ */
+export const CHAT_POST_CALL_TIMEOUT_MS = 30_000
+
+/**
+ * A chat post whose deadline passes may still have been posted. The generic advice reads as "not posted" and a retry
+ * posts twice where people read it, so the timeout says to read the room first. Code, name and class stay the
+ * client's.
+ */
+function chatPostTimeoutMayHavePosted(err: unknown, roomId: unknown): unknown {
+  if (!isDaemonCallTimeoutError(err)) return err
+  const room = typeof roomId === "string" ? ` ${roomId}` : ""
+  err.message =
+    err.message.replace(DAEMON_CALL_TIMEOUT_ADVICE, "") +
+    `; it may still have been posted: read the room${room} (hightea.chat.read op room) before posting again`
+  return err
+}
+
+/**
  * #43396 & #44370: a send's deadline passing is not a refusal. The request was written, and a slow daemon can still
  * store it after the client stops waiting (four such sends landed on 2026-12-09 while each reported a timeout). The
  * generic "check Tribe daemon health before retrying" reads as "not sent" and invites a duplicate, so a send's
@@ -145,6 +166,13 @@ export async function callTribeTool(
     const messageId = args.message_id === undefined ? randomUUID() : String(args.message_id)
     const withId = args.message_id === undefined ? { ...args, message_id: messageId } : args
     return callSendWithClosedConnectionRetry(client, method, withId, messageId, opts, Array.isArray(args.to))
+  }
+  if (name === "hightea.chat.post") {
+    return client
+      .call(method, args, { timeoutMs: CHAT_POST_CALL_TIMEOUT_MS })
+      .catch((err: unknown) => {
+        throw chatPostTimeoutMayHavePosted(err, args.roomId)
+      })
   }
   if (name !== "inbox.wait") return client.call(method, args)
 
