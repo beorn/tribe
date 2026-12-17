@@ -1887,6 +1887,19 @@ function projectDocumentationSourceId(
   return `${sourcePrefix}${projectScope}:${relativePath}`
 }
 
+/**
+ * The kind of one doc row, from its source id. `doc:` is a textual prefix of every named kind
+ * (`doc:hub:`, `doc:standing:`, …), so a reconcile that matched on `startsWith` would treat the
+ * container's prose as the root project's own docs and delete it (#45976).
+ */
+const NAMED_DOC_PREFIXES = new Set(["container", "hub", "arch-decisions", "standing", "operator-answers"])
+function docSourcePrefix(sourceId: string): ProjectDocumentationRoot["sourcePrefix"] {
+  const named = /^doc:([^:]+):/.exec(sourceId)?.[1]
+  return named !== undefined && NAMED_DOC_PREFIXES.has(named)
+    ? (`doc:${named}:` as ProjectDocumentationRoot["sourcePrefix"])
+    : "doc:"
+}
+
 function gitAbsolutePath(directory: string, args: readonly string[]): string | null {
   const result = spawnSync("git", ["-C", directory, ...args], {
     encoding: "utf8",
@@ -1935,6 +1948,11 @@ function projectDocumentationRoots(projectRoot: string): {
   ) {
     roots.push({ root: containerDocs, sourcePrefix: "doc:container:", displayPrefix: "container:" })
   }
+  // The container's prose is read only where the enclosing directory is itself a Git root;
+  // otherwise there is no container to share, and no mapping for a filtered search to read.
+  if (containerGitRoot === null || path.resolve(containerGitRoot) !== path.resolve(containerRoot)) {
+    return { roots, containerRoot: null }
+  }
   roots.push(...containerProseRoots(containerRoot))
   return { roots, containerRoot }
 }
@@ -1975,9 +1993,12 @@ function containerProseRoots(containerRoot: string): readonly ProjectDocumentati
 /** Index code-owned and enclosing-container documentation without source-id collisions. */
 function indexDocs(db: Database, projectRoot: string, projectPath: string): number {
   let count = 0
-  // One active set per scope: the project's own rows reconcile under its path, the container's
-  // prose under the container root, so a pass can never prune the other scope's rows.
-  const activeSourceIds = new Map<string, Set<string>>()
+  // One active set per scope and kind: the project's own rows reconcile under its path, the
+  // container's prose under the container root. The container root is also a project path in hh
+  // (the root repo), so a reconcile must only judge the prefixes this walk covered, or it would
+  // delete that project's own docs.
+  const walked = new Map<string, { active: Set<string>; prefixes: Set<string> }>()
+  const docRowExists = db.prepare("SELECT 1 AS one FROM content WHERE content_type = 'doc' AND source_id = ?")
 
   function indexOne(source: ProjectDocumentationRoot, filePath: string, relPath: string): void {
     const stats = fs.statSync(filePath)
@@ -1989,14 +2010,17 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     const scope = source.scopeRoot ?? projectPath
     const sourceId = projectDocumentationSourceId(source.sourcePrefix, scope, relPath)
     const metaKey = `mtime:doc:${sourceId}`
-    let active = activeSourceIds.get(scope)
-    if (active === undefined) {
-      active = new Set<string>()
-      activeSourceIds.set(scope, active)
+    let entry = walked.get(scope)
+    if (entry === undefined) {
+      entry = { active: new Set<string>(), prefixes: new Set<string>() }
+      walked.set(scope, entry)
     }
-    active.add(sourceId)
+    entry.active.add(sourceId)
+    entry.prefixes.add(source.sourcePrefix)
 
-    if (!hasChanged(db, metaKey, stats.mtime.getTime())) return
+    // The mtime alone is not enough: a row deleted outside this pass (a cleanup, a reconcile that
+    // removed it while its key survived) would otherwise never come back.
+    if (!hasChanged(db, metaKey, stats.mtime.getTime()) && docRowExists.get(sourceId) !== null) return
 
     try {
       const content = fs.readFileSync(filePath, "utf8")
@@ -2034,20 +2058,25 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
   }
 
   // Incremental indexing used to leave deleted/moved docs searchable forever.
-  // Reconcile only the scopes this walk actually covered, after a complete walk.
+  // Reconcile only the scopes and prefixes this walk actually covered, after a complete walk.
   const remove = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND source_id = ? AND project_path = ?")
-  for (const [scope, active] of activeSourceIds) {
+  const forgetMtime = db.prepare("DELETE FROM index_meta WHERE key = ?")
+  for (const [scope, { active, prefixes }] of walked) {
     const existing = db
       .query("SELECT source_id FROM content WHERE content_type = 'doc' AND project_path = ?")
       .all(scope) as Array<{ source_id: string }>
     for (const { source_id: sourceId } of existing) {
-      if (!active.has(sourceId)) remove.run(sourceId, scope)
+      if (!prefixes.has(docSourcePrefix(sourceId))) continue
+      if (active.has(sourceId)) continue
+      // The mtime key goes with the row: a row removed here and left "unchanged" would never return.
+      remove.run(sourceId, scope)
+      forgetMtime.run(`mtime:doc:${sourceId}`)
     }
   }
   // Search needs the container root of a filtered project without running Git per query (#45976).
-  if (discovered.containerRoot === null) {
-    db.prepare("DELETE FROM index_meta WHERE key = ?").run(containerRootKey(projectPath))
-  } else {
+  // A pass that saw no container leaves an existing mapping alone: a path does not move, and the
+  // pass that does verify the container writes the same value.
+  if (discovered.containerRoot !== null) {
     setIndexMeta(db, containerRootKey(projectPath), discovered.containerRoot)
   }
   return count
