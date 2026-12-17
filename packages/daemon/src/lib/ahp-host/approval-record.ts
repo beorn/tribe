@@ -18,6 +18,11 @@ export const BROWSER_APPROVALS_LIST_METHOD = "x-hh/browserApprovals/list"
 export const BROWSER_APPROVALS_ANSWER_METHOD = "x-hh/browserApprovals/answer"
 /** Declared so the Gateway relays a six-character filing to this host instead of asking it to update. */
 export const BROWSER_APPROVAL_SIX_CAPABILITY = "browser-approval-six@1"
+/**
+ * Declared so the Gateway files a browser's approval for this host: it answers the commitment, and shows characters only
+ * after the reveal opens it (entryCheck).
+ */
+export const BROWSER_APPROVAL_COMMIT_CAPABILITY = "browser-approval-commit@1"
 export const APPROVAL_PINS_FILE = "browser-approvals.json"
 export const OWNER_APPROVALS_FILE = "owner-approvals.jsonl"
 export const APPROVAL_PINS_LIVE = 3
