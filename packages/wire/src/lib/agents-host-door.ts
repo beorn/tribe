@@ -258,7 +258,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Strip control chars (except \n) and bidi controls; neutralize triple angle brackets so no message closes its fence. */
-function cleanUntrustedText(raw: string): string {
+export function cleanUntrustedText(raw: string): string {
   return raw
     .replace(/\r\n?/gu, "\n")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu, " ")
@@ -266,25 +266,37 @@ function cleanUntrustedText(raw: string): string {
     .replaceAll(">>>", "›››")
 }
 
-/** Cut UTF-8 text strictly from the end so a message never exceeds `maxBytes`. */
+/**
+ * Cut UTF-8 text strictly from the end so a message never exceeds `maxBytes`; the cut says how to read it whole.
+ * Infinity keeps it whole.
+ */
 export function truncateUtf8FromEnd(
   text: string,
   maxBytes: number,
 ): { readonly text: string; readonly truncated: boolean } {
   const bytes = Buffer.byteLength(text, "utf8")
   if (bytes <= maxBytes) return { text, truncated: false }
-  const suffix = " [cut]"
+  const suffix = " [cut: read it with limit 1 for the whole message]"
   const target = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"))
-  let cut = ""
-  for (const char of text) {
-    if (Buffer.byteLength(cut + char, "utf8") > target) break
-    cut += char
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= target) lo = mid
+    else hi = mid - 1
   }
-  return { text: `${cut}${suffix}`, truncated: true }
+  // Avoid splitting a UTF-16 surrogate pair at the boundary.
+  let end = lo
+  if (end > 0) {
+    const last = text.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1
+  }
+  return { text: `${text.slice(0, end)}${suffix}`, truncated: true }
 }
 
 /** The door's Hightea rows in the shape the read command prints; a shape it does not know is refused by name. */
-export function readAnswer(op: string, value: unknown): Record<string, unknown> {
+export function readAnswer(op: string, value: unknown, whole = false): Record<string, unknown> {
+  const messageRow = (row: unknown) => messageRowOf(row, whole ? Infinity : MESSAGE_MAX_BYTES)
   if (!isRecord(value)) {
     return {
       error: "AHP_DOOR_UNREADABLE: this computer's Hightea door answered with no JSON document",
@@ -342,11 +354,11 @@ export function readAnswer(op: string, value: unknown): Record<string, unknown> 
 }
 
 /** One Hightea row said the way the printer reads it: author as a plain name, every other field passed through. */
-function messageRow(row: unknown): Record<string, unknown> {
+function messageRowOf(row: unknown, maxBytes: number): Record<string, unknown> {
   if (!isRecord(row)) return {}
   const from = isRecord(row.from) ? row.from : undefined
   const raw = typeof row.text === "string" ? row.text : ""
-  const cut = truncateUtf8FromEnd(cleanUntrustedText(raw), MESSAGE_MAX_BYTES)
+  const cut = truncateUtf8FromEnd(cleanUntrustedText(raw), maxBytes)
   const author =
     typeof row.author === "string"
       ? cleanUntrustedText(row.author).replace(/\n+/gu, " ").trim()
