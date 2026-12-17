@@ -1859,8 +1859,16 @@ function indexProjectMemory(db: Database, projectRoot: string, projectPath: stri
 
 interface ProjectDocumentationRoot {
   readonly root: string
-  readonly sourcePrefix: "doc:" | "doc:container:"
-  readonly displayPrefix: "" | "container:"
+  readonly sourcePrefix:
+    | "doc:"
+    | "doc:container:"
+    | "doc:hub:"
+    | "doc:arch-decisions:"
+    | "doc:standing:"
+    | "doc:operator-answers:"
+  readonly displayPrefix: string
+  /** Single files under `root`, when the source is a list of documents instead of a tree. */
+  readonly files?: readonly string[]
 }
 
 function projectDocumentationSourceId(
@@ -1917,6 +1925,30 @@ function projectDocumentationRoots(projectRoot: string): readonly ProjectDocumen
   ) {
     roots.push({ root: containerDocs, sourcePrefix: "doc:container:", displayPrefix: "container:" })
   }
+  roots.push(...containerProseRoots(containerRoot))
+  return roots
+}
+
+/** The container's hub, .claude/arch-decisions, standing documents and operator answers; read only at a Git root. */
+function containerProseRoots(containerRoot: string): readonly ProjectDocumentationRoot[] {
+  const roots: ProjectDocumentationRoot[] = []
+  const tree = (relative: string, sourcePrefix: ProjectDocumentationRoot["sourcePrefix"]): void => {
+    const root = path.join(containerRoot, relative)
+    if (fs.existsSync(root)) roots.push({ root, sourcePrefix, displayPrefix: `${relative}:` })
+  }
+  tree("hub", "doc:hub:")
+  tree(".claude/arch-decisions", "doc:arch-decisions:")
+  const files = ["GLOSSARY.md", "laser/principles.md"].filter((file) => fs.existsSync(path.join(containerRoot, file)))
+  if (files.length > 0) roots.push({ root: containerRoot, sourcePrefix: "doc:standing:", displayPrefix: "", files })
+  for (const [dir, file] of [
+    ["main.hab/channels/telegram", "telegram-decisions.jsonl"],
+    ["var/@chief", "agreed-with-operator.md"],
+  ] as const) {
+    const root = path.join(containerRoot, dir)
+    if (fs.existsSync(path.join(root, file))) {
+      roots.push({ root, sourcePrefix: "doc:operator-answers:", displayPrefix: `${dir}:`, files: [file] })
+    }
+  }
   return roots
 }
 
@@ -1924,6 +1956,32 @@ function projectDocumentationRoots(projectRoot: string): readonly ProjectDocumen
 function indexDocs(db: Database, projectRoot: string, projectPath: string): number {
   let count = 0
   const activeSourceIds = new Set<string>()
+
+  function indexOne(source: ProjectDocumentationRoot, filePath: string, relPath: string): void {
+    const stats = fs.statSync(filePath)
+    // The content table's identity is globally unique on
+    // (content_type, source_id), while project_path is only searchable
+    // metadata. Scope every doc identity (and therefore its mtime key) to
+    // the nested code project so two worktrees/projects that share one
+    // container docs tree cannot steal each other's rows.
+    const sourceId = projectDocumentationSourceId(source.sourcePrefix, projectPath, relPath)
+    const metaKey = `mtime:doc:${sourceId}`
+    activeSourceIds.add(sourceId)
+
+    if (!hasChanged(db, metaKey, stats.mtime.getTime())) return
+
+    try {
+      const content = fs.readFileSync(filePath, "utf8")
+      if (!content.trim()) return
+
+      const title = extractMarkdownTitle(content, `${source.displayPrefix}${relPath}`)
+      upsertContent(db, "doc", sourceId, projectPath, title, content, stats.mtime.getTime())
+      recordMtime(db, metaKey, stats.mtime.getTime())
+      count++
+    } catch (error) {
+      throw new Error(`recall docs index: cannot read or index ${filePath}`, { cause: error })
+    }
+  }
 
   function indexDir(source: ProjectDocumentationRoot, dir: string): void {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1934,34 +1992,17 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
       if (!entry.isFile() || !entry.name.endsWith(".md")) continue
 
       const filePath = path.join(dir, entry.name)
-      const relPath = `docs/${path.relative(source.root, filePath)}`
-      const stats = fs.statSync(filePath)
-      // The content table's identity is globally unique on
-      // (content_type, source_id), while project_path is only searchable
-      // metadata. Scope every doc identity (and therefore its mtime key) to
-      // the nested code project so two worktrees/projects that share one
-      // container docs tree cannot steal each other's rows.
-      const sourceId = projectDocumentationSourceId(source.sourcePrefix, projectPath, relPath)
-      const metaKey = `mtime:doc:${sourceId}`
-      activeSourceIds.add(sourceId)
-
-      if (!hasChanged(db, metaKey, stats.mtime.getTime())) continue
-
-      try {
-        const content = fs.readFileSync(filePath, "utf8")
-        if (!content.trim()) continue
-
-        const title = extractMarkdownTitle(content, `${source.displayPrefix}${relPath}`)
-        upsertContent(db, "doc", sourceId, projectPath, title, content, stats.mtime.getTime())
-        recordMtime(db, metaKey, stats.mtime.getTime())
-        count++
-      } catch (error) {
-        throw new Error(`recall docs index: cannot read or index ${filePath}`, { cause: error })
-      }
+      indexOne(source, filePath, `docs/${path.relative(source.root, filePath)}`)
     }
   }
 
-  for (const source of projectDocumentationRoots(projectRoot)) indexDir(source, source.root)
+  for (const source of projectDocumentationRoots(projectRoot)) {
+    if (source.files === undefined) {
+      indexDir(source, source.root)
+      continue
+    }
+    for (const file of source.files) indexOne(source, path.join(source.root, file), `docs/${file}`)
+  }
 
   // Incremental indexing used to leave deleted/moved docs searchable forever.
   // Reconcile only this project's doc rows after every successful complete walk.
