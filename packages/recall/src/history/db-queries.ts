@@ -1013,6 +1013,17 @@ export function getIndexMeta(db: Database, key: string): string | undefined {
   return row?.value
 }
 
+/**
+ * The index_meta key recording the container root a project's doc pass saw (#45976).
+ *
+ * The container's prose is indexed once under the container root, so a project-filtered search
+ * has to read that scope as well. The index pass records the mapping here rather than the search
+ * running Git on every query.
+ */
+export function containerRootKey(projectPath: string): string {
+  return `container-root:${projectPath}`
+}
+
 // ============================================================================
 // Clear tables for rebuild
 // ============================================================================
@@ -1301,8 +1312,14 @@ function contentSearch(
   }
 
   if (projectFilter) {
-    projectClause = ` AND c.project_path LIKE ?`
-    params.push(`%${projectFilter}%`)
+    const containerRoot = getIndexMeta(db, containerRootKey(projectFilter))
+    // A project's search also reads the container's prose, which lives under the container root
+    // instead of once per worktree (#45976).
+    projectClause =
+      containerRoot === undefined
+        ? ` AND c.project_path LIKE ?`
+        : ` AND (c.project_path LIKE ? OR c.project_path = ?)`
+    params.push(`%${projectFilter}%`, ...(containerRoot === undefined ? [] : [containerRoot]))
   }
 
   if (sinceTime !== undefined) {

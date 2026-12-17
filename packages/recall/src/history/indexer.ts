@@ -45,6 +45,7 @@ import {
   getSessionByPath,
   setIndexMeta,
   getIndexMeta,
+  containerRootKey,
 } from "./db"
 import type { BeadRecord, JsonlRecord, ToolUse, ClaudeFailureRecord } from "./types"
 import { formatBead, extractMarkdownTitle } from "./formatters"
@@ -1869,6 +1870,12 @@ interface ProjectDocumentationRoot {
   readonly displayPrefix: string
   /** Single files under `root`, when the source is a list of documents instead of a tree. */
   readonly files?: readonly string[]
+  /**
+   * The project whose scope owns these rows. The container's prose is one copy for the whole
+   * container (#45976): its rows and source ids hash the container root, not whichever worktree
+   * happened to run the pass, so 158 worktrees no longer carry 158 copies of the hub.
+   */
+  readonly scopeRoot?: string
 }
 
 function projectDocumentationSourceId(
@@ -1897,7 +1904,10 @@ function gitAbsolutePath(directory: string, args: readonly string[]): string | n
  * documentation. Requiring both Git identities prevents an arbitrary ancestor
  * `docs/` directory from entering Recall.
  */
-function projectDocumentationRoots(projectRoot: string): readonly ProjectDocumentationRoot[] {
+function projectDocumentationRoots(projectRoot: string): {
+  readonly roots: readonly ProjectDocumentationRoot[]
+  readonly containerRoot: string | null
+} {
   const roots: ProjectDocumentationRoot[] = []
   const projectDocs = path.join(projectRoot, "docs")
   if (fs.existsSync(projectDocs)) roots.push({ root: projectDocs, sourcePrefix: "doc:", displayPrefix: "" })
@@ -1907,11 +1917,11 @@ function projectDocumentationRoots(projectRoot: string): readonly ProjectDocumen
     if (fs.existsSync(path.join(projectRoot, ".git"))) {
       throw new Error(`recall docs index: cannot resolve Git common directory for project ${projectRoot}`)
     }
-    return roots
+    return { roots, containerRoot: null }
   }
   const codeMainRoot = path.dirname(commonDir)
   const containerRoot = path.dirname(codeMainRoot)
-  if (containerRoot === codeMainRoot) return roots
+  if (containerRoot === codeMainRoot) return { roots, containerRoot: null }
   const containerGitRoot = gitAbsolutePath(containerRoot, ["rev-parse", "--show-toplevel"])
   const containerDocs = path.join(containerRoot, "docs")
   if (fs.existsSync(containerDocs) && fs.existsSync(path.join(containerRoot, ".git")) && containerGitRoot === null) {
@@ -1926,7 +1936,7 @@ function projectDocumentationRoots(projectRoot: string): readonly ProjectDocumen
     roots.push({ root: containerDocs, sourcePrefix: "doc:container:", displayPrefix: "container:" })
   }
   roots.push(...containerProseRoots(containerRoot))
-  return roots
+  return { roots, containerRoot }
 }
 
 /** The container's hub, .claude/arch-decisions, standing documents and operator answers; read only at a Git root. */
@@ -1934,19 +1944,29 @@ function containerProseRoots(containerRoot: string): readonly ProjectDocumentati
   const roots: ProjectDocumentationRoot[] = []
   const tree = (relative: string, sourcePrefix: ProjectDocumentationRoot["sourcePrefix"]): void => {
     const root = path.join(containerRoot, relative)
-    if (fs.existsSync(root)) roots.push({ root, sourcePrefix, displayPrefix: `${relative}:` })
+    if (fs.existsSync(root)) {
+      roots.push({ root, sourcePrefix, displayPrefix: `${relative}:`, scopeRoot: containerRoot })
+    }
   }
   tree("hub", "doc:hub:")
   tree(".claude/arch-decisions", "doc:arch-decisions:")
   const files = ["GLOSSARY.md", "laser/principles.md"].filter((file) => fs.existsSync(path.join(containerRoot, file)))
-  if (files.length > 0) roots.push({ root: containerRoot, sourcePrefix: "doc:standing:", displayPrefix: "", files })
+  if (files.length > 0) {
+    roots.push({ root: containerRoot, sourcePrefix: "doc:standing:", displayPrefix: "", files, scopeRoot: containerRoot })
+  }
   for (const [dir, file] of [
     ["main.hab/channels/telegram", "telegram-decisions.jsonl"],
     ["var/@chief", "agreed-with-operator.md"],
   ] as const) {
     const root = path.join(containerRoot, dir)
     if (fs.existsSync(path.join(root, file))) {
-      roots.push({ root, sourcePrefix: "doc:operator-answers:", displayPrefix: `${dir}:`, files: [file] })
+      roots.push({
+        root,
+        sourcePrefix: "doc:operator-answers:",
+        displayPrefix: `${dir}:`,
+        files: [file],
+        scopeRoot: containerRoot,
+      })
     }
   }
   return roots
@@ -1955,18 +1975,26 @@ function containerProseRoots(containerRoot: string): readonly ProjectDocumentati
 /** Index code-owned and enclosing-container documentation without source-id collisions. */
 function indexDocs(db: Database, projectRoot: string, projectPath: string): number {
   let count = 0
-  const activeSourceIds = new Set<string>()
+  // One active set per scope: the project's own rows reconcile under its path, the container's
+  // prose under the container root, so a pass can never prune the other scope's rows.
+  const activeSourceIds = new Map<string, Set<string>>()
 
   function indexOne(source: ProjectDocumentationRoot, filePath: string, relPath: string): void {
     const stats = fs.statSync(filePath)
     // The content table's identity is globally unique on
     // (content_type, source_id), while project_path is only searchable
-    // metadata. Scope every doc identity (and therefore its mtime key) to
-    // the nested code project so two worktrees/projects that share one
-    // container docs tree cannot steal each other's rows.
-    const sourceId = projectDocumentationSourceId(source.sourcePrefix, projectPath, relPath)
+    // metadata. Scope every doc identity (and therefore its mtime key) to the
+    // project that owns it: a worktree's own docs to the worktree, and the
+    // container's prose to the container root so every worktree shares one copy.
+    const scope = source.scopeRoot ?? projectPath
+    const sourceId = projectDocumentationSourceId(source.sourcePrefix, scope, relPath)
     const metaKey = `mtime:doc:${sourceId}`
-    activeSourceIds.add(sourceId)
+    let active = activeSourceIds.get(scope)
+    if (active === undefined) {
+      active = new Set<string>()
+      activeSourceIds.set(scope, active)
+    }
+    active.add(sourceId)
 
     if (!hasChanged(db, metaKey, stats.mtime.getTime())) return
 
@@ -1975,7 +2003,7 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
       if (!content.trim()) return
 
       const title = extractMarkdownTitle(content, `${source.displayPrefix}${relPath}`)
-      upsertContent(db, "doc", sourceId, projectPath, title, content, stats.mtime.getTime())
+      upsertContent(db, "doc", sourceId, scope, title, content, stats.mtime.getTime())
       recordMtime(db, metaKey, stats.mtime.getTime())
       count++
     } catch (error) {
@@ -1996,7 +2024,8 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     }
   }
 
-  for (const source of projectDocumentationRoots(projectRoot)) {
+  const discovered = projectDocumentationRoots(projectRoot)
+  for (const source of discovered.roots) {
     if (source.files === undefined) {
       indexDir(source, source.root)
       continue
@@ -2005,13 +2034,21 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
   }
 
   // Incremental indexing used to leave deleted/moved docs searchable forever.
-  // Reconcile only this project's doc rows after every successful complete walk.
-  const existing = db
-    .query("SELECT source_id FROM content WHERE content_type = 'doc' AND project_path = ?")
-    .all(projectPath) as Array<{ source_id: string }>
+  // Reconcile only the scopes this walk actually covered, after a complete walk.
   const remove = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND source_id = ? AND project_path = ?")
-  for (const { source_id: sourceId } of existing) {
-    if (!activeSourceIds.has(sourceId)) remove.run(sourceId, projectPath)
+  for (const [scope, active] of activeSourceIds) {
+    const existing = db
+      .query("SELECT source_id FROM content WHERE content_type = 'doc' AND project_path = ?")
+      .all(scope) as Array<{ source_id: string }>
+    for (const { source_id: sourceId } of existing) {
+      if (!active.has(sourceId)) remove.run(sourceId, scope)
+    }
+  }
+  // Search needs the container root of a filtered project without running Git per query (#45976).
+  if (discovered.containerRoot === null) {
+    db.prepare("DELETE FROM index_meta WHERE key = ?").run(containerRootKey(projectPath))
+  } else {
+    setIndexMeta(db, containerRootKey(projectPath), discovered.containerRoot)
   }
   return count
 }
@@ -2045,6 +2082,7 @@ export function pruneRemovedProjectDocs(db: Database): { paths: number; rows: nu
   const removeMeta = db.prepare(
     "DELETE FROM index_meta WHERE key IN (SELECT 'mtime:doc:' || source_id FROM content WHERE content_type = 'doc' AND project_path = ?)",
   )
+  const removeContainerKey = db.prepare("DELETE FROM index_meta WHERE key = ?")
   const removeRows = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND project_path = ?")
 
   let paths = 0
@@ -2053,6 +2091,7 @@ export function pruneRemovedProjectDocs(db: Database): { paths: number; rows: nu
     if (path.isAbsolute(projectPath) && projectPathExists(projectPath)) continue
     const { n } = countRows.get(projectPath) as { n: number }
     removeMeta.run(projectPath)
+    removeContainerKey.run(containerRootKey(projectPath))
     removeRows.run(projectPath)
     paths++
     rows += n
