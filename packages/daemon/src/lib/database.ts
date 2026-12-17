@@ -2021,6 +2021,19 @@ const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 58,
+    name: "session-shows-text",
+    /**
+     * Whether a live push transport of this session puts a message's text in front of its agent, projected beside `delivery`. 0 is the safe side: the write is then no read, and the row stays unread.
+     */
+    up(db) {
+      const columns = tableColumnNames(db, "sessions")
+      if (columns.size > 0 && !columns.has("shows_text")) {
+        db.run(assertSingleStatement("ALTER TABLE sessions ADD COLUMN shows_text INTEGER NOT NULL DEFAULT 0"))
+      }
+    },
+  },
 ]
 
 /**

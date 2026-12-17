@@ -57,12 +57,10 @@ describe("an own reply handed inline is retired by a turn boundary after its del
       claudeSessionName: null,
     })
     registerSession(ctx, name, () => true, undefined, process.pid, delivery, tmpDir)
-    db.prepare("UPDATE sessions SET started_at = ?, launch_id = ?, launch_parent_pid = ? WHERE id = ?").run(
-      Date.now() - 2 * HOUR,
-      LAUNCH.id,
-      LAUNCH.parentPid,
-      id,
-    )
+    // A push seat here is a terminal Claude agent: its client shows message text (#45845).
+    db.prepare(
+      "UPDATE sessions SET shows_text = 1, started_at = ?, launch_id = ?, launch_parent_pid = ? WHERE id = ?",
+    ).run(Date.now() - 2 * HOUR, LAUNCH.id, LAUNCH.parentPid, id)
     return ctx
   }
 
