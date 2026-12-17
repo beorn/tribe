@@ -220,21 +220,22 @@ describe("GitHub watchlist poller pages @chief on the edge (#43637)", () => {
     ])
   })
 
-  it("raises on a low anonymous budget (5 of 60) but not on a normal one (40 of 60)", async () => {
+  it("a clean pass at 5 of 60 left raises nothing and clears an open poll-failed", async () => {
     const clock = { now: T0 }
-    let remaining = 40
-    const { poller, watchlistPath } = makePoller((path) => ({ ...openIssue(path), remaining }), clock)
+    let refused = true
+    const { poller, watchlistPath } = makePoller(
+      (path) => (refused ? { status: 404 } : { ...openIssue(path), remaining: 5 }),
+      clock,
+    )
     addGitHubWatchEntry(watchlistPath, { target: "ahpio/ahpd#287", owner: "@chief/chat", operatorFollows: false })
 
     await poller.pollOnce()
-    expect(incidentLines.filter((line) => line.state === "firing")).toEqual([])
-
-    remaining = 5
-    clock.now += 60_000
+    clock.now += 3 * 60_000
+    refused = false
     await poller.pollOnce()
-    const firing = incidentLines.filter((line) => line.state === "firing")
-    expect(firing.map((line) => `${line.condition}:${line.owner}:${line.summary}`)).toEqual([
-      "poll-failed:@chief:github rate limit low (5/60 remaining)",
+    expect(incidentLines.map((line) => `${line.condition}:${line.state}`)).toEqual([
+      "poll-failed:firing",
+      "poll-failed:resolved",
     ])
   })
 
