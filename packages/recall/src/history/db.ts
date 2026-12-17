@@ -224,6 +224,7 @@ export {
   searchAll,
   // Session context
   getSessionContext,
+  containerRootKey,
 } from "./db-queries.ts"
 
 // Re-export types
