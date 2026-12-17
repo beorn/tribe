@@ -11,6 +11,7 @@
  *   control/bidi characters stripped, `<<<`/`>>>` neutralized, truncated from the end at a fixed byte bound.
  * - Every refusal is loud and named; empty results name the exact room and team read.
  */
+import { cleanUntrustedText, truncateUtf8FromEnd } from "../../../../wire/src/lib/agents-host-door.ts"
 import { HostRefusal, type SeatRoster } from "./contract.ts"
 import type { OwnTurnClient } from "./own-turn.ts"
 import { doorCode, readAnswer, type ReplyFetch } from "./reply-poster.ts"
@@ -130,41 +131,7 @@ const refused = (code: string, message: string): Extract<ChatReadAnswer, { ok: f
   error: `${code}: ${message}`,
 })
 
-/** Strip control chars (except \n) and bidi controls; neutralize triple angle brackets so no message closes its fence. */
-function cleanUntrustedText(raw: string): string {
-  return raw
-    .replace(/\r\n?/gu, "\n")
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu, " ")
-    .replaceAll("<<<", "‹‹‹")
-    .replaceAll(">>>", "›››")
-}
-
-/** Cut UTF-8 text strictly from the end so a message never exceeds `maxBytes`. */
-export function truncateUtf8FromEnd(
-  text: string,
-  maxBytes: number,
-): { readonly text: string; readonly truncated: boolean } {
-  const bytes = Buffer.byteLength(text, "utf8")
-  if (bytes <= maxBytes) return { text, truncated: false }
-  const suffix = " [cut]"
-  const target = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"))
-  let lo = 0
-  let hi = text.length
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= target) lo = mid
-    else hi = mid - 1
-  }
-  // Avoid splitting a UTF-16 surrogate pair at the boundary.
-  let end = lo
-  if (end > 0) {
-    const last = text.charCodeAt(end - 1)
-    if (last >= 0xd800 && last <= 0xdbff) end -= 1
-  }
-  return { text: `${text.slice(0, end)}${suffix}`, truncated: true }
-}
-
-function formatUntrustedMessage(raw: unknown, where: string): ChatReadMessageItem | string {
+function formatUntrustedMessage(raw: unknown, where: string, maxBytes: number): ChatReadMessageItem | string {
   if (!isRecord(raw)) return `${where} is not an object`
   const from = raw.from
   if (
@@ -182,7 +149,7 @@ function formatUntrustedMessage(raw: unknown, where: string): ChatReadMessageIte
     body = `${body} [+${String(raw.attachments.length)} file${raw.attachments.length === 1 ? "" : "s"}]`
   }
   const cleaned = cleanUntrustedText(body)
-  const cut = truncateUtf8FromEnd(cleaned, CHAT_READ_MAX_MESSAGE_BYTES)
+  const cut = truncateUtf8FromEnd(cleaned, maxBytes)
   const author = cleanUntrustedText(from.name).replace(/\n+/gu, " ").trim()
   return {
     id: raw.id,
@@ -446,6 +413,8 @@ export async function readHighteaChat(
     }
     limit = args.limit
   }
+  // One message asked for is one message read whole.
+  const messageBytes = limit === 1 ? Infinity : CHAT_READ_MAX_MESSAGE_BYTES
   if (op === "room" && roomId === undefined) {
     return refused("AHP_CHAT_READ_INVALID", 'op "room" requires roomId')
   }
@@ -516,7 +485,7 @@ export async function readHighteaChat(
     }
     const formatted: ChatReadMessageItem[] = []
     for (const [index, rawMsg] of (payload.messages as unknown[]).entries()) {
-      const msg = formatUntrustedMessage(rawMsg, `message ${String(index)}`)
+      const msg = formatUntrustedMessage(rawMsg, `message ${String(index)}`, messageBytes)
       if (typeof msg === "string") return refused("AHP_CHAT_READ_UNREADABLE", msg)
       formatted.push(msg)
     }
@@ -547,11 +516,11 @@ export async function readHighteaChat(
       `thread_read for ${roomId}/${messageId} in team ${reader.label} returned no replies array`,
     )
   }
-  const root = formatUntrustedMessage(payload.root, "thread root")
+  const root = formatUntrustedMessage(payload.root, "thread root", messageBytes)
   if (typeof root === "string") return refused("AHP_CHAT_READ_UNREADABLE", root)
   const replies: ChatReadMessageItem[] = []
   for (const [index, rawReply] of (payload.replies as unknown[]).entries()) {
-    const reply = formatUntrustedMessage(rawReply, `reply ${String(index)}`)
+    const reply = formatUntrustedMessage(rawReply, `reply ${String(index)}`, messageBytes)
     if (typeof reply === "string") return refused("AHP_CHAT_READ_UNREADABLE", reply)
     replies.push(reply)
   }

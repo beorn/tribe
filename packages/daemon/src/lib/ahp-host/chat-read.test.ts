@@ -517,9 +517,9 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
         expect(msg.text.startsWith(`${UNTRUSTED_MESSAGE_OPEN}\n`)).toBe(true)
         expect(msg.text.endsWith(`\n${UNTRUSTED_MESSAGE_CLOSE}`)).toBe(true)
       }
-      // First message truncated from the end with [cut]
+      // First message truncated from the end, saying how to read it whole
       expect(roomRes.messages[0]!.truncated).toBe(true)
-      expect(roomRes.messages[0]!.text).toContain(" [cut]\n")
+      expect(roomRes.messages[0]!.text).toContain(" [cut: read it with limit 1 for the whole message]\n")
       const inner0 = roomRes.messages[0]!.text.slice(
         UNTRUSTED_MESSAGE_OPEN.length + 1,
         -(UNTRUSTED_MESSAGE_CLOSE.length + 1),
@@ -531,6 +531,10 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       expect(roomRes.messages[1]!.text.split(UNTRUSTED_MESSAGE_CLOSE)).toHaveLength(2)
       expect(roomRes.messages[1]!.author).toBe("Bob‹‹‹")
     }
+
+    // A read of one message returns it whole.
+    const whole = await readHighteaChat("@xpilot/pm", { op: "room", roomId: "r-xpilot", limit: 1 }, [mock.reader])
+    expect(whole.ok && whole.op === "room" && whole.messages[0]!.text).toContain(`\n${longBody}\n`)
 
     const threadRes = await readHighteaChat("@xpilot/pm", { op: "thread", roomId: "r-xpilot", messageId: "m1" }, [
       mock.reader,
