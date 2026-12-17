@@ -9,9 +9,11 @@
  * busy-not-draining reading and the attention projection (inbox-status, default fetch,
  * inbox-wait, and so the Stop hook) all apply this one predicate, so they agree about a row.
  *
- * It is not a read receipt: a pull seat binds `$deliveredSeq = 0`, so nothing here fires for it,
- * and neither a ball-opening (directive) row nor a tracked row (`m.request` set, e.g. a verdict
- * sent with request tracking) ever matches, so an open request stays owed until settled.
+ * It is not a read receipt: a pull seat binds `$deliveredSeq = 0`, so nothing here fires for it. Nor does it for a
+ * push seat whose client shows no text (`$showsText = 0`): a hosted agent's socket carries just a wakeup,
+ * queued behind its running turn, so only the agent's own fetch reads a row. Neither a ball-opening (directive) row
+ * nor a tracked row (`m.request` set, e.g. a verdict sent with request tracking) ever matches, so an open request
+ * stays owed until settled.
  * A verdict or response settling this recipient’s request stays eligible for its own read or reply: an unrelated send
  * never retires it (320c7e3d). #42902 (@cto 6f4b2451, 3ee51b01): a turn end does, for every row the daemon had written
  * to the seat's transport before it. `recordTurnEndReceipt` stores that point as `sessions.acted_through_seq` and
@@ -51,6 +53,7 @@ export function actedSinceDeliverySql(sequence: string): string {
   const deliveredAnswer =
     "m.type IN ('verdict', 'response') AND m.delivered_at IS NOT NULL AND m.delivered_at >= $sessionStartedAt"
   return `${deliveredInlineRowSql(sequence)}
+      AND $showsText = 1
       AND m.request IS NULL
       AND m.ts >= $sessionStartedAt
       AND (
@@ -67,6 +70,8 @@ export type ActedAfterFacts = {
   sessionStartedAt: number
   /** #42902: the highest delivered seq a turn end came after (sessions.acted_through_seq); 0 = none. */
   actedThroughSeq: number
+  /** A live push transport of the seat declares that it shows message text. */
+  showsText: boolean
   /** The seat's newest non-event send alone (the health page reports it); null = none. */
   lastNonEventSendAt: number | null
 }
@@ -75,6 +80,8 @@ export type ActedAfterFacts = {
 export type ActedAfterSession = {
   readonly started_at: number | null
   readonly delivery: string | null
+  /** 1 while a live push transport declares that it shows message text. */
+  readonly shows_text: number | null
   readonly last_delivered_seq: number | null
   /** #42902: absent on a cursor read that did not select it, which counts as nothing acted through. */
   readonly acted_through_seq?: number | null
@@ -88,6 +95,7 @@ export type ActedAfterBind = {
   $actedAfter: number
   $sessionStartedAt: number
   $actedThroughSeq: number
+  $showsText: 0 | 1
 }
 
 type Statements = {
@@ -103,7 +111,7 @@ function prepared(db: Database): Statements {
   if (found === undefined) {
     found = {
       session: db.prepare(`
-        SELECT started_at, delivery, last_delivered_seq, acted_through_seq, launch_id, launch_parent_pid
+        SELECT started_at, delivery, shows_text, last_delivered_seq, acted_through_seq, launch_id, launch_parent_pid
         FROM sessions WHERE name = $session ORDER BY updated_at DESC LIMIT 1
       `),
       lastNonEventSend: db.prepare(`
@@ -141,6 +149,7 @@ export function readActedAfterFacts(db: Database, session: string, row?: ActedAf
     actedAfter: Math.max(lastNonEventSend?.ts ?? 0, lastTurnStart?.ts ?? 0, lastTurnEnd?.ts ?? 0),
     sessionStartedAt: cursor?.started_at ?? 0,
     actedThroughSeq: cursor?.acted_through_seq ?? 0,
+    showsText: cursor?.shows_text === 1,
     lastNonEventSendAt: lastNonEventSend?.ts ?? null,
   }
 }
@@ -154,6 +163,7 @@ export function readActedAfterBind(db: Database, session: string): ActedAfterBin
     $actedAfter: facts.actedAfter,
     $sessionStartedAt: facts.sessionStartedAt,
     $actedThroughSeq: facts.actedThroughSeq,
+    $showsText: facts.showsText ? 1 : 0,
   }
 }
 

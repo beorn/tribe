@@ -76,15 +76,14 @@ describe("launch_renames converge (#43635)", () => {
     dirs.push(dir)
     const path = join(dir, "tribe.db")
     const legacy = openDatabase(path)
+    const current = legacy.prepare("SELECT value FROM _schema_meta WHERE key = 'version'").get()
     legacy.run("UPDATE _schema_meta SET value = '56' WHERE key = 'version'")
     legacy.close()
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     try {
       const upgraded = openDatabase(path)
       expect(warn).not.toHaveBeenCalled()
-      expect(upgraded.prepare("SELECT value FROM _schema_meta WHERE key = 'version'").get()).toEqual({
-        value: "57",
-      })
+      expect(upgraded.prepare("SELECT value FROM _schema_meta WHERE key = 'version'").get()).toEqual(current)
       upgraded.close()
     } finally {
       warn.mockRestore()

@@ -1313,6 +1313,33 @@ process.exit(6);\n`,
     expect(register?.params?.role).toBe("member")
   })
 
+  // @failure 45845: a hosted agent's adapter lets the daemon take a socket write as the agent's read, so an answer
+  //          that reaches it mid-turn is never listed. Only a launch whose channel is rendered may declare showsText.
+  // @level l2 @consumer real stdio adapter, the `register` params the daemon stores.
+  it.each([
+    ["a terminal Claude agent", { TRIBE_DELIVERY: "push", TRIBE_PROVIDER: "claude" }, true],
+    [
+      "a hosted Claude agent",
+      { TRIBE_DELIVERY: "push", TRIBE_PROVIDER: "claude", TRIBE_HOSTED_WAKE_ARGV: '["true"]' },
+      undefined,
+    ],
+    ["a hosted Muse agent not handed its wake route", { TRIBE_DELIVERY: "push", TRIBE_PROVIDER: "muse" }, undefined],
+    ["a launch with no provider label", { TRIBE_DELIVERY: "push", TRIBE_PROVIDER: undefined }, undefined],
+    ["a pull launch", { TRIBE_DELIVERY: "pull", TRIBE_PROVIDER: "claude" }, undefined],
+  ])("registers showsText for %s as declared by its launch", async (_launch, env, declared) => {
+    const socketPath = join(tmpDir, "tribe.sock")
+    daemon = await spawnFakeDaemon(socketPath)
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath], {
+      cwd: tmpDir,
+      env: { ...fixtureEnv(), TRIBE_NAME: "@chief", TRIBE_NO_AUTOSTART: "1", ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+    await waitForCondition(() => daemon!.requests.some((msg) => msg.method === "register"), "adapter registration")
+    const register = daemon.requests.find((msg) => msg.method === "register") as { params: { showsText?: boolean } }
+    expect(register.params.showsText).toBe(declared)
+  })
+
   /**
    * @failure A managed daemon refuses a tokenless persona but stdio stays alive with advertised tools and retries.
    * @level l1
