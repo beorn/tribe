@@ -79,6 +79,8 @@ import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } fr
 import { loadTrustedKeys, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
 import { registerHostLists } from "./host-lists.ts"
 import { registerVoiceMint, type VoiceMintPluginOptions } from "./voice-mint.ts"
+import { registerApprovalRows } from "./approval.ts"
+import { answerWaiting, BROWSER_APPROVAL_SIX_CAPABILITY, listWaiting } from "./approval-record.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
 import { publishTurnEnder } from "./turn-end.ts"
@@ -643,6 +645,23 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       host.linkChanged(false)
       roster?.close?.()
     }
+    let answerScheduled = false
+    const answerWaitingSoon = () => {
+      if (answerScheduled) return
+      answerScheduled = true
+      for (const delay of [0, 3_000, 15_000]) {
+        setTimeout(() => {
+          if (delay === 15_000) answerScheduled = false
+          if (link === undefined) return
+          answerWaiting(folder.paths.dir, link, Date.now()).then(
+            (lines) => {
+              for (const line of lines) teamLog.info(`ahp-host: ${line}`)
+            },
+            (error: unknown) => teamLog.error(`ahp-host: APPROVAL_LIST_FAILED: ${(error as Error).message}`),
+          )
+        }, delay).unref?.()
+      }
+    }
     const host = createSessionHost({
       roster: roster ?? NO_SEATS,
       waker,
@@ -667,6 +686,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       trustedKeys: () => loadTrustedKeys(folder.paths.dir),
       // A trusted-keys file, even an emptied one, means this registration verifies signed wakes.
       signedAsksConfigured: () => existsSync(join(folder.paths.dir, TRUSTED_KEYS_FILE)),
+      untrusted: answerWaitingSoon,
       log: teamLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
       longTurn: (turn, state) => void alerts.emit(longTurnAlert(turn, state, owner)),
@@ -676,6 +696,13 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       host.register(tables)
       // #44621: the relayed list asks (a Tribe host shares no lists), answered for this team's workspace.
       registerHostLists(tables, record.workspaceId)
+      registerApprovalRows(tables, {
+        dir: folder.paths.dir,
+        workspaceId: record.workspaceId,
+        hostId: record.hostId,
+        waiting: () => (link === undefined ? Promise.reject(new Error("the link isn't up")) : listWaiting(link)),
+      })
+      tables.capability({ capability: BROWSER_APPROVAL_SIX_CAPABILITY, enabled: () => true })
       // #44360 (@cto 12281821): voice session mint and close for calls to this team's mapped seats.
       voiceMint = registerVoiceMint(tables, {
         workspaceId: record.workspaceId,
