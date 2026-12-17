@@ -1885,6 +1885,7 @@ function projectDocumentationSourceId(
 
 // `doc:` is a textual prefix of `doc:hub:` and the other named kinds, so a reconcile classifies.
 const NAMED_DOC_PREFIXES = new Set(["container", "hub", "arch-decisions", "standing", "operator-answers"])
+const RETIRED_DOC_PREFIXES = ["doc:container:"] as const
 function docSourcePrefix(sourceId: string): ProjectDocumentationRoot["sourcePrefix"] {
   const named = /^doc:([^:]+):/.exec(sourceId)?.[1]
   return named !== undefined && NAMED_DOC_PREFIXES.has(named)
@@ -1931,19 +1932,6 @@ function projectDocumentationRoots(projectRoot: string): {
   const containerDocs = path.join(containerRoot, "docs")
   if (fs.existsSync(containerDocs) && fs.existsSync(path.join(containerRoot, ".git")) && containerGitRoot === null) {
     throw new Error(`recall docs index: cannot resolve enclosing container Git root at ${containerRoot}`)
-  }
-  if (
-    containerGitRoot !== null &&
-    path.resolve(containerGitRoot) === path.resolve(containerRoot) &&
-    fs.existsSync(containerDocs) &&
-    path.resolve(containerDocs) !== path.resolve(projectDocs)
-  ) {
-    roots.push({
-      root: containerDocs,
-      sourcePrefix: "doc:container:",
-      displayPrefix: "container:",
-      scopeRoot: containerRoot,
-    })
   }
   if (containerGitRoot === null || path.resolve(containerGitRoot) !== path.resolve(containerRoot)) {
     return { roots, containerRoot: null }
@@ -2071,6 +2059,15 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
         removeAnywhere.run(sourceId)
         forgetMtime.run(`mtime:doc:${sourceId}`)
       }
+    }
+  }
+  for (const prefix of RETIRED_DOC_PREFIXES) {
+    const retired = db
+      .query("SELECT source_id FROM content WHERE content_type = 'doc' AND source_id LIKE ?")
+      .all(`${prefix}%`) as Array<{ source_id: string }>
+    for (const { source_id: sourceId } of retired) {
+      removeAnywhere.run(sourceId)
+      forgetMtime.run(`mtime:doc:${sourceId}`)
     }
   }
   if (discovered.containerRoot === null) {
