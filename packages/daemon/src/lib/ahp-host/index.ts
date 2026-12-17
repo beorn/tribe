@@ -80,7 +80,12 @@ import { loadTrustedKeys, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
 import { registerHostLists } from "./host-lists.ts"
 import { registerVoiceMint, type VoiceMintPluginOptions } from "./voice-mint.ts"
 import { registerApprovalRows } from "./approval.ts"
-import { answerWaiting, BROWSER_APPROVAL_SIX_CAPABILITY, listWaiting } from "./approval-record.ts"
+import {
+  answerWaiting,
+  BROWSER_APPROVAL_COMMIT_CAPABILITY,
+  BROWSER_APPROVAL_SIX_CAPABILITY,
+  listWaiting,
+} from "./approval-record.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
 import { publishTurnEnder } from "./turn-end.ts"
@@ -702,6 +707,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         hostId: record.hostId,
         waiting: () => (link === undefined ? Promise.reject(new Error("the link isn't up")) : listWaiting(link)),
       })
+      tables.capability({ capability: BROWSER_APPROVAL_COMMIT_CAPABILITY, enabled: () => true })
       tables.capability({ capability: BROWSER_APPROVAL_SIX_CAPABILITY, enabled: () => true })
       // #44360 (@cto 12281821): voice session mint and close for calls to this team's mapped seats.
       voiceMint = registerVoiceMint(tables, {
