@@ -255,6 +255,8 @@ function recallNoticeItem(line: string): InjectedItem {
 const VAULT_PHASES: readonly RecallPhase[] = ["vault"]
 const PROMPT_PHASES: readonly RecallPhase[] = ["messages", "titles"]
 const PROMPT_PHASES_SAID = "messages and titles"
+/** The prompt hook reads transcript messages over seven days; the 30-day default put 70% of searched prompts over the wall (45293). */
+const HOOK_MESSAGE_WINDOW = "7d"
 /** How many results the hook asks each call for, and keeps after joining them. */
 const HOOK_RECALL_LIMIT = 5
 
@@ -467,9 +469,14 @@ async function runRecallInjection(
     }
   }
   /** One recall call, timed as `step`, its phases absorbed; its own wall time comes back with its result. */
-  const call = async (step: string, query: string, phases: readonly RecallPhase[]) => {
+  const call = async (
+    step: string,
+    query: string,
+    phases: readonly RecallPhase[],
+    extra: Partial<RecallOptions> = {},
+  ) => {
     const began = performance.now()
-    const result = await timeStepAsync(steps, step, () => recallImpl(query, { ...recallOpts, phases }))
+    const result = await timeStepAsync(steps, step, () => recallImpl(query, { ...recallOpts, phases, ...extra }))
     absorb(step, result)
     return { result, ms: Math.round(performance.now() - began) }
   }
@@ -505,7 +512,9 @@ async function runRecallInjection(
   let promptCall: Awaited<ReturnType<typeof call>> | null = null
   let partial: string | null = null
   try {
-    promptCall = await call("recall", prompt.slice(0, MAX_RECALL_QUERY_CHARS), PROMPT_PHASES)
+    promptCall = await call("recall", prompt.slice(0, MAX_RECALL_QUERY_CHARS), PROMPT_PHASES, {
+      since: HOOK_MESSAGE_WINDOW,
+    })
   } catch (error) {
     if (!(error instanceof RecallDeadlineError)) throw error
     if (vaultCall === null) {
