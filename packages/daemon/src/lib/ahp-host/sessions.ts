@@ -110,6 +110,8 @@ export interface SessionHostOptions {
   readonly trustedKeys?: () => readonly TrustedKey[]
   /** #45361: this registration is configured for signed verification, so an empty key set still refuses a signed wake. */
   readonly signedAsksConfigured?: () => boolean
+  /** Told when a wake is refused because its signer isn't trusted here, so a waiting browser gets this host's answer. */
+  readonly untrusted?: () => void
   /** Absent: a finishTurn with reply text is refused AHP_REPLY_POST_UNWIRED. */
   readonly poster?: ReplyPoster
   /**
@@ -729,7 +731,9 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     // #45796 (@fixer/hightea fb9e2cf5): the sender reads this line under their message, so it says plainly what failed.
     if (!room.ok) {
-      return unsigned(`${seat.seat} couldn't read this chat to check your message, because the read failed (${room.code}), not because the chat is empty; please send it again`)
+      return unsigned(
+        `${seat.seat} couldn't read this chat to check your message, because the read failed (${room.code}), not because the chat is empty; please send it again`,
+      )
     }
     const admitted: string[] = []
     for (const triggerId of triggeringMessageIds) {
@@ -860,6 +864,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     if (trustedKeys.length > 0 || options.signedAsksConfigured?.() === true) {
       const check = checkTriggers(turn, meta.triggeringMessageIds, room, trustedKeys)
       if (!check.ok) {
+        if (check.code === "ROOM_ASKS_UNTRUSTED") options.untrusted?.()
         endTracking(turn, check.code, false)
         say("error", check.code, `delivery ${deliveryId}: ${check.why}; wake refused`)
         ctx.notify("action", turnErrorAction(ids, Math.max(0, now() - startedAtMs), check.code, check.why))
