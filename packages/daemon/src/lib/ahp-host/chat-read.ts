@@ -12,6 +12,7 @@
  * - Every refusal is loud and named; empty results name the exact room and team read.
  */
 import { cleanUntrustedText, truncateUtf8FromEnd } from "../../../../wire/src/lib/agents-host-door.ts"
+import type { AgentBinding } from "./bindings.ts"
 import { HostRefusal, type SeatRoster } from "./contract.ts"
 import type { OwnTurnClient } from "./own-turn.ts"
 import { doorCode, readAnswer, type ReplyFetch } from "./reply-poster.ts"
@@ -29,11 +30,18 @@ export const UNTRUSTED_MESSAGE_CLOSE = "<<< end untrusted chat message >>>"
 
 export const HIGHTEA_CHAT_READ_TOOL = "hightea.chat.read"
 
+/** Hightea's bindings as this team's store holds them. */
+export interface ChatReaderBindings {
+  all(): readonly AgentBinding[]
+}
+
 export interface ActiveChatReader {
   readonly workspaceId: string
   readonly slug?: string
   readonly label: string
   readonly roster: SeatRoster
+  /** The team's Hightea bindings; a seat the seat file does not list reads as its bound member. */
+  readonly bindings?: ChatReaderBindings
   readonly linkUp: () => boolean
   readonly ownTurn: OwnTurnClient
   readonly doorUrl: string
@@ -285,6 +293,16 @@ async function callMcpTool(
   return { ok: true, value: payload.value }
 }
 
+function memberOfSeat(reader: ActiveChatReader, caller: string): string | undefined {
+  const own = reader.roster.bySeat(caller)?.memberId?.trim()
+  if (own !== undefined && own !== "") return own
+  const bound = reader.bindings
+    ?.all()
+    .find((binding) => binding.nativeAgentId === caller)
+    ?.memberId.trim()
+  return bound === undefined || bound === "" ? undefined : bound
+}
+
 function resolveTeamForCaller(
   caller: string,
   teamArg: string | undefined,
@@ -309,31 +327,24 @@ function resolveTeamForCaller(
         message: `team ${JSON.stringify(teamArg)} is not joined on this host; joined teams: ${teamNames.join(", ")}`,
       }
     }
-    const allSeats = match.roster.seats()
-    if (allSeats.length === 0) {
+    const memberId = memberOfSeat(match, caller)
+    if (memberId === undefined) {
       return {
         ok: false,
         code: "AHP_SEAT_NOT_MAPPED",
-        message: `team ${match.label} (${match.workspaceId}) has no seats configured in its seat file; ${caller} cannot read it`,
+        message:
+          match.roster.seats().length === 0
+            ? `team ${match.label} (${match.workspaceId}) lists no seats in its seat file and Hightea holds no binding for ${caller}; ${caller} cannot read it`
+            : `seat ${caller} is not bound to an active Hightea member in team ${match.label} (${match.workspaceId}) (no seat-file member, no Hightea binding)`,
       }
     }
-    const seat = match.roster.bySeat(caller)
-    if (seat === undefined || seat.memberId === undefined || seat.memberId.trim() === "") {
-      return {
-        ok: false,
-        code: "AHP_SEAT_NOT_MAPPED",
-        message: `seat ${caller} is not bound to an active Hightea member in team ${match.label} (${match.workspaceId})`,
-      }
-    }
-    return { ok: true, reader: match, memberId: seat.memberId }
+    return { ok: true, reader: match, memberId }
   }
 
   const matched: Array<{ readonly reader: ActiveChatReader; readonly memberId: string }> = []
   for (const reader of readers) {
-    const seat = reader.roster.bySeat(caller)
-    if (seat?.memberId !== undefined && seat.memberId.trim() !== "") {
-      matched.push({ reader, memberId: seat.memberId })
-    }
+    const memberId = memberOfSeat(reader, caller)
+    if (memberId !== undefined) matched.push({ reader, memberId })
   }
   if (matched.length === 0) {
     const emptyTeams = readers.filter((r) => r.roster.seats().length === 0).map((r) => r.label)
