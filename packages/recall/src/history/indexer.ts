@@ -57,9 +57,9 @@ export interface IndexProgress {
   currentFile: string
 }
 
-// Time window for indexing - sessions older than this are skipped.
-// Per Chief Review requirement 3, index window is 180 days across Claude and Codex.
-export const INDEX_WINDOW_DAYS = 180
+/** Retention cap for session history: older sessions are not indexed, and the store prunes them whole. */
+export const SESSION_RETENTION_DAYS = 42
+export const INDEX_WINDOW_DAYS = SESSION_RETENTION_DAYS
 export const INDEX_WINDOW_MS = INDEX_WINDOW_DAYS * 24 * 60 * 60 * 1000
 
 // .recall-ignore — quarantine list for the session indexer.
@@ -1348,7 +1348,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
         }
         const { file: sessionFile, projectsDir } = claudeCandidates[candidateIndex]!
         const rootReport = claudeRootReports.get(projectsDir)
-        // Skip sessions older than 180 days
+        // Skip sessions older than the retention cap
         let stats: fs.Stats
         try {
           stats = fs.statSync(sessionFile)

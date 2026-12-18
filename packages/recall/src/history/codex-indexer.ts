@@ -15,8 +15,6 @@ import * as fs from "fs"
 import { getSession, upsertSession, insertMessage, updateSessionStatus } from "./db-queries.ts"
 import type { SessionRecord } from "./types.ts"
 
-export const INDEX_WINDOW_DAYS = 180
-export const INDEX_WINDOW_MS = INDEX_WINDOW_DAYS * 24 * 60 * 60 * 1000
 const HEAD_SCAN_MAX_BYTES = 256 * 1024
 
 export function computeTranscriptHeadFingerprint(filePath: string): string | null {

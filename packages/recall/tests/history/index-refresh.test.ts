@@ -764,20 +764,21 @@ describe("Recall refresh completion", () => {
 
     const parentFile = join(projectDir, "parent-sess.jsonl")
     const subagentFile = join(subagentsDir, "agent-sub1.jsonl")
+    const recent = Date.now() - 5 * 24 * 60 * 60 * 1000
 
     const parentContent =
       JSON.stringify({
         sessionId: "parent-sess",
         type: "user",
         message: { content: "parent user question" },
-        timestamp: "2026-08-01T12:00:00.000Z",
+        timestamp: new Date(recent).toISOString(),
       }) +
       "\n" +
       JSON.stringify({
         sessionId: "parent-sess",
         type: "assistant",
         message: { content: "parent assistant reply" },
-        timestamp: "2026-08-01T12:00:05.000Z",
+        timestamp: new Date(recent + 5000).toISOString(),
       }) +
       "\n"
 
@@ -787,14 +788,14 @@ describe("Recall refresh completion", () => {
         sessionId: "parent-sess",
         type: "user",
         message: { content: "subagent instructions" },
-        timestamp: "2026-08-01T12:00:10.000Z",
+        timestamp: new Date(recent + 10000).toISOString(),
       }) +
       "\n" +
       JSON.stringify({
         sessionId: "parent-sess",
         type: "assistant",
         message: { content: "subagent finished task" },
-        timestamp: "2026-08-01T12:00:15.000Z",
+        timestamp: new Date(recent + 15000).toISOString(),
       }) +
       "\n"
 
