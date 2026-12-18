@@ -581,7 +581,6 @@ if (args[0] === "transcript" && args[1] === "list") {
   })
 
   // --------------------------------------------------------------------------
-  // Item 5: cmdIndex prints skipped sessions older than the retention cap
   // --------------------------------------------------------------------------
   test("Item 5: cmdIndex prints '(skipped N sessions older than 42 days)' when skippedOld > 0", async () => {
     process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = "1"

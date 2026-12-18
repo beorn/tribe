@@ -47,8 +47,6 @@ beforeEach(() => {
     path.join(FIXTURES_DIR, "parent-sess/subagents/agent-sub1.jsonl"),
     path.join(subagentDir, "agent-sub1.jsonl"),
   )
-  // Fixture transcripts carry 2026-08-01 timestamps; rewrite them inside the 42-day retention window
-  // so the rebuild's prune does not delete the sessions this witness is about.
   const recentBase = Date.now() - 5 * 24 * 60 * 60 * 1000
   for (const file of [path.join(projDir, "parent-sess.jsonl"), path.join(subagentDir, "agent-sub1.jsonl")]) {
     const text = fs
