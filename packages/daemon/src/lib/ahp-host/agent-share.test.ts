@@ -251,6 +251,31 @@ it("initialize drops a binding to an absent seat, says it once, and a seat added
   expect((await host.createSession("mem_7")).error).toBeUndefined()
 })
 
+it("#45350: initialize keeps a binding to a live session the seat file does not list; it reads, it never routes", async () => {
+  const host = await sharedHost([{ seat: "@cpo/hightea", memberId: "mem_cpo" }])
+  host.setInstallation({
+    agentBindings: [
+      { memberId: "mem_cpo", nativeAgentId: "@cpo/hightea" },
+      { memberId: "mem_dev7", nativeAgentId: "@dev/7" },
+      { memberId: "mem_gone", nativeAgentId: "@dev/8" },
+    ],
+  })
+  await host.start()
+  expect(JSON.parse(readFileSync(bindingsPath(host.paths.dir), "utf8"))).toEqual({
+    v: 1,
+    bindings: [
+      { memberId: "mem_cpo", nativeAgentId: "@cpo/hightea" },
+      { memberId: "mem_dev7", nativeAgentId: "@dev/7" },
+    ],
+  })
+  const keptLine = host.logs.find((line) => line.includes("kept 1 binding(s) for live sessions"))
+  expect(keptLine).toContain("mem_dev7→@dev/7")
+  expect(host.logs.some((line) => line.includes("dropped") && line.includes("mem_gone→@dev/8"))).toBe(true)
+  // Retention is a read path only: the unlisted session is no seat, so its member routes nowhere.
+  expect(refusedWith(await host.createSession("mem_dev7"))).toBe("AGENT_NOT_MAPPED")
+  expect((await host.createSession("mem_cpo")).error).toBeUndefined()
+})
+
 it("an initialize challenge with no agentBindings is the empty set: every stored binding is dropped", async () => {
   const host = await sharedHost([{ seat: "@dev/7" }])
   writeFileSync(
