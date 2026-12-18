@@ -356,6 +356,8 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     workspaceId?: string
     slug?: string
     roster?: SeatRoster
+    /** Hightea's bindings as bindings.ts holds them. */
+    bindings?: Array<{ memberId: string; nativeAgentId: string }>
     linkUp?: boolean
     token?: string
     ownTurnError?: HostRefusal
@@ -370,6 +372,8 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     const token = opts.token ?? "secret_bearer_token_do_not_leak_44921"
     const timers = new FakeTimers()
     const logs: string[] = []
+    /** Every member id an own turn was opened for, in order. */
+    const openedAs: string[] = []
     let opens = 0
     const ownTurn = createOwnTurnClient({
       workspaceId,
@@ -380,6 +384,7 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
           const p = params as Record<string, unknown>
           if (p.action === "open") {
             if (opts.ownTurnError) throw opts.ownTurnError
+            openedAs.push(String(p.memberId))
             opens += 1
             return { deliveryId: `dlv_${String(opens)}`, turnId: `turn_${String(opens)}`, authenticateToken: token }
           }
@@ -392,6 +397,7 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       slug,
       label: slug,
       roster: opts.roster ?? makeRoster([{ seat: "@xpilot/pm", memberId: "mem_xpilot" }]),
+      ...(opts.bindings === undefined ? {} : { bindings: { all: () => opts.bindings ?? [] } }),
       linkUp: () => opts.linkUp ?? true,
       ownTurn,
       doorUrl: `https://hightea.example/mcp/${workspaceId}`,
@@ -407,7 +413,7 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
         }
       },
     }
-    return { reader, logs, token, getOpens: () => opens, timers }
+    return { reader, logs, token, getOpens: () => opens, openedAs, timers }
   }
 
   it("refuses every unjoined, unmapped, ambiguous, unknown-team, link-down, empty-seat-file, and budget-exhausted case loudly", async () => {
@@ -641,5 +647,79 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       warnSpy.mockRestore()
       cleanup()
     }
+  })
+
+  it("reads as the member Hightea bound to a seat the seat file does not list, and names the refusal with no binding", async () => {
+    const doors: Array<{ tool: string; auth: string }> = []
+    const moved = makeMockReader({
+      roster: makeRoster([{ seat: "@cpo/hightea", memberId: "mem_cpo" }]),
+      bindings: [{ memberId: "mem_dev7", nativeAgentId: "@dev/7" }],
+      token: "own_turn_bearer_for_moved_seat",
+      doorHandler: (tool, _args, auth) => {
+        doors.push({ tool, auth })
+        return {
+          status: 200,
+          body: {
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              structuredContent: {
+                rooms: [{ id: "r-1", slug: "the-room", kind: "room", name: "The room", lastMessageAt: null }],
+              },
+            },
+          },
+        }
+      },
+    })
+
+    // Team given: the seat file has no @dev/7 entry, the binding does.
+    const byTeam = await readHighteaChat("@dev/7", { op: "rooms", team: "bearlymade" }, [moved.reader])
+    expect(byTeam).toMatchObject({ ok: true, op: "rooms", seat: "@dev/7", memberId: "mem_dev7" })
+    // Team omitted: the same fallback selects the one joined team.
+    const byAny = await readHighteaChat("@dev/7", { op: "rooms" }, [moved.reader])
+    expect(byAny).toMatchObject({ ok: true, op: "rooms", seat: "@dev/7", memberId: "mem_dev7" })
+    // The read ran as the bound member over that member's own-turn route, never as the caller's name; the second read
+    // reuses that own turn.
+    expect(moved.openedAs).toEqual(["mem_dev7"])
+    expect(doors.map((d) => d.tool)).toEqual(["room_list", "room_list"])
+    expect(doors[0]!.auth).toBe("Bearer own_turn_bearer_for_moved_seat")
+    // Custody holds: the bearer never appears in an answer.
+    expect(JSON.stringify(byTeam)).not.toContain("own_turn_bearer_for_moved_seat")
+
+    // No seat-file entry and no binding: refused by name, and no own turn is opened to guess one.
+    const unbound = makeMockReader({
+      roster: makeRoster([{ seat: "@cpo/hightea", memberId: "mem_cpo" }]),
+      bindings: [],
+    })
+    expect(await readHighteaChat("@dev/12", { op: "rooms" }, [unbound.reader])).toMatchObject({
+      ok: false,
+      code: "AHP_SEAT_NOT_MAPPED",
+    })
+    expect(await readHighteaChat("@dev/12", { op: "rooms", team: "bearlymade" }, [unbound.reader])).toMatchObject({
+      ok: false,
+      code: "AHP_SEAT_NOT_MAPPED",
+    })
+    expect(unbound.openedAs).toEqual([])
+
+    // An empty seat file is no refusal when the binding names the member (the moved-seat case at its narrowest).
+    const emptyFile = makeMockReader({
+      roster: makeRoster([]),
+      bindings: [{ memberId: "mem_dev7", nativeAgentId: "@dev/7" }],
+    })
+    expect(await readHighteaChat("@dev/7", { op: "rooms" }, [emptyFile.reader])).toMatchObject({
+      ok: true,
+      memberId: "mem_dev7",
+    })
+
+    // The seat roster's own member wins over a binding that disagrees; a binding never rebinds a listed seat.
+    const listed = makeMockReader({
+      roster: makeRoster([{ seat: "@dev/7", memberId: "mem_from_roster" }]),
+      bindings: [{ memberId: "mem_from_binding", nativeAgentId: "@dev/7" }],
+    })
+    expect(await readHighteaChat("@dev/7", { op: "rooms" }, [listed.reader])).toMatchObject({
+      ok: true,
+      memberId: "mem_from_roster",
+    })
+    expect(listed.openedAs).toEqual(["mem_from_roster"])
   })
 })

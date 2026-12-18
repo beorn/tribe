@@ -301,9 +301,10 @@ export function registerAgentShare(tables: HostTables, options: () => AgentShare
 /**
  * Replace the store with an initialize's `agentBindings` (absent: the Gateway sent none, the empty set). A list this
  * host cannot read refuses the initialize COMPUTER_AGENT_RECONCILIATION_INVALID, as ahpd-ext-hi does, and changes
- * nothing. Only bindings to a seat the seat file lists now are kept (@cto/hightea, as ahpd-ext-hi reconcile drops an
- * unknown target): the rest are said in one line and never stored, so a seat added later under the same name does not
- * inherit that member; its owner shares it again. A local alias binds nothing and is said.
+ * nothing. Bindings to a seat the seat file lists now are kept (@cto/hightea, as ahpd-ext-hi reconcile drops an unknown
+ * target). A binding to an agent that is a live session here now is also kept, though this team's seat file does not
+ * list it. The rest are said in one line and never stored, so a seat added later under the same name does not
+ * inherit that member once its session is gone; its owner shares it again. A local alias binds nothing and is said.
  *
  * pmr-1211-J LOW 1: while the seat file does not read (`roster.reading().state` is not "ok"; a daemon that started with
  * it missing or invalid has no seats at all), the set is kept whole, since filtering it against no seats would persist
@@ -312,7 +313,7 @@ export function registerAgentShare(tables: HostTables, options: () => AgentShare
  */
 export function reconcileAgentBindings(
   raw: unknown,
-  options: Omit<AgentShareOptions, "presence" | "roster"> & {
+  options: Omit<AgentShareOptions, "roster"> & {
     readonly roster: SeatRoster & { reading?(): { readonly state: string } }
   },
 ): { readonly unfiltered: boolean } {
@@ -339,24 +340,33 @@ export function reconcileAgentBindings(
   return { unfiltered: false }
 }
 
-/** The bindings to a seat the seat file lists now; the rest are said in one line. */
 function listedBindings(
   bindings: readonly AgentBinding[],
-  options: Pick<AgentShareOptions, "roster" | "log">,
+  options: Pick<AgentShareOptions, "roster" | "log" | "presence">,
 ): readonly AgentBinding[] {
-  const kept = bindings.filter((binding) => options.roster.bySeat(binding.nativeAgentId) !== undefined)
+  const live = new Set(options.presence())
+  const kept = bindings.filter(
+    (binding) => options.roster.bySeat(binding.nativeAgentId) !== undefined || live.has(binding.nativeAgentId),
+  )
   const dropped = bindings.filter((binding) => !kept.includes(binding))
   if (dropped.length > 0) {
     options.log(
       "error",
-      `ahp-host: LOCAL_AGENT_UNKNOWN: dropped ${String(dropped.length)} binding(s) Hightea sent for seats the seat file does not list: ${dropped.map((binding) => `${binding.memberId}→${binding.nativeAgentId}`).join(", ")}; those members are not ready on this host until shared again`,
+      `ahp-host: LOCAL_AGENT_UNKNOWN: dropped ${String(dropped.length)} binding(s) Hightea sent for seats the seat file does not list and this host runs no session for: ${dropped.map((binding) => `${binding.memberId}→${binding.nativeAgentId}`).join(", ")}; those members are not ready on this host until shared again`,
+    )
+  }
+  const unlisted = kept.filter((binding) => options.roster.bySeat(binding.nativeAgentId) === undefined)
+  if (unlisted.length > 0) {
+    options.log(
+      "info",
+      `ahp-host: kept ${String(unlisted.length)} binding(s) for live sessions the seat file does not list: ${unlisted.map((binding) => `${binding.memberId}→${binding.nativeAgentId}`).join(", ")}; they read as their member and route nothing`,
     )
   }
   return kept
 }
 
 /** pmr-1211-J LOW 1: on the seat file's first good read after an unfiltered reconcile, drop what it does not list. */
-export function dropUnlistedBindings(options: Omit<AgentShareOptions, "presence">): void {
+export function dropUnlistedBindings(options: AgentShareOptions): void {
   const held = options.store.all()
   const kept = listedBindings(held, options)
   if (kept.length !== held.length) options.store.replace(kept)

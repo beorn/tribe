@@ -49,6 +49,8 @@ export interface SeatLane {
   readonly current: () => LoadedSeatRoster | undefined
   /** An initialize's agentBindings replace the store whole (the plugin's link calls it); refuses by name. */
   readonly reconcileBindings: (raw: unknown) => void
+  /** This team's Hightea bindings store; undefined before the roster is built. */
+  readonly bindings: BindingStore | undefined
   /** The members the proof aliases: seat-file members a seat serves now, minus every bound member; sorted, once each. */
   readonly aliasMembers: () => readonly string[]
   /** #44895: send throttled agents-changed notices on roster changes while the link is up. */
@@ -102,7 +104,7 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
       seats.onChange(() => {
         if (!unfiltered || seats.reading().state !== "ok") return
         unfiltered = false
-        dropUnlistedBindings({ store, roster: seats, log: say })
+        dropUnlistedBindings({ store, roster: seats, presence, log: say })
       })
       return roster
     },
@@ -120,8 +122,11 @@ export function seatLane(options: SeatLaneOptions): SeatLane {
       (tables) => registerAgentShare(tables, () => ({ ...started(), presence, log: say, localAgents })),
     ],
     current: () => roster,
+    get bindings() {
+      return bindings
+    },
     reconcileBindings: (raw) => {
-      unfiltered = reconcileAgentBindings(raw, { ...started(), log: say }).unfiltered
+      unfiltered = reconcileAgentBindings(raw, { ...started(), presence, log: say }).unfiltered
     },
     aliasMembers: () => {
       const { store, roster: seats } = started()
