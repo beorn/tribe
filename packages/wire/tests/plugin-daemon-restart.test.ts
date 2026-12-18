@@ -660,6 +660,14 @@ process.exit(await child.exited)
 
   beforeEach(() => {
     vi.spyOn(console, "error").mockImplementation(() => {})
+    // These tests stop the daemon on purpose, so this process's own client may see its connection reset; any other
+    // warning still reaches the suite's console check.
+    const before = console.warn
+    const forward = vi.isMockFunction(before) ? before.getMockImplementation() : before.bind(console)
+    vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      if (args.some((arg) => typeof arg === "string" && arg.includes("ECONNRESET"))) return
+      forward?.(...args)
+    })
     tmpDir = mkdtempSync(join(tmpdir(), "tribe-plugin-restart-"))
     socketPath = join(tmpDir, "tribe.sock")
   })
