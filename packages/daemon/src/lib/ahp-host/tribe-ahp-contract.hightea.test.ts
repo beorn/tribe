@@ -26,6 +26,7 @@ import { afterAll, describe, expect, test } from "vitest"
 import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
 import { HostRefusal, type SeatRoster, type SeatWaker } from "./contract.ts"
 import { createMcpReplyPoster } from "./reply-poster.ts"
+import { signedPostBytes as signedAskBytes } from "./signed-asks.ts"
 import { agentsListResult, registerAgentsList } from "./agents-list.ts"
 import { agentShareInput, parseAgentBindings } from "./bindings.ts"
 import { registerLinkRows } from "./index.ts"
@@ -71,6 +72,7 @@ const HIGHTEA_SYMBOLS = [
   "ComputerInstallationChallengeSchema",
   "ComputerInstallationProofSchema",
   "computerInstallationProofBytes",
+  "agentWakersBytes",
   "ComputerAgentShareOperationSchema",
   "COMPUTER_PAIRING_CHANNEL",
   "COMPUTER_AGENT_SHARE_OPERATION",
@@ -108,7 +110,18 @@ function checkoutHightea(): string {
   try {
     execFileSync("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", repository, directory])
     execFileSync("git", ["switch", "--quiet", "--detach", HEAD], { cwd: directory })
-    execFileSync("bun", ["install", "--frozen-lockfile", "--prefer-offline", "--ignore-scripts"], { cwd: directory })
+    const packages = ["@hi/ahp-ext", "@hicloud-cf/chat", "@hicloud-cf/team"]
+    execFileSync(
+      "bun",
+      [
+        "install",
+        "--frozen-lockfile",
+        "--prefer-offline",
+        "--ignore-scripts",
+        ...packages.map((name) => `--filter=${name}`),
+      ],
+      { cwd: directory },
+    )
   } catch (error) {
     remove()
     throw new Error(`tribe-ahp contract: failed to prepare Hightea ${HEAD} from ${repository}; ${CURE}`, {
@@ -141,6 +154,7 @@ if (missing.length > 0) {
   )
 }
 type Hightea = {
+  agentWakersBytes: (fields: typeof listing) => Uint8Array
   parseHostActionNotification: (input: unknown) => {
     channel: string
     action: { type: string; turnId?: string; part?: { error: { errorType: string } } }
@@ -463,6 +477,18 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
  * host (the chat its snapshot named, the tools server listSessions reported) and the placeholders are filled in; every
  * other field is the recorded one. Each answer and each action the host sends back is read with Hightea's own reader.
  */
+const listing = {
+  workspaceId: "ws_contract",
+  agentMemberId: "m_agent",
+  wakers: ["m_ana", "m_bo"],
+  version: 2,
+  issuedAt: "2026-12-14T00:00:00.000Z",
+}
+test("agent-wakers@1 signs the whole list in method, target, members, version and time order", () => {
+  const expected = JSON.stringify({ v: 1, method: "x-hh/agentWakers/apply", ...listing })
+  expect(Buffer.from(hi.agentWakersBytes(listing)), at("signed list bytes")).toEqual(Buffer.from(expected))
+})
+
 describe("#44360: the installation proof is what Hightea's Gateway attests", () => {
   // The Gateway's challenge as gateway.ts sends it on initialize: the connection id, its workspace and the host.
   const challenge = { challenge: "conn-7f3a", workspaceId: "ws_contract", hostId: "host_contract" }
@@ -791,11 +817,13 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
         createdAt: args.sig.createdAt,
       }
       const { signedPostBytes } = (await importHightea(signedPost)) as {
-        signedPostBytes?: (value: typeof fields) => Uint8Array
+        signedPostBytes?: typeof signedAskBytes
       }
       if (typeof signedPostBytes !== "function") {
         throw new Error(at(`${signedPost} no longer exports signedPostBytes; ${CURE}`))
       }
+      const ask = { ...fields, body: "Question · café?", attachmentIds: ["b", "a"] }
+      expect(Buffer.from(signedAskBytes(ask)), at("signed ask bytes")).toEqual(Buffer.from(signedPostBytes(ask)))
       const signature = Buffer.from(args.sig.signature, "base64url")
       expect(verify(null, signedPostBytes(fields), publicKey, signature), at("the selected agent's signed reply")).toBe(
         true,
