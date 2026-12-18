@@ -356,7 +356,7 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     workspaceId?: string
     slug?: string
     roster?: SeatRoster
-    /** #45350: Hightea's bindings, as bindings.ts holds them for a seat the seat file does not list. */
+    /** Hightea's bindings as bindings.ts holds them. */
     bindings?: Array<{ memberId: string; nativeAgentId: string }>
     linkUp?: boolean
     token?: string
@@ -372,7 +372,7 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     const token = opts.token ?? "secret_bearer_token_do_not_leak_44921"
     const timers = new FakeTimers()
     const logs: string[] = []
-    /** Every member id an own turn was opened for, in order (#45350: the member the read ran as). */
+    /** Every member id an own turn was opened for, in order. */
     const openedAs: string[] = []
     let opens = 0
     const ownTurn = createOwnTurnClient({
@@ -649,11 +649,6 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     }
   })
 
-  /**
-   * #45350 (@cto/hightea ruling (b)): a seat the seat file does not list (a moved seat) keeps the Hightea member
-   * Hightea bound to it, and reads over that member's authenticated route; a seat Hightea holds no binding for is refused
-   * by name. The seat file is never written and no identity or grant changes: selection is the existing binding alone.
-   */
   it("reads as the member Hightea bound to a seat the seat file does not list, and names the refusal with no binding", async () => {
     const doors: Array<{ tool: string; auth: string }> = []
     const moved = makeMockReader({

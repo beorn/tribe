@@ -30,7 +30,7 @@ export const UNTRUSTED_MESSAGE_CLOSE = "<<< end untrusted chat message >>>"
 
 export const HIGHTEA_CHAT_READ_TOOL = "hightea.chat.read"
 
-/** #45350: Hightea's bindings (bindings.ts) as the team's store holds them, read at call time. */
+/** Hightea's bindings as this team's store holds them. */
 export interface ChatReaderBindings {
   all(): readonly AgentBinding[]
 }
@@ -40,10 +40,7 @@ export interface ActiveChatReader {
   readonly slug?: string
   readonly label: string
   readonly roster: SeatRoster
-  /**
-   * #45350 (@cto/hightea ruling (b)): a seat the seat file does not list (a moved seat) keeps the Hightea member Hightea
-   * bound to it and reads as that member; absent, only the seat file's seats can read.
-   */
+  /** The team's Hightea bindings; a seat the seat file does not list reads as its bound member. */
   readonly bindings?: ChatReaderBindings
   readonly linkUp: () => boolean
   readonly ownTurn: OwnTurnClient
@@ -296,11 +293,6 @@ async function callMcpTool(
   return { ok: true, value: payload.value }
 }
 
-/**
- * #45350: the Hightea member a seat reads as — the seat file's own member first, else the member Hightea bound to that
- * seat (bindings.ts), so a moved seat keeps its member and its authenticated host. Never a guess: no entry in either is
- * undefined, and the caller refuses by name.
- */
 function memberOfSeat(reader: ActiveChatReader, caller: string): string | undefined {
   const own = reader.roster.bySeat(caller)?.memberId?.trim()
   if (own !== undefined && own !== "") return own

@@ -302,9 +302,8 @@ export function registerAgentShare(tables: HostTables, options: () => AgentShare
  * Replace the store with an initialize's `agentBindings` (absent: the Gateway sent none, the empty set). A list this
  * host cannot read refuses the initialize COMPUTER_AGENT_RECONCILIATION_INVALID, as ahpd-ext-hi does, and changes
  * nothing. Bindings to a seat the seat file lists now are kept (@cto/hightea, as ahpd-ext-hi reconcile drops an unknown
- * target). #45350: so is a binding to an agent that is a live session here right now, even though this team's seat file
- * does not list it — the moved seat that keeps the Hightea member Hightea bound to it and reads its chats as that member
- * (chat-read.ts). The rest are said in one line and never stored, so a seat added later under the same name does not
+ * target). A binding to an agent that is a live session here now is also kept, though this team's seat file does not
+ * list it. The rest are said in one line and never stored, so a seat added later under the same name does not
  * inherit that member once its session is gone; its owner shares it again. A local alias binds nothing and is said.
  *
  * pmr-1211-J LOW 1: while the seat file does not read (`roster.reading().state` is not "ok"; a daemon that started with
@@ -341,10 +340,6 @@ export function reconcileAgentBindings(
   return { unfiltered: false }
 }
 
-/**
- * The bindings to keep: a seat the seat file lists now, or (#45350) a live session this team's seat file does not list —
- * the moved seat that keeps reading as its bound member. The rest are said in one line.
- */
 function listedBindings(
   bindings: readonly AgentBinding[],
   options: Pick<AgentShareOptions, "roster" | "log" | "presence">,

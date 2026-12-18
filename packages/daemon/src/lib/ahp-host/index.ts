@@ -177,7 +177,7 @@ export interface TeamLane {
   readonly registrations?: readonly HostRegistration[]
   /** #40107: an initialize's agentBindings, handed on by the team's link (seat-lane.ts reconcileBindings). */
   readonly reconcileBindings?: (agentBindings: unknown) => void
-  /** #45350: the team's Hightea bindings; a seat the seat file does not list reads as its bound member. */
+  /** The team's Hightea bindings; a seat the seat file does not list reads as its bound member. */
   readonly bindings?: ChatReaderBindings
   /**
    * #40107: the members the installation proof aliases (seat-lane.ts aliasMembers), read by the link after the bindings
@@ -794,7 +794,6 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         log: teamLog,
         ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
       })
-      // #45350: a moved seat the seat file does not list reads as the member Hightea bound to it.
       const readerBindings = lane?.bindings
       withdrawChatRead = publishChatReader({
         workspaceId: record.workspaceId,

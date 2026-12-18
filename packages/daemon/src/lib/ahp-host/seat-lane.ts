@@ -49,7 +49,7 @@ export interface SeatLane {
   readonly current: () => LoadedSeatRoster | undefined
   /** An initialize's agentBindings replace the store whole (the plugin's link calls it); refuses by name. */
   readonly reconcileBindings: (raw: unknown) => void
-  /** #45350: this team's Hightea bindings store; undefined before the roster is built. */
+  /** This team's Hightea bindings store; undefined before the roster is built. */
   readonly bindings: BindingStore | undefined
   /** The members the proof aliases: seat-file members a seat serves now, minus every bound member; sorted, once each. */
   readonly aliasMembers: () => readonly string[]
