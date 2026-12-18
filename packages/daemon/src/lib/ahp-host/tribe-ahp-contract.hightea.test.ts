@@ -110,7 +110,18 @@ function checkoutHightea(): string {
   try {
     execFileSync("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", repository, directory])
     execFileSync("git", ["switch", "--quiet", "--detach", HEAD], { cwd: directory })
-    execFileSync("bun", ["install", "--frozen-lockfile", "--prefer-offline", "--ignore-scripts"], { cwd: directory })
+    const packages = ["@hi/ahp-ext", "@hicloud-cf/chat", "@hicloud-cf/team"]
+    execFileSync(
+      "bun",
+      [
+        "install",
+        "--frozen-lockfile",
+        "--prefer-offline",
+        "--ignore-scripts",
+        ...packages.map((name) => `--filter=${name}`),
+      ],
+      { cwd: directory },
+    )
   } catch (error) {
     remove()
     throw new Error(`tribe-ahp contract: failed to prepare Hightea ${HEAD} from ${repository}; ${CURE}`, {
