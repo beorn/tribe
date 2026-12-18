@@ -216,10 +216,10 @@ describe("planInstall", () => {
     rmSync(root, { recursive: true, force: true })
   })
 
-  test("adds all four hooks when settings.json doesn't exist", () => {
+  test("adds every installed hook when settings.json doesn't exist", () => {
     const plan = planInstall(env)
     expect(plan.settingsExists).toBe(false)
-    expect(plan.hooks).toHaveLength(4)
+    expect(plan.hooks).toHaveLength(TRIBE_HOOK_EVENTS.length)
     for (const h of plan.hooks) {
       expect(h.action).toBe("add")
       expect(h.command).toContain(TRIBE_HOOK_MARKER)
