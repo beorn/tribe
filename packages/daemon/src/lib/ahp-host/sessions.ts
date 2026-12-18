@@ -108,6 +108,10 @@ export interface SessionHostOptions {
   readonly workspaceId?: string
   /** #45361: the owner-approved keys this host verifies signed wakes against; absent enrols none. */
   readonly trustedKeys?: () => readonly TrustedKey[]
+  /** #45361: this registration is configured for signed verification, so an empty key set still refuses a signed wake. */
+  readonly signedAsksConfigured?: () => boolean
+  /** Told when a wake is refused because its signer isn't trusted here, so a waiting browser gets this host's answer. */
+  readonly untrusted?: () => void
   /** Absent: a finishTurn with reply text is refused AHP_REPLY_POST_UNWIRED. */
   readonly poster?: ReplyPoster
   /**
@@ -725,7 +729,12 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     ) {
       return unsigned("the wake has missing or invalid triggering message ids")
     }
-    if (!room.ok) return unsigned(`the triggering messages could not be read (${room.code})`)
+    // #45796 (@fixer/hightea fb9e2cf5): the sender reads this line under their message, so it says plainly what failed.
+    if (!room.ok) {
+      return unsigned(
+        `${seat.seat} couldn't read this chat to check your message, because the read failed (${room.code}), not because the chat is empty; please send it again`,
+      )
+    }
     const admitted: string[] = []
     for (const triggerId of triggeringMessageIds) {
       const trigger = room.messages.find((message) => message.id === triggerId)
@@ -852,9 +861,10 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     const dispatch = { deliveryId, retryable: false }
     const trustedKeys = options.trustedKeys?.() ?? []
-    if (trustedKeys.length > 0) {
+    if (trustedKeys.length > 0 || options.signedAsksConfigured?.() === true) {
       const check = checkTriggers(turn, meta.triggeringMessageIds, room, trustedKeys)
       if (!check.ok) {
+        if (check.code === "ROOM_ASKS_UNTRUSTED") options.untrusted?.()
         endTracking(turn, check.code, false)
         say("error", check.code, `delivery ${deliveryId}: ${check.why}; wake refused`)
         ctx.notify("action", turnErrorAction(ids, Math.max(0, now() - startedAtMs), check.code, check.why))

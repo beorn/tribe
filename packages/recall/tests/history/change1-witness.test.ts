@@ -46,6 +46,7 @@ describe("Change 1 Witness Tests (CTO Ruling 2026-09-22)", () => {
 
     dbPath = join(tempDir, "test.db")
     process.env.RECALL_DB_PATH = dbPath
+    writeFileSync(dbPath, "", { mode: 0o600 })
     db = new Database(dbPath)
     initSchema(db)
   })
@@ -580,15 +581,14 @@ if (args[0] === "transcript" && args[1] === "list") {
   })
 
   // --------------------------------------------------------------------------
-  // Item 5: cmdIndex prints skipped sessions older than 180 days
   // --------------------------------------------------------------------------
-  test("Item 5: cmdIndex prints '(skipped N sessions older than 180 days)' when skippedOld > 0", async () => {
+  test("Item 5: cmdIndex prints '(skipped N sessions older than 42 days)' when skippedOld > 0", async () => {
     process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = "1"
     const proj = join(projectsDir, "proj-old")
     mkdirSync(proj, { recursive: true })
     const oldFile = join(proj, "old-session.jsonl")
     const now = Date.now()
-    const oldMtimeMs = now - 181 * 24 * 60 * 60 * 1000 // 181 days old
+    const oldMtimeMs = now - 43 * 24 * 60 * 60 * 1000
     writeFileSync(
       oldFile,
       JSON.stringify({
@@ -608,7 +608,7 @@ if (args[0] === "transcript" && args[1] === "list") {
 
     try {
       await cmdIndex({ incremental: true })
-      expect(logs.some((l) => l.includes("(skipped 1 sessions older than 180 days)"))).toBe(true)
+      expect(logs.some((l) => l.includes("(skipped 1 sessions older than 42 days)"))).toBe(true)
     } finally {
       logSpy.mockRestore()
     }
@@ -904,6 +904,7 @@ if (args[0] === "transcript" && args[1] === "list") {
   // Item 3(b) (Chief Ruling): Non-migrate openers refuse before SCHEMA; explicit migrate command migrates
   // --------------------------------------------------------------------------
   function createRealV2Fixture(dbPath: string): void {
+    writeFileSync(dbPath, "", { mode: 0o600 })
     const fixtureDb = new Database(dbPath)
     for (const sql of [
       `

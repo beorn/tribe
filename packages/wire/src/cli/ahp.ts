@@ -213,7 +213,7 @@ async function readViaAgentsHostDoor(params: Record<string, unknown>): Promise<R
         : { ...bounded, ...(params.messageId === undefined ? {} : { messageId: params.messageId }) }
   const answer = await callHostDoor(tool, toolArgs)
   if (!answer.ok) return { error: answer.detail, code: answer.code }
-  return readAnswer(op, answer.value)
+  return readAnswer(op, answer.value, params.limit === 1)
 }
 
 /** Returns the exit code. */

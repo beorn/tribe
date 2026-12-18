@@ -660,6 +660,12 @@ process.exit(await child.exited)
 
   beforeEach(() => {
     vi.spyOn(console, "error").mockImplementation(() => {})
+    const before = console.warn
+    const toSuiteCheck = vi.isMockFunction(before) ? before.getMockImplementation() : before.bind(console)
+    vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      const ownClientSawDaemonStop = args.some((arg) => typeof arg === "string" && arg.includes("ECONNRESET"))
+      if (!ownClientSawDaemonStop) toSuiteCheck?.(...args)
+    })
     tmpDir = mkdtempSync(join(tmpdir(), "tribe-plugin-restart-"))
     socketPath = join(tmpDir, "tribe.sock")
   })

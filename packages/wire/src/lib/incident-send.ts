@@ -2,7 +2,7 @@
  * Shared service message sender and alert transport types (#31086):
  * - Plain `type: "request"` / `type: "notify"` delivery over the single `tribeDaemonCalls` / held session transport
  *   (no Wire `--incident`).
- * - Pure alert send/read/session types shared by Hab's local alert store (`@ag/cli/local-alert-store`) and
+ * - Pure alert send/read/session types shared by Hab's local alert store (`tribe-wire/lib/local-alert-store`) and
  *   `incident-reconciler.ts`.
  */
 import { createHash, randomUUID } from "node:crypto"
@@ -86,7 +86,7 @@ export type TribeIncidentSendOptions = Readonly<{
   maxReconnects?: number
 }>
 
-/** Local alert transport function types (implemented by `@ag/cli/local-alert-store`). */
+/** Local alert transport function types (implemented by `tribe-wire/lib/local-alert-store`). */
 export type TribeIncidentSendFn = (
   send: TribeIncidentSend,
   options?: TribeIncidentSendOptions,

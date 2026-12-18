@@ -27,6 +27,16 @@ const SALIENT = "what did we decide about km-storage-sync layering?"
 // e1ecf2f0 (2026-09-23) every hook recall searched no vault and said nothing (probe: 7 vault hits in-thread, 0
 // through the Worker). The vault now rides the call (@cto 456e6e77).
 describe("the vault rides the recall call, so the deadline Worker searches it", () => {
+  test("the prompt call asks for 7d; the vault call does not (45136)", async () => {
+    const seen: (string | undefined)[] = []
+    const recall = (async (_q: string, o: { since?: string }) => (seen.push(o.since), { results: [] })) as never
+    await runInjectDelta(SALIENT, createMemorySeenStore(), {
+      vaultDb: "/v/.km2/index.db",
+      deps: { recall, ensureProjectSourcesIndexed: () => {}, deriveVaultAnchor: () => ({ query: "q" }) as never },
+    })
+    expect(seen).toEqual([undefined, "7d"])
+  })
+
   test("hook-mode recall through the real Worker returns the hit of the vault the call names", async () => {
     const dir = mkdtempSync(join(realpathSync(tmpdir()), "recall-deadline-vault-"))
     const recall = createDeadlineRecall({ deadlineMs: 10_000, workerUrl: IN_MEMORY })

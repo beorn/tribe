@@ -24,8 +24,6 @@ export const GITHUB_WATCHLIST_INCIDENT_EMITTER = "github"
 export const GITHUB_WATCHLIST_INCIDENT_SUBJECT = "watchlist"
 export const GITHUB_WATCHLIST_INCIDENT_CONDITION = "poll-failed"
 export const GITHUB_WATCHLIST_OPERATOR_SEAT = "@chief/chat"
-/** Raise when under this share of the observed limit (60 anonymous calls an hour: under 6). */
-export const GITHUB_RATE_LIMIT_LOW_FRACTION = 0.1
 /**
  * Pause when GitHub sends no usable reset header (#44339): three poll intervals. When a reset
  * header exists it governs instead — backing off to anything shorter re-hits the same window.
@@ -615,8 +613,6 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
       if (report.warn) options.log?.warn?.(report.warn)
       if (report.info) options.log?.info?.(report.info)
 
-      const lowThreshold = Math.ceil((observedTotal ?? 60) * GITHUB_RATE_LIMIT_LOW_FRACTION)
-      const lowQuota = minRemaining !== undefined && minRemaining < lowThreshold
       if (unpolledLine !== null) {
         // Raised above (one incident per edge); never cleared while such an entry remains.
       } else if (report.warn !== null) {
@@ -624,13 +620,6 @@ export function createWatchlistPoller(options: WatchlistPollerOptions): Watchlis
           ? `github watchlist ${rateLimit.kind} rate limit hit`
           : `github watchlist poll failed (${errors.length}/${items.length})`
         raiseIncident(summary, report.warn)
-      } else if (lowQuota) {
-        const totalLabel = observedTotal !== undefined ? `/${observedTotal}` : ""
-        const warnLine =
-          `github watchlist: X-RateLimit-Remaining low (${minRemaining}${totalLabel}, threshold ${lowThreshold}) — ` +
-          `raising incident before hitting 0`
-        options.log?.warn?.(warnLine)
-        raiseIncident(`github rate limit low (${minRemaining}${totalLabel} remaining)`, warnLine)
       } else if (errors.length === 0) {
         clearIncidentIfOpen(report.info ?? "github watchlist: recovered — all watched items polling clean")
       }

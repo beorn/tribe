@@ -86,6 +86,8 @@ export type ClientSession = {
   protocolVersion?: number | null
   /** Accepted declaration for this transport; pending sockets have none. */
   readonly delivery?: "push" | "pull"
+  /** Declared at register: this client puts a message's text in front of its agent. Absent means it does not. */
+  readonly showsText?: boolean
 }
 
 export interface ClientRegistry {
@@ -96,6 +98,8 @@ export interface ClientRegistry {
   setTransportDelivery(connId: string, delivery: "push" | "pull"): void
   clearTransports(): void
   getSessionDelivery(sessionId: string): "push" | "pull"
+  /** True only while a live push transport of this session declares that it shows message text. */
+  sessionShowsText(sessionId: string): boolean
   isPushTransport(connId: string): boolean
   /** Synchronous, DB-free lifecycle signal; the composing listener owns persistence. */
   onTransportsChanged(listener: (sessionId: string) => void): () => void
@@ -203,6 +207,14 @@ export function withClientRegistry<T extends BaseTribe>(): (t: T) => T & WithCli
           if (client.ctx.sessionId === sessionId && registry.isPushTransport(connId)) return "push"
         }
         return "pull"
+      },
+      sessionShowsText(sessionId) {
+        for (const [connId, client] of clients) {
+          if (client.ctx.sessionId === sessionId && client.showsText === true && registry.isPushTransport(connId)) {
+            return true
+          }
+        }
+        return false
       },
       isPushTransport(connId) {
         const client = clients.get(connId)

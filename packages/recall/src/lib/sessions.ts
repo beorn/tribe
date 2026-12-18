@@ -7,7 +7,7 @@ import * as path from "path"
 import * as fs from "fs"
 import * as readline from "readline"
 import { getDb, closeDb, PROJECTS_DIR, getAllSessionTitles, getSessionTitle, getSession } from "../history/db"
-import { rebuildIndex, findSessionFiles } from "../history/indexer"
+import { rebuildIndex, findSessionFiles, INDEX_WINDOW_DAYS } from "../history/indexer"
 import type { JsonlRecord } from "../history/types"
 import { THIRTY_DAYS_MS, formatBytes, displayProjectPath, matchProjectGlob } from "./format"
 import { findSessionTranscriptById } from "./session-discovery"
@@ -86,7 +86,7 @@ export async function cmdIndex(opts: {
     }
 
     console.log(opts.incremental ? "Updating session index..." : "Building session index...")
-    console.log("(indexing sessions from the last 180 days)\n")
+    console.log(`(indexing sessions from the last ${INDEX_WINDOW_DAYS} days)\n`)
 
     let lastProgressUpdate = 0
     const result = await rebuildIndex(db, {
@@ -168,7 +168,7 @@ export async function cmdIndex(opts: {
       console.log(`  ${result.claudeMd.toLocaleString()} CLAUDE.md files`)
     }
     if (result.skippedOld > 0) {
-      console.log(`  (skipped ${result.skippedOld} sessions older than 180 days)`)
+      console.log(`  (skipped ${result.skippedOld} sessions older than ${INDEX_WINDOW_DAYS} days)`)
     }
     if (result.claudeSkipped !== undefined && result.claudeSkipped > 0) {
       console.log(`  (skipped ${result.claudeSkipped} unchanged Claude sessions)`)

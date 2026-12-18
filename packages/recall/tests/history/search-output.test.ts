@@ -271,6 +271,7 @@ describe("recall search output", () => {
     try {
       seedMessage("sincewindowneedle")
       setIndexMeta(getDb(), "last_rebuild", new Date().toISOString())
+      writeFileSync(dbPath, "", { mode: 0o600 })
       getDb().prepare("VACUUM INTO ?").run(dbPath)
       const run = (since: string, flags: string[]) =>
         runRecallCli(["sincewindowneedle", "--since", since, "--json", ...flags], {
@@ -307,6 +308,7 @@ describe("recall search output", () => {
         .prepare("UPDATE messages SET timestamp = CASE WHEN session_id = 'sess-a' THEN ? ELSE ? END")
         .run(until, until + 1)
       setIndexMeta(getDb(), "last_rebuild", new Date().toISOString())
+      writeFileSync(dbPath, "", { mode: 0o600 })
       getDb().prepare("VACUUM INTO ?").run(dbPath)
       const run = (args: string[]) => runRecallCli(args, { ...process.env, RECALL_DB_PATH: dbPath, RECALL_AGENT: "0" })
       const flags = [
@@ -389,6 +391,7 @@ describe("recall search output", () => {
         .prepare("UPDATE messages SET timestamp = ? WHERE uuid = ?")
         .run(Date.now() - 90 * 86400_000, "msg-old")
       setIndexMeta(getDb(), "last_rebuild", "2020-01-01T00:00:00.000Z")
+      writeFileSync(snapshot, "", { mode: 0o600 })
       getDb().prepare("VACUUM INTO ?").run(snapshot)
       const writer = new Database(snapshot)
       writer.run("PRAGMA journal_mode = WAL")
@@ -453,7 +456,7 @@ describe("recall search output", () => {
         }) + "\n",
       )
       const liveControl = join(dir, "live-control.db")
-      writeFileSync(liveControl, before)
+      writeFileSync(liveControl, before, { mode: 0o600 })
       const liveEnv = {
         ...env,
         HOME: liveHome,
@@ -516,9 +519,9 @@ describe("recall search output", () => {
       // Immutable SQLite would ignore either unfinished transaction sidecar.
       for (const suffix of ["-wal", "-journal"]) {
         const unsafe = join(dir, `unsafe${suffix}.db`)
-        writeFileSync(unsafe, before)
+        writeFileSync(unsafe, before, { mode: 0o600 })
         const sidecar = `${unsafe}${suffix}`
-        writeFileSync(sidecar, "unfinished transaction sentinel")
+        writeFileSync(sidecar, "unfinished transaction sentinel", { mode: 0o600 })
         const refused = await run(args, unsafe)
         expect(refused.code).not.toBe(0)
         expect(refused.stderr).toContain(sidecar)
@@ -528,7 +531,7 @@ describe("recall search output", () => {
       const { CURRENT_SCHEMA_VERSION } = await import("../../src/history/db-schema.ts")
       for (const version of [CURRENT_SCHEMA_VERSION - 1, CURRENT_SCHEMA_VERSION + 1]) {
         const wrong = join(dir, `schema-${version}.db`)
-        writeFileSync(wrong, before)
+        writeFileSync(wrong, before, { mode: 0o600 })
         const edit = new Database(wrong)
         edit.run(assertSingleStatement(`PRAGMA user_version = ${version}`))
         edit.close()
@@ -1108,7 +1111,7 @@ describe("recall search output", () => {
         JSON.stringify({
           sessionId: "sess-partialhit",
           type: "user",
-          timestamp: "2026-11-21T12:00:00.000Z",
+          timestamp: "2025-11-21T12:00:00.000Z",
           message: { role: "user", content: "partialhitneedle survives a partial refresh" },
         }) + "\n",
         "utf8",
@@ -1144,7 +1147,9 @@ describe("recall search output", () => {
       )
       const env = { ...baseEnv, AG_BIN: agStub }
 
-      const json = await runRecallCli(["partialhitneedle", "--raw", "--json", "-i", "m"], env)
+      // The fixed transcript must remain a hit outside the default 30-day window.
+      const args = ["partialhitneedle", "--raw", "-i", "m", "--since", "all"]
+      const json = await runRecallCli([...args, "--json"], env)
       const payload = JSON.parse(json.stdout) as {
         provenance: string
         total: number | null
@@ -1156,7 +1161,7 @@ describe("recall search output", () => {
       expect(payload.total).not.toBeNull()
       expect(json.code, json.stderr).toBe(0)
 
-      const human = await runRecallCli(["partialhitneedle", "--raw", "-i", "m"], env)
+      const human = await runRecallCli(args, env)
       expect(human.code, human.stderr).toBe(0)
       expect(human.stdout).toContain("UNPROVEN (partial refresh")
       expect(human.stdout).not.toMatch(/No matches found/)

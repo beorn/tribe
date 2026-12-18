@@ -290,10 +290,16 @@ export function withDispatcher<
     // stop is pending; retain each pair until the watch transport expires.
     const notifiedSuccessorYields = new WeakMap<ClientSession, Set<string>>()
     // A persisted push row from the previous daemon is not a connected consumer.
-    db.prepare("UPDATE sessions SET delivery = 'pull' WHERE delivery <> 'pull'").run()
-    const persistDelivery = db.prepare("UPDATE sessions SET delivery = ? WHERE id = ?")
+    db.prepare(
+      "UPDATE sessions SET delivery = 'pull', shows_text = 0 WHERE delivery <> 'pull' OR shows_text <> 0",
+    ).run()
+    const persistDelivery = db.prepare("UPDATE sessions SET delivery = ?, shows_text = ? WHERE id = ?")
     const stopDeliveryProjection = registry.onTransportsChanged((sessionId) => {
-      persistDelivery.run(registry.getSessionDelivery(sessionId), sessionId)
+      persistDelivery.run(
+        registry.getSessionDelivery(sessionId),
+        registry.sessionShowsText(sessionId) ? 1 : 0,
+        sessionId,
+      )
     })
     t.scope.defer(stopDeliveryProjection)
     const onActiveClient = hooks.onActiveClient ?? (() => {})
@@ -1631,6 +1637,7 @@ export function withDispatcher<
 
     type ParticipantRegisterFields = {
       readonly delivery: "push" | "pull"
+      readonly showsText: boolean
       readonly filterMode: SessionFilterMode | undefined
       readonly claudeSessionId: string | null
       readonly claudeSessionName: string | null
@@ -1842,6 +1849,7 @@ export function withDispatcher<
         ctx,
         protocolVersion: fields.negotiatedProtocolVersion,
         delivery: fields.delivery,
+        showsText: fields.showsText,
         adapterExitRecord: fields.adapterExitRecord,
         participant: { token, sid, gen },
       })
@@ -2553,6 +2561,7 @@ export function withDispatcher<
         ctx: TribeContext
         protocolVersion: number | null
         delivery: "push" | "pull"
+        showsText: boolean
         adapterExitRecord: string | null
         /** #30968: a participant transport's registered grant; absent for every other class. */
         participant?: ClientSession["participant"]
@@ -2590,6 +2599,7 @@ export function withDispatcher<
         recall: existing.recall,
         protocolVersion: fields.protocolVersion,
         delivery: fields.delivery,
+        showsText: fields.showsText,
         ...(fields.participant === undefined ? {} : { participant: fields.participant }),
       }
       registry.attachTransport(connId, client)
@@ -2746,6 +2756,11 @@ export function withDispatcher<
             if (delivery !== "push" && delivery !== "pull") {
               return makeError(id, -32602, "register delivery must be push or pull")
             }
+            // A client that says nothing shows nothing, so its agent's rows stay unread until the agent fetches them.
+            const showsText = p.showsText ?? false
+            if (typeof showsText !== "boolean") {
+              return makeError(id, -32602, "register showsText must be a boolean")
+            }
             // 24604 (a): the holders this registration displaced by its own authority (takeover, identity precedence,
             // same-pid replacement). registerSession may replace their rows; any other live durable launch keeps its name.
             const displacedSessionIds = new Set<string>()
@@ -2883,6 +2898,7 @@ export function withDispatcher<
             if (identity.kind === "participant") {
               return registerParticipant(id, connId, p, identity, {
                 delivery,
+                showsText,
                 filterMode,
                 claudeSessionId,
                 claudeSessionName,
@@ -3287,6 +3303,7 @@ export function withDispatcher<
                 ctx: holder.ctx,
                 protocolVersion: negotiatedProtocolVersion ?? null,
                 delivery,
+                showsText,
                 adapterExitRecord,
               })
               registry.markTransportConnected(client.ctx.sessionId)
@@ -3777,6 +3794,7 @@ export function withDispatcher<
               ctx: clientCtx,
               protocolVersion: negotiatedProtocolVersion ?? null,
               delivery,
+              showsText,
               adapterExitRecord,
             })
             registry.markTransportConnected(client.ctx.sessionId)
@@ -4027,7 +4045,8 @@ export function withDispatcher<
           case TRIBE_COORD_METHODS.lifecycle:
           case TRIBE_COORD_METHODS.pending:
           case TRIBE_COORD_METHODS.highteaTurnEnd:
-          case TRIBE_COORD_METHODS.highteaChatRead: {
+          case TRIBE_COORD_METHODS.highteaChatRead:
+          case TRIBE_COORD_METHODS.highteaChatPost: {
             const client = clients.get(connId)
             let ctx = client?.ctx ?? daemonCtx
             const sessionlessAuth = Object.hasOwn(p, "idToken")

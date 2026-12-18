@@ -74,7 +74,10 @@ function harness(): Harness {
   for (const ctx of [worker, peer]) {
     registerSession(ctx, ctx.getName(), () => true, null, pid++, "push", dir, null, "claude", null, null)
   }
-  db.prepare("UPDATE sessions SET started_at = ? WHERE id IN ('sess-worker', 'sess-peer')").run(Date.now() - 2 * HOUR)
+  // Both stand for a terminal Claude agent, whose client shows message text (#45845).
+  db.prepare("UPDATE sessions SET started_at = ?, shows_text = 1 WHERE id IN ('sess-worker', 'sess-peer')").run(
+    Date.now() - 2 * HOUR,
+  )
   const base = withClientRegistry()(createBaseTribe({ scope }))
   const { broadcast, registry } = withBroadcast()({ ...base, db, stmts, daemonCtx })
   const writes: string[] = []

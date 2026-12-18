@@ -2,10 +2,9 @@
  * #44360 lane 3 (@cto plan GO condition 7; @cto 0757c4d6 option A): Tribe's AHP host frames, pinned against Hightea's
  * own validators, so a Gateway change to a frame Tribe uses fails here.
  *
- * Cross-repo by name: this test reads the Hightea checkout at HIGHTEA_ROOT (default /hh/hightea) and imports, by path,
- * only the exported validators and constants of `@hi/ahp-ext` (packages/hi-ahp-ext/src/index.ts), never Gateway
- * internals. Nothing here is a package dependency of the daemon. A missing checkout or a missing export fails by name
- * with the cure; it never skips. The Hightea HEAD it read is in every failure and in the one-line pass log.
+ * Cross-repo by name: this test reads an exact Hightea revision from the Git store at HIGHTEA_ROOT (default /hh/hightea).
+ * Validators, source checks and recordings all come from the same disposable checkout and frozen lockfile. A missing
+ * revision, dependency or export fails by name. The revision appears in failures and in the one-line pass log.
  *
  * Direction (@cto 0757c4d6 3): it catches a Gateway change when Tribe's suite runs (hab1's full suite, Tribe heads).
  *
@@ -19,8 +18,10 @@
  */
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto"
-import { existsSync, readdirSync, readFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, test } from "vitest"
 import { TRIBE_HOST_SERVER_INFO } from "tribe-wire/lib/ahp-host-join"
 import { HostRefusal, type SeatRoster, type SeatWaker } from "./contract.ts"
@@ -88,27 +89,55 @@ const HIGHTEA_SYMBOLS = [
   "HostVoiceCloseResultSchema",
 ] as const
 
-const HIGHTEA_ROOT = process.env.HIGHTEA_ROOT ?? "/hh/hightea"
+const HEAD = "e310451027ee74381add1cd4d958a267db4275db"
+const repository = resolve(process.env.HIGHTEA_ROOT ?? "/hh/hightea")
+const repositoryArg = "'" + repository.replaceAll("'", "'\"'\"'") + "'"
+const CURE =
+  `From a Hightea checkout containing ${HEAD}, provision the local store with ` +
+  `git -C ${repositoryArg} fetch /path/to/hightea ${HEAD}. If the store is absent, first run ` +
+  `git clone --no-checkout -- /path/to/hightea ${repositoryArg}. To use that checkout directly, run from hh-dev: ` +
+  `@in -- env HIGHTEA_ROOT=/path/to/hightea bun vitest run --project vendor ` +
+  `vendor/tribe/packages/daemon/src/lib/ahp-host/tribe-ahp-contract.hightea.test.ts. ` +
+  `For a dependency failure, run bun install --frozen-lockfile --ignore-scripts in a checkout at ${HEAD}. ` +
+  `If a required input is absent from that exact revision, update the pin together with the matching inputs.`
+
+function checkoutHightea(): string {
+  const temp = realpathSync(tmpdir())
+  const directory = mkdtempSync(join(temp, "tribe-hightea-contract-"))
+  const remove = () => safeRemoveSync(directory, { within: temp, allowMissing: true })
+  try {
+    execFileSync("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", repository, directory])
+    execFileSync("git", ["switch", "--quiet", "--detach", HEAD], { cwd: directory })
+    execFileSync("bun", ["install", "--frozen-lockfile", "--prefer-offline", "--ignore-scripts"], { cwd: directory })
+  } catch (error) {
+    remove()
+    throw new Error(`tribe-ahp contract: failed to prepare Hightea ${HEAD} from ${repository}; ${CURE}`, {
+      cause: error,
+    })
+  }
+  afterAll(remove)
+  return directory
+}
+
+const HIGHTEA_ROOT = checkoutHightea()
 const ENTRY = join(HIGHTEA_ROOT, "packages/hi-ahp-ext/src/index.ts")
 /** Hightea keeps one recording per capability set Tribe has declared (host-frames*.json), so a new one can land first. */
 const FIXTURES = join(HIGHTEA_ROOT, "packages/hicloud-cf-gw/tests/fixtures")
-const CURE = `clone the Hightea repo at ${HIGHTEA_ROOT}, or set HIGHTEA_ROOT to a checkout that has packages/hi-ahp-ext`
 
-function highteaHead(): string {
+if (!existsSync(ENTRY)) throw new Error(`tribe-ahp contract: Hightea's @hi/ahp-ext entry ${ENTRY} is missing; ${CURE}`)
+async function importHightea(path: string): Promise<unknown> {
   try {
-    return execFileSync("git", ["-C", HIGHTEA_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()
+    return await import(path)
   } catch (error) {
-    throw new Error(`tribe-ahp contract: no Hightea git checkout at ${HIGHTEA_ROOT} (${String(error)}); ${CURE}`)
+    throw new Error(`tribe-ahp contract: could not import ${path} at Hightea ${HEAD}; ${CURE}`, { cause: error })
   }
 }
 
-if (!existsSync(ENTRY)) throw new Error(`tribe-ahp contract: Hightea's @hi/ahp-ext entry ${ENTRY} is missing; ${CURE}`)
-const HEAD = highteaHead()
-const loaded = (await import(ENTRY)) as Record<string, unknown>
+const loaded = (await importHightea(ENTRY)) as Record<string, unknown>
 const missing = HIGHTEA_SYMBOLS.filter((name) => loaded[name] === undefined)
 if (missing.length > 0) {
   throw new Error(
-    `tribe-ahp contract: @hi/ahp-ext at Hightea ${HEAD} no longer exports ${missing.join(", ")} (${ENTRY})`,
+    `tribe-ahp contract: @hi/ahp-ext at Hightea ${HEAD} no longer exports ${missing.join(", ")} (${ENTRY}); ${CURE}`,
   )
 }
 type Hightea = {
@@ -196,10 +225,24 @@ if (!existsSync(FIXTURES)) {
 const recordings = readdirSync(FIXTURES)
   .filter((name) => /^host-frames.*\.json$/u.test(name))
   .sort()
-  .map((name) => ({
-    file: join(FIXTURES, name),
-    record: JSON.parse(readFileSync(join(FIXTURES, name), "utf8")) as Recorded,
-  }))
+  .map((name) => {
+    const file = join(FIXTURES, name)
+    try {
+      const record = JSON.parse(readFileSync(file, "utf8")) as Recorded | null
+      if (
+        !Array.isArray(record?.capabilities) ||
+        record.capabilities.some((capability) => typeof capability !== "string") ||
+        !record.frames ||
+        typeof record.frames !== "object" ||
+        Array.isArray(record.frames)
+      ) {
+        throw new Error("expected a recording with string capabilities and a frame map")
+      }
+      return { file, record }
+    } catch (error) {
+      throw new Error(`tribe-ahp contract: could not read ${file} at Hightea ${HEAD}; ${CURE}`, { cause: error })
+    }
+  })
 const sameSet = (left: readonly string[], right: readonly string[]) =>
   JSON.stringify([...left].sort()) === JSON.stringify([...right].sort())
 const chosen = recordings.find((one) => sameSet(one.record.capabilities, TRIBE_CAPABILITIES))
@@ -244,7 +287,18 @@ const GATEWAY_FRAME_KINDS = [
 const frame = (kind: string) => {
   const one = recorded.frames[kind]
   if (one === undefined) {
-    throw new Error(`tribe-ahp contract: no recorded ${kind} frame in ${FRAMES} at Hightea ${HEAD}`)
+    throw new Error(`tribe-ahp contract: no recorded ${kind} frame in ${FRAMES} at Hightea ${HEAD}; ${CURE}`)
+  }
+  if (
+    !one ||
+    typeof one.method !== "string" ||
+    !one.params ||
+    typeof one.params !== "object" ||
+    Array.isArray(one.params)
+  ) {
+    throw new Error(
+      `tribe-ahp contract: expected a recorded ${kind} frame with method and params in ${FRAMES} at Hightea ${HEAD}; ${CURE}`,
+    )
   }
   return one
 }
@@ -469,7 +523,7 @@ function highteaAgentAliases(): (
     )
   if (found === null) {
     throw new Error(
-      `tribe-ahp contract: ${PLUGIN} at Hightea ${HEAD} no longer has \`function agentAliases(key: HostSigningKey, members: Iterable<string>)\`; read how it now derives a local agent id and update frames.ts localAgentId`,
+      `tribe-ahp contract: ${PLUGIN} at Hightea ${HEAD} no longer has \`function agentAliases(key: HostSigningKey, members: Iterable<string>)\`; ${CURE} Read how it derives a local agent id and update frames.ts localAgentId.`,
     )
   }
   return new Function("createHash", "sign", `return (key, members) => {\n${found[1]}\n}`)(createHash, sign) as never
@@ -726,7 +780,6 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
       })
       const signedPost = join(HIGHTEA_ROOT, "packages/hi-ahp-ext/src/signed-post.ts")
       if (!existsSync(signedPost)) throw new Error(at(`missing ${signedPost}; ${CURE}`))
-      const { signedPostBytes } = await import(signedPost)
       const fields = {
         workspaceId: "hf-44360",
         roomId: "room-1",
@@ -736,6 +789,12 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
         body: "answered",
         attachmentIds: [],
         createdAt: args.sig.createdAt,
+      }
+      const { signedPostBytes } = (await importHightea(signedPost)) as {
+        signedPostBytes?: (value: typeof fields) => Uint8Array
+      }
+      if (typeof signedPostBytes !== "function") {
+        throw new Error(at(`${signedPost} no longer exports signedPostBytes; ${CURE}`))
       }
       const signature = Buffer.from(args.sig.signature, "base64url")
       expect(verify(null, signedPostBytes(fields), publicKey, signature), at("the selected agent's signed reply")).toBe(
@@ -877,7 +936,7 @@ const ROOM_TOOLS = join(HIGHTEA_ROOT, "packages/hicloud-cf-chat/src/mcp-room-too
 if (!existsSync(ROOM_TOOLS)) {
   throw new Error(`tribe-ahp contract: Hightea's room tools ${ROOM_TOOLS} are missing; ${CURE}`)
 }
-const roomTools = (await import(ROOM_TOOLS)) as {
+const roomTools = (await importHightea(ROOM_TOOLS)) as {
   createChatMcpTools?: (ports: unknown) => ReadonlyArray<{
     name: string
     inputSchema: {
@@ -892,7 +951,7 @@ const roomTools = (await import(ROOM_TOOLS)) as {
   }>
 }
 if (roomTools.createChatMcpTools === undefined) {
-  throw new Error(`tribe-ahp contract: ${ROOM_TOOLS} at Hightea ${HEAD} no longer exports createChatMcpTools`)
+  throw new Error(`tribe-ahp contract: ${ROOM_TOOLS} at Hightea ${HEAD} no longer exports createChatMcpTools; ${CURE}`)
 }
 const TURN_ROOM = "room_turn"
 const TURN_ROOT = "msg_root"
@@ -955,7 +1014,7 @@ const ports = new Proxy(
   },
 )
 const threadRead = roomTools.createChatMcpTools(ports).find((tool) => tool.name === "thread_read")
-if (threadRead === undefined) throw new Error(`tribe-ahp contract: Hightea ${HEAD} serves no thread_read tool`)
+if (threadRead === undefined) throw new Error(`tribe-ahp contract: Hightea ${HEAD} serves no thread_read tool; ${CURE}`)
 const principal = {
   workspaceId: "ws",
   memberId: "mem_scout",
@@ -1048,13 +1107,13 @@ const HOST_JOIN_TYPES = join(HIGHTEA_ROOT, "packages/hicloud-cf-team/src/host-jo
 if (!existsSync(HOST_JOIN_TYPES)) {
   throw new Error(`tribe-ahp contract: Hightea's ${HOST_JOIN_TYPES} is missing; ${CURE}`)
 }
-const hostJoinTypes = (await import(HOST_JOIN_TYPES)) as {
+const hostJoinTypes = (await importHightea(HOST_JOIN_TYPES)) as {
   HostNameSchema?: { safeParse: (value: unknown) => { success: boolean; data?: unknown } }
 }
 describe("#44360: the host's name reads as Hightea's Gateway records it", () => {
   test("initialize's _meta.hostName name and machine each pass Hightea's HostNameSchema, unchanged", () => {
     const schema = hostJoinTypes.HostNameSchema
-    if (schema === undefined) throw new Error(at(`${HOST_JOIN_TYPES} no longer exports HostNameSchema`))
+    if (schema === undefined) throw new Error(at(`${HOST_JOIN_TYPES} no longer exports HostNameSchema; ${CURE}`))
     for (const machineName of ["hab1.example.lan", "m".repeat(100), " box\t7 "]) {
       const meta = initializeResult({
         name: "tribe-wire",

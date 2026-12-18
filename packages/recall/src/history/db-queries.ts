@@ -1013,6 +1013,11 @@ export function getIndexMeta(db: Database, key: string): string | undefined {
   return row?.value
 }
 
+/** The index_meta key recording the container root a project's doc pass saw. */
+export function containerRootKey(projectPath: string): string {
+  return `container-root:${projectPath}`
+}
+
 // ============================================================================
 // Clear tables for rebuild
 // ============================================================================
@@ -1301,8 +1306,12 @@ function contentSearch(
   }
 
   if (projectFilter) {
-    projectClause = ` AND c.project_path LIKE ?`
-    params.push(`%${projectFilter}%`)
+    const containerRoot = getIndexMeta(db, containerRootKey(projectFilter))
+    projectClause =
+      containerRoot === undefined
+        ? ` AND c.project_path LIKE ?`
+        : ` AND (c.project_path LIKE ? OR c.project_path = ?)`
+    params.push(`%${projectFilter}%`, ...(containerRoot === undefined ? [] : [containerRoot]))
   }
 
   if (sinceTime !== undefined) {

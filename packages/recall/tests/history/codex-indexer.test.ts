@@ -56,6 +56,12 @@ const realProducerEntry = process.env.AG_REAL_PRODUCER_ENTRY || process.env.AG_B
 const nativeFixtures = process.env.AG_TRANSCRIPT_FIXTURES
 const nativeReady = runReal && Boolean(realProducerEntry && nativeFixtures)
 
+// Fixtures passed to the Recall CLI must match its on-disk permission contract.
+function privateIndex(file: string): Database {
+  writeFileSync(file, "", { mode: 0o600, flag: "wx" })
+  return new Database(file)
+}
+
 describe("Codex Transcript Indexer", () => {
   let tempDir: string
   let db: Database
@@ -131,7 +137,7 @@ ${content}
     const older = [header, turn("queryrefresholdercontrol")].join("\n") + "\n"
     writeFileSync(transcript, older)
     const agBin = makeFixtureProducer()
-    using queryDb = new Database(join(tempDir, "query-index.db"))
+    using queryDb = privateIndex(join(tempDir, "query-index.db"))
     initSchema(queryDb)
 
     await indexCodexTranscripts(queryDb, { agBin, incremental: true })
@@ -149,7 +155,7 @@ ${content}
 if (!process.argv.includes("--changed-since")) throw new Error("expected bounded catalog")
 await Bun.sleep(30_000)
 `)
-    using queryDb = new Database(join(tempDir, "query-index.db"))
+    using queryDb = privateIndex(join(tempDir, "query-index.db"))
     initSchema(queryDb)
 
     const refreshed = await refreshIndexForQuery(queryDb, {
@@ -187,7 +193,7 @@ if (args.includes("export") && args.includes(${JSON.stringify(blocked)})) await 
 const child = Bun.spawn([${JSON.stringify(fixtureAg)}, ...args], { stdio: ["ignore", "inherit", "inherit"] })
 process.exit(await child.exited)
 `)
-    using queryDb = new Database(join(tempDir, "query-index.db"))
+    using queryDb = privateIndex(join(tempDir, "query-index.db"))
     initSchema(queryDb)
 
     const refreshed = await refreshIndexForQuery(queryDb, {
@@ -654,7 +660,7 @@ for (const row of [
   { kind: "done", discovered: 1, canonical: 1, ambiguous: 0, stale: 0, invalid: 0 },
 ]) console.log(JSON.stringify(row))
 `)
-        using queryDb = new Database(join(tempDir, "query-index.db"))
+        using queryDb = privateIndex(join(tempDir, "query-index.db"))
         initSchema(queryDb)
 
         await indexCodexTranscripts(queryDb, { agBin, incremental: true })
@@ -2329,21 +2335,19 @@ if (args.includes("list")) {
     })
   })
 
-  describe("Chief Review Correction 3: 180-Day Index Window", () => {
-    test("sessions between 30 and 180 days old are preserved across incremental prune", () => {
+  describe("Chief Review Correction 3: 42-Day Index Window", () => {
+    test("sessions inside the 42-day window survive incremental prune; older ones are pruned", () => {
+      const thirtyFiveDaysAgo = Date.now() - 35 * 24 * 60 * 60 * 1000
       const sixtyDaysAgo = Date.now() - 60 * 24 * 60 * 60 * 1000
-      const twoHundredDaysAgo = Date.now() - 200 * 24 * 60 * 60 * 1000
 
+      upsertSession(db, "codex:sess-35d", "/p", "/sess-35d.jsonl", thirtyFiveDaysAgo, thirtyFiveDaysAgo, 1)
       upsertSession(db, "codex:sess-60d", "/p", "/sess-60d.jsonl", sixtyDaysAgo, sixtyDaysAgo, 1)
-      upsertSession(db, "codex:sess-200d", "/p", "/sess-200d.jsonl", twoHundredDaysAgo, twoHundredDaysAgo, 1)
 
       const cutoffTime = Date.now() - INDEX_WINDOW_MS
       pruneOldSessions(db, cutoffTime)
 
-      // 60-day-old session must survive
-      expect(getSession(db, "codex:sess-60d")).toBeDefined()
-      // 200-day-old session must be pruned
-      expect(getSession(db, "codex:sess-200d")).toBeNull()
+      expect(getSession(db, "codex:sess-35d")).not.toBeNull()
+      expect(getSession(db, "codex:sess-60d")).toBeNull()
     })
   })
 
@@ -2823,57 +2827,57 @@ if (args.includes("list")) {
     )
   })
 
-  describe("Chief Review 2106 / 2150: Correction 3 - 180-Day Retention & 30-Day Search Default", () => {
+  describe("Chief Review 2106 / 2150: Correction 3 - 42-Day Retention & 30-Day Search Default", () => {
     test("public rebuild indexes older-than-30d native fixtures; 30d default search omits them; extended search finds them", async () => {
       const now = Date.now()
-      const fortyFiveDaysAgo = now - 45 * 24 * 60 * 60 * 1000
+      const thirtyFiveDaysAgo = now - 35 * 24 * 60 * 60 * 1000
 
       // Create native Claude fixture
       const claudeDir = join(tempDir, "claude-corpus")
       mkdirSync(claudeDir, { recursive: true })
-      const claudeFile = join(claudeDir, "claude-45d.jsonl")
+      const claudeFile = join(claudeDir, "claude-35d.jsonl")
       const claudeLines = [
         JSON.stringify({
           type: "user",
-          message: { content: "Searching ancient forty-five day old topic claude" },
-          timestamp: new Date(fortyFiveDaysAgo).toISOString(),
+          message: { content: "Searching ancient thirty-five day old topic claude" },
+          timestamp: new Date(thirtyFiveDaysAgo).toISOString(),
         }),
         JSON.stringify({
           type: "assistant",
-          message: { content: [{ type: "text", text: "Answer from forty-five days ago" }] },
-          timestamp: new Date(fortyFiveDaysAgo + 1000).toISOString(),
+          message: { content: [{ type: "text", text: "Answer from thirty-five days ago" }] },
+          timestamp: new Date(thirtyFiveDaysAgo + 1000).toISOString(),
         }),
       ]
       writeFileSync(claudeFile, claudeLines.join("\n") + "\n", "utf8")
-      utimesSync(claudeFile, new Date(fortyFiveDaysAgo), new Date(fortyFiveDaysAgo))
+      utimesSync(claudeFile, new Date(thirtyFiveDaysAgo), new Date(thirtyFiveDaysAgo))
 
       // Create native Codex fixture
       const codexHome = join(tempDir, "codex-corpus")
-      const sessionDir = join(codexHome, ".codex/sessions/2026/08/07")
+      const sessionDir = join(codexHome, ".codex/sessions/2026/12/13")
       mkdirSync(sessionDir, { recursive: true })
-      const codexFile = join(sessionDir, "rollout-2026-08-07T10-00-00-019fce85-test-45d.jsonl")
+      const codexFile = join(sessionDir, "rollout-2026-12-13T10-00-00-019fce85-test-35d.jsonl")
       const codexLines = [
         JSON.stringify({
           type: "session_meta",
-          payload: { id: "019fce85-test-45d", cwd: "/home/work", timestamp: new Date(fortyFiveDaysAgo).toISOString() },
+          payload: { id: "019fce85-test-35d", cwd: "/home/work", timestamp: new Date(thirtyFiveDaysAgo).toISOString() },
         }),
         JSON.stringify({
           type: "event_msg",
-          payload: { type: "user_message", message: "Searching ancient forty-five day old topic codex" },
-          timestamp: new Date(fortyFiveDaysAgo).toISOString(),
+          payload: { type: "user_message", message: "Searching ancient thirty-five day old topic codex" },
+          timestamp: new Date(thirtyFiveDaysAgo).toISOString(),
         }),
         JSON.stringify({
           type: "response_item",
           payload: {
             type: "message",
             role: "assistant",
-            content: [{ type: "text", text: "Codex answer from forty-five days ago" }],
+            content: [{ type: "text", text: "Codex answer from thirty-five days ago" }],
           },
-          timestamp: new Date(fortyFiveDaysAgo + 1000).toISOString(),
+          timestamp: new Date(thirtyFiveDaysAgo + 1000).toISOString(),
         }),
       ]
       writeFileSync(codexFile, codexLines.join("\n") + "\n", "utf8")
-      utimesSync(codexFile, new Date(fortyFiveDaysAgo), new Date(fortyFiveDaysAgo))
+      utimesSync(codexFile, new Date(thirtyFiveDaysAgo), new Date(thirtyFiveDaysAgo))
 
       const fixtureAg = makeFixtureProducer(codexHome)
 
@@ -2882,38 +2886,38 @@ if (args.includes("list")) {
       await rebuildIndex(db, { path: codexFile, agBin: fixtureAg })
 
       // Verify both sessions and messages exist in SQLite
-      const claudeSess = getSession(db, "claude-45d")
+      const claudeSess = getSession(db, "claude-35d")
       expect(claudeSess).toBeDefined()
       expect(claudeSess?.message_count).toBeGreaterThan(0)
 
-      const codexSess = getSession(db, "codex:019fce85-test-45d")
+      const codexSess = getSession(db, "codex:019fce85-test-35d")
       expect(codexSess).toBeDefined()
       expect(codexSess?.message_count).toBeGreaterThan(0)
 
       // Default 30-day search window omits 45-day-old records
-      const defaultSearch = ftsSearchWithSnippet(db, "forty-five", { sinceTime: now - 30 * 24 * 60 * 60 * 1000 })
+      const defaultSearch = ftsSearchWithSnippet(db, "thirty-five", { sinceTime: now - 30 * 24 * 60 * 60 * 1000 })
       expect(defaultSearch.results).toHaveLength(0)
 
-      // Extended search window (cutoffTime / 180 days) finds both
+      // Extended search window (cutoffTime / 42 days) finds both
       const cutoffTime = now - INDEX_WINDOW_MS
-      const extendedSearch = ftsSearchWithSnippet(db, "forty-five", { sinceTime: cutoffTime })
+      const extendedSearch = ftsSearchWithSnippet(db, "thirty-five", { sinceTime: cutoffTime })
       expect(extendedSearch.results.length).toBeGreaterThanOrEqual(2)
 
       // Actual public incremental rebuild with native fixtures preserves them across prune
       await rebuildIndex(db, { incremental: true, agBin: fixtureAg })
 
-      const claudeSessAfter = getSession(db, "claude-45d")
+      const claudeSessAfter = getSession(db, "claude-35d")
       expect(claudeSessAfter).toBeDefined()
       expect(claudeSessAfter?.message_count).toBeGreaterThan(0)
 
-      const codexSessAfter = getSession(db, "codex:019fce85-test-45d")
+      const codexSessAfter = getSession(db, "codex:019fce85-test-35d")
       expect(codexSessAfter).toBeDefined()
       expect(codexSessAfter?.message_count).toBeGreaterThan(0)
 
-      const defaultSearchAfter = ftsSearchWithSnippet(db, "forty-five", { sinceTime: now - 30 * 24 * 60 * 60 * 1000 })
+      const defaultSearchAfter = ftsSearchWithSnippet(db, "thirty-five", { sinceTime: now - 30 * 24 * 60 * 60 * 1000 })
       expect(defaultSearchAfter.results).toHaveLength(0)
 
-      const extendedSearchAfter = ftsSearchWithSnippet(db, "forty-five", { sinceTime: cutoffTime })
+      const extendedSearchAfter = ftsSearchWithSnippet(db, "thirty-five", { sinceTime: cutoffTime })
       expect(extendedSearchAfter.results.length).toBeGreaterThanOrEqual(2)
     })
   })
@@ -3174,7 +3178,7 @@ if (args.includes("list")) {
       try {
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-shrink-exit0-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -3648,7 +3652,7 @@ if (process.argv.includes("list")) {
       try {
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -3717,7 +3721,7 @@ if (process.argv.includes("list")) {
       try {
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-skipped-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -3785,7 +3789,7 @@ if (process.argv.includes("list")) {
       try {
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-clean-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -3856,7 +3860,7 @@ if (process.argv.includes("list")) {
         closeDb()
         process.exitCode = undefined
         const isolatedDbPath = join(tempDir, "isolated-bad-skip-test.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -4280,7 +4284,7 @@ if (process.argv.includes("list")) {
       try {
         process.env.HOME = fakeHome
         const isolatedDbPath = join(tempDir, "sessions-cmd.db")
-        const isolatedDb = new Database(isolatedDbPath)
+        const isolatedDb = privateIndex(isolatedDbPath)
         initSchema(isolatedDb)
         isolatedDb.close()
         process.env.RECALL_DB_PATH = isolatedDbPath
@@ -4320,7 +4324,7 @@ if (process.argv.includes("list")) {
       try {
         closeDb()
         process.env.RECALL_DB_PATH = isolatedDbPath
-        const sdb = new Database(isolatedDbPath)
+        const sdb = privateIndex(isolatedDbPath)
         initSchema(sdb)
         setIndexMeta(sdb, "last_rebuild", new Date().toISOString())
         const now = Date.now()

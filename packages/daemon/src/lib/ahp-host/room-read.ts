@@ -169,8 +169,8 @@ export function createMcpRoomReader(options: McpRoomReaderOptions): RoomReader {
   const url = mcpDoorUrl(options.origin, options.workspaceId)
   const send: ReplyFetch = options.fetch ?? ((target, init) => fetch(target, init))
   const timeoutMs = options.timeoutMs ?? ROOM_READ_TIMEOUT_MS
-  return {
-    async read(token: string): Promise<RoomReadOutcome> {
+  /** One request: its outcome, and whether a failure is a passing one (the door or the way to it faltered) worth one more try. */
+  const once = async (token: string): Promise<{ readonly outcome: RoomReadOutcome; readonly passing: boolean }> => {
       const headers = {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
@@ -188,37 +188,49 @@ export function createMcpRoomReader(options: McpRoomReaderOptions): RoomReader {
       } catch (error) {
         const name = isRecord(error) && typeof error.name === "string" ? error.name : ""
         if (name === "TimeoutError" || name === "AbortError") {
+          // Not retried: the session waits ROOM_READ_TIMEOUT_MS for the whole read, which this one try has used.
           return {
-            ok: false,
-            code: "AHP_ROOM_READ_TIMEOUT",
-            detail: `the door did not answer within ${String(timeoutMs)} ms`,
+            outcome: { ok: false, code: "AHP_ROOM_READ_TIMEOUT", detail: `the door did not answer within ${String(timeoutMs)} ms` },
+            passing: false,
           }
         }
         // The exception can carry the URL; only its class is said.
         return {
-          ok: false,
-          code: "AHP_ROOM_READ_UNREACHABLE",
-          detail: `the door could not be reached (${name || "error"})`,
+          outcome: { ok: false, code: "AHP_ROOM_READ_UNREACHABLE", detail: `the door could not be reached (${name || "error"})` },
+          passing: true,
         }
       }
       const answer = readAnswer(text)
       const code = doorCode(answer)
       if (!ok) {
         return {
-          ok: false,
-          code: code ?? `HTTP_${String(status)}`,
-          detail: `the door refused the read with HTTP ${String(status)}`,
+          outcome: { ok: false, code: code ?? `HTTP_${String(status)}`, detail: `the door refused the read with HTTP ${String(status)}` },
+          passing: status >= 500,
         }
       }
-      if (answer === undefined) return unreadable(`the door answered HTTP ${String(status)} with no JSON`)
-      if (code !== undefined) return { ok: false, code, detail: "the door refused the read" }
-      if (isRecord(answer) && isRecord(answer.result) && answer.result.isError === true) {
-        return { ok: false, code: "AHP_ROOM_READ_FAILED", detail: "the door answered a tool error with no code" }
+      if (answer === undefined) return { outcome: unreadable(`the door answered HTTP ${String(status)} with no JSON`), passing: false }
+      // #45796: Hightea's own tool failure (a thrown handler) passes; a named refusal (not a member, no such thread) doesn't.
+      if (code !== undefined) {
+        return { outcome: { ok: false, code, detail: "the door refused the read" }, passing: PASSING_TOOL_CODES.has(code) }
       }
-      return parseThreadRead(answer)
+      if (isRecord(answer) && isRecord(answer.result) && answer.result.isError === true) {
+        return { outcome: { ok: false, code: "AHP_ROOM_READ_FAILED", detail: "the door answered a tool error with no code" }, passing: true }
+      }
+      return { outcome: parseThreadRead(answer), passing: false }
+  }
+  return {
+    // #45796 (@fixer/hightea 9d2c07cc): a passing failure is tried once more, at once; a refusal never is.
+    async read(token: string): Promise<RoomReadOutcome> {
+      const first = await once(token)
+      if (first.outcome.ok || !first.passing) return first.outcome
+      const second = await once(token)
+      return second.outcome.ok ? second.outcome : { ...second.outcome, detail: `${second.outcome.detail}, after one retry` }
     },
   }
 }
+
+/** Codes Hightea gives a tool that failed on its side (#45796), which a second try may pass. Any other code is a refusal. */
+export const PASSING_TOOL_CODES: ReadonlySet<string> = new Set(["MCP_TOOL_FAILED", "TOOL_FAILED"])
 
 /**
  * One message's part of a line, made safe to sit in the block: every line break becomes a visible ` ⏎ `, other control,
@@ -264,7 +276,8 @@ const CUT_MARK = " …[cut]"
  */
 export function roomBlock(outcome: RoomReadOutcome): string {
   if (!outcome.ok) {
-    return `Room messages: not read (${neutralise(outcome.code)}: ${neutralise(outcome.detail)}); the wake goes on without them.`
+    // #45796: a failed read is said as one, so an empty block is never taken for an empty thread.
+    return `Room messages: not read (${neutralise(outcome.code)}: ${neutralise(outcome.detail)}); the read failed, which says nothing about what the thread holds, and the wake goes on without them.`
   }
   const lines = outcome.messages.map(roomLine)
   const kept: string[] = []

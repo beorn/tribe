@@ -47,10 +47,18 @@ beforeEach(() => {
     path.join(FIXTURES_DIR, "parent-sess/subagents/agent-sub1.jsonl"),
     path.join(subagentDir, "agent-sub1.jsonl"),
   )
+  const recentBase = Date.now() - 5 * 24 * 60 * 60 * 1000
+  for (const file of [path.join(projDir, "parent-sess.jsonl"), path.join(subagentDir, "agent-sub1.jsonl")]) {
+    const text = fs
+      .readFileSync(file, "utf8")
+      .replace(/2026-08-01T12:00:(\d\d)\.000Z/g, (_m, s: string) => new Date(recentBase + Number(s) * 1000).toISOString())
+    fs.writeFileSync(file, text)
+  }
 
   // Copy legacy database written by the old indexer
   dbPath = path.join(root, "witness.db")
   fs.copyFileSync(path.join(FIXTURES_DIR, "clobbered-legacy.db"), dbPath)
+  fs.chmodSync(dbPath, 0o600)
 
   db = new Database(dbPath)
   vi.stubEnv("RECALL_DB_PATH", dbPath)

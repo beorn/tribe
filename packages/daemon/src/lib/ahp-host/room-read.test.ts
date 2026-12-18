@@ -101,7 +101,7 @@ describe("room-read: the block in the wake ball", () => {
 
   it("a failed read is one line naming its code, outside any block", () => {
     expect(roomBlock({ ok: false, code: "ROOM_NOT_FOUND", detail: "the door refused the read" })).toBe(
-      "Room messages: not read (ROOM_NOT_FOUND: the door refused the read); the wake goes on without them.",
+      "Room messages: not read (ROOM_NOT_FOUND: the door refused the read); the read failed, which says nothing about what the thread holds, and the wake goes on without them.",
     )
   })
 
@@ -259,6 +259,36 @@ describe("room-read: the request Tribe sends", () => {
       expect(JSON.stringify(outcome)).not.toContain(TOKEN)
       expect(JSON.stringify(outcome)).not.toContain("hightea.example")
     }
+  })
+
+  // #45796 (@fixer/hightea 9d2c07cc): a read that failed on the way or on Hightea's side is tried once more; a refusal never is.
+  it("tries a passing failure once more and a refusal never", async () => {
+    const thread = threadAnswer({ root: toolMessage("m1", "t", "Ana", "hi"), replies: [] })
+    const toolError = (text: string) =>
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }], isError: true } })
+    const failures: Array<[string, () => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>, boolean]> = [
+      ["HTTP 503", async () => ({ ok: false, status: 503, text: async () => "unavailable" }), true],
+      ["unreachable", async () => { throw new TypeError("fetch failed") }, true],
+      ["TOOL_FAILED", async () => ({ ok: true, status: 200, text: async () => toolError("TOOL_FAILED: Error, trace t1") }), true],
+      ["MCP_TOOL_FAILED", async () => ({ ok: true, status: 200, text: async () => toolError("MCP_TOOL_FAILED: x") }), true],
+      ["a tool error with no code", async () => ({ ok: true, status: 200, text: async () => toolError("") }), true],
+      ["HTTP 401", async () => ({ ok: false, status: 401, text: async () => JSON.stringify({ code: "AGENT_TOKEN_UNHELD" }) }), false],
+      ["HTTP 403", async () => ({ ok: false, status: 403, text: async () => "no" }), false],
+      ["not a member", async () => ({ ok: true, status: 200, text: async () => toolError("NOT_A_MEMBER: no") }), false],
+      ["timeout", async () => { throw Object.assign(new Error("t"), { name: "TimeoutError" }) }, false],
+    ]
+    for (const [name, fail, retried] of failures) {
+      let calls = 0
+      const fetch: ReplyFetch = async () => (++calls === 1 ? fail() : { ok: true, status: 200, text: async () => thread })
+      const outcome = await createMcpRoomReader({ origin: ORIGIN, workspaceId: WORKSPACE, fetch }).read(TOKEN)
+      expect({ name, calls, ok: outcome.ok }).toEqual({ name, calls: retried ? 2 : 1, ok: retried })
+    }
+    // Two passing failures in a row: the second is the answer, and it says a retry was made. Never a third try.
+    let calls = 0
+    const down: ReplyFetch = async () => { calls++; return { ok: false, status: 502, text: async () => "bad gateway" } }
+    const outcome = await createMcpRoomReader({ origin: ORIGIN, workspaceId: WORKSPACE, fetch: down }).read(TOKEN)
+    expect(calls).toBe(2)
+    expect(outcome).toEqual({ ok: false, code: "HTTP_502", detail: "the door refused the read with HTTP 502, after one retry" })
   })
 
   it("parseThreadRead reads the text form when the answer has no structuredContent", () => {

@@ -4,6 +4,8 @@
 
 ### Changed
 
+- **The hosted webhook wake is removed (45661, commit `a450ba77`).** Hab's route is the only way to wake a
+  hosted agent; a leftover `TRIBE_HOSTED_WEBHOOK_URL`/`TRIBE_HOSTED_WEBHOOK_SECRET_FILE` is refused at launch by name.
 - **`inbox-wait` and `wait` wait the whole `--timeout`, also past 30 minutes (30526).** The CLI capped
   the whole wait at the 30-minute bound meant for one daemon call, and reported the cut value as
   `effective_timeout_ms` with no warning. It now re-arms 30-second daemon calls until the requested

@@ -471,12 +471,12 @@ function combineActionableLag(messagesHalf: ActionableLagHalf, archiveHalf: Acti
  * the reading is the whole attention set with no row held back.
  */
 /** No acted-after facts: the receipt path's binding, under which nothing is retired as acted. */
-const NO_ACTED_AFTER = { actedAfter: 0, sessionStartedAt: 0, actedThroughSeq: 0 } as const
+const NO_ACTED_AFTER = { actedAfter: 0, sessionStartedAt: 0, actedThroughSeq: 0, showsText: false } as const
 
 function inlineGraceBindParams(
   session: string,
   grace?: { now: number; delivery: string; lastDeliveredSeq: number },
-  acted: Pick<ActedAfterFacts, "actedAfter" | "sessionStartedAt" | "actedThroughSeq"> = NO_ACTED_AFTER,
+  acted: Pick<ActedAfterFacts, "actedAfter" | "sessionStartedAt" | "actedThroughSeq" | "showsText"> = NO_ACTED_AFTER,
 ): {
   $session: string
   $deliveredSeq: number
@@ -485,6 +485,7 @@ function inlineGraceBindParams(
   $actedAfter: number
   $sessionStartedAt: number
   $actedThroughSeq: number
+  $showsText: 0 | 1
 } {
   return {
     $session: session,
@@ -496,6 +497,7 @@ function inlineGraceBindParams(
     $actedAfter: acted.actedAfter,
     $sessionStartedAt: acted.sessionStartedAt,
     $actedThroughSeq: acted.actedThroughSeq,
+    $showsText: acted.showsText ? 1 : 0,
   }
 }
 
@@ -503,7 +505,7 @@ function readActionableLag(
   db: Database,
   session: string,
   grace?: { now: number; delivery: string; lastDeliveredSeq: number },
-  acted: Pick<ActedAfterFacts, "actedAfter" | "sessionStartedAt" | "actedThroughSeq"> = NO_ACTED_AFTER,
+  acted: Pick<ActedAfterFacts, "actedAfter" | "sessionStartedAt" | "actedThroughSeq" | "showsText"> = NO_ACTED_AFTER,
 ): ActionableLagReading {
   let queries = preparedActionableLagQueries.get(db)
   if (queries === undefined) {
@@ -831,7 +833,7 @@ function inboxLagProjection(
   excluded: NonNullable<HealthCadenceProjection["inbox_lag_excluded"]>
 } {
   const cursorQuery = db.prepare(`
-    SELECT last_inbox_pull_seq, started_at, delivery, last_delivered_seq, acted_through_seq, principal_class,
+    SELECT last_inbox_pull_seq, started_at, delivery, shows_text, last_delivered_seq, acted_through_seq, principal_class,
            launch_id, launch_parent_pid
     FROM sessions
     WHERE name = $session
@@ -947,6 +949,7 @@ function inboxLagProjection(
       last_inbox_pull_seq: number
       started_at: number
       delivery: string
+      shows_text: number | null
       last_delivered_seq: number | null
       principal_class: string
       launch_id: string | null

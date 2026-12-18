@@ -18,6 +18,9 @@ export interface TrustedKey {
   readonly publicKey: string
   readonly name?: string
   readonly memberId?: string
+  /** The host owner's own key (bootstrapped at the host, never web-revocable). */
+  readonly owner?: boolean
+  readonly addedAt?: string
 }
 
 export interface SignedEnvelope {
@@ -63,7 +66,7 @@ export function loadTrustedKeys(stateDir: string): readonly TrustedKey[] {
   const parsed: unknown = JSON.parse(readFileSync(path, "utf8"))
   if (!Array.isArray(parsed)) throw new Error(`${TRUSTED_KEYS_FILE} must be a list of { keyId, publicKey }`)
   return parsed.map((row, index) => {
-    const key = row as { keyId?: unknown; publicKey?: unknown; name?: unknown; memberId?: unknown }
+    const key = row as { keyId?: unknown; publicKey?: unknown; name?: unknown; memberId?: unknown; owner?: unknown; addedAt?: unknown }
     if (typeof key.keyId !== "string" || typeof key.publicKey !== "string") {
       throw new Error(`${TRUSTED_KEYS_FILE} row ${index} needs string keyId and publicKey`)
     }
@@ -72,6 +75,8 @@ export function loadTrustedKeys(stateDir: string): readonly TrustedKey[] {
       publicKey: key.publicKey,
       ...(typeof key.name === "string" ? { name: key.name } : {}),
       ...(typeof key.memberId === "string" ? { memberId: key.memberId } : {}),
+      ...(key.owner === true ? { owner: true } : {}),
+      ...(typeof key.addedAt === "string" ? { addedAt: key.addedAt } : {}),
     }
   })
 }

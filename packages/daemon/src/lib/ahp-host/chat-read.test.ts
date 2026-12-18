@@ -20,7 +20,7 @@ import {
   CHAT_READ_MAX_LIMIT,
   CHAT_READ_MAX_MESSAGE_BYTES,
   publishChatReader,
-  readHighteaChat,
+  postHighteaChat, readHighteaChat,
   UNTRUSTED_MESSAGE_CLOSE,
   UNTRUSTED_MESSAGE_OPEN,
 } from "./chat-read.ts"
@@ -523,9 +523,9 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
         expect(msg.text.startsWith(`${UNTRUSTED_MESSAGE_OPEN}\n`)).toBe(true)
         expect(msg.text.endsWith(`\n${UNTRUSTED_MESSAGE_CLOSE}`)).toBe(true)
       }
-      // First message truncated from the end with [cut]
+      // First message truncated from the end, saying how to read it whole
       expect(roomRes.messages[0]!.truncated).toBe(true)
-      expect(roomRes.messages[0]!.text).toContain(" [cut]\n")
+      expect(roomRes.messages[0]!.text).toContain(" [cut: read it with limit 1 for the whole message]\n")
       const inner0 = roomRes.messages[0]!.text.slice(
         UNTRUSTED_MESSAGE_OPEN.length + 1,
         -(UNTRUSTED_MESSAGE_CLOSE.length + 1),
@@ -537,6 +537,10 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       expect(roomRes.messages[1]!.text.split(UNTRUSTED_MESSAGE_CLOSE)).toHaveLength(2)
       expect(roomRes.messages[1]!.author).toBe("Bob‹‹‹")
     }
+
+    // A read of one message returns it whole.
+    const whole = await readHighteaChat("@xpilot/pm", { op: "room", roomId: "r-xpilot", limit: 1 }, [mock.reader])
+    expect(whole.ok && whole.op === "room" && whole.messages[0]!.text).toContain(`\n${longBody}\n`)
 
     const threadRes = await readHighteaChat("@xpilot/pm", { op: "thread", roomId: "r-xpilot", messageId: "m1" }, [
       mock.reader,
@@ -553,6 +557,39 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     expect(JSON.stringify(roomRes)).not.toContain(mock.token)
     expect(JSON.stringify(threadRes)).not.toContain(mock.token)
     expect(mock.logs.join("\n")).not.toContain(mock.token)
+  })
+
+  // #45196 (@cto cbc433af): a post beside the read, as the seat through its own turn; Hightea decides, and says why by its code.
+  it("posts as the seat through its own turn, in a room or a thread, and passes Hightea's refusal back by its code", async () => {
+    const calls: Array<{ tool: string; args: Record<string, unknown>; auth: string }> = []
+    let refuse: string | undefined
+    const { reader, token, getOpens } = makeMockReader({
+      doorHandler: (tool, args, auth) => {
+        calls.push({ tool, args, auth })
+        return refuse === undefined
+          ? { status: 200, body: { jsonrpc: "2.0", id: 1, result: { structuredContent: { message: { id: "msg_9" } } } } }
+          : { status: 200, body: { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: refuse }], isError: true } } }
+      },
+    })
+    const room = await postHighteaChat("@xpilot/pm", { roomId: "room_1", text: "Ready for review" }, [reader])
+    expect(room).toMatchObject({ ok: true, seat: "@xpilot/pm", memberId: "mem_xpilot", roomId: "room_1", threadRootId: null, messageId: "msg_9" })
+    // Until Hightea e63c9c30 is live, a thread reply is refused before the door (@cto bb7100a9).
+    const thread = await postHighteaChat("@xpilot/pm", { roomId: "room_1", threadRootId: "msg_1", text: "Done" }, [reader])
+    expect(thread).toMatchObject({ ok: false, code: "AHP_CHAT_POST_THREAD_NOT_YET" })
+    expect(calls.map((call) => [call.tool, call.args])).toEqual([
+      ["room_post", { roomId: "room_1", text: "Ready for review" }],
+    ])
+    expect(calls.every((call) => call.auth === `Bearer ${token}`)).toBe(true)
+    expect(getOpens(), "one own turn, reused within its idle time").toBe(1)
+    refuse = "NOT_SEATED: you don't sit in this room"
+    const refused = await postHighteaChat("@xpilot/pm", { roomId: "room_2", text: "hi" }, [reader])
+    expect(refused).toMatchObject({ ok: false, code: "NOT_SEATED" })
+    expect(JSON.stringify([room, thread, refused])).not.toContain(token)
+    // Nothing reaches the door without a room and words.
+    const before = calls.length
+    expect(await postHighteaChat("@xpilot/pm", { roomId: "room_1", text: " " }, [reader])).toMatchObject({ ok: false, code: "AHP_CHAT_POST_INVALID" })
+    expect(await postHighteaChat(null, { roomId: "room_1", text: "hi" }, [reader])).toMatchObject({ ok: false, code: "AHP_CALLER_NOT_JOINED" })
+    expect(calls.length).toBe(before)
   })
 
   it("names exact room and team when empty, retries once on expired cached token, and never leaks token via handleToolCall", async () => {

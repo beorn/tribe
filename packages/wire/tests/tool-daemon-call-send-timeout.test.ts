@@ -15,7 +15,9 @@ import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 
 import { createReconnectingClient, isDaemonCallTimeoutError, type DaemonClient } from "../src/client.ts"
-import { callTribeTool } from "../src/lib/tool-daemon-call.ts"
+import { CHAT_READ_TIMEOUT_MS } from "../../daemon/src/lib/ahp-host/chat-read.ts"
+import { OWN_TURN_REQUEST_TIMEOUT_MS } from "../../daemon/src/lib/ahp-host/own-turn.ts"
+import { CHAT_POST_CALL_TIMEOUT_MS, callTribeTool } from "../src/lib/tool-daemon-call.ts"
 import { createLineParser } from "../src/parser.ts"
 import { isRequest, makeResponse } from "../src/rpc.ts"
 
@@ -41,6 +43,22 @@ function callTimeout(): Error {
     { name: "DaemonCallTimeoutError", code: "TRIBE_DAEMON_CALL_TIMEOUT", method: "tribe.send", timeoutMs: 10000 },
   )
 }
+
+describe("callTribeTool chat post whose deadline passes before the daemon answers", () => {
+  it("waits longer than the post's two daemon steps, and on a timeout says to read the room before posting again", async () => {
+    const call = vi.fn().mockRejectedValue(callTimeout())
+    const failure = (await callTribeTool(fakeClient(call), "hightea.chat.post", { roomId: "r-1", text: "hi" }).catch(
+      (err: unknown) => err,
+    )) as Error
+
+    expect(call).toHaveBeenCalledTimes(1)
+    expect(call.mock.calls[0]![2]).toEqual({ timeoutMs: CHAT_POST_CALL_TIMEOUT_MS })
+    expect(CHAT_POST_CALL_TIMEOUT_MS).toBeGreaterThan(OWN_TURN_REQUEST_TIMEOUT_MS + CHAT_READ_TIMEOUT_MS)
+    expect(isDaemonCallTimeoutError(failure)).toBe(true)
+    expect(failure.message).toContain("may still have been posted: read the room r-1")
+    expect(failure.message).not.toContain("check Tribe daemon health before retrying")
+  })
+})
 
 describe("callTribeTool send whose deadline passes before the daemon answers (#43396)", () => {
   it("says the send may have landed and names the message_id the daemon received, without retrying", async () => {

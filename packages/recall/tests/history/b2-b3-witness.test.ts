@@ -55,6 +55,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
 
     dbPath = join(tempDir, "test.db")
     process.env.RECALL_DB_PATH = dbPath
+    writeFileSync(dbPath, "", { mode: 0o600 })
     db = new Database(dbPath)
     initSchema(db)
     process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = "1"
@@ -93,7 +94,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u1",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:00:00.000Z",
+        timestamp: "2026-12-17T10:00:00.000Z",
         message: { content: "first user prompt" },
       }) + "\n"
     const line2 =
@@ -101,7 +102,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "assistant",
         uuid: "u2",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:01:00.000Z",
+        timestamp: "2026-12-17T10:01:00.000Z",
         message: { content: [{ type: "text", text: "first assistant reply" }] },
       }) + "\n"
 
@@ -129,7 +130,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u3",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:05:00.000Z",
+        timestamp: "2026-12-17T10:05:00.000Z",
         message: { content: "second user prompt" },
       }) + "\n"
 
@@ -165,7 +166,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u1",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:00:00.000Z",
+        timestamp: "2026-12-17T10:00:00.000Z",
         message: { content: "complete line one" },
       }) + "\n"
 
@@ -181,7 +182,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
       type: "user",
       uuid: "u2",
       cwd: "/test/proj",
-      timestamp: "2026-09-22T10:01:00.000Z",
+      timestamp: "2026-12-17T10:01:00.000Z",
       message: { content: "partial incomplete" },
     }) // note: no \n
 
@@ -217,7 +218,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
             type: "user",
             uuid: `u${i}`,
             cwd: "/test/proj",
-            timestamp: `2026-09-22T10:0${i}:00.000Z`,
+            timestamp: `2026-12-17T10:0${i}:00.000Z`,
             message: { content: `prompt ${i}` },
           }) + "\n",
       )
@@ -237,7 +238,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
             type: "user",
             uuid: `u${i}`,
             cwd: "/test/proj",
-            timestamp: `2026-09-22T10:0${i}:00.000Z`,
+            timestamp: `2026-12-17T10:0${i}:00.000Z`,
             message: { content: `prompt ${i}` },
           }) + "\n",
       )
@@ -269,7 +270,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "uA",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:00:00.000Z",
+        timestamp: "2026-12-17T10:00:00.000Z",
         message: { content: "original text 123" },
       }) + "\n"
 
@@ -289,7 +290,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "uB",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:00:00.000Z",
+        timestamp: "2026-12-17T10:00:00.000Z",
         message: { content: "modified text 456" },
       }) + "\n"
     expect(Buffer.byteLength(lineA, "utf8")).toBe(Buffer.byteLength(lineB, "utf8"))
@@ -322,7 +323,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u1",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:00:00.000Z",
+        timestamp: "2026-12-17T10:00:00.000Z",
         message: { content: "first content" },
       }) + "\n"
 
@@ -341,7 +342,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u2",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:01:00.000Z",
+        timestamp: "2026-12-17T10:01:00.000Z",
         message: { content: "second content" },
       }) + "\n"
     writeFileSync(sessFile, line1 + line2, "utf8")
@@ -367,7 +368,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u1",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:00:00.000Z",
+        timestamp: "2026-12-17T10:00:00.000Z",
         message: { content: "first content" },
       }) + "\n"
 
@@ -376,7 +377,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u2",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:01:00.000Z",
+        timestamp: "2026-12-17T10:01:00.000Z",
         message: { content: "second content" },
       }) + "\n"
 
@@ -436,7 +437,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u1",
         cwd: "/test/proj",
-        timestamp: "2026-09-22T10:00:00.000Z",
+        timestamp: "2026-12-17T10:00:00.000Z",
         message: {
           content:
             "why does packages/recall/src/history/indexer.ts mention architectural invariants? Here is the discussion of architectural invariants.",
@@ -596,7 +597,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u1",
         cwd: customCwd,
-        timestamp: "2026-09-22T10:00:00.000Z",
+        timestamp: "2026-12-17T10:00:00.000Z",
         message: { content: "searchable keyword in wt7 session" },
       }) + "\n",
       "utf8",

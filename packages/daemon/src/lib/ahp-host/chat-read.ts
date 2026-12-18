@@ -11,6 +11,7 @@
  *   control/bidi characters stripped, `<<<`/`>>>` neutralized, truncated from the end at a fixed byte bound.
  * - Every refusal is loud and named; empty results name the exact room and team read.
  */
+import { cleanUntrustedText, truncateUtf8FromEnd } from "../../../../wire/src/lib/agents-host-door.ts"
 import type { AgentBinding } from "./bindings.ts"
 import { HostRefusal, type SeatRoster } from "./contract.ts"
 import type { OwnTurnClient } from "./own-turn.ts"
@@ -135,47 +136,13 @@ export type ChatReadAnswer =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
-const refused = (code: string, message: string): ChatReadAnswer => ({
+const refused = (code: string, message: string): Extract<ChatReadAnswer, { ok: false }> => ({
   ok: false,
   code,
   error: `${code}: ${message}`,
 })
 
-/** Strip control chars (except \n) and bidi controls; neutralize triple angle brackets so no message closes its fence. */
-function cleanUntrustedText(raw: string): string {
-  return raw
-    .replace(/\r\n?/gu, "\n")
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu, " ")
-    .replaceAll("<<<", "‹‹‹")
-    .replaceAll(">>>", "›››")
-}
-
-/** Cut UTF-8 text strictly from the end so a message never exceeds `maxBytes`. */
-export function truncateUtf8FromEnd(
-  text: string,
-  maxBytes: number,
-): { readonly text: string; readonly truncated: boolean } {
-  const bytes = Buffer.byteLength(text, "utf8")
-  if (bytes <= maxBytes) return { text, truncated: false }
-  const suffix = " [cut]"
-  const target = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"))
-  let lo = 0
-  let hi = text.length
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= target) lo = mid
-    else hi = mid - 1
-  }
-  // Avoid splitting a UTF-16 surrogate pair at the boundary.
-  let end = lo
-  if (end > 0) {
-    const last = text.charCodeAt(end - 1)
-    if (last >= 0xd800 && last <= 0xdbff) end -= 1
-  }
-  return { text: `${text.slice(0, end)}${suffix}`, truncated: true }
-}
-
-function formatUntrustedMessage(raw: unknown, where: string): ChatReadMessageItem | string {
+function formatUntrustedMessage(raw: unknown, where: string, maxBytes: number): ChatReadMessageItem | string {
   if (!isRecord(raw)) return `${where} is not an object`
   const from = raw.from
   if (
@@ -193,7 +160,7 @@ function formatUntrustedMessage(raw: unknown, where: string): ChatReadMessageIte
     body = `${body} [+${String(raw.attachments.length)} file${raw.attachments.length === 1 ? "" : "s"}]`
   }
   const cleaned = cleanUntrustedText(body)
-  const cut = truncateUtf8FromEnd(cleaned, CHAT_READ_MAX_MESSAGE_BYTES)
+  const cut = truncateUtf8FromEnd(cleaned, maxBytes)
   const author = cleanUntrustedText(from.name).replace(/\n+/gu, " ").trim()
   return {
     id: raw.id,
@@ -255,9 +222,10 @@ type DoorCallOutcome =
 async function callMcpTool(
   reader: ActiveChatReader,
   token: string,
-  toolName: "room_list" | "room_read" | "thread_read",
+  toolName: "room_list" | "room_read" | "thread_read" | "room_post",
   toolArgs: Readonly<Record<string, unknown>>,
 ): Promise<DoorCallOutcome> {
+  const verb = toolName === "room_post" ? "POST" : "READ"
   const send: ReplyFetch = reader.fetch ?? ((target, init) => fetch(target, init))
   const timeoutMs = reader.timeoutMs ?? CHAT_READ_TIMEOUT_MS
   const body = JSON.stringify({
@@ -288,13 +256,13 @@ async function callMcpTool(
     if (name === "TimeoutError" || name === "AbortError") {
       return {
         ok: false,
-        code: "AHP_CHAT_READ_TIMEOUT",
+        code: `AHP_CHAT_${verb}_TIMEOUT`,
         detail: `Hightea MCP door did not answer ${toolName} within ${String(timeoutMs)} ms`,
       }
     }
     return {
       ok: false,
-      code: "AHP_CHAT_READ_UNREACHABLE",
+      code: `AHP_CHAT_${verb}_UNREACHABLE`,
       detail: `Hightea MCP door could not be reached for ${toolName} (${name || "error"})`,
     }
   }
@@ -313,7 +281,7 @@ async function callMcpTool(
   if (answer === undefined) {
     return {
       ok: false,
-      code: "AHP_CHAT_READ_UNREADABLE",
+      code: `AHP_CHAT_${verb}_UNREADABLE`,
       detail: `Hightea MCP door answered HTTP ${String(status)} with non-JSON for ${toolName}`,
     }
   }
@@ -321,10 +289,10 @@ async function callMcpTool(
     return { ok: false, code, detail: `Hightea MCP door refused ${toolName} (${code})`, authExpired }
   }
   if (isRecord(answer) && isRecord(answer.result) && answer.result.isError === true) {
-    return { ok: false, code: "AHP_CHAT_READ_FAILED", detail: `Hightea MCP door returned a tool error for ${toolName}` }
+    return { ok: false, code: `AHP_CHAT_${verb}_FAILED`, detail: `Hightea MCP door returned a tool error for ${toolName}` }
   }
   const payload = extractToolPayload(answer)
-  if (!payload.ok) return { ok: false, code: "AHP_CHAT_READ_UNREADABLE", detail: payload.detail }
+  if (!payload.ok) return { ok: false, code: `AHP_CHAT_${verb}_UNREADABLE`, detail: payload.detail }
   return { ok: true, value: payload.value }
 }
 
@@ -464,6 +432,8 @@ export async function readHighteaChat(
     }
     limit = args.limit
   }
+  // One message asked for is one message read whole.
+  const messageBytes = limit === 1 ? Infinity : CHAT_READ_MAX_MESSAGE_BYTES
   if (op === "room" && roomId === undefined) {
     return refused("AHP_CHAT_READ_INVALID", 'op "room" requires roomId')
   }
@@ -487,37 +457,14 @@ export async function readHighteaChat(
         ? { roomId, limit, ...(before === undefined ? {} : { before }) }
         : { roomId, messageId, limit, ...(before === undefined ? {} : { before }) }
 
-  const runOnce = async (): Promise<{ readonly outcome: DoorCallOutcome; readonly cached: boolean }> => {
-    const lease = await reader.ownTurn.acquire(memberId)
-    try {
-      const outcome = await callMcpTool(reader, lease.token, toolName, toolArgs)
-      if (!outcome.ok && outcome.authExpired) {
-        reader.ownTurn.invalidate(memberId, lease.deliveryId)
-      }
-      return { outcome, cached: lease.cached }
-    } finally {
-      lease.release()
-    }
+  const attempt = await callAsSeat(reader, caller, memberId, toolName, toolArgs)
+  if (!attempt.ok) return attempt
+  const outcome = attempt.outcome
+  if (!outcome.ok) {
+    return refused(outcome.code, outcome.detail)
   }
 
-  let attempt: { readonly outcome: DoorCallOutcome; readonly cached: boolean }
-  try {
-    attempt = await runOnce()
-    // If a cached own-turn token expired or was stopped on the server, open one fresh own turn and retry once.
-    if (!attempt.outcome.ok && attempt.outcome.authExpired && attempt.cached) {
-      attempt = await runOnce()
-    }
-  } catch (error) {
-    if (error instanceof HostRefusal) return refused(error.code, error.message)
-    const why = error instanceof Error ? error.name : "error"
-    return refused("AHP_OWN_TURN_UNAVAILABLE", `could not open own turn for ${caller} in team ${reader.label} (${why})`)
-  }
-
-  if (!attempt.outcome.ok) {
-    return refused(attempt.outcome.code, attempt.outcome.detail)
-  }
-
-  const payload = attempt.outcome.value
+  const payload = outcome.value
   if (op === "rooms") {
     if (!isRecord(payload) || !Array.isArray(payload.rooms)) {
       return refused("AHP_CHAT_READ_UNREADABLE", `room_list in team ${reader.label} returned no rooms array`)
@@ -557,7 +504,7 @@ export async function readHighteaChat(
     }
     const formatted: ChatReadMessageItem[] = []
     for (const [index, rawMsg] of (payload.messages as unknown[]).entries()) {
-      const msg = formatUntrustedMessage(rawMsg, `message ${String(index)}`)
+      const msg = formatUntrustedMessage(rawMsg, `message ${String(index)}`, messageBytes)
       if (typeof msg === "string") return refused("AHP_CHAT_READ_UNREADABLE", msg)
       formatted.push(msg)
     }
@@ -588,11 +535,11 @@ export async function readHighteaChat(
       `thread_read for ${roomId}/${messageId} in team ${reader.label} returned no replies array`,
     )
   }
-  const root = formatUntrustedMessage(payload.root, "thread root")
+  const root = formatUntrustedMessage(payload.root, "thread root", messageBytes)
   if (typeof root === "string") return refused("AHP_CHAT_READ_UNREADABLE", root)
   const replies: ChatReadMessageItem[] = []
   for (const [index, rawReply] of (payload.replies as unknown[]).entries()) {
-    const reply = formatUntrustedMessage(rawReply, `reply ${String(index)}`)
+    const reply = formatUntrustedMessage(rawReply, `reply ${String(index)}`, messageBytes)
     if (typeof reply === "string") return refused("AHP_CHAT_READ_UNREADABLE", reply)
     replies.push(reply)
   }
@@ -612,5 +559,110 @@ export async function readHighteaChat(
     older: typeof payload.older === "string" ? payload.older : null,
     truncatedByTotalBudget,
     summary: `root + ${String(kept.length)} reply/replies in thread ${messageId} of room ${roomId} in team ${reader.label} (${reader.workspaceId})`,
+  }
+}
+
+/**
+ * One door call as the seat: its own turn's token (a held one, or one opened now, so the call is in the audit with a run),
+ * and, if a cached token was expired or stopped on the server, one fresh own turn and one more try (a refused bearer
+ * did nothing, so a post is not made twice).
+ */
+async function callAsSeat(
+  reader: ActiveChatReader,
+  caller: string,
+  memberId: string,
+  toolName: "room_list" | "room_read" | "thread_read" | "room_post",
+  toolArgs: Readonly<Record<string, unknown>>,
+): Promise<{ readonly ok: true; readonly outcome: DoorCallOutcome } | Extract<ChatReadAnswer, { ok: false }>> {
+  const runOnce = async (): Promise<{ readonly outcome: DoorCallOutcome; readonly cached: boolean }> => {
+    const lease = await reader.ownTurn.acquire(memberId)
+    try {
+      const outcome = await callMcpTool(reader, lease.token, toolName, toolArgs)
+      if (!outcome.ok && outcome.authExpired) {
+        reader.ownTurn.invalidate(memberId, lease.deliveryId)
+      }
+      return { outcome, cached: lease.cached }
+    } finally {
+      lease.release()
+    }
+  }
+  try {
+    let attempt = await runOnce()
+    if (!attempt.outcome.ok && attempt.outcome.authExpired && attempt.cached) attempt = await runOnce()
+    return { ok: true, outcome: attempt.outcome }
+  } catch (error) {
+    if (error instanceof HostRefusal) return refused(error.code, error.message)
+    const why = error instanceof Error ? error.name : "error"
+    return refused("AHP_OWN_TURN_UNAVAILABLE", `could not open own turn for ${caller} in team ${reader.label} (${why})`)
+  }
+}
+
+export const HIGHTEA_CHAT_POST_TOOL = "hightea.chat.post"
+
+export type ChatPostAnswer =
+  | {
+      readonly ok: true
+      readonly team: string
+      readonly workspaceId: string
+      readonly seat: string
+      readonly memberId: string
+      readonly roomId: string
+      readonly threadRootId: string | null
+      /** The posted message's id, where Hightea's answer names it. */
+      readonly messageId: string | null
+      readonly summary: string
+    }
+  | Extract<ChatReadAnswer, { ok: false }>
+
+/**
+ * #45196 (@cto cbc433af): post in a Hightea chat as this seat, without a wake. One tool beside the read, with the read's
+ * seat check and own-turn token and no rules of its own: whether this seat may post there is Hightea's answer
+ * (mcp-room-tools.ts room_post), passed back unchanged by its code. A threadRootId replies in that thread.
+ */
+export async function postHighteaChat(
+  caller: string | null,
+  args: Readonly<Record<string, unknown>>,
+  readers: readonly ActiveChatReader[] = activeChatReaders(),
+): Promise<ChatPostAnswer> {
+  if (caller === null || caller.trim() === "") {
+    return refused("AHP_CALLER_NOT_JOINED", "this connection has joined Tribe as no seat; join, then post in Hightea chat")
+  }
+  const given = (name: string): string | undefined | null =>
+    args[name] === undefined ? undefined : typeof args[name] === "string" && args[name].trim() !== "" ? args[name].trim() : null
+  const roomId = given("roomId"), threadRootId = given("threadRootId"), teamArg = given("team")
+  if (roomId === undefined || roomId === null) return refused("AHP_CHAT_POST_INVALID", "roomId must be the room's id")
+  if (threadRootId === null) return refused("AHP_CHAT_POST_INVALID", "threadRootId, when given, must be the thread's first message id")
+  if (teamArg === null) return refused("AHP_CHAT_POST_INVALID", "team, when given, must be a non-empty team slug or workspace id")
+  if (typeof args.text !== "string" || args.text.trim() === "") return refused("AHP_CHAT_POST_INVALID", "text must be the message to post")
+  // @cto bb7100a9: not shipped yet, not a permission rule. Until Hightea's e63c9c30 is live, an unwoken reply in a thread
+  // would take its own turn's depth and could restart the agent-to-agent chain. Removed with #45196's follow-up.
+  if (threadRootId !== undefined) {
+    return refused("AHP_CHAT_POST_THREAD_NOT_YET", "thread replies wait for Hightea e63c9c30 (thread depth); post in the room")
+  }
+  const target = resolveTeamForCaller(caller, teamArg, readers)
+  if (!target.ok) return refused(target.code, target.message)
+  const { reader, memberId } = target
+  if (!reader.linkUp()) {
+    return refused("AHP_LINK_DOWN", `Gateway link for team ${reader.label} (${reader.workspaceId}) is down`)
+  }
+  // The door's room_post names the thread threadId (hicloud-cf-chat mcp-room-tools.ts postMessage).
+  const toolArgs = { roomId, text: args.text, ...(threadRootId === undefined ? {} : { threadId: threadRootId }) }
+  const attempt = await callAsSeat(reader, caller, memberId, "room_post", toolArgs)
+  if (!attempt.ok) return attempt
+  if (!attempt.outcome.ok) return refused(attempt.outcome.code, attempt.outcome.detail)
+  const value = attempt.outcome.value
+  // room_post answers { message, duplicate, addressed, mentions } (mcp-room-tools.ts postMessage).
+  const posted = isRecord(value) && isRecord(value.message) ? value.message.id : undefined
+  const where = threadRootId === undefined ? `room ${roomId}` : `thread ${threadRootId} of room ${roomId}`
+  return {
+    ok: true,
+    team: reader.label,
+    workspaceId: reader.workspaceId,
+    seat: caller,
+    memberId,
+    roomId,
+    threadRootId: threadRootId ?? null,
+    messageId: typeof posted === "string" ? posted : null,
+    summary: `${caller} posted in ${where} of team ${reader.label} (${reader.workspaceId})`,
   }
 }

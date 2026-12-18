@@ -98,7 +98,7 @@ export function createCoalescer(opts: {
   const failures = new Map<string, number>()
 
   function retryDelayMs(attempt: number): number {
-    // #41281 - the one bounded backoff, shared with the stdio adapter's webhook wake retry.
+    // #41281 - the one bounded backoff.
     return boundedRetryDelayMs(attempt, { baseMs: batchMs, maxMs: maxRetryMs })
   }
 

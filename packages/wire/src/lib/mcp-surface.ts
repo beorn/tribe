@@ -10,6 +10,7 @@
 import { createHash } from "node:crypto"
 import { deliveryCapabilityInstruction, resolveDeliveryCapability, type TribeDeliveryCapability } from "./delivery.ts"
 import type { TribeMcpTool } from "../command-descriptors.ts"
+import { TRIBE_PROVIDER_ENV } from "./session-identity-env.ts"
 import { toolListForDeliveryCapability } from "./tools-list.ts"
 
 export const TRIBE_MCP_SERVER_INFO = { name: "tribe", version: "0.14.1" } as const
@@ -19,6 +20,12 @@ export interface TribeLaunchDelivery {
   readonly delivery: "push" | "pull"
   /** Push delivery rides Claude Code's channel capability. */
   readonly channelEnabled: boolean
+  /**
+   * The channel is rendered, so a pushed message's text reaches the agent. Only a terminal Claude client renders it: a
+   * hosted agent is reached by TRIBE_HOSTED_WAKE_ARGV alone, which names a row and carries no text, and not every
+   * hosted launch hands its adapter that variable, so the provider label decides too. No label means it shows nothing.
+   */
+  readonly showsText: boolean
   readonly pullTransport: string | undefined
   readonly requireExplicitJoin: boolean
   /** The configured capability, before any join. */
@@ -40,6 +47,7 @@ export function tribeLaunchDelivery(env: Readonly<Record<string, string | undefi
   return {
     delivery,
     channelEnabled,
+    showsText: channelEnabled && env[TRIBE_PROVIDER_ENV] === "claude" && env.TRIBE_HOSTED_WAKE_ARGV === undefined,
     pullTransport,
     requireExplicitJoin: env.TRIBE_REQUIRE_JOIN !== "0",
     configured,

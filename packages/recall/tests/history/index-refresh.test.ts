@@ -2,7 +2,8 @@
 import { Glob } from "bun"
 import { Database } from "bun:sqlite"
 import { tryAcquireFlock } from "@bearly/flock"
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
+import { createHash } from "node:crypto"
 import { once } from "node:events"
 import {
   mkdirSync,
@@ -64,6 +65,7 @@ beforeEach(() => {
   corpus.todos = []
   corpus.legacyEntries = []
   dbPath = join(root, "index.db")
+  writeFileSync(dbPath, "", { mode: 0o600 })
   db = new Database(dbPath)
   initSchema(db)
   setIndexMeta(db, "last_rebuild", new Date().toISOString())
@@ -347,27 +349,52 @@ describe("Recall refresh completion", () => {
 
   /** @failure A deleted worktree's docs stayed searchable forever, one copy per dead path (45130). */
   test("an index pass drops doc rows whose project path no longer exists", async () => {
-    const alive = join(root, "alive-project")
-    const dead = join(root, "dead-project")
+    const container = join(root, "container")
+    mkdirSync(join(container, "docs"), { recursive: true })
+    execFileSync("git", ["init", "-q", container])
+    writeFileSync(join(container, "docs", "guide.md"), "# Container guide\n\ncontainerguideword body\n")
+    const alive = join(container, "alive-project")
+    const dead = join(container, "dead-project")
     for (const [dir, word] of [
       [alive, "aliveword"],
       [dead, "deadword"],
     ] as const) {
       mkdirSync(join(dir, "docs"), { recursive: true })
       writeFileSync(join(dir, "docs", "README.md"), `# ${word}\n\n${word} body\n`)
+      execFileSync("git", ["init", "-q", dir])
     }
     expect(indexProjectSources(db, alive).docs).toBe(1)
     expect(indexProjectSources(db, dead).docs).toBe(1)
+    expect(getIndexMeta(db, `container-root:${alive}`)).toBe(container)
+    const other = join(container, "other-project")
+    mkdirSync(other, { recursive: true })
+    db.prepare("INSERT INTO content (content_type, source_id, project_path, title, content, timestamp) VALUES ('doc', ?, ?, 'stale guide', 'stale', 0)").run(
+      `doc:container:${createHash("sha256").update(other).digest("hex")}:docs/guide.md`,
+      other,
+    )
+    expect(indexProjectSources(db, alive).docs).toBe(0)
+    expect(db.prepare("SELECT COUNT(*) AS n FROM content WHERE source_id LIKE 'doc:container:%'").get()).toEqual({ n: 0 })
+    expect(indexProjectSources(db, container).docs).toBe(1)
+    const mapped = getIndexMeta(db, `container-root:${alive}`) ?? ""
+    expect(db.prepare("SELECT project_path, title FROM content WHERE content_type = 'doc' AND project_path = ?").all(mapped)).toEqual([
+      { project_path: container, title: "Container guide" },
+    ])
+    expect(
+      db
+        .prepare("SELECT COUNT(*) AS n FROM content_fts WHERE content_fts MATCH ? AND rowid IN (SELECT id FROM content WHERE project_path = ?)")
+        .get("containerguideword", mapped),
+    ).toEqual({ n: 1 })
     safeRemoveSync(dead, { within: realpathSync(tmpdir()) })
 
     const result = await rebuildIndex(db, { incremental: true })
 
     expect(result.removedProjectDocs).toEqual({ paths: 1, rows: 1 })
-    expect(db.prepare("SELECT project_path, title FROM content WHERE content_type = 'doc'").all()).toEqual([
+    expect(db.prepare("SELECT project_path, title FROM content WHERE content_type = 'doc' ORDER BY 1").all()).toEqual([
+      { project_path: container, title: "Container guide" },
       { project_path: alive, title: "aliveword" },
     ])
     expect(db.prepare("SELECT title FROM content_fts WHERE content_fts MATCH ?").all("deadword")).toEqual([])
-    expect(db.prepare("SELECT COUNT(*) AS n FROM index_meta WHERE key LIKE 'mtime:doc:%'").get()).toEqual({ n: 1 })
+    expect(db.prepare("SELECT COUNT(*) AS n FROM index_meta WHERE key LIKE 'mtime:doc:%'").get()).toEqual({ n: 2 })
   })
 
   /** @failure Retired Claude session sources silently repopulated dead content types. */
@@ -737,20 +764,21 @@ describe("Recall refresh completion", () => {
 
     const parentFile = join(projectDir, "parent-sess.jsonl")
     const subagentFile = join(subagentsDir, "agent-sub1.jsonl")
+    const recent = Date.now() - 5 * 24 * 60 * 60 * 1000
 
     const parentContent =
       JSON.stringify({
         sessionId: "parent-sess",
         type: "user",
         message: { content: "parent user question" },
-        timestamp: "2026-08-01T12:00:00.000Z",
+        timestamp: new Date(recent).toISOString(),
       }) +
       "\n" +
       JSON.stringify({
         sessionId: "parent-sess",
         type: "assistant",
         message: { content: "parent assistant reply" },
-        timestamp: "2026-08-01T12:00:05.000Z",
+        timestamp: new Date(recent + 5000).toISOString(),
       }) +
       "\n"
 
@@ -760,14 +788,14 @@ describe("Recall refresh completion", () => {
         sessionId: "parent-sess",
         type: "user",
         message: { content: "subagent instructions" },
-        timestamp: "2026-08-01T12:00:10.000Z",
+        timestamp: new Date(recent + 10000).toISOString(),
       }) +
       "\n" +
       JSON.stringify({
         sessionId: "parent-sess",
         type: "assistant",
         message: { content: "subagent finished task" },
-        timestamp: "2026-08-01T12:00:15.000Z",
+        timestamp: new Date(recent + 15000).toISOString(),
       }) +
       "\n"
 
