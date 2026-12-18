@@ -46,10 +46,16 @@ function isTribeHookCommand(command: string, tribeArg: string): boolean {
 /** Claude Code hook events we install handlers for. */
 export const TRIBE_HOOK_EVENTS = [
   { claudeName: "SessionStart", tribeArg: "session-start" },
-  { claudeName: "UserPromptSubmit", tribeArg: "prompt" },
   { claudeName: "SessionEnd", tribeArg: "session-end" },
   { claudeName: "PreCompact", tribeArg: "pre-compact" },
 ] as const
+
+/**
+ * Hook events we no longer install but still strip on uninstall, so an
+ * existing settings.json sheds them. The per-prompt hook ran the automatic
+ * recall search before every message and was retired in #45128 step 1.
+ */
+export const RETIRED_TRIBE_HOOK_EVENTS = [{ claudeName: "UserPromptSubmit", tribeArg: "prompt" }] as const
 
 // ---------------------------------------------------------------------------
 // Environment — everything the install/doctor logic depends on
@@ -358,7 +364,7 @@ export function planUninstall(env: InstallEnv): UninstallPlan {
     nextHooks[k] = Array.isArray(v) ? v.map((m) => ({ ...m, hooks: [...(m.hooks ?? [])] })) : []
   }
   const hookChanges: UninstallPlan["hooks"] = []
-  for (const { claudeName, tribeArg } of TRIBE_HOOK_EVENTS) {
+  for (const { claudeName, tribeArg } of [...TRIBE_HOOK_EVENTS, ...RETIRED_TRIBE_HOOK_EVENTS]) {
     const matchers = nextHooks[claudeName] ?? []
     let removed: string | undefined
     for (let mi = matchers.length - 1; mi >= 0; mi--) {
