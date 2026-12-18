@@ -16,6 +16,9 @@ checks:
   - recall:
       run: bunx --bun vitest run packages/recall --testTimeout=60000
       timeoutMs: 300000
+  - content-ratchet:
+      run: bun /hh/dev-rev/current/tools/content-ratchet.ts --refuse
+      timeoutMs: 120000
 notify:
   - submitter:
       on: [merged, failed, deferred, cancelled, env-retired, submit-refused, conflict]
