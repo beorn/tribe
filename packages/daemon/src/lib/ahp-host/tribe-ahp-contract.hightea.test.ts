@@ -806,7 +806,7 @@ describe("#44360: the host's real handlers (lanes 1 and 2) answer every recorded
         createdAt: args.sig.createdAt,
       }
       const { signedPostBytes } = (await importHightea(signedPost)) as {
-        signedPostBytes?: (value: typeof fields) => Uint8Array
+        signedPostBytes?: typeof signedAskBytes
       }
       if (typeof signedPostBytes !== "function") {
         throw new Error(at(`${signedPost} no longer exports signedPostBytes; ${CURE}`))
