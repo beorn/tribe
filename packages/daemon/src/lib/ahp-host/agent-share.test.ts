@@ -256,9 +256,7 @@ it("#45350: initialize keeps a binding to a live session the seat file does not 
   host.setInstallation({
     agentBindings: [
       { memberId: "mem_cpo", nativeAgentId: "@cpo/hightea" },
-      // @dev/7 is a live Tribe session on this host, absent from this team's seat file: the moved seat.
       { memberId: "mem_dev7", nativeAgentId: "@dev/7" },
-      // @dev/8 is neither listed nor a session here: still dropped, so a seat added later inherits nothing.
       { memberId: "mem_gone", nativeAgentId: "@dev/8" },
     ],
   })

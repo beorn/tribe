@@ -672,21 +672,15 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       },
     })
 
-    // Team given: the seat file has no @dev/7 entry, the binding does.
     const byTeam = await readHighteaChat("@dev/7", { op: "rooms", team: "bearlymade" }, [moved.reader])
     expect(byTeam).toMatchObject({ ok: true, op: "rooms", seat: "@dev/7", memberId: "mem_dev7" })
-    // Team omitted: the same fallback selects the one joined team.
     const byAny = await readHighteaChat("@dev/7", { op: "rooms" }, [moved.reader])
     expect(byAny).toMatchObject({ ok: true, op: "rooms", seat: "@dev/7", memberId: "mem_dev7" })
-    // The read ran as the bound member over that member's own-turn route, never as the caller's name; the second read
-    // reuses that own turn.
     expect(moved.openedAs).toEqual(["mem_dev7"])
     expect(doors.map((d) => d.tool)).toEqual(["room_list", "room_list"])
     expect(doors[0]!.auth).toBe("Bearer own_turn_bearer_for_moved_seat")
-    // Custody holds: the bearer never appears in an answer.
     expect(JSON.stringify(byTeam)).not.toContain("own_turn_bearer_for_moved_seat")
 
-    // No seat-file entry and no binding: refused by name, and no own turn is opened to guess one.
     const unbound = makeMockReader({
       roster: makeRoster([{ seat: "@cpo/hightea", memberId: "mem_cpo" }]),
       bindings: [],
