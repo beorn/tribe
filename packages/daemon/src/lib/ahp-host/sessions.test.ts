@@ -227,7 +227,6 @@ function harness(
     settleFails?: boolean
     /** #45361: enrolled keys and the workspace the signed gate checks against. */
     trustedKeys?: readonly { keyId: string; publicKey: string }[]
-    /** #45361: configured for signed verification even with no key left. */
     workspaceId?: string
   } = {},
 ): Harness {

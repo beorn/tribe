@@ -35,6 +35,8 @@ const B64_32 = /^[A-Za-z0-9_-]{43}$/u
 /** One waiting browser as this host's own list gives it. */
 export interface WaitingEntry {
   readonly filerAccountId?: string
+  readonly label?: string
+  readonly expiresAt?: string
   readonly id: string
   readonly publicKey: string
   readonly commit?: string
@@ -256,6 +258,8 @@ export async function listWaiting(requester: ApprovalRequester): Promise<readonl
         id: one.id,
         publicKey: one.publicKey,
         ...text("filerAccountId"),
+        ...text("label"),
+        ...text("expiresAt"),
         ...text("commit"),
         ...text("hostRandom"),
         ...text("nonce"),
@@ -273,9 +277,18 @@ export async function answerWaiting(
   dir: string,
   requester: ApprovalRequester,
   now: number,
+  revealed?: (entry: WaitingEntry) => Promise<string>,
 ): Promise<readonly string[]> {
   const lines: string[] = []
   for (const entry of await listWaiting(requester)) {
+    if (revealed !== undefined && entry.hostRandom !== undefined && entry.nonce !== undefined && entry.filerAccountId) {
+      try {
+        lines.push(`approval ${entry.id}: ${await revealed(entry)}`)
+      } catch (error) {
+        lines.push(`approval ${entry.id}: owner sign-in failed: ${(error as Error).message}`)
+      }
+      continue
+    }
     if (entry.commit === undefined || entry.hostRandom !== undefined) continue
     const state = entryCheck(dir, entry, now)
     if ("error" in state) {

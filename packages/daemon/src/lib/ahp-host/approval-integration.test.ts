@@ -11,6 +11,8 @@ import { join } from "node:path"
 import { safeRemoveSync } from "removely"
 import { expect, test } from "vitest"
 import {
+  answerBrowsers,
+  registrationOwner,
   applyOwnerApprove,
   applyOwnerRevoke,
   ownerApproveBytes,
@@ -343,6 +345,99 @@ test("the trusted key is the listed one, never the approve's own fields", async 
     expect(await approveThrough(dir, async () => [entry], forged)).toMatchObject({ kind: "approved" })
     const added = loadTrustedKeys(dir).filter((key) => key.owner !== true)
     expect(added.map((key) => [key.publicKey, key.memberId])).toEqual([[browser.raw, undefined]])
+  } finally {
+    cleanup()
+  }
+})
+
+test("the host state must name the linked registration and its own account", async () => {
+  const reg = { origin: "https://team.invalid", workspaceId: "ws_1", hostId: "host_1" }
+  const view = { hostId: "host_1", link: "ready", ownerAccountId: "acct_owner" }
+  expect(
+    await registrationOwner(reg, "fixture", async (url, init) => {
+      expect(url).toBe("https://team.invalid/gateway/ws_1/host/state")
+      expect(init).toMatchObject({
+        redirect: "manual",
+        headers: { Authorization: "Bearer fixture", "Hightea-Host": "host_1" },
+      })
+      return Response.json(view)
+    }),
+  ).toBe("acct_owner")
+  for (const change of [{ hostId: "other" }, { link: "none" }, { ownerAccountId: "" }]) {
+    await expect(registrationOwner(reg, "fixture", async () => Response.json({ ...view, ...change }))).rejects.toThrow()
+  }
+})
+
+test("owner sign-in trusts two revealed browsers from an empty folder and never restores a removed key", async () => {
+  const { dir, cleanup } = fixture()
+  try {
+    const file = (id: string, key: string) => ({
+      ...waitingEntry(dir, id, key).entry,
+      label: id,
+      filerAccountId: "acct_owner",
+      expiresAt: new Date(NOW + 60000).toISOString(),
+    })
+    const pending = [file("first", browser.raw), file("second", owner.raw)]
+    const spent: unknown[] = []
+    const link = {
+      request: async (method: string, params: unknown) => {
+        if (method === "x-hh/browserApprovals/list") return { pending }
+        spent.push({ method, params })
+        return {}
+      },
+    }
+    const run = () =>
+      answerBrowsers(
+        dir,
+        link,
+        async () => "acct_owner",
+        () => NOW,
+      )
+    await run()
+    expect(loadTrustedKeys(dir).map((k) => [k.name, k.owner, k.signedInAt])).toEqual(
+      ["first", "second"].map((name) => [name, true, new Date(NOW).toISOString()]),
+    )
+    expect(spent).toEqual(
+      pending.map((p) => ({
+        method: "x-hh/browserApprovals/approve",
+        params: { id: p.id, keyFingerprint: fingerprint(p.publicKey) },
+      })),
+    )
+    expect(readPins(dir)).toEqual([])
+    expect(wake(dir).ok).toBe(true)
+    expect(applyOwnerRevoke(dir, { workspaceId: "ws_1", keyId: fingerprint(browser.raw) }).ok).toBe(true)
+    pending.splice(0, 2, file("again", browser.raw))
+    await run()
+    expect(wake(dir).ok).toBe(false)
+    expect(spent).toHaveLength(2)
+  } finally {
+    cleanup()
+  }
+})
+
+test("other, unknown, invalid and expired filings leave the pin and explicit approval intact", async () => {
+  const { dir, cleanup } = fixture()
+  try {
+    trustOwner(dir)
+    const { entry, check } = waitingEntry(dir)
+    const valid = { ...entry, filerAccountId: "acct_owner", expiresAt: new Date(NOW + 1000).toISOString() }
+    for (const change of [
+      { filerAccountId: undefined },
+      { filerAccountId: "other" },
+      { nonce: "wrong" },
+      { hostRandom: "wrong" },
+      { expiresAt: new Date(NOW).toISOString() },
+    ]) {
+      const link = { request: async () => ({ pending: [{ ...valid, ...change }] }) }
+      await answerBrowsers(
+        dir,
+        link,
+        async () => "acct_owner",
+        () => NOW,
+      )
+      expect(wake(dir).ok).toBe(false)
+    }
+    expect(await approveThrough(dir, async () => [entry], { check })).toMatchObject({ kind: "approved" })
   } finally {
     cleanup()
   }

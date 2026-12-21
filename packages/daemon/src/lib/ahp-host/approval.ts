@@ -8,18 +8,22 @@ import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { join } from "node:path"
 import {
   actedOn,
+  answerWaiting,
+  type ApprovalRequester,
   dropPin,
   entryCheck,
   keyIdOf,
   normalizeCheck,
   rememberActed,
   rememberRemoval,
+  removedBefore,
   type WaitingEntry,
   writeAtomic,
 } from "./approval-record.ts"
 import { loadTrustedKeys, TRUSTED_KEYS_FILE, type TrustedKey } from "./signed-asks.ts"
 
 export const OWNER_APPROVE_METHOD = "x-hh/browserApprovals/ownerApprove"
+export const BROWSER_APPROVAL_PENDING_CAPABILITY = "browser-approval-pending@1"
 const APPROVE_MAX_AGE_MS = 10 * 60_000
 const ED25519_SPKI_HEADER = Buffer.from("302a300506032b6570032100", "hex")
 
@@ -70,11 +74,78 @@ function writeTrustedKeys(dir: string, keys: readonly TrustedKey[]): void {
   writeAtomic(join(dir, TRUSTED_KEYS_FILE), keys)
 }
 
+/** The owner is reported by the same registration the host used for this link. */
+export async function registrationOwner(
+  record: { origin: string; workspaceId: string; hostId: string },
+  secret: string,
+  read: (url: string, init: RequestInit) => Promise<Response> = fetch,
+): Promise<string> {
+  const url = new URL(`/gateway/${encodeURIComponent(record.workspaceId)}/host/state`, record.origin)
+  const response = await read(url.href, {
+    headers: { Authorization: `Bearer ${secret}`, "Hightea-Host": record.hostId },
+    redirect: "manual",
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => {
+    throw new Error("host state unavailable")
+  })
+  if (!response.ok) throw new Error(`host state refused (HTTP ${response.status})`)
+  const view = (await response.json().catch(() => {
+    throw new Error("unreadable host state")
+  })) as { hostId?: unknown; link?: unknown; ownerAccountId?: unknown }
+  if (
+    view?.hostId !== record.hostId ||
+    view.link !== "ready" ||
+    typeof view.ownerAccountId !== "string" ||
+    view.ownerAccountId === ""
+  ) {
+    throw new Error("host state names no owner for this live registration")
+  }
+  return view.ownerAccountId
+}
+
+/** Only the gateway's list may name a filer. Recheck the pin, time and removals after the owner read. */
+export function answerBrowsers(dir: string, link: ApprovalRequester, owner: () => Promise<string>, now = Date.now) {
+  return answerWaiting(dir, link, now(), async (entry) => {
+    if ((await owner()) !== entry.filerAccountId) return "waiting for explicit approval"
+    const time = now()
+    if (!entry.expiresAt || !(Date.parse(entry.expiresAt) > time)) return "missing or expired filing"
+    const check = entryCheck(dir, entry, time)
+    if ("error" in check) return check.error
+    if (!("check" in check) || !entry.commit) return "waiting for the browser to open its commitment"
+    const keyId = keyIdOf(entry.publicKey)
+    if (removedBefore(dir, keyId)) return "previously removed, waiting for explicit approval"
+    const keys = loadTrustedKeys(dir)
+    const held = keys.find((key) => key.keyId === keyId)
+    if (held && (held.memberId !== undefined || held.publicKey !== entry.publicKey))
+      return "existing key cannot become an owner browser"
+    if (!held?.owner) {
+      const at = new Date(time).toISOString()
+      const key = {
+        keyId,
+        publicKey: entry.publicKey,
+        name: held?.name ?? entry.label ?? keyId,
+        owner: true,
+        signedInAt: at,
+        addedAt: held?.addedAt ?? at,
+      }
+      writeTrustedKeys(dir, [...keys.filter((one) => one !== held), key])
+    }
+    try {
+      await link.request("x-hh/browserApprovals/approve", { id: entry.id, keyFingerprint: keyId })
+    } catch (error) {
+      return `owner browser trusted, gateway acknowledgement failed: ${(error as Error).message}`
+    } finally {
+      dropPin(dir, entry.commit)
+    }
+    return `owner browser trusted (key ${keyId})`
+  })
+}
+
 export type ApprovalResult = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly why: string }
 
 type OwnerApproveInput = OwnerApproveFields & {
   readonly signature: string
-  /** The already locally trusted owner browser key (production bootstrap is a human act, never this call). */
+  /** The owner's browser key must already be trusted at the host. */
   readonly ownerPublicKey: string
   readonly expectedWorkspaceId: string
   readonly expectedHostId: string
@@ -174,6 +245,7 @@ function fresh(issuedAt: string, nowMs: number): boolean {
 }
 
 interface ApprovalRowsOptions {
+  readonly pending?: () => boolean
   readonly dir: string
   readonly workspaceId: string
   readonly hostId: string
@@ -191,6 +263,14 @@ export function registerApprovalRows(
   options: ApprovalRowsOptions,
 ): void {
   const now = options.now ?? (() => Date.now())
+  tables.method("x-hh/browserApprovals/pending", (params) => {
+    const request = params as { workspaceId?: string; hostId?: string }
+    const matches =
+      request?.workspaceId === options.workspaceId &&
+      request.hostId === options.hostId &&
+      Object.keys(request).length === 2
+    return { started: matches && options.pending?.() === true }
+  })
   tables.method(OWNER_APPROVE_METHOD, async (params) => {
     const request = params as { fields?: OwnerApproveFields; signature?: { keyId?: string; signature?: string } }
     const fields = request?.fields

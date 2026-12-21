@@ -13,7 +13,7 @@
  * @cto/hightea GO conditions (0cba6444) this file holds: 1 (the key stays at the root), 2 (only home asserts origin),
  * 3 Tribe's side (each link aliases its own team's members), 5 (isolation: T2, T3, T4), 6 (migration: T6).
  */
-import { createHash, createPublicKey, verify } from "node:crypto"
+import { createHash, createPublicKey, generateKeyPairSync, randomBytes, verify } from "node:crypto"
 import {
   existsSync,
   linkSync,
@@ -67,6 +67,7 @@ import { seatLane } from "./seat-lane.ts"
 import { SEAT_FILE_NAME } from "./seats.ts"
 import { TRIBE_TOOLS_CUSTOMIZATION_ID, wakeLine } from "./sessions.ts"
 import { activeTurnEnder, endHighteaTurn } from "./turn-end.ts"
+import { loadTrustedKeys } from "./signed-asks.ts"
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -114,6 +115,12 @@ function fakeGateway(workspaceId: string, hostId: string) {
     hostname: "127.0.0.1",
     fetch(request, srv) {
       authorizations.push(request.headers.get("authorization"))
+      if (
+        new URL(request.url).pathname === `/gateway/${workspaceId}/host/state` &&
+        request.headers.get("Hightea-Host") === hostId
+      ) {
+        return Response.json({ hostId, link: "ready", ownerAccountId: "acct_own" })
+      }
       return srv.upgrade(request) ? undefined : new Response("no", { status: 400 })
     },
     websocket: {
@@ -204,6 +211,7 @@ function fakeGateway(workspaceId: string, hostId: string) {
     opened,
     authorizations,
     closes: () => closed,
+    reply: (frame: Frame, result: unknown) => socket().send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result })),
     ask,
     proof,
     wake,
@@ -335,6 +343,54 @@ async function twoTeams() {
 }
 
 describe("#44572 one Tribe, two Hightea teams", () => {
+  it("enrolls a signed-in browser through the live team link alone, starting without keys", async () => {
+    const { root, a, b, host } = await twoTeams()
+    const hello = a.frames.find((f) => f.id === "initialize:1")?.result as { _meta: { capabilities: string[] } }
+    const caps = hello._meta.capabilities
+    expect(caps).toEqual(expect.arrayContaining(["member-signed-asks", "browser-approval-pending@1"]))
+    expect(caps).not.toContain("agent-wakers@1")
+    const pending = (change: Record<string, unknown> = {}) =>
+      a.ask("x-hh/browserApprovals/pending", { workspaceId: a.workspaceId, hostId: a.hostId, ...change })
+    for (const change of [{ hostId: b.hostId }, { workspaceId: b.workspaceId }, { filerAccountId: "acct_own" }]) {
+      expect((await pending(change)).result).toEqual({ started: false })
+    }
+    const next = async (method: string) => {
+      const find = () => a.frames.findIndex((f) => f.method === "x-hh/browserApprovals/" + method)
+      await until(() => find() >= 0, method)
+      return a.frames.splice(find(), 1)[0]!
+    }
+    const publicKey = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x!
+    const nonce = randomBytes(32)
+    const raw = Buffer.from(publicKey, "base64url")
+    const commit = createHash("sha256")
+      .update("hightea-approval-commit-v1")
+      .update(raw)
+      .update(nonce)
+      .digest("base64url")
+    const filed = {
+      id: "ap_a",
+      publicKey,
+      commit,
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+      filerAccountId: "acct_own",
+    }
+    expect((await pending()).result).toEqual({ started: true })
+    a.reply(await next("list"), { pending: [filed] })
+    const answer = await next("answer")
+    const opened = { ...filed, hostRandom: answer.params?.hostRandom, nonce: nonce.toString("base64url") }
+    expect(loadTrustedKeys(teamPaths(root, a.workspaceId).dir)).toEqual([])
+    expect((await pending()).result).toEqual({ started: true })
+    a.reply(answer, opened)
+    a.reply(await next("list"), { pending: [opened] })
+    const spent = await next("approve")
+    expect(spent.params).toEqual({ id: filed.id, keyFingerprint: createHash("sha256").update(raw).digest("base64url") })
+    a.reply(spent, opened)
+    expect(loadTrustedKeys(teamPaths(root, a.workspaceId).dir)).toMatchObject([{ publicKey, owner: true }])
+    expect(loadTrustedKeys(teamPaths(root, b.workspaceId).dir)).toEqual([])
+    const secret = readHostSecret(teamPaths(root, a.workspaceId))
+    expect(a.authorizations.at(-1)).toBe(`Bearer ${secret}`)
+    expect(host.logs.join("\n")).not.toContain(secret)
+  })
   it("T1: each team links with its own secret and proves with the one installation key; only the home link asserts origin", async () => {
     const { root, a, b, host } = await twoTeams()
     expect(host.plugin.teams()).toEqual(["ws_team_a", "ws_team_b"])
