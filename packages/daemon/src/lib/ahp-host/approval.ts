@@ -116,8 +116,9 @@ export function answerBrowsers(dir: string, link: ApprovalRequester, owner: () =
     if (removedBefore(dir, keyId)) return "previously removed, waiting for explicit approval"
     const keys = loadTrustedKeys(dir)
     const held = keys.find((key) => key.keyId === keyId)
-    if (held && (held.memberId !== undefined || held.publicKey !== entry.publicKey))
+    if (held && (held.memberId !== undefined || held.publicKey !== entry.publicKey)) {
       return "existing key cannot become an owner browser"
+    }
     if (!held?.owner) {
       const at = new Date(time).toISOString()
       const key = {
@@ -201,10 +202,12 @@ export function applyOwnerRevoke(
   void input.workspaceId
   const keys = loadTrustedKeys(dir)
   const next = keys.filter((key) => key.keyId !== input.keyId)
-  if (next.length === keys.length)
+  if (next.length === keys.length) {
     return { ok: false, code: "OWNER_REVOKE_NOT_TRUSTED", why: "no browser with that key is trusted here" }
-  if (!rememberRemoval(dir, input.keyId, input.revoke ?? randomUUID()))
+  }
+  if (!rememberRemoval(dir, input.keyId, input.revoke ?? randomUUID())) {
     return { ok: false, code: "OWNER_REVOKE_REPLAYED", why: "this host already acted on that signed revoke" }
+  }
   writeTrustedKeys(dir, next)
   return { ok: true }
 }

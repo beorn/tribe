@@ -173,52 +173,71 @@ export function createMcpRoomReader(options: McpRoomReaderOptions): RoomReader {
   const timeoutMs = options.timeoutMs ?? ROOM_READ_TIMEOUT_MS
   /** One request: its outcome, and whether a failure is a passing one (the door or the way to it faltered) worth one more try. */
   const once = async (token: string): Promise<{ readonly outcome: RoomReadOutcome; readonly passing: boolean }> => {
-      const headers = {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-      }
-      const body = JSON.stringify(threadReadRequest())
-      let status: number
-      let ok: boolean
-      let text: string
-      try {
-        const response = await send(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs) })
-        status = response.status
-        ok = response.ok
-        text = await response.text()
-      } catch (error) {
-        const name = isRecord(error) && typeof error.name === "string" ? error.name : ""
-        if (name === "TimeoutError" || name === "AbortError") {
-          // Not retried: the session waits ROOM_READ_TIMEOUT_MS for the whole read, which this one try has used.
-          return {
-            outcome: { ok: false, code: "AHP_ROOM_READ_TIMEOUT", detail: `the door did not answer within ${String(timeoutMs)} ms` },
-            passing: false,
-          }
-        }
-        // The exception can carry the URL; only its class is said.
+    const headers = {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    }
+    const body = JSON.stringify(threadReadRequest())
+    let status: number
+    let ok: boolean
+    let text: string
+    try {
+      const response = await send(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs) })
+      status = response.status
+      ok = response.ok
+      text = await response.text()
+    } catch (error) {
+      const name = isRecord(error) && typeof error.name === "string" ? error.name : ""
+      if (name === "TimeoutError" || name === "AbortError") {
+        // Not retried: the session waits ROOM_READ_TIMEOUT_MS for the whole read, which this one try has used.
         return {
-          outcome: { ok: false, code: "AHP_ROOM_READ_UNREACHABLE", detail: `the door could not be reached (${name || "error"})` },
-          passing: true,
+          outcome: {
+            ok: false,
+            code: "AHP_ROOM_READ_TIMEOUT",
+            detail: `the door did not answer within ${String(timeoutMs)} ms`,
+          },
+          passing: false,
         }
       }
-      const answer = readAnswer(text)
-      const code = doorCode(answer)
-      if (!ok) {
-        return {
-          outcome: { ok: false, code: code ?? `HTTP_${String(status)}`, detail: `the door refused the read with HTTP ${String(status)}` },
-          passing: status >= 500,
-        }
+      // The exception can carry the URL; only its class is said.
+      return {
+        outcome: {
+          ok: false,
+          code: "AHP_ROOM_READ_UNREACHABLE",
+          detail: `the door could not be reached (${name || "error"})`,
+        },
+        passing: true,
       }
-      if (answer === undefined) return { outcome: unreadable(`the door answered HTTP ${String(status)} with no JSON`), passing: false }
-      // #45796: Hightea's own tool failure (a thrown handler) passes; a named refusal (not a member, no such thread) doesn't.
-      if (code !== undefined) {
-        return { outcome: { ok: false, code, detail: "the door refused the read" }, passing: PASSING_TOOL_CODES.has(code) }
+    }
+    const answer = readAnswer(text)
+    const code = doorCode(answer)
+    if (!ok) {
+      return {
+        outcome: {
+          ok: false,
+          code: code ?? `HTTP_${String(status)}`,
+          detail: `the door refused the read with HTTP ${String(status)}`,
+        },
+        passing: status >= 500,
       }
-      if (isRecord(answer) && isRecord(answer.result) && answer.result.isError === true) {
-        return { outcome: { ok: false, code: "AHP_ROOM_READ_FAILED", detail: "the door answered a tool error with no code" }, passing: true }
+    }
+    if (answer === undefined) {
+      return { outcome: unreadable(`the door answered HTTP ${String(status)} with no JSON`), passing: false }
+    }
+    if (code !== undefined) {
+      return {
+        outcome: { ok: false, code, detail: "the door refused the read" },
+        passing: PASSING_TOOL_CODES.has(code),
       }
-      return { outcome: parseThreadRead(answer), passing: false }
+    }
+    if (isRecord(answer) && isRecord(answer.result) && answer.result.isError === true) {
+      return {
+        outcome: { ok: false, code: "AHP_ROOM_READ_FAILED", detail: "the door answered a tool error with no code" },
+        passing: true,
+      }
+    }
+    return { outcome: parseThreadRead(answer), passing: false }
   }
   return {
     // #45796 (@fixer/hightea 9d2c07cc): a passing failure is tried once more, at once; a refusal never is.
@@ -226,7 +245,9 @@ export function createMcpRoomReader(options: McpRoomReaderOptions): RoomReader {
       const first = await once(token)
       if (first.outcome.ok || !first.passing) return first.outcome
       const second = await once(token)
-      return second.outcome.ok ? second.outcome : { ...second.outcome, detail: `${second.outcome.detail}, after one retry` }
+      return second.outcome.ok
+        ? second.outcome
+        : { ...second.outcome, detail: `${second.outcome.detail}, after one retry` }
     },
   }
 }
