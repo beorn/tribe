@@ -477,11 +477,16 @@ it("#40107: after a failed redial for B and a return to the proven A, a new move
     host.alerts.filter((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "firing").length
   expect((await host.share("unbind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
   await until(() => firing() === 1, "the first stale-alias alert, for B")
+  await until(() => initializes(host).length >= 2, "the first redial answer at the Gateway")
   expect(initializes(host)).toHaveLength(2)
   // Back to A: the bound member serves the seat again, so the seats match the proof.
+  const beforeBind = host.alerts.length
   expect((await host.share("bind", "@dev/7", "mem_bound")).result).toEqual({ status: "accepted" })
   await until(
-    () => host.alerts.some((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "resolved"),
+    () =>
+      host.alerts
+        .slice(beforeBind)
+        .some((alert) => alert.condition === "AHP_ALIASES_STALE" && alert.state === "resolved"),
     "the stale-alias alert resolved on A",
   )
   // B again: a fresh mismatch, so one fresh redial.
