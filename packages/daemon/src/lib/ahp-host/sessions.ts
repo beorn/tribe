@@ -108,8 +108,6 @@ export interface SessionHostOptions {
   readonly workspaceId?: string
   /** #45361: the owner-approved keys this host verifies signed wakes against; absent enrols none. */
   readonly trustedKeys?: () => readonly TrustedKey[]
-  /** #45361: this registration is configured for signed verification, so an empty key set still refuses a signed wake. */
-  readonly signedAsksConfigured?: () => boolean
   /** Told when a wake is refused because its signer isn't trusted here, so a waiting browser gets this host's answer. */
   readonly untrusted?: () => void
   /** Absent: a finishTurn with reply text is refused AHP_REPLY_POST_UNWIRED. */
@@ -712,7 +710,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
   // The Gateway freezes the triggers for this delivery. Later messages in the same room are unrelated.
   const checkTriggers = (
     { threadRef, seat, deliveryId }: OpenTurn,
-    triggeringMessageIds: unknown,
+    { triggeringMessageIds, triggering }: Record<string, unknown>,
     room: RoomReadOutcome,
     trustedKeys: readonly TrustedKey[],
   ) => {
@@ -720,6 +718,14 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     const thread = threadOfRef(threadRef)
     if (thread === undefined || !options.workspaceId) {
       return unsigned("the team or thread needed to verify the trigger is missing")
+    }
+    if (
+      triggeringMessageIds === undefined &&
+      triggering === undefined &&
+      room.ok &&
+      room.messages.every((message) => message.signed === undefined)
+    ) {
+      return { ok: true, admitted: [] } as const
     }
     if (
       !Array.isArray(triggeringMessageIds) ||
@@ -736,15 +742,28 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       )
     }
     const admitted: string[] = []
-    for (const triggerId of triggeringMessageIds) {
+    if (triggering !== undefined && (!Array.isArray(triggering) || triggering.length !== triggeringMessageIds.length)) {
+      return unsigned("the wake's envelopes do not match its triggers")
+    }
+    for (const [index, triggerId] of triggeringMessageIds.entries()) {
       const trigger = room.messages.find((message) => message.id === triggerId)
       if (trigger === undefined || trigger.authorMemberId === undefined) {
         return unsigned(`triggering message ${triggerId} is absent from the room read`)
       }
-      if (trigger.authorMemberId === seat.memberId) continue
-      if (trigger.signed === undefined) {
-        return unsigned(`message ${trigger.id} woke ${seat.seat} with no signature from an enrolled key`)
+      if (triggering !== undefined) {
+        const envelope: unknown = triggering[index]
+        if (!isRecord(envelope) || envelope.id !== triggerId) return unsigned("the wake named a different message")
+        if (
+          trigger.signed === undefined &&
+          (envelope.signed !== undefined ||
+            envelope.verifiedMemberAskKeyId !== undefined ||
+            envelope.verifiedComputerKeyId !== undefined)
+        ) {
+          return unsigned(`the room omitted the signature for message ${triggerId}`)
+        }
       }
+      if (trigger.signed === undefined) continue
+      if (trigger.signed === null) return unsigned(`message ${trigger.id} has an invalid signature envelope`)
       const check = checkSignedMessage(
         {
           id: triggerId,
@@ -860,9 +879,8 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
       return
     }
     const dispatch = { deliveryId, retryable: false }
-    const trustedKeys = options.trustedKeys?.() ?? []
-    if (trustedKeys.length > 0 || options.signedAsksConfigured?.() === true) {
-      const check = checkTriggers(turn, meta.triggeringMessageIds, room, trustedKeys)
+    if (options.trustedKeys !== undefined) {
+      const check = checkTriggers(turn, meta, room, options.trustedKeys())
       if (!check.ok) {
         if (check.code === "ROOM_ASKS_UNTRUSTED") options.untrusted?.()
         endTracking(turn, check.code, false)
@@ -1118,10 +1136,9 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     register(tables) {
       tables.capability({ capability: WAKE_CONTEXT, enabled: () => true })
       tables.capability({ capability: MEMBER_REMOVAL, enabled: () => true })
-      // #45361: declared only while owner-approved keys are enrolled and the wake check above runs.
       tables.capability({
         capability: MEMBER_SIGNED_ASKS_CAPABILITY,
-        enabled: () => !!options.workspaceId && (options.trustedKeys?.() ?? []).length > 0,
+        enabled: () => !!options.workspaceId && options.trustedKeys !== undefined,
       })
       tables.method("createSession", createSession)
       tables.method("subscribe", subscribe)

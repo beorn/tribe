@@ -3,7 +3,7 @@
  * The verifier is plain Node Ed25519 over the canonical signed-post bytes (Hightea #38271), ported here because
  * lane 1 imports no Hightea package (contract.ts). Keys are the ones this host's owner approved, in
  * `<stateDir>/ahp-trusted-keys.json`: [{ keyId, publicKey (base64url raw), name?, memberId? }]. The host declares
- * `member-signed-asks` only while at least one key is enrolled and this check runs on every wake.
+ * `member-signed-asks` even before enrollment so a signed request can start browser approval.
  */
 import { createPublicKey, verify } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"

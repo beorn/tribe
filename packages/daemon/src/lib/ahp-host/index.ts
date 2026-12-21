@@ -33,8 +33,6 @@
  * and every ALERT_SYNC_INTERVAL_MS while it runs. Hab clears every tribe-ahp-host alarm such a row leaves out.
  */
 import type { KeyObject } from "node:crypto"
-import { existsSync } from "node:fs"
-import { join } from "node:path"
 import { createLogger } from "loggily"
 import {
   ALERT_SYNC_INTERVAL_MS,
@@ -76,7 +74,7 @@ import {
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
-import { loadTrustedKeys, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
+import { loadTrustedKeys } from "./signed-asks.ts"
 import { registerHostLists } from "./host-lists.ts"
 import { registerVoiceMint, type VoiceMintPluginOptions } from "./voice-mint.ts"
 import { registerApprovalRows } from "./approval.ts"
@@ -691,8 +689,6 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       // #45361: signed wakes are verified against the keys this host's owner approved in its team folder.
       workspaceId: record.workspaceId,
       trustedKeys: () => loadTrustedKeys(folder.paths.dir),
-      // A trusted-keys file, even an emptied one, means this registration verifies signed wakes.
-      signedAsksConfigured: () => existsSync(join(folder.paths.dir, TRUSTED_KEYS_FILE)),
       untrusted: answerWaitingSoon,
       log: teamLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
