@@ -18,8 +18,9 @@ export interface TrustedKey {
   readonly publicKey: string
   readonly name?: string
   readonly memberId?: string
-  /** The host owner's own key (bootstrapped at the host, never web-revocable). */
+  /** The host owner's own key. Only a key added by sign-in may be removed from another owner browser. */
   readonly owner?: boolean
+  readonly signedInAt?: string
   readonly addedAt?: string
 }
 
@@ -66,7 +67,7 @@ export function loadTrustedKeys(stateDir: string): readonly TrustedKey[] {
   const parsed: unknown = JSON.parse(readFileSync(path, "utf8"))
   if (!Array.isArray(parsed)) throw new Error(`${TRUSTED_KEYS_FILE} must be a list of { keyId, publicKey }`)
   return parsed.map((row, index) => {
-    const key = row as { keyId?: unknown; publicKey?: unknown; name?: unknown; memberId?: unknown; owner?: unknown; addedAt?: unknown }
+    const key = row as Partial<Record<keyof TrustedKey, unknown>>
     if (typeof key.keyId !== "string" || typeof key.publicKey !== "string") {
       throw new Error(`${TRUSTED_KEYS_FILE} row ${index} needs string keyId and publicKey`)
     }
@@ -76,6 +77,9 @@ export function loadTrustedKeys(stateDir: string): readonly TrustedKey[] {
       ...(typeof key.name === "string" ? { name: key.name } : {}),
       ...(typeof key.memberId === "string" ? { memberId: key.memberId } : {}),
       ...(key.owner === true ? { owner: true } : {}),
+      ...(typeof key.signedInAt === "string" && Number.isFinite(Date.parse(key.signedInAt))
+        ? { signedInAt: key.signedInAt }
+        : {}),
       ...(typeof key.addedAt === "string" ? { addedAt: key.addedAt } : {}),
     }
   })

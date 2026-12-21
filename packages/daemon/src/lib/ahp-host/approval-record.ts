@@ -34,6 +34,7 @@ const B64_32 = /^[A-Za-z0-9_-]{43}$/u
 
 /** One waiting browser as this host's own list gives it. */
 export interface WaitingEntry {
+  readonly filerAccountId?: string
   readonly id: string
   readonly publicKey: string
   readonly commit?: string
@@ -239,6 +240,7 @@ export async function listWaiting(requester: ApprovalRequester): Promise<readonl
       {
         id: one.id,
         publicKey: one.publicKey,
+        ...text("filerAccountId"),
         ...text("commit"),
         ...text("hostRandom"),
         ...text("nonce"),

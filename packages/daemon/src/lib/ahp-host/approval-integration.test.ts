@@ -17,7 +17,7 @@ import {
   ownerRevokeBytes,
   registerApprovalRows,
 } from "./approval.ts"
-import { answerWaiting, entryCheck, pinFor, readPins, type WaitingEntry } from "./approval-record.ts"
+import { answerWaiting, entryCheck, listWaiting, pinFor, readPins, type WaitingEntry } from "./approval-record.ts"
 import { checkSignedMessage, loadTrustedKeys, signedPostBytes, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
 import { createHostTables } from "./tables.ts"
 
@@ -34,7 +34,6 @@ const NOW = Date.parse("2026-12-14T00:00:00.000Z")
 function fixture() {
   const tempRoot = realpathSync(tmpdir())
   const dir = mkdtempSync(join(tempRoot, "tribe-45361-"))
-  // Disposable owner trust only: the production bootstrap stays a human act.
   return { dir, cleanup: () => safeRemoveSync(dir, { within: tempRoot, allowMissing: true }) }
 }
 
@@ -55,8 +54,20 @@ function approveFields(over: Record<string, string> = {}) {
   }
 }
 
-function trustOwner(dir: string) {
-  const owners = [{ keyId: fingerprint(owner.raw), publicKey: owner.raw, owner: true }]
+function trustOwner(dir: string, second = false) {
+  const owners = [
+    ...(second
+      ? [
+          {
+            keyId: fingerprint(browser.raw),
+            publicKey: browser.raw,
+            owner: true,
+            signedInAt: new Date(NOW).toISOString(),
+          },
+        ]
+      : []),
+    { keyId: fingerprint(owner.raw), publicKey: owner.raw, owner: true },
+  ]
   writeFileSync(join(dir, TRUSTED_KEYS_FILE), JSON.stringify(owners) + "\n")
 }
 
@@ -134,6 +145,46 @@ test("45361: owner approval joins wake verification, and revoke refuses the next
       }),
     ).toEqual({ ok: true })
     expect(loadTrustedKeys(dir)).toEqual([])
+    expect(wake(dir).ok).toBe(false)
+  } finally {
+    cleanup()
+  }
+})
+
+test("the host retains the filing account only when the gateway supplies it", async () => {
+  const key = { id: "ap_1", publicKey: browser.raw }
+  const pending = [
+    { ...key, filerAccountId: "acct_owner" },
+    { ...key, id: "ap_2" },
+  ]
+  expect(await listWaiting({ request: async () => ({ pending }) })).toEqual(pending)
+})
+
+test("a second owner can revoke a signed-in browser but a signed-in browser cannot revoke a manual owner", async () => {
+  const { dir, cleanup } = fixture()
+  try {
+    trustOwner(dir, true)
+    const tables = createHostTables()
+    const registration = { workspaceId: "ws_1", hostId: "host_1" }
+    registerApprovalRows(tables, { dir, ...registration, now: () => NOW })
+    const ctx = { notify: () => {}, linkUp: () => true, meta: undefined }
+    const revoke = (signer: typeof owner, target: typeof owner) => {
+      const fields = {
+        ...registration,
+        keyId: fingerprint(target.raw),
+        approverAccountId: "acct_owner",
+        issuedAt: new Date(NOW).toISOString(),
+      }
+      const signature = sign(null, ownerRevokeBytes(fields), signer.privateKey).toString("base64url")
+      return tables.handler("x-hh/browserApprovals/ownerRevoke")!(
+        { fields, signature: { keyId: fingerprint(signer.raw), signature } },
+        ctx,
+      )
+    }
+    expect(loadTrustedKeys(dir)[0]?.signedInAt).toBe(new Date(NOW).toISOString())
+    expect(await revoke(browser, owner)).toMatchObject({ kind: "refused", code: "OWNER_REVOKE_OWNER_KEY" })
+    expect(await revoke(browser, browser)).toMatchObject({ kind: "refused", code: "OWNER_REVOKE_OWNER_KEY" })
+    expect(await revoke(owner, browser)).toMatchObject({ kind: "revoked" })
     expect(wake(dir).ok).toBe(false)
   } finally {
     cleanup()

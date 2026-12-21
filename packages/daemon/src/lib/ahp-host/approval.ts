@@ -161,8 +161,8 @@ export function ownerRevokeBytes(fields: OwnerRevokeFields): Uint8Array {
   )
 }
 
-function ownerKey(dir: string) {
-  return loadTrustedKeys(dir).find((key) => key.owner === true)
+function ownerKey(dir: string, keyId: string | undefined) {
+  return loadTrustedKeys(dir).find((key) => key.owner === true && key.keyId === keyId)
 }
 
 function fresh(issuedAt: string, nowMs: number): boolean {
@@ -191,11 +191,11 @@ export function registerApprovalRows(
   tables.method(OWNER_APPROVE_METHOD, async (params) => {
     const request = params as { fields?: OwnerApproveFields; signature?: { keyId?: string; signature?: string } }
     const fields = request?.fields
-    const owner = ownerKey(options.dir)
+    const owner = ownerKey(options.dir, request?.signature?.keyId)
     if (fields === undefined || request?.signature?.signature === undefined) {
       return { kind: "refused", code: "OWNER_APPROVE_UNSIGNED", reason: "the approve carries no signed fields" }
     }
-    if (owner === undefined || request.signature.keyId !== owner.keyId) {
+    if (owner === undefined) {
       return {
         kind: "refused",
         code: "OWNER_APPROVE_KEY_UNTRUSTED",
@@ -217,6 +217,9 @@ export function registerApprovalRows(
       return notWaiting(`this host couldn't list its waiting browsers: ${(error as Error).message}`)
     }
     const entry = entries.find((one) => one.id === fields.approvalId)
+    if (ownerKey(options.dir, owner.keyId)?.publicKey !== owner.publicKey) {
+      return { kind: "refused", code: "OWNER_APPROVE_KEY_UNTRUSTED", reason: "the signing owner key was removed" }
+    }
     if (entry === undefined || keyIdOf(entry.publicKey) !== fields.keyFingerprint) {
       return notWaiting(`approval ${fields.approvalId} is not waiting for that browser key on this host`)
     }
@@ -267,6 +270,7 @@ export function registerApprovalRows(
         personName: null,
         addedAt: key.addedAt ?? "",
         everyTeam: key.owner === true,
+        ...(key.signedInAt === undefined ? {} : { signedInAt: key.signedInAt }),
         web: null,
       })),
     }
@@ -274,11 +278,11 @@ export function registerApprovalRows(
   tables.method(OWNER_REVOKE_METHOD, (params) => {
     const request = params as { fields?: OwnerRevokeFields; signature?: { keyId?: string; signature?: string } }
     const fields = request?.fields
-    const owner = ownerKey(options.dir)
+    const owner = ownerKey(options.dir, request?.signature?.keyId)
     if (fields === undefined || request?.signature?.signature === undefined) {
       return { kind: "refused", code: "OWNER_REVOKE_UNSIGNED", reason: "the revoke carries no signed fields" }
     }
-    if (owner === undefined || request.signature.keyId !== owner.keyId) {
+    if (owner === undefined) {
       return {
         kind: "refused",
         code: "OWNER_REVOKE_KEY_UNTRUSTED",
@@ -291,8 +295,13 @@ export function registerApprovalRows(
     if (!fresh(fields.issuedAt, now())) {
       return { kind: "refused", code: "OWNER_REVOKE_STALE", reason: "the revoke is not fresh" }
     }
-    if (fields.keyId === owner.keyId) {
-      return { kind: "refused", code: "OWNER_REVOKE_OWNER_KEY", reason: "an owner key is removed only at the host" }
+    const target = ownerKey(options.dir, fields.keyId)
+    if (fields.keyId === owner.keyId || (target !== undefined && target.signedInAt === undefined)) {
+      return {
+        kind: "refused",
+        code: "OWNER_REVOKE_OWNER_KEY",
+        reason: "only another signed-in browser can be removed here",
+      }
     }
     if (!verifySignature(owner.publicKey, ownerRevokeBytes(fields), request.signature.signature)) {
       return {
