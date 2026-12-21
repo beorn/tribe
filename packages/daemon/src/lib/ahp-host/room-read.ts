@@ -225,7 +225,6 @@ export function createMcpRoomReader(options: McpRoomReaderOptions): RoomReader {
     if (answer === undefined) {
       return { outcome: unreadable(`the door answered HTTP ${String(status)} with no JSON`), passing: false }
     }
-    // #45796: Hightea's own tool failure (a thrown handler) passes; a named refusal (not a member, no such thread) doesn't.
     if (code !== undefined) {
       return {
         outcome: { ok: false, code, detail: "the door refused the read" },
