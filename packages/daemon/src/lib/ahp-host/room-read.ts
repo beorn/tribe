@@ -58,7 +58,7 @@ export interface RoomMessage {
   readonly id?: string
   readonly authorMemberId?: string
   readonly replyTo?: string | null
-  readonly signed?: {
+  readonly signed?: null | {
     readonly keyId: string
     readonly createdAt: string
     readonly signature: string
@@ -119,20 +119,22 @@ function messageOf(value: unknown, where: string): RoomMessage | string {
     typeof signed.keyId === "string" &&
     typeof signed.signature === "string" &&
     typeof signed.createdAt === "string" &&
-    typeof signed.clientId === "string"
+    typeof signed.clientId === "string" &&
+    Array.isArray(signed.attachmentIds) &&
+    signed.attachmentIds.every((id): id is string => typeof id === "string")
       ? {
           signed: {
             keyId: signed.keyId,
             createdAt: signed.createdAt,
             signature: signed.signature,
             clientId: signed.clientId,
-            attachmentIds: Array.isArray(signed.attachmentIds)
-              ? signed.attachmentIds.filter((id): id is string => typeof id === "string")
-              : [],
+            attachmentIds: signed.attachmentIds,
           },
           signedText: value.text,
         }
-      : {}),
+      : value.signed === undefined
+        ? {}
+        : { signed: null }),
   }
 }
 

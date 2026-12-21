@@ -33,8 +33,6 @@
  * and every ALERT_SYNC_INTERVAL_MS while it runs. Hab clears every tribe-ahp-host alarm such a row leaves out.
  */
 import type { KeyObject } from "node:crypto"
-import { existsSync } from "node:fs"
-import { join } from "node:path"
 import { createLogger } from "loggily"
 import {
   ALERT_SYNC_INTERVAL_MS,
@@ -76,16 +74,16 @@ import {
 import { createMcpReplyPoster, mcpDoorUrl, type ReplyFetch } from "./reply-poster.ts"
 import { createMcpRoomReader } from "./room-read.ts"
 import { createSessionHost, type LongTurn, type SessionHost, tribeSeatWaker } from "./sessions.ts"
-import { loadTrustedKeys, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
+import { loadTrustedKeys } from "./signed-asks.ts"
 import { registerHostLists } from "./host-lists.ts"
 import { registerVoiceMint, type VoiceMintPluginOptions } from "./voice-mint.ts"
-import { registerApprovalRows } from "./approval.ts"
 import {
-  answerWaiting,
-  BROWSER_APPROVAL_COMMIT_CAPABILITY,
-  BROWSER_APPROVAL_SIX_CAPABILITY,
-  listWaiting,
-} from "./approval-record.ts"
+  answerBrowsers,
+  BROWSER_APPROVAL_PENDING_CAPABILITY,
+  registerApprovalRows,
+  registrationOwner,
+} from "./approval.ts"
+import { BROWSER_APPROVAL_COMMIT_CAPABILITY, BROWSER_APPROVAL_SIX_CAPABILITY, listWaiting } from "./approval-record.ts"
 import { type HostLock, takeHostLock } from "./host-lock.ts"
 import { createHostTables } from "./tables.ts"
 import { publishTurnEnder } from "./turn-end.ts"
@@ -641,7 +639,9 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
     let unwatchAliases: (() => void) | undefined
     let unwatchAgents: (() => void) | undefined
     let voiceMint: { close(): void } | undefined
+    let followUps: ReturnType<typeof setTimeout>[] = []
     const cleanup = () => {
+      for (const timer of followUps) clearTimeout(timer)
       unwatchAgents?.()
       unwatchAliases?.()
       withdrawChatRead?.()
@@ -652,22 +652,40 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       host.linkChanged(false)
       roster?.close?.()
     }
-    let answerScheduled = false
-    const answerWaitingSoon = () => {
-      if (answerScheduled) return
-      answerScheduled = true
-      for (const delay of [0, 3_000, 15_000]) {
-        setTimeout(() => {
-          if (delay === 15_000) answerScheduled = false
-          if (link === undefined) return
-          answerWaiting(folder.paths.dir, link, Date.now()).then(
-            (lines) => {
-              for (const line of lines) teamLog.info(`ahp-host: ${line}`)
-            },
-            (error: unknown) => teamLog.error(`ahp-host: APPROVAL_LIST_FAILED: ${(error as Error).message}`),
-          )
-        }, delay).unref?.()
+    let generation = 0
+    let answering = false
+    let again = false
+    const answer = async () => {
+      if (!link?.linkUp()) return
+      if (answering) {
+        again = true
+        return
       }
+      answering = true
+      do {
+        again = false
+        const current = generation
+        let owner: Promise<string> | undefined
+        try {
+          const lines = await answerBrowsers(folder.paths.dir, link, async () => {
+            const account = await (owner ??= registrationOwner(record, secret))
+            if (current !== generation || !link?.linkUp()) throw new Error("host link changed during owner read")
+            return account
+          })
+          for (const line of lines) teamLog.info(`ahp-host: ${line}`)
+        } catch (error) {
+          teamLog.error(`ahp-host: APPROVAL_LIST_FAILED: ${(error as Error).message}`)
+        }
+      } while (again && link.linkUp())
+      answering = false
+    }
+    const answerWaitingSoon = () => {
+      if (!link?.linkUp()) return false
+      void answer()
+      for (const timer of followUps) clearTimeout(timer)
+      followUps = [3000, 15000].map((delay) => setTimeout(() => void answer(), delay))
+      for (const timer of followUps) timer.unref?.()
+      return true
     }
     const host = createSessionHost({
       roster: roster ?? NO_SEATS,
@@ -691,8 +709,6 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       // #45361: signed wakes are verified against the keys this host's owner approved in its team folder.
       workspaceId: record.workspaceId,
       trustedKeys: () => loadTrustedKeys(folder.paths.dir),
-      // A trusted-keys file, even an emptied one, means this registration verifies signed wakes.
-      signedAsksConfigured: () => existsSync(join(folder.paths.dir, TRUSTED_KEYS_FILE)),
       untrusted: answerWaitingSoon,
       log: teamLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
@@ -707,8 +723,10 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
         dir: folder.paths.dir,
         workspaceId: record.workspaceId,
         hostId: record.hostId,
+        pending: answerWaitingSoon,
         waiting: () => (link === undefined ? Promise.reject(new Error("the link isn't up")) : listWaiting(link)),
       })
+      tables.capability({ capability: BROWSER_APPROVAL_PENDING_CAPABILITY, enabled: () => true })
       tables.capability({ capability: BROWSER_APPROVAL_COMMIT_CAPABILITY, enabled: () => true })
       tables.capability({ capability: BROWSER_APPROVAL_SIX_CAPABILITY, enabled: () => true })
       // #44360 (@cto 12281821): voice session mint and close for calls to this team's mapped seats.
@@ -760,6 +778,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
           return members
         },
         onLinkChange: (up) => {
+          generation++
           host.linkChanged(up)
           if (!up) ownTurn?.dropAll()
           if (up) {

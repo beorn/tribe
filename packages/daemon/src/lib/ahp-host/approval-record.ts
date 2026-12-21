@@ -34,6 +34,9 @@ const B64_32 = /^[A-Za-z0-9_-]{43}$/u
 
 /** One waiting browser as this host's own list gives it. */
 export interface WaitingEntry {
+  readonly filerAccountId?: string
+  readonly label?: string
+  readonly expiresAt?: string
   readonly id: string
   readonly publicKey: string
   readonly commit?: string
@@ -64,7 +67,7 @@ export function normalizeCheck(value: string): string {
     .toUpperCase()
 }
 
-function writeAtomic(file: string, value: unknown): void {
+export function writeAtomic(file: string, value: unknown): void {
   const next = `${file}.next`
   writeFileSync(next, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 })
   renameSync(next, file)
@@ -199,19 +202,34 @@ export function entryCheck(
   return { check: digest.subarray(0, width).toString("hex").toUpperCase() }
 }
 
-/** Whether this host already acted on an approval. */
-export function actedOn(dir: string, approvalId: string): boolean {
+/** A damaged record must never turn a removal back into permission to trust a sign-in. */
+function decisions(dir: string) {
   const file = join(dir, OWNER_APPROVALS_FILE)
-  if (!existsSync(file)) return false
+  if (!existsSync(file)) return []
   return readFileSync(file, "utf8")
     .split("\n")
-    .some((line) => {
-      try {
-        return line.trim() !== "" && (JSON.parse(line) as { approvalId?: unknown }).approvalId === approvalId
-      } catch {
-        return false
+    .filter((line) => line.trim() !== "")
+    .map((line) => {
+      const row = JSON.parse(line) as { approvalId?: string; revoke?: string; keyId: string }
+      if (typeof row.keyId !== "string" || (typeof row.approvalId !== "string" && typeof row.revoke !== "string")) {
+        throw new Error("Unreadable browser approval record")
       }
+      return row
     })
+}
+
+export function actedOn(dir: string, approvalId: string): boolean {
+  return decisions(dir).some((row) => row.approvalId === approvalId)
+}
+
+export function removedBefore(dir: string, keyId: string): boolean {
+  return decisions(dir).some((row) => row.revoke !== undefined && row.keyId === keyId)
+}
+
+export function rememberRemoval(dir: string, keyId: string, revoke: string): boolean {
+  if (decisions(dir).some((row) => row.revoke === revoke)) return false
+  appendFileSync(join(dir, OWNER_APPROVALS_FILE), JSON.stringify({ keyId, revoke }) + "\n", { mode: 0o600 })
+  return true
 }
 
 export function rememberActed(
@@ -239,6 +257,9 @@ export async function listWaiting(requester: ApprovalRequester): Promise<readonl
       {
         id: one.id,
         publicKey: one.publicKey,
+        ...text("filerAccountId"),
+        ...text("label"),
+        ...text("expiresAt"),
         ...text("commit"),
         ...text("hostRandom"),
         ...text("nonce"),
@@ -256,9 +277,18 @@ export async function answerWaiting(
   dir: string,
   requester: ApprovalRequester,
   now: number,
+  revealed?: (entry: WaitingEntry) => Promise<string>,
 ): Promise<readonly string[]> {
   const lines: string[] = []
   for (const entry of await listWaiting(requester)) {
+    if (revealed !== undefined && entry.hostRandom !== undefined && entry.nonce !== undefined && entry.filerAccountId) {
+      try {
+        lines.push(`approval ${entry.id}: ${await revealed(entry)}`)
+      } catch (error) {
+        lines.push(`approval ${entry.id}: owner sign-in failed: ${(error as Error).message}`)
+      }
+      continue
+    }
     if (entry.commit === undefined || entry.hostRandom !== undefined) continue
     const state = entryCheck(dir, entry, now)
     if ("error" in state) {

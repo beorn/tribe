@@ -4,21 +4,26 @@
  * it there, so the next wake sees the change with no restart and no second authority. Signed bytes are the
  * port of Hightea's ownerApproveText (lane 1 imports no Hightea package, contract.ts).
  */
-import { createPublicKey, verify } from "node:crypto"
-import { writeFileSync } from "node:fs"
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { join } from "node:path"
 import {
   actedOn,
+  answerWaiting,
+  type ApprovalRequester,
   dropPin,
   entryCheck,
   keyIdOf,
   normalizeCheck,
   rememberActed,
+  rememberRemoval,
+  removedBefore,
   type WaitingEntry,
+  writeAtomic,
 } from "./approval-record.ts"
 import { loadTrustedKeys, TRUSTED_KEYS_FILE, type TrustedKey } from "./signed-asks.ts"
 
 export const OWNER_APPROVE_METHOD = "x-hh/browserApprovals/ownerApprove"
+export const BROWSER_APPROVAL_PENDING_CAPABILITY = "browser-approval-pending@1"
 const APPROVE_MAX_AGE_MS = 10 * 60_000
 const ED25519_SPKI_HEADER = Buffer.from("302a300506032b6570032100", "hex")
 
@@ -66,14 +71,81 @@ function verifySignature(publicKeyRaw: string, bytes: Uint8Array, signature: str
 }
 
 function writeTrustedKeys(dir: string, keys: readonly TrustedKey[]): void {
-  writeFileSync(join(dir, TRUSTED_KEYS_FILE), JSON.stringify(keys, null, 2) + "\n")
+  writeAtomic(join(dir, TRUSTED_KEYS_FILE), keys)
+}
+
+/** The owner is reported by the same registration the host used for this link. */
+export async function registrationOwner(
+  record: { origin: string; workspaceId: string; hostId: string },
+  secret: string,
+  read: (url: string, init: RequestInit) => Promise<Response> = fetch,
+): Promise<string> {
+  const url = new URL(`/gateway/${encodeURIComponent(record.workspaceId)}/host/state`, record.origin)
+  const response = await read(url.href, {
+    headers: { Authorization: `Bearer ${secret}`, "Hightea-Host": record.hostId },
+    redirect: "manual",
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => {
+    throw new Error("host state unavailable")
+  })
+  if (!response.ok) throw new Error(`host state refused (HTTP ${response.status})`)
+  const view = (await response.json().catch(() => {
+    throw new Error("unreadable host state")
+  })) as { hostId?: unknown; link?: unknown; ownerAccountId?: unknown }
+  if (
+    view?.hostId !== record.hostId ||
+    view.link !== "ready" ||
+    typeof view.ownerAccountId !== "string" ||
+    view.ownerAccountId === ""
+  ) {
+    throw new Error("host state names no owner for this live registration")
+  }
+  return view.ownerAccountId
+}
+
+/** Only the gateway's list may name a filer. Recheck the pin, time and removals after the owner read. */
+export function answerBrowsers(dir: string, link: ApprovalRequester, owner: () => Promise<string>, now = Date.now) {
+  return answerWaiting(dir, link, now(), async (entry) => {
+    if ((await owner()) !== entry.filerAccountId) return "waiting for explicit approval"
+    const time = now()
+    if (!entry.expiresAt || !(Date.parse(entry.expiresAt) > time)) return "missing or expired filing"
+    const check = entryCheck(dir, entry, time)
+    if ("error" in check) return check.error
+    if (!("check" in check) || !entry.commit) return "waiting for the browser to open its commitment"
+    const keyId = keyIdOf(entry.publicKey)
+    if (removedBefore(dir, keyId)) return "previously removed, waiting for explicit approval"
+    const keys = loadTrustedKeys(dir)
+    const held = keys.find((key) => key.keyId === keyId)
+    if (held && (held.memberId !== undefined || held.publicKey !== entry.publicKey))
+      return "existing key cannot become an owner browser"
+    if (!held?.owner) {
+      const at = new Date(time).toISOString()
+      const key = {
+        keyId,
+        publicKey: entry.publicKey,
+        name: held?.name ?? entry.label ?? keyId,
+        owner: true,
+        signedInAt: at,
+        addedAt: held?.addedAt ?? at,
+      }
+      writeTrustedKeys(dir, [...keys.filter((one) => one !== held), key])
+    }
+    try {
+      await link.request("x-hh/browserApprovals/approve", { id: entry.id, keyFingerprint: keyId })
+    } catch (error) {
+      return `owner browser trusted, gateway acknowledgement failed: ${(error as Error).message}`
+    } finally {
+      dropPin(dir, entry.commit)
+    }
+    return `owner browser trusted (key ${keyId})`
+  })
 }
 
 export type ApprovalResult = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly why: string }
 
 type OwnerApproveInput = OwnerApproveFields & {
   readonly signature: string
-  /** The already locally trusted owner browser key (production bootstrap is a human act, never this call). */
+  /** The owner's browser key must already be trusted at the host. */
   readonly ownerPublicKey: string
   readonly expectedWorkspaceId: string
   readonly expectedHostId: string
@@ -124,13 +196,15 @@ export function applyOwnerApprove(dir: string, input: OwnerApproveInput): Approv
 /** Remove one trusted key from this team's file; the next wake reads the smaller set. */
 export function applyOwnerRevoke(
   dir: string,
-  input: { readonly workspaceId: string; readonly keyId: string },
+  input: { readonly workspaceId: string; readonly keyId: string; readonly revoke?: string },
 ): ApprovalResult {
   void input.workspaceId
   const keys = loadTrustedKeys(dir)
   const next = keys.filter((key) => key.keyId !== input.keyId)
   if (next.length === keys.length)
     return { ok: false, code: "OWNER_REVOKE_NOT_TRUSTED", why: "no browser with that key is trusted here" }
+  if (!rememberRemoval(dir, input.keyId, input.revoke ?? randomUUID()))
+    return { ok: false, code: "OWNER_REVOKE_REPLAYED", why: "this host already acted on that signed revoke" }
   writeTrustedKeys(dir, next)
   return { ok: true }
 }
@@ -161,8 +235,8 @@ export function ownerRevokeBytes(fields: OwnerRevokeFields): Uint8Array {
   )
 }
 
-function ownerKey(dir: string) {
-  return loadTrustedKeys(dir).find((key) => key.owner === true)
+function ownerKey(dir: string, keyId: string | undefined) {
+  return loadTrustedKeys(dir).find((key) => key.owner === true && key.keyId === keyId)
 }
 
 function fresh(issuedAt: string, nowMs: number): boolean {
@@ -171,6 +245,7 @@ function fresh(issuedAt: string, nowMs: number): boolean {
 }
 
 interface ApprovalRowsOptions {
+  readonly pending?: () => boolean
   readonly dir: string
   readonly workspaceId: string
   readonly hostId: string
@@ -188,14 +263,22 @@ export function registerApprovalRows(
   options: ApprovalRowsOptions,
 ): void {
   const now = options.now ?? (() => Date.now())
+  tables.method("x-hh/browserApprovals/pending", (params) => {
+    const request = params as { workspaceId?: string; hostId?: string }
+    const matches =
+      request?.workspaceId === options.workspaceId &&
+      request.hostId === options.hostId &&
+      Object.keys(request).length === 2
+    return { started: matches && options.pending?.() === true }
+  })
   tables.method(OWNER_APPROVE_METHOD, async (params) => {
     const request = params as { fields?: OwnerApproveFields; signature?: { keyId?: string; signature?: string } }
     const fields = request?.fields
-    const owner = ownerKey(options.dir)
+    const owner = ownerKey(options.dir, request?.signature?.keyId)
     if (fields === undefined || request?.signature?.signature === undefined) {
       return { kind: "refused", code: "OWNER_APPROVE_UNSIGNED", reason: "the approve carries no signed fields" }
     }
-    if (owner === undefined || request.signature.keyId !== owner.keyId) {
+    if (owner === undefined) {
       return {
         kind: "refused",
         code: "OWNER_APPROVE_KEY_UNTRUSTED",
@@ -217,6 +300,9 @@ export function registerApprovalRows(
       return notWaiting(`this host couldn't list its waiting browsers: ${(error as Error).message}`)
     }
     const entry = entries.find((one) => one.id === fields.approvalId)
+    if (ownerKey(options.dir, owner.keyId)?.publicKey !== owner.publicKey) {
+      return { kind: "refused", code: "OWNER_APPROVE_KEY_UNTRUSTED", reason: "the signing owner key was removed" }
+    }
     if (entry === undefined || keyIdOf(entry.publicKey) !== fields.keyFingerprint) {
       return notWaiting(`approval ${fields.approvalId} is not waiting for that browser key on this host`)
     }
@@ -267,6 +353,7 @@ export function registerApprovalRows(
         personName: null,
         addedAt: key.addedAt ?? "",
         everyTeam: key.owner === true,
+        ...(key.signedInAt === undefined ? {} : { signedInAt: key.signedInAt }),
         web: null,
       })),
     }
@@ -274,11 +361,11 @@ export function registerApprovalRows(
   tables.method(OWNER_REVOKE_METHOD, (params) => {
     const request = params as { fields?: OwnerRevokeFields; signature?: { keyId?: string; signature?: string } }
     const fields = request?.fields
-    const owner = ownerKey(options.dir)
+    const owner = ownerKey(options.dir, request?.signature?.keyId)
     if (fields === undefined || request?.signature?.signature === undefined) {
       return { kind: "refused", code: "OWNER_REVOKE_UNSIGNED", reason: "the revoke carries no signed fields" }
     }
-    if (owner === undefined || request.signature.keyId !== owner.keyId) {
+    if (owner === undefined) {
       return {
         kind: "refused",
         code: "OWNER_REVOKE_KEY_UNTRUSTED",
@@ -291,8 +378,13 @@ export function registerApprovalRows(
     if (!fresh(fields.issuedAt, now())) {
       return { kind: "refused", code: "OWNER_REVOKE_STALE", reason: "the revoke is not fresh" }
     }
-    if (fields.keyId === owner.keyId) {
-      return { kind: "refused", code: "OWNER_REVOKE_OWNER_KEY", reason: "an owner key is removed only at the host" }
+    const target = ownerKey(options.dir, fields.keyId)
+    if (fields.keyId === owner.keyId || (target !== undefined && target.signedInAt === undefined)) {
+      return {
+        kind: "refused",
+        code: "OWNER_REVOKE_OWNER_KEY",
+        reason: "only another signed-in browser can be removed here",
+      }
     }
     if (!verifySignature(owner.publicKey, ownerRevokeBytes(fields), request.signature.signature)) {
       return {
@@ -301,7 +393,10 @@ export function registerApprovalRows(
         reason: "the signature is not the trusted owner key's",
       }
     }
-    const result = applyOwnerRevoke(options.dir, { workspaceId: fields.workspaceId, keyId: fields.keyId })
+    const revoke = createHash("sha256")
+      .update(Buffer.from(request.signature.signature, "base64url"))
+      .digest("base64url")
+    const result = applyOwnerRevoke(options.dir, { workspaceId: fields.workspaceId, keyId: fields.keyId, revoke })
     return result.ok
       ? { kind: "revoked", browser: "", keyId: fields.keyId }
       : { kind: "refused", code: result.code, reason: result.why }

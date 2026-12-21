@@ -11,13 +11,24 @@ import { join } from "node:path"
 import { safeRemoveSync } from "removely"
 import { expect, test } from "vitest"
 import {
+  answerBrowsers,
+  registrationOwner,
   applyOwnerApprove,
   applyOwnerRevoke,
   ownerApproveBytes,
   ownerRevokeBytes,
   registerApprovalRows,
 } from "./approval.ts"
-import { answerWaiting, entryCheck, pinFor, readPins, type WaitingEntry } from "./approval-record.ts"
+import {
+  answerWaiting,
+  entryCheck,
+  listWaiting,
+  OWNER_APPROVALS_FILE,
+  pinFor,
+  readPins,
+  removedBefore,
+  type WaitingEntry,
+} from "./approval-record.ts"
 import { checkSignedMessage, loadTrustedKeys, signedPostBytes, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
 import { createHostTables } from "./tables.ts"
 
@@ -34,7 +45,6 @@ const NOW = Date.parse("2026-12-14T00:00:00.000Z")
 function fixture() {
   const tempRoot = realpathSync(tmpdir())
   const dir = mkdtempSync(join(tempRoot, "tribe-45361-"))
-  // Disposable owner trust only: the production bootstrap stays a human act.
   return { dir, cleanup: () => safeRemoveSync(dir, { within: tempRoot, allowMissing: true }) }
 }
 
@@ -55,8 +65,20 @@ function approveFields(over: Record<string, string> = {}) {
   }
 }
 
-function trustOwner(dir: string) {
-  const owners = [{ keyId: fingerprint(owner.raw), publicKey: owner.raw, owner: true }]
+function trustOwner(dir: string, second = false) {
+  const owners = [
+    ...(second
+      ? [
+          {
+            keyId: fingerprint(browser.raw),
+            publicKey: browser.raw,
+            owner: true,
+            signedInAt: new Date(NOW).toISOString(),
+          },
+        ]
+      : []),
+    { keyId: fingerprint(owner.raw), publicKey: owner.raw, owner: true },
+  ]
   writeFileSync(join(dir, TRUSTED_KEYS_FILE), JSON.stringify(owners) + "\n")
 }
 
@@ -135,6 +157,53 @@ test("45361: owner approval joins wake verification, and revoke refuses the next
     ).toEqual({ ok: true })
     expect(loadTrustedKeys(dir)).toEqual([])
     expect(wake(dir).ok).toBe(false)
+  } finally {
+    cleanup()
+  }
+})
+
+test("the host retains the filing account only when the gateway supplies it", async () => {
+  const key = { id: "ap_1", publicKey: browser.raw }
+  const pending = [
+    { ...key, filerAccountId: "acct_owner" },
+    { ...key, id: "ap_2" },
+  ]
+  expect(await listWaiting({ request: async () => ({ pending }) })).toEqual(pending)
+})
+
+test("a second owner can revoke a signed-in browser but a signed-in browser cannot revoke a manual owner", async () => {
+  const { dir, cleanup } = fixture()
+  try {
+    trustOwner(dir, true)
+    const tables = createHostTables()
+    const registration = { workspaceId: "ws_1", hostId: "host_1" }
+    registerApprovalRows(tables, { dir, ...registration, now: () => NOW })
+    const ctx = { notify: () => {}, linkUp: () => true, meta: undefined }
+    const revoke = (signer: typeof owner, target: typeof owner) => {
+      const fields = {
+        ...registration,
+        keyId: fingerprint(target.raw),
+        approverAccountId: "acct_owner",
+        issuedAt: new Date(NOW).toISOString(),
+      }
+      const signature = sign(null, ownerRevokeBytes(fields), signer.privateKey).toString("base64url")
+      return tables.handler("x-hh/browserApprovals/ownerRevoke")!(
+        { fields, signature: { keyId: fingerprint(signer.raw), signature } },
+        ctx,
+      )
+    }
+    expect(loadTrustedKeys(dir)[0]?.signedInAt).toBe(new Date(NOW).toISOString())
+    expect(await revoke(browser, owner)).toMatchObject({ kind: "refused", code: "OWNER_REVOKE_OWNER_KEY" })
+    expect(await revoke(browser, browser)).toMatchObject({ kind: "refused", code: "OWNER_REVOKE_OWNER_KEY" })
+    expect(await revoke(owner, browser)).toMatchObject({ kind: "revoked" })
+    expect(wake(dir).ok).toBe(false)
+    expect(approve(dir).ok).toBe(true)
+    expect(await revoke(owner, browser)).toMatchObject({ kind: "refused", code: "OWNER_REVOKE_REPLAYED" })
+    expect(wake(dir).ok).toBe(true)
+    expect(removedBefore(dir, fingerprint(browser.raw))).toBe(true)
+    expect(removedBefore(dir, fingerprint(owner.raw))).toBe(false)
+    writeFileSync(join(dir, OWNER_APPROVALS_FILE), "{}\n")
+    expect(() => removedBefore(dir, fingerprint(browser.raw))).toThrow("Unreadable browser approval record")
   } finally {
     cleanup()
   }
@@ -276,6 +345,99 @@ test("the trusted key is the listed one, never the approve's own fields", async 
     expect(await approveThrough(dir, async () => [entry], forged)).toMatchObject({ kind: "approved" })
     const added = loadTrustedKeys(dir).filter((key) => key.owner !== true)
     expect(added.map((key) => [key.publicKey, key.memberId])).toEqual([[browser.raw, undefined]])
+  } finally {
+    cleanup()
+  }
+})
+
+test("the host state must name the linked registration and its own account", async () => {
+  const reg = { origin: "https://team.invalid", workspaceId: "ws_1", hostId: "host_1" }
+  const view = { hostId: "host_1", link: "ready", ownerAccountId: "acct_owner" }
+  expect(
+    await registrationOwner(reg, "fixture", async (url, init) => {
+      expect(url).toBe("https://team.invalid/gateway/ws_1/host/state")
+      expect(init).toMatchObject({
+        redirect: "manual",
+        headers: { Authorization: "Bearer fixture", "Hightea-Host": "host_1" },
+      })
+      return Response.json(view)
+    }),
+  ).toBe("acct_owner")
+  for (const change of [{ hostId: "other" }, { link: "none" }, { ownerAccountId: "" }]) {
+    await expect(registrationOwner(reg, "fixture", async () => Response.json({ ...view, ...change }))).rejects.toThrow()
+  }
+})
+
+test("owner sign-in trusts two revealed browsers from an empty folder and never restores a removed key", async () => {
+  const { dir, cleanup } = fixture()
+  try {
+    const file = (id: string, key: string) => ({
+      ...waitingEntry(dir, id, key).entry,
+      label: id,
+      filerAccountId: "acct_owner",
+      expiresAt: new Date(NOW + 60000).toISOString(),
+    })
+    const pending = [file("first", browser.raw), file("second", owner.raw)]
+    const spent: unknown[] = []
+    const link = {
+      request: async (method: string, params: unknown) => {
+        if (method === "x-hh/browserApprovals/list") return { pending }
+        spent.push({ method, params })
+        return {}
+      },
+    }
+    const run = () =>
+      answerBrowsers(
+        dir,
+        link,
+        async () => "acct_owner",
+        () => NOW,
+      )
+    await run()
+    expect(loadTrustedKeys(dir).map((k) => [k.name, k.owner, k.signedInAt])).toEqual(
+      ["first", "second"].map((name) => [name, true, new Date(NOW).toISOString()]),
+    )
+    expect(spent).toEqual(
+      pending.map((p) => ({
+        method: "x-hh/browserApprovals/approve",
+        params: { id: p.id, keyFingerprint: fingerprint(p.publicKey) },
+      })),
+    )
+    expect(readPins(dir)).toEqual([])
+    expect(wake(dir).ok).toBe(true)
+    expect(applyOwnerRevoke(dir, { workspaceId: "ws_1", keyId: fingerprint(browser.raw) }).ok).toBe(true)
+    pending.splice(0, 2, file("again", browser.raw))
+    await run()
+    expect(wake(dir).ok).toBe(false)
+    expect(spent).toHaveLength(2)
+  } finally {
+    cleanup()
+  }
+})
+
+test("other, unknown, invalid and expired filings leave the pin and explicit approval intact", async () => {
+  const { dir, cleanup } = fixture()
+  try {
+    trustOwner(dir)
+    const { entry, check } = waitingEntry(dir)
+    const valid = { ...entry, filerAccountId: "acct_owner", expiresAt: new Date(NOW + 1000).toISOString() }
+    for (const change of [
+      { filerAccountId: undefined },
+      { filerAccountId: "other" },
+      { nonce: "wrong" },
+      { hostRandom: "wrong" },
+      { expiresAt: new Date(NOW).toISOString() },
+    ]) {
+      const link = { request: async () => ({ pending: [{ ...valid, ...change }] }) }
+      await answerBrowsers(
+        dir,
+        link,
+        async () => "acct_owner",
+        () => NOW,
+      )
+      expect(wake(dir).ok).toBe(false)
+    }
+    expect(await approveThrough(dir, async () => [entry], { check })).toMatchObject({ kind: "approved" })
   } finally {
     cleanup()
   }

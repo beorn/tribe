@@ -51,11 +51,12 @@ import {
   ROOM_BLOCK_CLOSE,
   ROOM_BLOCK_OPEN,
   ROOM_READ_TIMEOUT_MS,
+  parseThreadRead,
   type RoomReader,
   type RoomReadOutcome,
 } from "./room-read.ts"
 import { createHostTables, type HostTablesView } from "./tables.ts"
-import { signedPostBytes } from "./signed-asks.ts"
+import { MEMBER_SIGNED_ASKS_CAPABILITY, signedPostBytes } from "./signed-asks.ts"
 
 const TOKEN = "tok-1-AAAABBBBCCCCDDDDEEEEFFFF"
 const SESSION = "ahp-session:/7d1c2f8e-0000-4000-8000-000000000001"
@@ -226,8 +227,6 @@ function harness(
     settleFails?: boolean
     /** #45361: enrolled keys and the workspace the signed gate checks against. */
     trustedKeys?: readonly { keyId: string; publicKey: string }[]
-    /** #45361: configured for signed verification even with no key left. */
-    signedAsksConfigured?: boolean
     workspaceId?: string
   } = {},
 ): Harness {
@@ -293,7 +292,6 @@ function harness(
     roster,
     waker: tribeSeatWaker(api),
     ...(opts.trustedKeys === undefined ? {} : { trustedKeys: () => opts.trustedKeys! }),
-    ...(opts.signedAsksConfigured === undefined ? {} : { signedAsksConfigured: () => opts.signedAsksConfigured! }),
     ...(opts.workspaceId === undefined ? {} : { workspaceId: opts.workspaceId }),
     ...(poster === undefined ? {} : { poster }),
     ...(reader === undefined ? {} : { reader }),
@@ -1478,15 +1476,24 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     { name: "duplicate IDs", ids: ["msg-1", "msg-1"] },
     { name: "incomplete IDs", ids: ["msg-1", ""] },
     { name: "absent message", ids: ["missing"] },
-    { name: "unsigned trigger before a signed row", ids: ["msg-2"] },
   ])("refuses $name before dispatch", async ({ ids }) => {
     const h = harness({ ...enrolled, reader: reader([unsigned, valid]) })
     await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ids } })
     expectRefusal(h)
   })
 
-  it("refuses a signed wake when the last eligible key was revoked but the registration stays configured", async () => {
-    const h = harness({ trustedKeys: [], signedAsksConfigured: true, workspaceId: WORKSPACE, reader: reader([valid]) })
+  it.each([{ trustedKeys: [] }, { trustedKeys: keys }])(
+    "delivers listed unsigned chat independently of enrolled browsers",
+    async ({ trustedKeys }) => {
+      const h = harness({ trustedKeys, workspaceId: WORKSPACE, reader: reader([unsigned, valid]) })
+      await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-2"] } })
+      expect(h.tribe).toHaveLength(1)
+    },
+  )
+
+  it("checks an unknown signed browser even before the first key or after the last revoke", async () => {
+    const h = harness({ trustedKeys: [], workspaceId: WORKSPACE, reader: reader([valid]) })
+    expect(h.tables.capabilities()).toContain(MEMBER_SIGNED_ASKS_CAPABILITY)
     await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-1"] } })
     expect(h.tribe).toHaveLength(0)
     expect(h.host.stats().turns).toBe(0)
@@ -1495,13 +1502,22 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     })
   })
 
+  it("refuses a signature missing in the room read when the gateway delivered a signed trigger", async () => {
+    const h = harness({ ...enrolled, reader: reader([unsigned]) })
+    await h.openTurn({
+      meta: { ...ROUTING, triggeringMessageIds: ["msg-2"], triggering: [{ id: "msg-2", signed: valid.signed }] },
+    })
+    expectRefusal(h)
+  })
+
   it("refuses an unreadable trigger instead of sending a wake without the room, and tells the sender in one plain sentence", async () => {
     const h = harness({ ...enrolled, reader: null })
     await h.openTurn()
     expectRefusal(h)
     expect(h.logs.join(" ")).not.toContain("wake goes on")
     // #45796 (@fixer/hightea fb9e2cf5): the sender reads that the read failed, never that the chat was empty.
-    const said = (h.sent.at(-1) as { params: { action: { part: { error: { message: string } } } } }).params.action.part.error.message
+    const said = (h.sent.at(-1) as { params: { action: { part: { error: { message: string } } } } }).params.action.part
+      .error.message
     expect(said).toContain(`${SEAT.seat} couldn't read this chat to check your message, because the read failed (`)
     expect(said.endsWith("), not because the chat is empty; please send it again"), said).toBe(true)
   })
@@ -1581,8 +1597,20 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     expect(h.sent.at(-1)).toMatchObject({ params: { action: { part: { error: { errorType: "ASK_REPLAYED" } } } } })
   })
 
+  it.each([null, { keyId: "k1" }, { ...valid.signed, attachmentIds: [3] }])(
+    "never falls back to unsigned chat for a malformed envelope",
+    async (signed) => {
+      const root = { ...valid, signed, from: { memberId: "mem_ana", name: "Ana" } }
+      const result = parseThreadRead({ result: { structuredContent: { root, replies: [] } } })
+      const h = harness({ ...enrolled, reader: { read: async () => result } })
+      await h.openTurn()
+      expectRefusal(h)
+    },
+  )
+
   it("refuses the entire batch without recording an admission for its first trigger", async () => {
-    const h = harness({ ...enrolled, reader: reader([valid, unsigned]) })
+    const bad = { ...signedTrigger("msg-2", "second ask", "c-two"), signedText: "changed" }
+    const h = harness({ ...enrolled, reader: reader([valid, bad]) })
     const { chat } = await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-1", "msg-2"] } })
     expectRefusal(h)
     await h.request(authenticateFrame(TOKEN))
