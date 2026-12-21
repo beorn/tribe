@@ -17,7 +17,16 @@ import {
   ownerRevokeBytes,
   registerApprovalRows,
 } from "./approval.ts"
-import { answerWaiting, entryCheck, listWaiting, pinFor, readPins, type WaitingEntry } from "./approval-record.ts"
+import {
+  answerWaiting,
+  entryCheck,
+  listWaiting,
+  OWNER_APPROVALS_FILE,
+  pinFor,
+  readPins,
+  removedBefore,
+  type WaitingEntry,
+} from "./approval-record.ts"
 import { checkSignedMessage, loadTrustedKeys, signedPostBytes, TRUSTED_KEYS_FILE } from "./signed-asks.ts"
 import { createHostTables } from "./tables.ts"
 
@@ -186,6 +195,13 @@ test("a second owner can revoke a signed-in browser but a signed-in browser cann
     expect(await revoke(browser, browser)).toMatchObject({ kind: "refused", code: "OWNER_REVOKE_OWNER_KEY" })
     expect(await revoke(owner, browser)).toMatchObject({ kind: "revoked" })
     expect(wake(dir).ok).toBe(false)
+    expect(approve(dir).ok).toBe(true)
+    expect(await revoke(owner, browser)).toMatchObject({ kind: "refused", code: "OWNER_REVOKE_REPLAYED" })
+    expect(wake(dir).ok).toBe(true)
+    expect(removedBefore(dir, fingerprint(browser.raw))).toBe(true)
+    expect(removedBefore(dir, fingerprint(owner.raw))).toBe(false)
+    writeFileSync(join(dir, OWNER_APPROVALS_FILE), "{}\n")
+    expect(() => removedBefore(dir, fingerprint(browser.raw))).toThrow("Unreadable browser approval record")
   } finally {
     cleanup()
   }

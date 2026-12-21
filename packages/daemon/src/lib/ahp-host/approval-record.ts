@@ -65,7 +65,7 @@ export function normalizeCheck(value: string): string {
     .toUpperCase()
 }
 
-function writeAtomic(file: string, value: unknown): void {
+export function writeAtomic(file: string, value: unknown): void {
   const next = `${file}.next`
   writeFileSync(next, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 })
   renameSync(next, file)
@@ -200,19 +200,34 @@ export function entryCheck(
   return { check: digest.subarray(0, width).toString("hex").toUpperCase() }
 }
 
-/** Whether this host already acted on an approval. */
-export function actedOn(dir: string, approvalId: string): boolean {
+/** A damaged record must never turn a removal back into permission to trust a sign-in. */
+function decisions(dir: string) {
   const file = join(dir, OWNER_APPROVALS_FILE)
-  if (!existsSync(file)) return false
+  if (!existsSync(file)) return []
   return readFileSync(file, "utf8")
     .split("\n")
-    .some((line) => {
-      try {
-        return line.trim() !== "" && (JSON.parse(line) as { approvalId?: unknown }).approvalId === approvalId
-      } catch {
-        return false
+    .filter((line) => line.trim() !== "")
+    .map((line) => {
+      const row = JSON.parse(line) as { approvalId?: string; revoke?: string; keyId: string }
+      if (typeof row.keyId !== "string" || (typeof row.approvalId !== "string" && typeof row.revoke !== "string")) {
+        throw new Error("Unreadable browser approval record")
       }
+      return row
     })
+}
+
+export function actedOn(dir: string, approvalId: string): boolean {
+  return decisions(dir).some((row) => row.approvalId === approvalId)
+}
+
+export function removedBefore(dir: string, keyId: string): boolean {
+  return decisions(dir).some((row) => row.revoke !== undefined && row.keyId === keyId)
+}
+
+export function rememberRemoval(dir: string, keyId: string, revoke: string): boolean {
+  if (decisions(dir).some((row) => row.revoke === revoke)) return false
+  appendFileSync(join(dir, OWNER_APPROVALS_FILE), JSON.stringify({ keyId, revoke }) + "\n", { mode: 0o600 })
+  return true
 }
 
 export function rememberActed(

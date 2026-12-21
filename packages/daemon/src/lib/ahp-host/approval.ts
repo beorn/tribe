@@ -4,8 +4,7 @@
  * it there, so the next wake sees the change with no restart and no second authority. Signed bytes are the
  * port of Hightea's ownerApproveText (lane 1 imports no Hightea package, contract.ts).
  */
-import { createPublicKey, verify } from "node:crypto"
-import { writeFileSync } from "node:fs"
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto"
 import { join } from "node:path"
 import {
   actedOn,
@@ -14,7 +13,9 @@ import {
   keyIdOf,
   normalizeCheck,
   rememberActed,
+  rememberRemoval,
   type WaitingEntry,
+  writeAtomic,
 } from "./approval-record.ts"
 import { loadTrustedKeys, TRUSTED_KEYS_FILE, type TrustedKey } from "./signed-asks.ts"
 
@@ -66,7 +67,7 @@ function verifySignature(publicKeyRaw: string, bytes: Uint8Array, signature: str
 }
 
 function writeTrustedKeys(dir: string, keys: readonly TrustedKey[]): void {
-  writeFileSync(join(dir, TRUSTED_KEYS_FILE), JSON.stringify(keys, null, 2) + "\n")
+  writeAtomic(join(dir, TRUSTED_KEYS_FILE), keys)
 }
 
 export type ApprovalResult = { readonly ok: true } | { readonly ok: false; readonly code: string; readonly why: string }
@@ -124,13 +125,15 @@ export function applyOwnerApprove(dir: string, input: OwnerApproveInput): Approv
 /** Remove one trusted key from this team's file; the next wake reads the smaller set. */
 export function applyOwnerRevoke(
   dir: string,
-  input: { readonly workspaceId: string; readonly keyId: string },
+  input: { readonly workspaceId: string; readonly keyId: string; readonly revoke?: string },
 ): ApprovalResult {
   void input.workspaceId
   const keys = loadTrustedKeys(dir)
   const next = keys.filter((key) => key.keyId !== input.keyId)
   if (next.length === keys.length)
     return { ok: false, code: "OWNER_REVOKE_NOT_TRUSTED", why: "no browser with that key is trusted here" }
+  if (!rememberRemoval(dir, input.keyId, input.revoke ?? randomUUID()))
+    return { ok: false, code: "OWNER_REVOKE_REPLAYED", why: "this host already acted on that signed revoke" }
   writeTrustedKeys(dir, next)
   return { ok: true }
 }
@@ -310,7 +313,10 @@ export function registerApprovalRows(
         reason: "the signature is not the trusted owner key's",
       }
     }
-    const result = applyOwnerRevoke(options.dir, { workspaceId: fields.workspaceId, keyId: fields.keyId })
+    const revoke = createHash("sha256")
+      .update(Buffer.from(request.signature.signature, "base64url"))
+      .digest("base64url")
+    const result = applyOwnerRevoke(options.dir, { workspaceId: fields.workspaceId, keyId: fields.keyId, revoke })
     return result.ok
       ? { kind: "revoked", browser: "", keyId: fields.keyId }
       : { kind: "refused", code: result.code, reason: result.why }
