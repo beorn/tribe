@@ -405,22 +405,25 @@ describe("Recall refresh completion", () => {
       inbox = join(container, "main.hab/channels/telegram")
     for (const dir of [inbox, join(container, "app")]) mkdirSync(dir, { recursive: true })
     for (const dir of [container, join(container, "app")]) execFileSync("git", ["init", "-q", dir])
-    const row = (id: number, isBot: boolean, text: string) =>
-      JSON.stringify({ update: { message: { message_id: id, date: 1797362123, from: { is_bot: isBot }, text } } })
+    const row = (id: number, isBot: boolean, text: string, chat = 1) =>
+      JSON.stringify({
+        update: { message: { message_id: id, date: 1797362123, from: { is_bot: isBot }, chat: { id: chat }, text } },
+      })
     writeFileSync(
       join(inbox, "inbound.jsonl"),
       [
         row(31073, false, "reach into web apps while pointing"),
         row(31074, true, "pointing bot echo"),
+        row(31073, false, "pointing in the group", -100),
         '{"update":',
       ].join("\n"),
     )
-    expect(indexProjectSources(db, join(container, "app")).docs).toBe(1)
+    expect(indexProjectSources(db, join(container, "app")).docs).toBe(2)
     expect(
       db
         .prepare("SELECT c.title FROM content_fts f JOIN content c ON c.id = f.rowid WHERE content_fts MATCH ?")
         .all("pointing"),
-    ).toEqual([{ title: "Operator Telegram 31073 · 2026-12-15" }])
+    ).toEqual([{ title: "Operator Telegram 31073 · 2026-12-15" }, { title: "Operator Telegram 31073 · 2026-12-15" }])
   })
 
   /** @failure Retired Claude session sources silently repopulated dead content types. */

@@ -2035,7 +2035,12 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     const file = path.join(containerRoot, "main.hab/channels/telegram/inbound.jsonl")
     if (!fs.existsSync(file)) return
     const mtime = fs.statSync(file).mtime.getTime()
-    if (!hasChanged(db, `mtime:doc:operator-telegram:${file}`, mtime)) return
+    const held = db
+      .prepare(
+        "SELECT 1 AS one FROM content WHERE content_type = 'doc' AND source_id LIKE 'doc:operator-telegram:%' LIMIT 1",
+      )
+      .get()
+    if (!hasChanged(db, `mtime:doc:operator-telegram:${file}`, mtime) && held !== null) return
     const source: ProjectDocumentationRoot = {
       root: path.dirname(file),
       sourcePrefix: "doc:operator-telegram:",
@@ -2046,7 +2051,14 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     lines.forEach((line, index) => {
       if (line.trim() === "") return
       let message:
-        | { message_id: number; date: number; text?: string; caption?: string; from?: { is_bot?: boolean } }
+        | {
+            message_id: number
+            date: number
+            text?: string
+            caption?: string
+            from?: { is_bot?: boolean }
+            chat?: { id?: number }
+          }
         | undefined
       try {
         message = (JSON.parse(line) as { update?: { message?: typeof message } }).update?.message
@@ -2059,7 +2071,7 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
       const sourceId = projectDocumentationSourceId(
         source.sourcePrefix,
         containerRoot,
-        `telegram/${message.message_id}`,
+        `telegram/${message.chat?.id ?? "unknown"}/${message.message_id}`,
       )
       track(source, sourceId, containerRoot)
       if (docRowExists.get(sourceId) !== null) return
