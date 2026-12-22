@@ -74,6 +74,7 @@ import { initialFilterModeFromEnv } from "./lib/filter-mode.ts"
 import { isExplicitTribePersonaName, isTribeNameShape, TRIBE_NAME_SHAPE_ERROR } from "./lib/persona-name.ts"
 import { createLogger, setSuppressConsole } from "loggily"
 import { createTimers } from "./timers.ts"
+import { TRIBE_ACTIONABLE_TYPES } from "./command-descriptors.ts"
 import { defangModelInput } from "./lib/defang.ts"
 import { composeForwardedRowContent, isWakeReadDirectiveId, wakeReadDirective } from "./lib/wake-read-directive.ts"
 import { FOREIGN_REFUSAL_KINDS } from "./lib/foreign-refusal-kinds.ts"
@@ -194,7 +195,7 @@ const hostedWoken = new Set<string>()
 refuseRemovedHostedWebhookSettings(process.env)
 
 /** The row types a hosted wake may name: the ones that open or settle a ball for their recipient. */
-const HOSTED_WAKE_TYPES: ReadonlySet<string> = new Set(["request", "query", "assign", "verdict"])
+const HOSTED_WAKE_TYPES: ReadonlySet<string> = new Set(TRIBE_ACTIONABLE_TYPES)
 
 /**
  * The row id a hosted wake may name, or undefined: only this joined seat's
