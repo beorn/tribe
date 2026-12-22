@@ -285,33 +285,34 @@ export async function resolveRequestAddress(
 ): Promise<ResolvedRequest | null> {
   const normalizedId = requestId.trim()
   if (normalizedId.length === 0) return null
-  const sender = await resolveRequestSender(requestId, callerName)
-  if (sender) return { sender, id: normalizedId }
-
-  try {
-    const res = mcpJsonContent(await callDaemon("tribe.fetch", { ids: [normalizedId], receipt: false })) as {
-      events?: Array<{ id?: string; from?: string; sender?: string }>
-      error?: string
-    }
-    if (typeof res.error === "string" && res.error.length > 0) return { error: res.error }
-    const events = res.events ?? []
-    if (normalizedId.length < 8) return null
-    const prefixed = events.filter((event) => typeof event.id === "string" && event.id.startsWith(normalizedId))
-    if (prefixed.length > 1) {
-      const ids = prefixed.map((event) => event.id).filter((id): id is string => typeof id === "string")
-      return {
-        error:
-          `request id prefix '${normalizedId}' is ambiguous — it names ${ids.length} messages: ${ids.join(", ")}. ` +
-          `Pass a full id.`,
+  const found = await lookupRequestSender(normalizedId, callerName)
+  if ("sender" in found) return { sender: found.sender, id: normalizedId }
+  const failures = [...found.failures]
+  if (normalizedId.length >= 8) {
+    try {
+      const res = mcpJsonContent(await callDaemon("tribe.fetch", { ids: [normalizedId], receipt: false })) as {
+        events?: Array<{ id?: string; from?: string; sender?: string }>
+        error?: string
       }
+      if (typeof res.error === "string" && res.error.length > 0) return { error: res.error }
+      const prefixed = (res.events ?? []).filter((event) => typeof event.id === "string" && event.id.startsWith(normalizedId))
+      if (prefixed.length > 1) {
+        const ids = prefixed.map((event) => event.id).filter((id): id is string => typeof id === "string")
+        return {
+          error:
+            `request id prefix '${normalizedId}' is ambiguous — it names ${ids.length} messages: ${ids.join(", ")}. ` +
+            `Pass a full id.`,
+        }
+      }
+      const chosen = prefixed[0]
+      const fromPrefix = (chosen?.from ?? chosen?.sender)?.trim()
+      if (chosen?.id && fromPrefix) return { sender: fromPrefix, id: chosen.id }
+    } catch (error) {
+      failures.push(`prefix fetch: ${errorText(error)}`)
     }
-    const chosen = prefixed[0]
-    const fromPrefix = chosen?.from ?? chosen?.sender
-    if (chosen?.id && fromPrefix && fromPrefix.trim().length > 0) {
-      return { sender: fromPrefix.trim(), id: chosen.id }
-    }
-  } catch {
-    // silent-fallback-allow: message history fetch failure falls through to the not-found refusal
+  }
+  if (failures.length > 0) {
+    return { error: `request '${normalizedId}' was not found, and these lookups failed: ${failures.join("; ")}` }
   }
   return null
 }
@@ -319,82 +320,60 @@ export async function resolveRequestAddress(
 export async function resolveRequestSender(requestId: string, callerName?: string | null): Promise<string | null> {
   const normalizedId = requestId.trim()
   if (normalizedId.length === 0) return null
+  const found = await lookupRequestSender(normalizedId, callerName)
+  return "sender" in found ? found.sender : null
+}
 
-  // 1. Check caller's own pending requests
-  const caller = callerName ?? (await resolveCallerNameHint())
-  if (caller) {
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function senderIn(rows: PendingListResult["pending"], id: string): string | undefined {
+  const match = (rows ?? []).find((p) => p.request_id === id || p.message_id === id)
+  return match?.sender?.trim() || undefined
+}
+
+function senderInPending(res: PendingListResult, id: string): string | undefined {
+  return senderIn(res.pending, id) ?? res.owners?.map((group) => senderIn(group.pending, id)).find(Boolean)
+}
+
+/** The five lookups in order; every one that failed is named, so a daemon failure never reads as "not found". */
+async function lookupRequestSender(
+  normalizedId: string,
+  callerName?: string | null,
+): Promise<{ sender: string } | { failures: string[] }> {
+  const failures: string[] = []
+  const step = async (name: string, read: () => Promise<string | undefined>): Promise<string | undefined> => {
     try {
-      const res = mcpJsonContent(await callDaemon("tribe.pending", { owner: caller })) as PendingListResult
-      const match = (res.pending ?? []).find((p) => p.request_id === normalizedId || p.message_id === normalizedId)
-      if (match?.sender && match.sender.trim().length > 0) return match.sender.trim()
-    } catch {
-      // silent-fallback-allow: caller pending lookup failure falls through to fleet-wide request search
+      return await read()
+    } catch (error) {
+      failures.push(`${name}: ${errorText(error)}`)
+      return undefined
     }
   }
-
-  // 2. Check fleet-wide active pending requests
-  try {
-    const res = mcpJsonContent(await callDaemon("tribe.pending", { all: true })) as PendingListResult
-    const match = (res.pending ?? []).find((p) => p.request_id === normalizedId || p.message_id === normalizedId)
-    if (match?.sender && match.sender.trim().length > 0) return match.sender.trim()
-    if (res.owners) {
-      for (const group of res.owners) {
-        const groupMatch = (group.pending ?? []).find(
-          (p) => p.request_id === normalizedId || p.message_id === normalizedId,
-        )
-        if (groupMatch?.sender && groupMatch.sender.trim().length > 0) return groupMatch.sender.trim()
+  const pending = (params: Record<string, unknown>) => async () =>
+    senderInPending(mcpJsonContent(await callDaemon("tribe.pending", params)) as PendingListResult, normalizedId)
+  const caller = callerName ?? (await resolveCallerNameHint())
+  const sender =
+    (caller ? await step("caller pending", pending({ owner: caller })) : undefined) ??
+    (await step("fleet pending", pending({ all: true }))) ??
+    // Bounded by `owed` (34169): the unbounded history view is refused because its fold holds the whole daemon.
+    (await step("expired pending", pending({ all: true, expired: true, owed: true }))) ??
+    (await step("message fetch", async () => {
+      const res = mcpJsonContent(await callDaemon("tribe.fetch", { ids: [normalizedId], receipt: false })) as {
+        events?: Array<{ id?: string; from?: string; sender?: string }>
       }
-    }
-  } catch {
-    // silent-fallback-allow: active pending lookup failure falls through to expired request search
-  }
-
-  // 3. Check fleet-wide expired pending requests. Bounded by `owed` (34169): the
-  //    unbounded history view is refused because its fold holds the whole daemon;
-  //    a request settled out of band is found by the history fetch below instead.
-  try {
-    const res = mcpJsonContent(
-      await callDaemon("tribe.pending", { all: true, expired: true, owed: true }),
-    ) as PendingListResult
-    const match = (res.pending ?? []).find((p) => p.request_id === normalizedId || p.message_id === normalizedId)
-    if (match?.sender && match.sender.trim().length > 0) return match.sender.trim()
-    if (res.owners) {
-      for (const group of res.owners) {
-        const groupMatch = (group.pending ?? []).find(
-          (p) => p.request_id === normalizedId || p.message_id === normalizedId,
-        )
-        if (groupMatch?.sender && groupMatch.sender.trim().length > 0) return groupMatch.sender.trim()
+      const match = (res.events ?? []).find((e) => e.id === normalizedId)
+      return (match?.from ?? match?.sender)?.trim() || undefined
+    })) ??
+    (await step("message log", async () => {
+      const res = (await callDaemon("cli_log", { ref_prefix: normalizedId })) as {
+        messages?: Array<{ id?: string; from?: string; sender?: string }>
       }
-    }
-  } catch {
-    // silent-fallback-allow: expired pending lookup failure falls through to message history fetch
-  }
-
-  // 4. Check message history by exact ID via tribe.fetch
-  try {
-    const res = mcpJsonContent(await callDaemon("tribe.fetch", { ids: [normalizedId], receipt: false })) as {
-      events?: Array<{ id?: string; from?: string; sender?: string }>
-    }
-    const match = (res.events ?? []).find((e) => e.id === normalizedId)
-    const sender = match?.from ?? match?.sender
-    if (sender && sender.trim().length > 0) return sender.trim()
-  } catch {
-    // silent-fallback-allow: message history fetch failure falls through to cli_log search
-  }
-
-  // 5. Check cli_log for references to this request
-  try {
-    const res = (await callDaemon("cli_log", { ref_prefix: normalizedId })) as {
-      messages?: Array<{ id?: string; from?: string; sender?: string; recipient?: string }>
-    }
-    const match = (res.messages ?? []).find((m) => m.id === normalizedId)
-    const sender = match?.from ?? match?.sender
-    if (sender && sender.trim().length > 0) return sender.trim()
-  } catch {
-    // silent-fallback-allow: log search failure returns null and caller fails loud
-  }
-
-  return null
+      const match = (res.messages ?? []).find((m) => m.id === normalizedId)
+      return (match?.from ?? match?.sender)?.trim() || undefined
+    }))
+  return sender ? { sender } : { failures }
 }
 
 function rejectUnstructuredMessageIntent(input: SendPayloadInput): void {
@@ -1179,26 +1158,30 @@ async function cmdRetro(opts: { since?: string; format: string; db?: string }): 
   db.close()
 }
 
+async function resolveOrExit(verb: "reply" | "taking", requestId: string, explicit: string): Promise<{ sender: string; id: string }> {
+  const resolved = await resolveRequestAddress(requestId, await resolveCallerNameHint())
+  if (!resolved) {
+    console.error(
+      `tribe.${verb}: cannot resolve sender for request '${requestId}' — request not found in pending tracker or message history.`,
+    )
+    console.error(`Provide the recipient explicitly with:`)
+    console.error(`  ${explicit}`)
+    process.exit(1)
+  }
+  if ("error" in resolved) {
+    console.error(`tribe.${verb}: ${resolved.error}`)
+    process.exit(1)
+  }
+  return resolved
+}
+
 async function cmdReply(requestId: string, messageWords: string[], opts: { summary?: string }): Promise<void> {
   const message = messageWords.join(" ")
   if (message.trim().length === 0) {
     console.error("tribe.reply: invalid message - message content must not be empty.")
     process.exit(2)
   }
-  const caller = await resolveCallerNameHint()
-  const resolved = await resolveRequestAddress(requestId, caller)
-  if (!resolved) {
-    console.error(
-      `tribe.reply: cannot resolve sender for request '${requestId}' — request not found in pending tracker or message history.`,
-    )
-    console.error(`Provide the recipient explicitly with:`)
-    console.error(`  tribe send <recipient> --type response --reply ${requestId} <message>`)
-    process.exit(1)
-  }
-  if ("error" in resolved) {
-    console.error(`tribe.reply: ${resolved.error}`)
-    process.exit(1)
-  }
+  const resolved = await resolveOrExit("reply", requestId, `tribe send <recipient> --type response --reply ${requestId} <message>`)
   const summary = opts.summary ?? deriveFirstLineSummary(message)
   await cmdSend({
     to: resolved.sender,
@@ -1209,26 +1192,9 @@ async function cmdReply(requestId: string, messageWords: string[], opts: { summa
   })
 }
 
-async function cmdTaking(
-  requestId: string,
-  messageWords: string[] | undefined,
-  opts: { summary?: string },
-): Promise<void> {
+async function cmdTaking(requestId: string, messageWords: string[] | undefined, opts: { summary?: string }): Promise<void> {
   const message = messageWords && messageWords.length > 0 ? messageWords.join(" ") : "TAKING"
-  const caller = await resolveCallerNameHint()
-  const resolved = await resolveRequestAddress(requestId, caller)
-  if (!resolved) {
-    console.error(
-      `tribe.taking: cannot resolve sender for request '${requestId}' — request not found in pending tracker or message history.`,
-    )
-    console.error(`Provide the recipient explicitly with:`)
-    console.error(`  tribe send <recipient> --type status --ref ${requestId} [message]`)
-    process.exit(1)
-  }
-  if ("error" in resolved) {
-    console.error(`tribe.taking: ${resolved.error}`)
-    process.exit(1)
-  }
+  const resolved = await resolveOrExit("taking", requestId, `tribe send <recipient> --type status --ref ${requestId} [message]`)
   const summary = opts.summary ?? deriveFirstLineSummary(message, "TAKING")
   await cmdSend({
     to: resolved.sender,

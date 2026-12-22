@@ -2432,6 +2432,14 @@ describe("reply and taking convenience commands (25028)", () => {
     expect(res.stderr).toContain("tribe send <recipient> --type response --reply req-unknown")
   })
 
+  test("tribe reply names a failed daemon lookup instead of calling the request not found (#47361 W10)", async () => {
+    const res = await runMockDaemon(["reply", "req-unknown", "some answer"], { pendingRpcError: "database is locked" })
+    expect(res.code).toBe(1)
+    expect(res.stderr).toContain("request 'req-unknown' was not found, and these lookups failed: ")
+    expect(res.stderr).toContain("fleet pending: database is locked")
+    expect(res.stderr).not.toContain("cannot resolve sender")
+  })
+
   /**
    * @failure tribe reply and taking refuse a unique 8-character prefix that fetch already resolved.
    * @level l1
