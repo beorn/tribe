@@ -1465,6 +1465,15 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
   if (!read.dirExists) return [`  Wake failures: no ledger directory at ${dir} yet - nothing recorded`]
   const fleet = buildFleetDeliveryReport({ states: read.states, gaps: read.gaps, now, source: dir })
   const lines: string[] = []
+  // #46552 (W1) - a ledger that exists and cannot be read back is a LOST window: name it first, because every
+  // count below is short by whatever it held, and silence here reads as a fleet with nothing to report.
+  const firstGap = fleet.gaps[0]
+  if (firstGap !== undefined) {
+    const more = fleet.gaps.length > 1 ? ` (+${fleet.gaps.length - 1} more)` : ""
+    lines.push(
+      `  Delivery ledgers that could not be read: ${fleet.gaps.length} - first ${firstGap.file} (${firstGap.gapReason})${more}; the counts below do not include their windows`,
+    )
+  }
   const failed: string[] = []
   const queued: string[] = []
   for (const seat of fleet.seats) {
