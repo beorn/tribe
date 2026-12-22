@@ -1179,11 +1179,7 @@ async function cmdRetro(opts: { since?: string; format: string; db?: string }): 
   db.close()
 }
 
-async function cmdReply(
-  requestId: string,
-  messageWords: string[],
-  opts: { summary?: string },
-): Promise<void> {
+async function cmdReply(requestId: string, messageWords: string[], opts: { summary?: string }): Promise<void> {
   const message = messageWords.join(" ")
   if (message.trim().length === 0) {
     console.error("tribe.reply: invalid message - message content must not be empty.")
@@ -1455,9 +1451,7 @@ export function registerSendCommands(program: Command): void {
     .command("reply <request-id> <message...>")
     .description("Settle an open request ball — send response to the request's sender")
     .option("-s, --summary <summary>", "One-line summary for channel attention (default: first line of message)")
-    .action((requestId: string, message: string[], opts: { summary?: string }) =>
-      cmdReply(requestId, message, opts),
-    )
+    .action((requestId: string, message: string[], opts: { summary?: string }) => cmdReply(requestId, message, opts))
 
   program
     .command("taking <request-id> [message...]")
@@ -1466,9 +1460,7 @@ export function registerSendCommands(program: Command): void {
       "-s, --summary <summary>",
       "One-line summary for channel attention (default: first line of message or 'TAKING')",
     )
-    .action((requestId: string, message: string[], opts: { summary?: string }) =>
-      cmdTaking(requestId, message, opts),
-    )
+    .action((requestId: string, message: string[], opts: { summary?: string }) => cmdTaking(requestId, message, opts))
 
   const joinName = cliArgument(JOIN_CLI, "name")
   const joinRole = cliOption(JOIN_CLI, "role")

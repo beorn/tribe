@@ -3336,7 +3336,6 @@ export const healthMonitorPlugin: TribePluginApi = {
         if (locks.length === 0 && alertState.gitLockDetected) {
           alertState.gitLockDetected = false
         }
-
       } catch (err) {
         log.error?.(`sample failed: ${err instanceof Error ? err.message : String(err)}`)
       }

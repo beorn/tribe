@@ -431,11 +431,12 @@ export const accountlyPlugin: TribePluginApi = {
 
     // Recursive setTimeout for adaptive polling
     const schedule = () => {
-      timers.setTimeout(async () => {
+      const tick = async () => {
         const interval = await check()
         schedule.interval = interval
         schedule()
-      }, schedule.interval)
+      }
+      timers.setTimeout(() => void tick(), schedule.interval)
     }
     schedule.interval = 120_000 // initial check after 2 min (gentler startup)
     schedule()

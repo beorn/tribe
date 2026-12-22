@@ -19,7 +19,6 @@
  *    routing direct messages around the coalescer.
  */
 
-
 export type PendingBroadcast = {
   id: string
   ts: number
@@ -99,7 +98,7 @@ export function createCoalescer(opts: {
     return Math.min((batchMs || 400) * 2 ** Math.min(attempt, 5), maxRetryMs)
   }
 
-  function newQueue(connId: string): Queue {
+  function newQueue(): Queue {
     return {
       events: [],
       timer: null,
@@ -160,7 +159,7 @@ export function createCoalescer(opts: {
         }
         let q = queues.get(connId)
         if (!q) {
-          q = newQueue(connId)
+          q = newQueue()
           queues.set(connId, q)
         }
         q.events.push(ev)
@@ -172,7 +171,7 @@ export function createCoalescer(opts: {
       }
       let q = queues.get(connId)
       if (!q) {
-        q = newQueue(connId)
+        q = newQueue()
         queues.set(connId, q)
       }
       q.events.push(ev)

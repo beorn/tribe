@@ -30,4 +30,3 @@ export function resolveSocketTarget(socketArg?: string): { socketPath: string; s
 export function resolveSocketPath(socketArg?: string): string {
   return resolveSocketTarget(socketArg || undefined).socketPath
 }
-

@@ -124,7 +124,6 @@ export function detectRole(_db: Database, args: TribeArgs): TribeRole {
   return "member"
 }
 
-
 /** Resolve the Claude Code session ID from env vars */
 export function resolveClaudeSessionId(): string | null {
   return process.env[CLAUDE_SESSION_ID_ENV] ?? process.env[BD_ACTOR_ENV]?.replace("claude:", "") ?? null
