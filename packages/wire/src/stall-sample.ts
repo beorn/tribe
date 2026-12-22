@@ -5,6 +5,7 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
+import { resolveTribeDbPathReadonly } from "./lib/tribe-db.ts"
 import type { Socket } from "node:net"
 
 export type StallSample = {
@@ -164,7 +165,7 @@ export function readIoReadBytes(pid: number, procRoot = "/proc"): number | null 
 
 export function collectStallSample(input: CollectStallSampleInput): StallSample {
   const procRoot = input.procRoot ?? "/proc"
-  const dbPath = input.dbPath ?? resolveDbPathReadonly()
+  const dbPath = input.dbPath ?? resolveTribeDbPathReadonly()
   const errors: string[] = []
   const wchanFile = readProcFile(procRoot, input.pid, "wchan")
   const statusFile = readProcFile(procRoot, input.pid, "status")
