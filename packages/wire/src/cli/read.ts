@@ -1216,20 +1216,39 @@ function pendingSettlementConflictLine(row: PendingCliRow): string {
   return `  CONFLICT: ${describeSettlementConflict(row.settlement_conflict)}`
 }
 
-export type WireHealthDocument = {
-  schema: "hab-service-health/2"
-  service: "wire"
-  state: "healthy" | "absent" | "unhealthy" | "unknown"
-  verdict:
-    | { kind: "running" }
-    | { kind: "stopped" }
-    | { kind: "unknown"; reason: "absent" | "unparsed" | "timeout"; observed: string | null }
-  error?: {
-    code: string
-    cause: string
-    resolution: string[]
-  }
-  facts?: Record<string, unknown>
+type WireHealthHead = { schema: "hab-service-health/2"; service: "wire" }
+type WireHealthError = { code: string; cause: string; resolution: string[] }
+
+/** One arm per state (#47361 W12): the verdict, facts and error each state may carry, and nothing else. */
+export type WireHealthDocument = WireHealthHead &
+  (
+    | { state: "healthy"; verdict: { kind: "running" }; facts: Record<string, unknown> }
+    | { state: "absent"; verdict: { kind: "stopped" } }
+    | { state: "unhealthy"; verdict: { kind: "running" }; facts?: Record<string, unknown>; error: WireHealthError }
+    | {
+        state: "unknown"
+        verdict: { kind: "unknown"; reason: "absent" | "unparsed" | "timeout"; observed: string | null }
+      }
+  )
+
+/** The /2 contract's exit code for each state: it follows from the document, never set beside it. */
+const WIRE_HEALTH_EXIT_CODE = { healthy: 0, absent: 1, unhealthy: 2, unknown: 3 } as const satisfies Record<
+  WireHealthDocument["state"],
+  0 | 1 | 2 | 3
+>
+
+const HEALTH_HEAD: WireHealthHead = { schema: "hab-service-health/2", service: "wire" }
+
+function healthUnknown(reason: "unparsed" | "timeout", observed: string): WireHealthDocument {
+  return { ...HEALTH_HEAD, state: "unknown", verdict: { kind: "unknown", reason, observed } }
+}
+
+function healthUnhealthy(error: WireHealthError, facts?: Record<string, unknown>): WireHealthDocument {
+  return { ...HEALTH_HEAD, state: "unhealthy", verdict: { kind: "running" }, ...(facts ? { facts } : {}), error }
+}
+
+function healthResult(document: WireHealthDocument): { exitCode: 0 | 1 | 2 | 3; document: WireHealthDocument } {
+  return { exitCode: WIRE_HEALTH_EXIT_CODE[document.state], document }
 }
 
 /**
@@ -1251,19 +1270,13 @@ const MAX_HEALTH_OBSERVED_TEXT = 2_000
  */
 function healthTimeoutDocument(error: unknown, socketPath: string): WireHealthDocument {
   const message = error instanceof Error ? error.message : String(error)
-  return {
-    schema: "hab-service-health/2",
-    service: "wire",
-    state: "unknown",
-    verdict: {
-      kind: "unknown",
-      reason: "timeout",
-      observed: `tribe health --json did not answer within its bound: ${message} (socket ${socketPath})`.slice(
-        0,
-        MAX_HEALTH_OBSERVED_TEXT,
-      ),
-    },
-  }
+  return healthUnknown(
+    "timeout",
+    `tribe health --json did not answer within its bound: ${message} (socket ${socketPath})`.slice(
+      0,
+      MAX_HEALTH_OBSERVED_TEXT,
+    ),
+  )
 }
 
 export function evaluateWireHealthDocument(
@@ -1281,77 +1294,39 @@ export function evaluateWireHealthDocument(
   if (error !== undefined) {
     const code = (error as { code?: string | number }).code
     if (code === "ECONNREFUSED" || code === "ENOENT") {
-      return {
-        exitCode: 1,
-        document: {
-          schema: "hab-service-health/2",
-          service: "wire",
-          state: "absent",
-          verdict: { kind: "stopped" },
-        },
-      }
+      return healthResult({ ...HEALTH_HEAD, state: "absent", verdict: { kind: "stopped" } })
     }
     // A refused connect IS a measurement — the daemon is not there, and `absent + stopped` says so. An
     // expired bound is not: it is the one case that must never be dressed up as a verdict about the
     // service, so it keeps the /2 unknown arm and the reader's own timeout reason.
     if (typeof code === "string" && WIRE_HEALTH_TIMEOUT_CODES.has(code)) {
-      return { exitCode: 3, document: healthTimeoutDocument(error, socketPath) }
+      return healthResult(healthTimeoutDocument(error, socketPath))
     }
-    return {
-      exitCode: 2,
-      document: {
-        schema: "hab-service-health/2",
-        service: "wire",
-        state: "unhealthy",
-        verdict: { kind: "running" },
-        error: {
-          code: "wire-health-failed",
-          cause: error instanceof Error ? error.message : String(error),
-          resolution: [`Check socket ${socketPath} and daemon status.`],
-        },
-      },
-    }
+    return healthResult(
+      healthUnhealthy({
+        code: "wire-health-failed",
+        cause: error instanceof Error ? error.message : String(error),
+        resolution: [`Check socket ${socketPath} and daemon status.`],
+      }),
+    )
   }
 
+  const isTextList = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim().length > 0)
   const authorityIssues = result?.authority_issues
-  if (
-    !Array.isArray(authorityIssues) ||
-    !authorityIssues.every((issue): issue is string => typeof issue === "string" && issue.trim().length > 0)
-  ) {
-    return {
-      exitCode: 3,
-      document: {
-        schema: "hab-service-health/2",
-        service: "wire",
-        state: "unknown",
-        verdict: {
-          kind: "unknown",
-          reason: "unparsed",
-          observed:
-            "cli_status did not supply a valid authority_issues string array; inspect the running daemon version",
-        },
-      },
-    }
+  if (!isTextList(authorityIssues)) {
+    return healthResult(
+      healthUnknown(
+        "unparsed",
+        "cli_status did not supply a valid authority_issues string array; inspect the running daemon version",
+      ),
+    )
   }
   const registrationNotes = result?.registration_notes
-  if (
-    registrationNotes !== undefined &&
-    (!Array.isArray(registrationNotes) ||
-      !registrationNotes.every((note): note is string => typeof note === "string" && note.trim().length > 0))
-  ) {
-    return {
-      exitCode: 3,
-      document: {
-        schema: "hab-service-health/2",
-        service: "wire",
-        state: "unknown",
-        verdict: {
-          kind: "unknown",
-          reason: "unparsed",
-          observed: "cli_status supplied malformed registration notes; inspect the running daemon version",
-        },
-      },
-    }
+  if (registrationNotes !== undefined && !isTextList(registrationNotes)) {
+    return healthResult(
+      healthUnknown("unparsed", "cli_status supplied malformed registration notes; inspect the running daemon version"),
+    )
   }
   const facts = {
     pid: result?.daemon?.pid,
@@ -1363,56 +1338,33 @@ export function evaluateWireHealthDocument(
   // 33946: "a managed seat cannot register" is an unavailable rail, and it leaves no live session for the
   // mailbox-authority arm to read. Absent (an older daemon) is not a measurement; present-but-malformed is.
   const registrationIssues = result?.registration_issues
-  if (registrationIssues !== undefined) {
-    if (
-      !Array.isArray(registrationIssues) ||
-      !registrationIssues.every((issue): issue is string => typeof issue === "string" && issue.trim().length > 0)
-    ) {
-      return {
-        exitCode: 3,
-        document: {
-          schema: "hab-service-health/2",
-          service: "wire",
-          state: "unknown",
-          verdict: {
-            kind: "unknown",
-            reason: "unparsed",
-            observed: "cli_status supplied a malformed registration_issues value; inspect the running daemon version",
-          },
+  if (registrationIssues !== undefined && !isTextList(registrationIssues)) {
+    return healthResult(
+      healthUnknown(
+        "unparsed",
+        "cli_status supplied a malformed registration_issues value; inspect the running daemon version",
+      ),
+    )
+  }
+  if (registrationIssues !== undefined && registrationIssues.length > 0) {
+    return healthResult(
+      healthUnhealthy(
+        {
+          code: "wire-registration-refused",
+          cause: registrationIssues.join("; "),
+          resolution: [
+            "Inspect the named seat's transport and the holder with: tribe members",
+            "Clear the holder (hh-hab up <seat> --relaunch) or wait for the refusal window to expire.",
+          ],
         },
-      }
-    }
-    if (registrationIssues.length > 0) {
-      return {
-        exitCode: 2,
-        document: {
-          schema: "hab-service-health/2",
-          service: "wire",
-          state: "unhealthy",
-          verdict: { kind: "running" },
-          facts,
-          error: {
-            code: "wire-registration-refused",
-            cause: registrationIssues.join("; "),
-            resolution: [
-              "Inspect the named seat's transport and the holder with: tribe members",
-              "Clear the holder (hh-hab up <seat> --relaunch) or wait for the refusal window to expire.",
-            ],
-          },
-        },
-      }
-    }
+        facts,
+      ),
+    )
   }
   if (authorityIssues.length > 0) {
-    return {
-      exitCode: 2,
-      document: {
-        schema: "hab-service-health/2",
-        service: "wire",
-        state: "unhealthy",
-        verdict: { kind: "running" },
-        facts,
-        error: {
+    return healthResult(
+      healthUnhealthy(
+        {
           code: "wire-authority-unavailable",
           cause: authorityIssues.join("; "),
           resolution: [
@@ -1420,19 +1372,11 @@ export function evaluateWireHealthDocument(
             "Repair the reported authority at its owner; a responding socket alone does not prove mailbox access.",
           ],
         },
-      },
-    }
+        facts,
+      ),
+    )
   }
-  return {
-    exitCode: 0,
-    document: {
-      schema: "hab-service-health/2",
-      service: "wire",
-      state: "healthy",
-      verdict: { kind: "running" },
-      facts,
-    },
-  }
+  return healthResult({ ...HEALTH_HEAD, state: "healthy", verdict: { kind: "running" }, facts })
 }
 
 /**
