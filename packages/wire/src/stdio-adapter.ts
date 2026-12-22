@@ -101,7 +101,6 @@ import {
   saveDeliveryLedger,
   type DeliveryLedgerState,
 } from "./lib/delivery-ledger.ts"
-import { evaluateCwdPolicy, probeCwd, readCwdPolicyFromEnv, type CwdEvaluation } from "./lib/cwd-guardrail.ts"
 import {
   resolveDeliveryCapability,
   resolveJoinDelivery,
@@ -557,19 +556,6 @@ const SERVICE_SENDER: Extract<LaunchSender, { kind: "service" }> | null = (() =>
     return null
   }
 })()
-
-// Worktree-isolation guardrail (km-bearly.tribe-codex-cwd-worktree-guardrail):
-// standalone codex / non-launcher MCP clients inherit the user's invocation
-// cwd. If that cwd is the main repo while a `<basename>-wtN` pool exists,
-// warn the agent so edits don't leak into main. Evaluation is pure; the
-// notification fires after MCP is up. Policy env: TRIBE_MAIN_REPO_POLICY.
-const CWD_POLICY = readCwdPolicyFromEnv()
-const CWD_EVAL: CwdEvaluation = evaluateCwdPolicy(CWD_POLICY, probeCwd())
-if (CWD_EVAL.kind === "warn" || CWD_EVAL.kind === "refuse") {
-  log.warn?.(CWD_EVAL.message)
-} else {
-  log.debug?.(`cwd-guardrail: ${CWD_EVAL.kind} (${CWD_EVAL.reason})`)
-}
 
 log.info?.(`Connecting to daemon at ${SOCKET_PATH}`)
 
@@ -1723,25 +1709,6 @@ if (handoverCatalog !== undefined) {
       log.warn?.(`tools/list_changed after the handover failed: ${errorMessage(error)}`)
     })
   }
-}
-
-// Surface the cwd-guardrail decision on the tribe channel so the agent sees
-// it next to other startup signals. Wrapped in setTimeout to give the MCP
-// channel time to settle (mirrors the autoidentify nudge pattern above).
-if (CWD_EVAL.kind === "warn" || CWD_EVAL.kind === "refuse") {
-  const prefix = CWD_EVAL.kind === "refuse" ? "system" : "warning"
-  timers.setTimeout(() => {
-    sendChannelDetached(CWD_EVAL.message, { from: "stdio-adapter", type: prefix })
-    // Also log to the daemon's activity stream so diagnostics can surface it.
-    daemon
-      ?.call("log_event", {
-        type: CWD_EVAL.kind === "refuse" ? "cwd_guardrail_refuse" : "cwd_guardrail_warn",
-        content: CWD_EVAL.message,
-      })
-      .catch(() => {
-        /* daemon may not be ready yet — log_event is best-effort */
-      })
-  }, 750)
 }
 
 // Watch transcript file for /rename slug changes and auto-sync to tribe

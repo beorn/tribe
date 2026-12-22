@@ -52,7 +52,6 @@
     "./lib/config-light": "./src/lib/config-light.ts",
     "./lib/fetch-limits": "./src/lib/fetch-limits.ts",
     "./lib/tools-list": "./src/lib/tools-list.ts",
-    "./lib/cwd-guardrail": "./src/lib/cwd-guardrail.ts",
     "./lib/transcript": "./src/lib/transcript.ts",
     "./lib/defang": "./src/lib/defang.ts",
     "./lib/wake-read-directive": "./src/lib/wake-read-directive.ts",
@@ -162,10 +161,6 @@
       "./lib/tools-list": {
         "types": "./dist/lib/tools-list.d.mts",
         "import": "./dist/lib/tools-list.mjs"
-      },
-      "./lib/cwd-guardrail": {
-        "types": "./dist/lib/cwd-guardrail.d.mts",
-        "import": "./dist/lib/cwd-guardrail.mjs"
       },
       "./lib/transcript": {
         "types": "./dist/lib/transcript.d.mts",
@@ -326,7 +321,6 @@
       "src/lib/config-light.ts",
       "src/lib/fetch-limits.ts",
       "src/lib/tools-list.ts",
-      "src/lib/cwd-guardrail.ts",
       "src/lib/transcript.ts",
       "src/lib/defang.ts",
       "src/lib/wake-read-directive.ts",
