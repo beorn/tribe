@@ -40,6 +40,8 @@ export interface TribeCliArgument {
   readonly name: string
   readonly description: string
   readonly variadic?: boolean
+  /** Optional on the CLI because an option can carry it instead (send's `--to` and `--message`). */
+  readonly optional?: boolean
 }
 
 export interface TribeCliOption {
@@ -50,6 +52,8 @@ export interface TribeCliOption {
   readonly enum?: readonly string[]
   readonly repeatable?: boolean
   readonly requires?: readonly string[]
+  /** Kept off the help: an MCP spelling or an old one, still accepted (#47392). */
+  readonly hidden?: boolean
 }
 
 export type TribeCliProjection =
@@ -59,6 +63,9 @@ export type TribeCliProjection =
       readonly description: string
       readonly arguments?: readonly TribeCliArgument[]
       readonly options?: readonly TribeCliOption[]
+      /** MCP arguments with no CLI spelling, each with the reason. Every other MCP argument has its identical
+       * spelling here: an argument of the same name, or an option whose long flag is its kebab-case form. */
+      readonly mcpOnly?: Readonly<Record<string, string>>
     }
   | {
       readonly kind: "hidden"
@@ -183,6 +190,12 @@ const available = (
   ...projection,
 })
 
+/** 28909: the file-output flag on the one-shot reads (fetch, pending, inbox), whose stdout the harness truncates at
+ * 69,632 bytes. */
+export const JSON_TO_FILE_FLAGS = "--json-to-file <path>"
+export const JSON_TO_FILE_DESCRIPTION =
+  "Write the full JSON result to PATH and print only a one-line summary (row count, cursor, path) instead of the payload"
+
 export const TRIBE_COMMAND_DESCRIPTORS = [
   {
     id: "tribe.send",
@@ -199,7 +212,8 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
         properties: {
           to: {
             oneOf: [{ type: "string" }, { type: "array", items: { type: "string" }, minItems: 1 }],
-            description: 'Recipient seat name, a list of names, or "*" for broadcast.',
+            description:
+              'Recipient seat name, a list of names, or "*" for broadcast. With reply on an open ball of yours, leave it out: the daemon fills in the requester.',
           },
           message: {
             type: "string",
@@ -268,7 +282,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             description: "Alert pages only: the alarm this page belongs to, returned on the pending row of its ball.",
           },
         },
-        required: ["to", "message"],
+        required: ["message"],
       },
       outputSchema: OBJ(
         {
@@ -280,6 +294,19 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             description: "Per-recipient message ids for a multi-recipient send.",
           },
           request_id: { type: "string", description: "Shared request id for a multi-recipient tracked send." },
+          partial: {
+            type: "boolean",
+            description: "True when a list send reached only some recipients; not_delivered names the rest.",
+          },
+          not_delivered: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { recipient: { type: "string" }, reason: { type: "string" } },
+              required: ["recipient", "reason"],
+            },
+            description: "Each list recipient the send did not reach, with the reason.",
+          },
           incident: {
             type: "object",
             properties: {
@@ -364,9 +391,10 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       name: "send",
       description: 'Send a message to one tribe member, multiple members, or everyone with to: "*".',
       arguments: [
-        { name: "to", description: `Seat name, comma list '@a,@b', JSON array '["@a","@b"]', or '*'` },
-        { name: "message", description: "Message text", variadic: true },
+        { name: "to", description: `Seat name, comma list '@a,@b', JSON array '["@a","@b"]', or '*'`, optional: true },
+        { name: "message", description: "Message text", variadic: true, optional: true },
       ],
+      mcpOnly: { alarm: "Alert pages only: the alarm service sets it over MCP, and no seat types a page" },
       options: [
         {
           name: "type",
@@ -437,6 +465,15 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           flags: "--json",
           description: "Print the send result as JSON, including the message id and any ball id",
         },
+        {
+          name: "body-file",
+          flags: "--body-file <path|->",
+          description:
+            "Message text from a file or stdin (-), so the shell never runs backticks in it; a file over the 4096-character cap sends its first lines, its path and its sha256",
+        },
+        { name: "bead", flags: "--bead <id>", description: "Associated bead id" },
+        { name: "to", flags: "--to <to>", description: "MCP spelling of the <to> argument", hidden: true },
+        { name: "message", flags: "--message <text>", description: "MCP spelling of the message", hidden: true },
       ],
     }),
   },
@@ -584,7 +621,23 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           flags: "--unclaim <request_id>",
           description: "#34150: drop your claim, or (sender) reject it, while it is active",
         },
+        { name: "json-to-file", flags: JSON_TO_FILE_FLAGS, description: JSON_TO_FILE_DESCRIPTION },
+        {
+          name: "stale-ms",
+          flags: "--stale-ms <ms>",
+          description: "MCP spelling of --stale, in milliseconds",
+          hidden: true,
+        },
+        {
+          name: "close-evidence",
+          flags: "--close-evidence <text>",
+          description: "MCP spelling of --evidence",
+          hidden: true,
+        },
       ],
+      mcpOnly: {
+        prune: "Bulk gc-expiry stays MCP-only, so no typed command settles a pile of balls; --close settles one",
+      },
     }),
   },
   {
@@ -845,13 +898,25 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           name: "limit",
           flags: "-n, --limit <count>",
           description: "Maximum chronological event rows to return (default 50, max 500)",
-          default: "50",
         },
         {
           name: "json",
           flags: "--json",
           description:
             "Accepted for parity with the other one-shot reads; this verb always emits the JSON fetch result",
+        },
+        { name: "json-to-file", flags: JSON_TO_FILE_FLAGS, description: JSON_TO_FILE_DESCRIPTION },
+        {
+          name: "receipt",
+          flags: "--receipt <false>",
+          description: "MCP spelling; this snapshot never records a receipt (inbox --consume does)",
+          hidden: true,
+        },
+        {
+          name: "advance",
+          flags: "--advance <false>",
+          description: "MCP spelling; this snapshot never moves your cursor (inbox --consume does)",
+          hidden: true,
         },
       ],
     }),
@@ -1127,6 +1192,12 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           default: "pull",
         },
         { name: "json", flags: "--json", description: "Emit machine-readable JSON" },
+        {
+          name: "domains",
+          flags: "--domains <list>",
+          description: "MCP spelling of --domain, comma list",
+          hidden: true,
+        },
       ],
     }),
   },
@@ -1502,7 +1573,9 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
         },
         { name: "failed", flags: "--failed", description: "End the turn failed, with no reply" },
         { name: "json", flags: "--json", description: "Emit machine-readable JSON", default: false },
+        { name: "outcome", flags: "--outcome <done|failed>", description: "MCP spelling of --failed", hidden: true },
       ],
+      mcpOnly: { text: "Inline text lets the shell run backticks inside it; the CLI reads the reply from --text-file" },
     }),
   },
   {
@@ -1609,7 +1682,15 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           description: "Pagination cursor from a prior read's older field",
         },
         { name: "json", flags: "--json", description: "Emit machine-readable JSON", default: false },
+        { name: "room-id", flags: "--room-id <roomId>", description: "MCP spelling of --room", hidden: true },
+        {
+          name: "message-id",
+          flags: "--message-id <messageId>",
+          description: "MCP spelling of --thread",
+          hidden: true,
+        },
       ],
+      mcpOnly: { op: "The flag given is the operation: --rooms, --room, or --room with --thread" },
     }),
   },
   {

@@ -10,7 +10,8 @@
 import { describe, expect, test } from "vitest"
 import { Command } from "@silvery/commander"
 import { spawn } from "node:child_process"
-import { mkdtempSync, realpathSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -42,11 +43,12 @@ function optionFlags(cmd: Command): string[] {
 }
 
 describe("registerSendCommands", () => {
-  test("client rejects oversize content with byte count and a file+SHA pointer", () => {
+  test("client rejects oversize content in characters, naming --body-file and a file+SHA pointer", () => {
     const message = "🙂".repeat(2_050)
     const error = oversizedMessageError(message)
 
-    expect(error).toContain(`${Buffer.byteLength(message, "utf8")} UTF-8 bytes`)
+    expect(error).toContain(`${message.length} characters, over the 4096-character cap`)
+    expect(error).toContain("--body-file <path>")
     expect(error).toMatch(/file:\/\/\/absolute\/path\/to\/message sha256:[0-9a-f]{64}/u)
   })
 
@@ -1027,8 +1029,8 @@ describe("registerSendCommands", () => {
         const progress = await runCli(["send", "@agent/3", "taking", "--type", type, "--reply", "req-123"])
         expect(progress).toMatchObject({ code: 0 })
         // 30160: the notice is one stderr line rendered from the daemon's ball fact.
-        expect(progress.stderr).toContain(`${type} does not settle ball req-123; it stays open (due `)
-        expect(progress.stderr).toContain("settle it with --type response or verdict --reply req-123")
+        expect(progress.stderr).toContain(`${type} leaves ball req-123 open (due `)
+        expect(progress.stderr).toContain("to settle it: tribe taking req-123")
         expect(progress.stdout).not.toContain("Closed ")
       }
 
@@ -1085,7 +1087,7 @@ describe("registerSendCommands", () => {
       )
       expect(correlated).toMatchObject({ code: 0 })
       expect(correlated.stderr).not.toContain("did not settle ball")
-      expect(correlated.stderr).not.toContain("settle it with --type response or verdict")
+      expect(correlated.stderr).not.toContain("to settle it: tribe taking")
 
       // 30160 (c): a verdict to a ball its sender withdrew closes 0 rows; the same
       // single line carries the daemon's own cause, advises nothing (the ball is
@@ -1094,7 +1096,7 @@ describe("registerSendCommands", () => {
       expect(withdrawn.code).toBe(3)
       expect(withdrawn.stderr).toContain("verdict SENT, but did not settle ball req-withdrawn")
       expect(withdrawn.stderr).toContain("sender-withdrawn")
-      expect(withdrawn.stderr).not.toContain("settle it with --type response or verdict")
+      expect(withdrawn.stderr).not.toContain("to settle it: tribe taking")
       expect(withdrawn.stderr).toContain("verify: tribe pending --owner @chief")
 
       // #31829 (@dev/3 peer review finding): sender-withdrawn on a ball opened for
@@ -1220,7 +1222,7 @@ describe("registerSendCommands", () => {
       // its cause and points at pending — it does NOT advise a second settle
       // of a ball that is gone. Still SENT, still exit 3 (22844 unchanged).
       expect(unproven.stderr).toContain("response SENT, but did not settle ball req-123")
-      expect(unproven.stderr).not.toContain("settle it with --type response or verdict")
+      expect(unproven.stderr).not.toContain("to settle it: tribe taking")
       expect(unproven.stderr).toContain("verify: tribe pending --owner @chief")
 
       pendingOpen = true
@@ -1687,6 +1689,8 @@ describe("send warns when it should have been a reply (22990)", () => {
     pendingRows: unknown[],
     args: string[],
     pendingError?: string,
+    sent?: Array<Record<string, unknown>>,
+    sendResult: Record<string, unknown> = { sent: true },
   ): Promise<{ code: number | null; stdout: string; stderr: string }> => {
     const tmp = mkdtempSync(join(tmpdir(), "tribe-wire-send-owed-"))
     const socketPath = join(tmp, "tribe.sock")
@@ -1722,7 +1726,8 @@ describe("send warns when it should have been a reply (22990)", () => {
           } else if (request.method === "register") {
             result = { name: (request.params?.name as string) ?? "@chief", role: "member" }
           } else if (request.method === "tribe.send") {
-            result = { sent: true }
+            sent?.push(request.params ?? {})
+            result = sendResult
           } else {
             result = { error: "unexpected call " + request.method }
           }
@@ -1827,10 +1832,71 @@ describe("send warns when it should have been a reply (22990)", () => {
     expect(res.stderr).toContain("use --type status --ref <id> for a TAKING receipt")
   })
 
-  test("unknown --to option on send guides caller to positional recipient (#30712)", async () => {
-    const res = await runAgainstPending([], ["send", "--to", "@agent/3", "hello"])
-    expect(res.code).not.toBe(0)
-    expect(res.stderr).toContain('recipient is positional: tribe send <to> "<message>"')
+  test("#47392 send takes the MCP spellings --to, --message and --bead, and the text only once", async () => {
+    const sent: Array<Record<string, unknown>> = []
+    const spelled = await runAgainstPending(
+      [],
+      ["send", "--to", "@agent/3", "--message", "hello", "--bead", "b-1", "-s", "hi"],
+      undefined,
+      sent,
+    )
+    expect(spelled.code).toBe(0)
+    expect(sent[0]).toMatchObject({ to: "@agent/3", message: "hello", bead: "b-1" })
+    const twice = await runAgainstPending([], ["send", "@agent/3", "hello", "--message", "again"])
+    expect(twice.code).toBe(2)
+    expect(twice.stderr).toContain("two messages - give the text once")
+    const twoRecipients = await runAgainstPending([], ["send", "@agent/3", "--to", "@agent/4"])
+    expect(twoRecipients.code).toBe(2)
+    expect(twoRecipients.stderr).toContain("two recipients - --to @agent/4 and '@agent/3'")
+    const bothStale = await runAgainstPending([], ["pending", "--stale", "5m", "--stale-ms", "300000"])
+    expect(bothStale.code).toBe(2)
+    expect(bothStale.stderr).toContain("--stale and --stale-ms are one option; give one")
+  })
+
+  test("#47392 a list send that reached only some recipients names each missing one and exits 3", async () => {
+    const res = await runAgainstPending([], ["send", "@agent/3,@ghost/9", "hello", "-s", "hi"], undefined, undefined, {
+      sent: true,
+      id: "m-1",
+      partial: true,
+      not_delivered: [{ recipient: "@ghost/9", reason: "tribe.send: failed to deliver to @ghost/9 - not online" }],
+    })
+    expect(res.code).toBe(3)
+    expect(res.stdout).toContain("Sent message to part of @agent/3,@ghost/9")
+    expect(res.stderr).toContain("NOT DELIVERED to @ghost/9: tribe.send: failed to deliver to @ghost/9 - not online")
+  })
+
+  test("#47392 --body-file sends text the shell never sees, and a long file as its head, path and sha256", async () => {
+    const dir = mkdtempSync(join(TEST_ROOT, "tribe-body-file-"))
+    try {
+      const short = join(dir, "short.txt")
+      writeFileSync(short, "run `whoami` now\n")
+      const long = join(dir, "long.txt")
+      const longText = Array.from({ length: 200 }, (_, i) => `line ${i} ${"x".repeat(40)}`).join("\n") + "\n"
+      writeFileSync(long, longText)
+      const empty = join(dir, "empty.txt")
+      writeFileSync(empty, "\n")
+      const refusedEmpty = await runAgainstPending([], ["send", "@agent/3", "--body-file", empty, "-s", "e"])
+      expect(refusedEmpty.code).toBe(2)
+      expect(refusedEmpty.stderr).toContain(`empty message - --body-file ${empty} gave no text`)
+      const sent: Array<Record<string, unknown>> = []
+      expect(
+        (await runAgainstPending([], ["send", "@agent/3", "--body-file", short, "-s", "s"], undefined, sent)).code,
+      ).toBe(0)
+      expect(
+        (await runAgainstPending([], ["send", "@agent/3", "--body-file", long, "-s", "l"], undefined, sent)).code,
+      ).toBe(0)
+      expect(sent[0]?.message).toBe("run `whoami` now")
+      const trimmed = String(sent[1]?.message)
+      expect(trimmed.length).toBeLessThanOrEqual(4096)
+      expect(trimmed.startsWith("line 0 ")).toBe(true)
+      // The pointer's hash is the file's own bytes, so `sha256sum <path>` matches it.
+      expect(trimmed).toContain(`sha256:${createHash("sha256").update(longText).digest("hex")}]`)
+      expect(trimmed).toMatch(
+        new RegExp(`file://${long.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} sha256:[0-9a-f]{64}\\]$`),
+      )
+    } finally {
+      safeRemoveSync(dir, { within: TEST_ROOT, allowMissing: true })
+    }
   })
 
   // POSITIVE CONTROLS. Without these the assertions above could pass while the
