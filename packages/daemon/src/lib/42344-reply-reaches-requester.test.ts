@@ -332,6 +332,49 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     expect(String((final.tracker as { cause: string }).cause)).toContain("nothing was owed — you answered it at")
   })
 
+  it("a reply may leave out to: the daemon addresses it to the requester; a wrong to names tribe reply", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    const wrong = send(dev2, { to: "@dev/9", message: "done", type: "response", reply: ball })
+    expect(String(wrong.error)).toContain(`or leave to out and the daemon fills it in (CLI: tribe reply ${ball}`)
+    const reply = send(dev2, { message: "done", type: "response", reply: ball })
+    expect(reply.sent).toBe(true)
+    expect((reply.tracker as { closed: number }).closed).toBe(1)
+    const stray = send(dev2, { message: "again", type: "response", reply: "no-such-ball" })
+    expect(String(stray.error)).toContain("to may be left out only when reply names an open ball of yours")
+  })
+
+  it("a list send reaches the reachable recipients and names the rest", () => {
+    const sent = send(dev4, { to: ["@dev/2", "@ghost/9"], message: "please both look", type: "request", fanout: "all" })
+    expect(sent.sent).toBe(true)
+    expect(sent.partial).toBe(true)
+    expect(sent.not_delivered).toEqual([
+      expect.objectContaining({ recipient: "@ghost/9", reason: expect.stringContaining("@ghost/9") }),
+    ])
+    expect(String(sent.warning)).toMatch(/^PARTIAL: not delivered to @ghost\/9/u)
+    expect(String(sent.warning)).toContain("delivered to @dev/2")
+    const failed = db
+      .prepare("SELECT content FROM messages WHERE type = 'event.message.delivery-failed' ORDER BY rowid DESC LIMIT 1")
+      .get() as { content: string } | null
+    expect(JSON.parse(failed?.content ?? "{}")).toMatchObject({ recipients: ["@ghost/9"], request_id: sent.request_id })
+  })
+
+  it("expiry on a send that opens no ball is ignored with a warning, not refused", () => {
+    const sent = send(dev4, { to: "@dev/2", message: "fyi", type: "notify", expires_in_ms: 600_000 })
+    expect(sent.sent).toBe(true)
+    expect(String(sent.warning)).toContain("expires_in_ms ignored: this notify opens no ball")
+  })
+
+  it("a send with no message names the keys it carried", () => {
+    const refused = send(dev4, { to: "@dev/2", content: "the text under the wrong key", type: "notify" })
+    expect(refused.error).toContain("the call carried to, content, type, so send the text as message")
+  })
+
+  it("a status with --reply leaves the ball open and names tribe taking", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    const status = send(dev2, { to: "@dev/4", message: "on it", type: "status", reply: ball })
+    expect(String(status.warning)).toContain(`status leaves ball ${ball} open; to settle it: tribe taking ${ball}`)
+  })
+
   it("a reply to the wrong id while a ball from that peer is owed still fails, and names the owed ball", () => {
     const ball = opened(dev4, "@dev/2", "request")
     const notify = opened(dev4, "@dev/2", "notify")

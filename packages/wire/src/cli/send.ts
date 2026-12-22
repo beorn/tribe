@@ -11,11 +11,10 @@
  *   - retro
  */
 
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import type { Command } from "@silvery/commander"
 import {
-  cliArgument,
-  cliOption,
   TRIBE_DELIVERY_MODES,
   TRIBE_FANOUTS,
   TRIBE_MESSAGE_TYPES,
@@ -45,7 +44,8 @@ import { withCliDaemonClient } from "./daemon-client.ts"
 import { writeJsonStdout } from "./json-output.ts"
 import { mcpJsonContent } from "./mcp-json-content.ts"
 import { warnIfSelfTransportDown } from "./self-transport-warning.ts"
-import { oversizedMessageError } from "../lib/send-validation.ts"
+import { fileBodyWithinCap, oversizedMessageError } from "../lib/send-validation.ts"
+import { registerProjection } from "./projection.ts"
 import { TRIBE_LAUNCH_PARENT_PID_ENV, TRIBE_NAME_ENV, TRIBE_SESSION_NAME_ENV } from "../launch-environment.ts"
 import { launchSender, registerLaunchSender, type LaunchSender } from "../service-send.ts"
 import { resolveSocketPath } from "../paths.ts"
@@ -168,6 +168,7 @@ type SendPayloadInput = {
   fanout?: Fanout
   expiresInMs?: number
   solicitation?: boolean
+  bead?: string
   /** CLI control only; never forwarded to the daemon payload. */
   json?: boolean
 }
@@ -185,6 +186,7 @@ type SendPayload = {
   fanout?: Fanout
   expires_in_ms?: number
   solicitation?: boolean
+  bead?: string
 }
 
 export function buildSendPayload(input: SendPayloadInput): SendPayload {
@@ -202,6 +204,7 @@ export function buildSendPayload(input: SendPayloadInput): SendPayload {
   if (input.fanout) payload.fanout = input.fanout
   if (input.expiresInMs !== undefined) payload.expires_in_ms = input.expiresInMs
   if (input.solicitation) payload.solicitation = true
+  if (input.bead) payload.bead = input.bead
   return payload
 }
 
@@ -602,7 +605,7 @@ function reportBallReference(
       console.error(
         result.ball?.open === true
           ? `${type} SENT, but ${detail}; ` +
-              `settle it with --type response or verdict --reply ${id} (verify: tribe pending --owner ${owner})`
+              `to settle it: tribe taking ${id} (or --type response --reply ${id}; verify: tribe pending --owner ${owner})`
           : `${type} SENT, but ${detail}; verify: tribe pending --owner ${owner}`,
       )
       process.exit(3)
@@ -612,10 +615,10 @@ function reportBallReference(
   }
   const ball = result.ball
   if (ball === undefined) return
-  const settle = `settle it with --type response or verdict --reply ${ball.request_id}`
+  const settle = `to settle it: tribe taking ${ball.request_id} (or --type response --reply ${ball.request_id})`
   if (ball.open) {
     const due = typeof ball.due_at === "number" ? ` (due ${new Date(ball.due_at).toISOString()})` : ""
-    console.error(`${type} does not settle ball ${ball.request_id}; it stays open${due}; ${settle}`)
+    console.error(`${type} leaves ball ${ball.request_id} open${due}; ${settle}`)
     return
   }
   const cause = ball.cause
@@ -866,6 +869,21 @@ function reportCommittedReplyTracker(
   else console.log(`Closed ${closed} pending request row(s) for ${owner}: ${canonicalRequestId}`)
 }
 
+/** The text of `--body-file`: a file, or stdin for `-`. A file over the cap goes as its first lines, its path and its
+ * sha256; stdin has no path, so over the cap it meets the usual refusal. */
+function readBodyFile(source: string): string {
+  try {
+    if (source === "-") return readFileSync(0, "utf8").replace(/\n+$/u, "")
+    const absolute = resolve(source)
+    return fileBodyWithinCap(readFileSync(absolute, "utf8"), absolute)
+  } catch (error) {
+    console.error(
+      `tribe.send: cannot read --body-file ${source}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    process.exit(2)
+  }
+}
+
 function collectDomain(value: string, previous: string[]): string[] {
   return [...previous, value]
 }
@@ -1027,6 +1045,8 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
       recipient?: string
       reason?: string
     }
+    partial?: boolean
+    not_delivered?: Array<{ recipient: string; reason: string }>
   }
   if (typeof result.error === "string" && result.error.length > 0) {
     console.error(result.error)
@@ -1055,12 +1075,17 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
     }
     if (!input.json) console.log(`Sent message to ${recipient} (redirected from ${originalTarget}: ${reason})`)
   } else if (!input.json) {
-    console.log(`Sent message to ${input.to}`)
+    console.log(result.partial === true ? `Sent message to part of ${input.to}` : `Sent message to ${input.to}`)
   }
+  // #47392 (d): part of a list was not delivered. Each missing recipient is named, and the exit code is 3.
+  const notDelivered = result.partial === true ? (result.not_delivered ?? []) : []
+  for (const entry of notDelivered) console.error(`NOT DELIVERED to ${entry.recipient}: ${entry.reason}`)
+  if (result.partial === true) process.exitCode = 3
   // 29718: the sender learns both ids from the send itself, never a read-back.
   if (input.json) {
     await writeJsonStdout({
       sent: true,
+      ...(result.partial === true ? { partial: true, not_delivered: notDelivered } : {}),
       ...(result.id === undefined ? {} : { id: result.id }),
       ...(result.request_id === undefined ? {} : { request_id: result.request_id }),
       to:
@@ -1294,57 +1319,25 @@ export function refuseSeatShapedId(flag: "--request" | "--reply"): (value: unkno
  * Bead: @km/bearly/19231-tribe-cli-unify-phase-a2-verbs
  */
 export function registerSendCommands(program: Command): void {
-  const sendTo = cliArgument(SEND_CLI, "to")
-  const sendMessage = cliArgument(SEND_CLI, "message")
-  const sendType = cliOption(SEND_CLI, "type")
-  const sendSummary = cliOption(SEND_CLI, "summary")
-  const sendMessageId = cliOption(SEND_CLI, "message-id")
-  const sendDelivery = cliOption(SEND_CLI, "delivery")
-  const sendRef = cliOption(SEND_CLI, "ref")
-  const sendReply = cliOption(SEND_CLI, "reply")
-  const sendAnonymous = cliOption(SEND_CLI, "anonymous")
-  const sendRequest = cliOption(SEND_CLI, "request")
-  const sendFanout = cliOption(SEND_CLI, "fanout")
-  const sendExpiresInMs = cliOption(SEND_CLI, "expires-in-ms")
-  const sendSolicitation = cliOption(SEND_CLI, "solicitation")
-  const sendJson = cliOption(SEND_CLI, "json")
-  program
-    .command(SEND_CLI.name)
-    .description(SEND_CLI.description)
-    .argument(`<${sendTo.name}>`, sendTo.description)
-    .argument(`<${sendMessage.name}...>`, sendMessage.description)
-    .option(sendType.flags, sendType.description)
-    .option(sendSummary.flags, sendSummary.description)
-    .option(sendMessageId.flags, sendMessageId.description)
-    .option(sendDelivery.flags, sendDelivery.description)
-    .option(sendRef.flags, sendRef.description)
-    .option(sendReply.flags, sendReply.description, refuseSeatShapedId("--reply"))
-    .option(sendAnonymous.flags, sendAnonymous.description)
-    .option(sendRequest.flags, sendRequest.description, refuseSeatShapedId("--request"))
-    .option(sendFanout.flags, sendFanout.description)
-    .option(sendExpiresInMs.flags, sendExpiresInMs.description)
-    .option(sendSolicitation.flags, sendSolicitation.description)
-    .option(sendJson.flags, sendJson.description)
-    .configureOutput({
-      outputError: (str, write) => {
-        if (str.includes("unknown option '--to'")) {
-          write(`${str.trimEnd()} (recipient is positional: tribe send <to> "<message>")\n`)
-          return
-        }
-        write(str)
-      },
-    })
+  registerProjection(program.command(SEND_CLI.name).description(SEND_CLI.description), SEND_CLI, {
+    reply: refuseSeatShapedId("--reply"),
+    request: refuseSeatShapedId("--request"),
+  })
     .addHelpText(
       "after",
-      "\nExit codes: 0 stored in the journal (not proof it reached or was read by the recipient); 1 not stored; 2 identity or usage refused; 3 stored, but part of its bookkeeping was not " +
-        `confirmed (a ball close or the redirect proof); ${LAUNCH_UNROUTABLE_EXIT_CODE} not stored because this launch's owner transport is down (a wire ` +
+      "\nExit codes: 0 stored in the journal (not proof it reached or was read by the recipient); 1 not stored; 2 identity or usage refused; 3 stored, but not all of it " +
+        `was confirmed (a list recipient not delivered, a ball close or the redirect proof); ${LAUNCH_UNROUTABLE_EXIT_CODE} not stored because this launch's owner transport is down (a wire ` +
         `restart), marked [${LAUNCH_UNROUTABLE}] on stderr: send again once the owner re-registers.`,
     )
     .action(
       (
-        to: string,
+        toArg: string | undefined,
         message: string[],
         opts: {
+          to?: string
+          message?: string
+          bodyFile?: string
+          bead?: string
           type?: string
           summary?: string
           messageId?: string
@@ -1359,6 +1352,28 @@ export function registerSendCommands(program: Command): void {
           json?: boolean
         },
       ) => {
+        // #47392: the recipient and the text each have one source. `--to` and `--message` are the MCP spellings, and
+        // `--body-file` keeps the shell from running backticks in the text.
+        const words = [...(toArg === undefined ? [] : [toArg]), ...message]
+        const recipient = opts.to ?? words.shift()
+        const sources = [words.length > 0, opts.message !== undefined, opts.bodyFile !== undefined].filter(
+          Boolean,
+        ).length
+        if (recipient === undefined || sources !== 1) {
+          console.error(
+            recipient === undefined
+              ? "tribe.send: no recipient - give it as the first argument or --to"
+              : `tribe.send: ${sources === 0 ? "no message" : "two messages"} - give the text once: after the recipient, --message, or --body-file <path|->`,
+          )
+          process.exit(2)
+        }
+        if (opts.to !== undefined && /^@[A-Za-z0-9_/-]+$/u.test(words[0] ?? "")) {
+          console.error(
+            `tribe.send: two recipients - --to ${opts.to} and '${words[0]}'; give the recipient once, as the first argument or --to`,
+          )
+          process.exit(2)
+        }
+        let to = recipient
         const type = opts.type ?? "notify"
         if (!(TRIBE_MESSAGE_TYPES as readonly string[]).includes(type)) {
           console.error(`tribe.send: invalid --type '${type}' — expected one of: ${TRIBE_MESSAGE_TYPES.join(", ")}`)
@@ -1400,7 +1415,7 @@ export function registerSendCommands(program: Command): void {
         //
         // A recipient list still occupies ONE argv value (comma text or a JSON array).
         // Bare extra arguments remain ambiguous with the variadic message body.
-        const swallowedRecipient = message.length > 1 ? (message[0] ?? "") : ""
+        const swallowedRecipient = words.length > 1 ? (words[0] ?? "") : ""
         if (/^@[A-Za-z0-9_/-]+$/u.test(swallowedRecipient)) {
           console.error(
             `tribe.send: invalid recipient - refusing '${swallowedRecipient}' which looks like a second recipient, but this command ` +
@@ -1431,9 +1446,17 @@ export function registerSendCommands(program: Command): void {
           console.error(`tribe.send: invalid --expires-in-ms '${opts.expiresInMs}' — expected an integer`)
           process.exit(2)
         }
+        const body = opts.bodyFile !== undefined ? readBodyFile(opts.bodyFile) : (opts.message ?? words.join(" "))
+        if (body.trim() === "") {
+          console.error(
+            `tribe.send: empty message - ${opts.bodyFile !== undefined ? `--body-file ${opts.bodyFile} gave no text` : "the text is blank"}; nothing was sent`,
+          )
+          process.exit(2)
+        }
         void cmdSend({
           to,
-          message: message.join(" "),
+          message: body,
+          bead: opts.bead,
           type: type as MessageType,
           summary: opts.summary,
           messageId: opts.messageId,
@@ -1465,22 +1488,12 @@ export function registerSendCommands(program: Command): void {
     )
     .action((requestId: string, message: string[], opts: { summary?: string }) => cmdTaking(requestId, message, opts))
 
-  const joinName = cliArgument(JOIN_CLI, "name")
-  const joinRole = cliOption(JOIN_CLI, "role")
-  const joinDomain = cliOption(JOIN_CLI, "domain")
-  const joinDelivery = cliOption(JOIN_CLI, "delivery")
-  const joinJson = cliOption(JOIN_CLI, "json")
-  program
-    .command(JOIN_CLI.name)
-    .description(JOIN_CLI.description)
-    .argument(`<${joinName.name}>`, joinName.description)
-    .option(joinRole.flags, joinRole.description, joinRole.default)
-    .option(joinDomain.flags, joinDomain.description, collectDomain, [] as string[])
-    .option(joinDelivery.flags, joinDelivery.description, joinDelivery.default)
-    .option(joinJson.flags, joinJson.description)
-    .action((name: string, opts: { role?: string; domain?: string[]; delivery?: string; json?: boolean }) =>
-      cmdJoin(name, opts),
-    )
+  registerProjection(program.command(JOIN_CLI.name).description(JOIN_CLI.description), JOIN_CLI, {
+    domain: { parse: collectDomain, initial: [] as string[] },
+  }).action(
+    (name: string, opts: { role?: string; domain?: string[]; domains?: string; delivery?: string; json?: boolean }) =>
+      cmdJoin(name, { ...opts, domain: [...(opts.domain ?? []), ...(opts.domains?.split(",").filter(Boolean) ?? [])] }),
+  )
 
   program
     .command("retro")
