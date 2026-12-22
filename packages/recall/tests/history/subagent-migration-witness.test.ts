@@ -201,6 +201,8 @@ describe("Subagent Migration Witness (CTO Ruling 25158)", () => {
     })
     const subHitExcluded = excludedResult.results.find((r) => r.sessionId === "parent-sess:agent-sub1")
     expect(subHitExcluded).toBeUndefined()
+    const plain = await recall("subagent finished task", { raw: true, since: "180d" })
+    expect(plain.results.find((r) => r.sessionId === "parent-sess:agent-sub1"), "a plain search leaves out the caller's own session (#47327)").toBeUndefined()
     // A zero-hit answer says which roots it searched (#38420), so silence cannot read as "nothing exists".
     expect(stderrWrites.join("")).toContain("searched claude roots")
     expect(stderrWrites.join("")).toContain(corpus.projects)

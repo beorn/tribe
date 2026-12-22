@@ -124,7 +124,7 @@ export interface RecallOptions {
   timeout?: number // Total timeout in ms (default DEFAULT_SYNTHESIS_TIMEOUT_MS)
   snippetTokens?: number // Snippet window size (default 200)
   projectFilter?: string // Project filter
-  excludeCurrentSession?: boolean // Drop matches from CLAUDE_SESSION_ID (default false)
+  excludeCurrentSession?: boolean // Skip the live-session leg; indexed CLAUDE_SESSION_ID rows are always dropped
   /** Index state established by the caller; direct library calls default to unknown. */
   provenance?: IndexProvenance
   /**

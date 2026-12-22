@@ -509,7 +509,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     mode = "exact",
   } = options
   let provenance: IndexProvenance = options.provenance ?? "unknown"
-  const currentSessionId = excludeCurrentSession ? process.env[CLAUDE_SESSION_ID_ENV] : undefined
+  const currentSessionId = process.env[CLAUDE_SESSION_ID_ENV]
 
   const startTime = Date.now()
   const sinceLabel = since ?? "30d"
