@@ -64,6 +64,7 @@ const HIGHTEA_SYMBOLS = [
   "AGENTS_CHANGED_CAPABILITY",
   "AgentsChangedNotificationSchema",
   "AGENTS_LIST_METHOD",
+  "AgentRecordRowSchema",
   "RENAMED_HOST_METHODS",
   "readConfiguredAgents",
   "WakeMetaSchema",
@@ -172,6 +173,7 @@ type Hightea = {
   AGENTS_CHANGED_CAPABILITY: string
   AgentsChangedNotificationSchema: { safeParse: (value: unknown) => { success: boolean } }
   AGENTS_LIST_METHOD: string
+  AgentRecordRowSchema: { safeParse: (value: unknown) => { success: boolean } }
   RENAMED_HOST_METHODS: Readonly<Record<string, string>>
   readConfiguredAgents: (value: unknown) => { kind: string; reason?: string }
   WakeMetaSchema: { safeParse: (value: unknown) => { success: boolean } }
@@ -943,9 +945,13 @@ describe("#40107: the agent share reads as Hightea's Gateway sends and reads it"
       { reads: [], wakeOf: () => "awake" },
     )
     expect(answer.rows).toEqual([
-      { id: "@dev/4", name: "@dev/4" },
-      { id: "@dev/7", name: "Seven" },
+      { id: "@dev/4", name: "@dev/4", revision: 0, state: "ready", operations: [] },
+      { id: "@dev/7", name: "Seven", revision: 0, state: "ready", operations: [] },
     ])
+    // #45361: Hightea's host tab refuses the whole list (HOST_ANSWER_INVALID) when any row fails this schema.
+    for (const row of answer.rows) {
+      expect(hi.AgentRecordRowSchema.safeParse(row).success, at(row.id)).toBe(true)
+    }
     expect(hi.readConfiguredAgents(answer.configuredAgents), at("configuredAgents")).toMatchObject({ kind: "ok" })
   })
 })

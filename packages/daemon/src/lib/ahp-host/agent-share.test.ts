@@ -37,7 +37,7 @@ async function until(check: () => boolean, what: string, ms = 3_000): Promise<vo
 
 type Frame = { id?: string; result?: unknown; error?: { code?: number; message?: string; data?: unknown } }
 type Listed = {
-  rows: { id: string; name: string }[]
+  rows: { id: string; name: string; revision: number; state: string; operations: string[] }[]
   configuredAgents: { kind: string; entries: { memberId: string; nativeAgentId: string }[] }
 }
 
@@ -310,8 +310,8 @@ it("an unbound seat is a native row with its display name and no configuredAgent
   await host.start()
   const listed = await host.list()
   expect(listed.rows).toEqual([
-    { id: "@dev/4", name: "@dev/4" },
-    { id: "@dev/7", name: "Seven" },
+    { id: "@dev/4", name: "@dev/4", revision: 0, state: "ready", operations: [] },
+    { id: "@dev/7", name: "Seven", revision: 0, state: "ready", operations: [] },
   ])
   expect(listed.configuredAgents).toEqual({
     kind: "ok",

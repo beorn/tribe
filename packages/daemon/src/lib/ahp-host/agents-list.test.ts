@@ -54,11 +54,21 @@ const ctx = (linkUp = true, sent: unknown[] = []): HostContext => ({
 })
 
 describe("agentsListResult", () => {
+  test("#45361: every row carries the agent-record fields Hightea's host tab validates", () => {
+    const result = agentsListResult(seats, { reads: [], wakeOf: () => "awake" })
+    for (const row of result.rows) {
+      expect(typeof row.id).toBe("string")
+      expect(Number.isInteger(row.revision) && row.revision >= 0).toBe(true)
+      expect(typeof row.state).toBe("string")
+      expect(Array.isArray(row.operations)).toBe(true)
+    }
+  })
+
   test("gives every seat a native row and a binding, sorted, with no wake unless asked", () => {
     expect(agentsListResult(seats, { reads: [], wakeOf: () => "awake" })).toEqual({
       rows: [
-        { id: "@dev/7", name: "@dev/7" },
-        { id: "@dev/8", name: "@dev/8" },
+        { id: "@dev/7", name: "@dev/7", revision: 0, state: "ready", operations: [] },
+        { id: "@dev/8", name: "@dev/8", revision: 0, state: "ready", operations: [] },
       ],
       inventoryCoverage: "all",
       configuredAgents: {
