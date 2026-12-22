@@ -958,22 +958,20 @@ describe("registerSendCommands", () => {
                           }),
                     },
                   }
-            const refOpenWarning =
+            const refNamesOpenBall =
               !progress &&
               namedId === undefined &&
               refArg !== undefined &&
               pendingListed.some((row) => row.request_id === refArg || row.message_id === refArg)
-                ? {
-                    warning: `${String(request.params?.type)} with --ref ${refArg} does not settle your open ball ${refArg}; it stays open (settle it with --type ${String(request.params?.type)} --reply ${refArg})`,
-                  }
-                : {}
-            result =
-              message === "missing" || progress
+            result = refNamesOpenBall
+              ? {
+                  error: `tribe.send: --ref ${refArg} names your open ball ${refArg}, and --ref never settles a ball; nothing was sent. To answer and settle it: --type ${String(request.params?.type)} --reply ${refArg}. For a progress update that leaves it open: --type status --ref ${refArg}`,
+                }
+              : message === "missing" || progress
                 ? { sent: true, ...ball }
                 : {
                     sent: true,
                     ...ball,
-                    ...refOpenWarning,
                     tracker: {
                       request_id: namedId ?? "req-123",
                       closed: closedNow,
@@ -1151,17 +1149,15 @@ describe("registerSendCommands", () => {
       expect(offlineClosed.stderr).toContain("offline-owner-close")
       expect(offlineClosed.stderr).not.toContain("did not settle ball req-offline-closed")
 
-      // #31416 (Part 1): a response carrying --ref <own open ball> with no --reply
-      // surfaces the daemon's open-ball warning on stderr while still delivering (exit 0).
       pendingListed = [{ request_id: "req-123", message_id: "msg-123" }]
       const refInsteadOfReply = await runCli(
         ["send", "@agent/3", "answered with ref", "--type", "response", "--ref", "req-123"],
         launchToken("sid-chief", "@chief"),
       )
-      expect(refInsteadOfReply).toMatchObject({ code: 0 })
-      expect(refInsteadOfReply.stdout).toContain("Sent message to @agent/3")
+      expect(refInsteadOfReply).toMatchObject({ code: 1 })
+      expect(refInsteadOfReply.stdout).not.toContain("Sent message to @agent/3")
       expect(refInsteadOfReply.stderr).toContain(
-        "tribe-wire send: response with --ref req-123 does not settle your open ball req-123; it stays open (settle it with --type response --reply req-123)",
+        "nothing was sent. To answer and settle it: --type response --reply req-123",
       )
 
       // #31416 (Part 2 / retro F03): a follow-up response carrying --reply on a ball

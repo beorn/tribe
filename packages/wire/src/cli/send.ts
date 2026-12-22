@@ -560,7 +560,13 @@ function reportBallReference(
   owner: string,
   input: { type?: string; reply?: string; json?: boolean },
   result: {
-    tracker?: { request_id?: string; closed?: number; cause?: string; cause_fact?: SendCloseCauseFact }
+    tracker?: {
+      request_id?: string
+      closed?: number
+      cause?: string
+      cause_fact?: SendCloseCauseFact
+      nothing_owed?: boolean
+    }
     ball?: SendBallFact
   },
 ): void {
@@ -575,6 +581,10 @@ function reportBallReference(
     if (closed === 0) {
       const id = result.ball?.request_id ?? result.tracker?.request_id ?? (input.reply as string)
       const cause = result.ball?.cause ?? result.tracker?.cause
+      if (result.tracker?.nothing_owed === true) {
+        console.error(`${type} SENT; ${(result.tracker.cause ?? "").replace(/^closed 0 rows for [^:]+:\s*/u, "")}`)
+        return
+      }
       if (alreadySettledByOwner(owner, result.tracker?.cause_fact, cause)) {
         const detail =
           cause !== undefined && cause.length > 0
@@ -1000,7 +1010,13 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
     warning?: string
     truncated?: boolean
     original_length?: number
-    tracker?: { request_id?: string; closed?: number; cause?: string; cause_fact?: SendCloseCauseFact }
+    tracker?: {
+      request_id?: string
+      closed?: number
+      cause?: string
+      cause_fact?: SendCloseCauseFact
+      nothing_owed?: boolean
+    }
     // @ag/tribe/30160 (@cto GO): the daemon's single fact set for a send that
     // named a tracked ball. The CLI renders it and classifies nothing itself.
     ball?: { request_id: string; open: boolean; due_at?: number; cause?: string }
@@ -1072,12 +1088,6 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
   // The daemon appends this delivery note last in its existing warning field.
   // Other warning classes have their own CLI output below.
   const deliveryWarning = result.warning
-  const refOpenBallMatch = deliveryWarning?.match(
-    /((?:response|verdict) with --ref [^\s]+ does not settle your open ball [^\s;]+; it stays open \(settle it with --type (?:response|verdict) --reply [^\s)]+\))/u,
-  )
-  if (refOpenBallMatch?.[1] !== undefined) {
-    console.error(`tribe-wire send: ${refOpenBallMatch[1]}`)
-  }
   const deliveryNoteAt = deliveryWarning?.indexOf("delivery note — ") ?? -1
   if (deliveryWarning !== undefined && deliveryNoteAt >= 0) {
     console.error(`tribe-wire send: ${deliveryWarning.slice(deliveryNoteAt)}`)

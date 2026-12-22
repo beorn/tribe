@@ -2803,6 +2803,8 @@ export function createStatements(db: Database) {
 
     selectMessageById: db.prepare(`SELECT rowid, ts, attention_required FROM messages WHERE id = $id
       UNION ALL SELECT seq AS rowid, ts, attention_required FROM messages_archive WHERE id = $id LIMIT 1`),
+    selectMessageHeadById: db.prepare(`SELECT type, sender, recipient FROM messages WHERE id = $id
+      UNION ALL SELECT type, sender, recipient FROM messages_archive WHERE id = $id LIMIT 1`),
     /** The sending session's authority facts (25074 3d-1a); no row for a daemon-originated send. */
     selectSessionAuthority: db.prepare("SELECT identity_sid FROM sessions WHERE id = $id"),
 

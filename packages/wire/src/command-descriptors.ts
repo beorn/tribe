@@ -299,6 +299,10 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
               request_id: { type: "string", description: "Request id handled by this reply." },
               closed: { type: "number", description: "Pending rows closed by this send." },
               cause: { type: "string", description: "When closed is 0: the exact journal-backed reason." },
+              nothing_owed: {
+                type: "boolean",
+                description: "True when the id was a message that owed this sender nothing: the send is complete.",
+              },
             },
             required: ["request_id", "closed"],
             description: "Present for replies.",
