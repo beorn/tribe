@@ -264,6 +264,17 @@ describe("a claimed session's send rights (#37676)", () => {
     expect(h.messages("@chief").n).toBeGreaterThan(0)
   })
 
+  it("#47392: its own-ball response may leave out to; the gate judges the requester the daemon fills in", async () => {
+    const h = harness()
+    const connId = h.connect()
+    expect((await h.register(connId, CLAIMED)).error).toBeUndefined()
+    h.openBall("ball-47392-no-to", CLAIMED)
+    const settled = await h.tool(connId, "tribe.send", { type: "response", reply: "ball-47392-no-to", message: "done" })
+    expect(settled.error).toBeUndefined()
+    expect(settled.body).toMatchObject({ sent: true })
+    expect(h.messages("@chief").n).toBeGreaterThan(0)
+  })
+
   it("refuses a response whose reply names no ball it owns", async () => {
     const h = harness()
     const connId = h.connect()

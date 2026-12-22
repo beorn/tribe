@@ -2069,7 +2069,7 @@ export function withDispatcher<
         if (args.incident !== undefined) return "incident raise or clear"
         const type = typeof args.type === "string" ? args.type : "notify"
         if (!PARTICIPANT_SEND_TYPES.has(type)) return `sending ${type} (a participant sends request or response only)`
-        const targets: unknown[] = Array.isArray(args.to) ? args.to : [args.to]
+        const targets = sendTargets(args, self)
         if (targets.length === 0 || targets.some((target) => typeof target !== "string" || target.length === 0)) {
           return "sending to an unnamed address"
         }
@@ -2139,6 +2139,16 @@ export function withDispatcher<
      * True when `reply` names an open ball `self` owns whose requester is `target`: the own-ball exception the
      * participant gate grants (#30968 ruling 5) and the claimed gate keeps as its one send right (#37676 ruling 2).
      */
+    function sendTargets(args: Record<string, unknown>, self: string): unknown[] {
+      if (args.to === undefined && args.type === "response" && typeof args.reply === "string") {
+        const row = db
+          .prepare("SELECT sender FROM pending_request WHERE request_id = ? AND recipient = ? LIMIT 1")
+          .get(args.reply, self) as { sender: string } | null
+        if (row !== null) return [row.sender]
+      }
+      return Array.isArray(args.to) ? args.to : [args.to]
+    }
+
     function repliesToOwnBall(reply: unknown, self: string, target: string): boolean {
       if (typeof reply !== "string" || reply.length === 0) return false
       const row = db
@@ -2151,7 +2161,7 @@ export function withDispatcher<
     function claimedSendRefusal(self: string, args: Record<string, unknown>): string | null {
       if (args.incident !== undefined) return "incident raise or clear"
       const type = typeof args.type === "string" ? args.type : "notify"
-      const targets: unknown[] = Array.isArray(args.to) ? args.to : [args.to]
+      const targets = sendTargets(args, self)
       if (targets.length === 0 || targets.some((target) => typeof target !== "string" || target.length === 0)) {
         return "sending to an unnamed address"
       }

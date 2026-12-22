@@ -34,6 +34,11 @@ import { callHostDoor, readAnswer, resolveHostDoor } from "../lib/agents-host-do
 import { withCliDaemonClient } from "./daemon-client.ts"
 import { writeJsonStdout } from "./json-output.ts"
 import { mcpJsonContent } from "./mcp-json-content.ts"
+import { registerProjection } from "./projection.ts"
+import { visibleCliProjectionForMcp } from "../command-descriptors.ts"
+
+const TURN_END_CLI = visibleCliProjectionForMcp("hightea.turn.end")
+const CHAT_READ_CLI = visibleCliProjectionForMcp("hightea.chat.read")
 
 /** The daemon handlers `tribe hightea ...` / `tribe ahp turn-end` call (handlers.ts TRIBE_COORD_METHODS). */
 const TURN_END_METHOD = "tribe.hightea.turn.end"
@@ -514,6 +519,31 @@ const stdio: AhpJoinIo = {
   json: (value) => writeJsonStdout(value),
 }
 
+async function turnEnd(
+  deliveryId: string,
+  opts: { textFile?: string; failed?: boolean; outcome?: string; json?: boolean },
+): Promise<void> {
+  if (opts.outcome !== undefined && opts.outcome !== "done" && opts.outcome !== "failed") {
+    console.error(`turn-end: --outcome must be done or failed, not '${opts.outcome}'`)
+    process.exitCode = 2
+    return
+  }
+  if (opts.failed === true && opts.outcome === "done") {
+    console.error("turn-end: --failed and --outcome done disagree; give one")
+    process.exitCode = 2
+    return
+  }
+  process.exitCode = await runAhpTurnEnd(
+    {
+      deliveryId,
+      textFile: opts.textFile,
+      failed: Boolean(opts.failed) || opts.outcome === "failed",
+      json: Boolean(opts.json),
+    },
+    stdio,
+  )
+}
+
 export function registerAhpCommands(program: Command): void {
   const ahp = program.command("ahp").description("This Tribe as an AHP host for one or more Hightea teams")
   ahp
@@ -558,78 +588,69 @@ export function registerAhpCommands(program: Command): void {
     .action(async (opts: { dryRun?: boolean; json?: boolean }) => {
       process.exitCode = await runAhpMigrate({ dryRun: Boolean(opts.dryRun), json: Boolean(opts.json) }, stdio)
     })
-  ahp
-    .command("turn-end")
-    .description(
-      "End this seat's Hightea turn: post the reply and finish the turn (for a seat without the hightea.turn.end tool). " +
-        "The caller is this seat's own Tribe identity, never an argument.",
-    )
-    .argument("<deliveryId>", "the delivery id your Hightea wake named")
-    .option("--text-file <path|->", "your reply, from a file or stdin (-); posted in the Hightea thread")
-    .option("--failed", "you cannot answer: end the turn failed, with no reply", false)
-    .option("--json", "Emit machine-readable JSON", false)
-    .action(async (deliveryId: string, opts: { textFile?: string; failed?: boolean; json?: boolean }) => {
-      process.exitCode = await runAhpTurnEnd(
-        { deliveryId, textFile: opts.textFile, failed: Boolean(opts.failed), json: Boolean(opts.json) },
-        stdio,
-      )
-    })
+  registerProjection(
+    ahp
+      .command("turn-end")
+      .description(
+        "End this seat's Hightea turn: post the reply and finish the turn (for a seat without the hightea.turn.end tool). " +
+          "The caller is this seat's own Tribe identity, never an argument.",
+      ),
+    TURN_END_CLI,
+  ).action(turnEnd)
 }
 
 /** #44921 (@cto ec92988d condition 1): seat-facing Hightea commands (`tribe hightea read`, `tribe hightea turn-end`). */
 export function registerHighteaCommands(program: Command): void {
   const hightea = program.command("hightea").description("Read Hightea chats and end Hightea turns as this seat")
-  hightea
-    .command("read")
-    .description(
-      "Read Hightea rooms, room messages, or a thread for this seat without waiting for a mention. " +
-        "Caller identity is this seat's Tribe identity, never an argument.",
-    )
-    .option("--rooms", "list rooms this seat can read", false)
-    .option("--room <roomId>", "read messages in this room (or pair with --thread)")
-    .option("--thread <messageId>", "read a thread root and replies (requires --room)")
-    .option("--team <slug|ws>", "team slug or workspace id (required if this seat is in more than one team)")
-    .option("--limit <n>", "maximum messages/replies to return (1-50, default 20)")
-    .option("--before <cursor>", "pagination cursor from a prior read's older field")
-    .option("--json", "Emit machine-readable JSON", false)
-    .action(
-      async (opts: {
-        rooms?: boolean
-        room?: string
-        thread?: string
-        team?: string
-        limit?: string
-        before?: string
-        json?: boolean
-      }) => {
-        process.exitCode = await runHighteaRead(
-          {
-            rooms: Boolean(opts.rooms),
-            ...(opts.room === undefined ? {} : { room: opts.room }),
-            ...(opts.thread === undefined ? {} : { thread: opts.thread }),
-            ...(opts.team === undefined ? {} : { team: opts.team }),
-            ...(opts.limit === undefined ? {} : { limit: opts.limit }),
-            ...(opts.before === undefined ? {} : { before: opts.before }),
-            json: Boolean(opts.json),
-          },
-          stdio,
-        )
-      },
-    )
-  hightea
-    .command("turn-end")
-    .description(
-      "End this seat's Hightea turn: post the reply and finish the turn. " +
-        "The caller is this seat's own Tribe identity, never an argument.",
-    )
-    .argument("<deliveryId>", "the delivery id your Hightea wake named")
-    .option("--text-file <path|->", "your reply, from a file or stdin (-); posted in the Hightea thread")
-    .option("--failed", "you cannot answer: end the turn failed, with no reply", false)
-    .option("--json", "Emit machine-readable JSON", false)
-    .action(async (deliveryId: string, opts: { textFile?: string; failed?: boolean; json?: boolean }) => {
-      process.exitCode = await runAhpTurnEnd(
-        { deliveryId, textFile: opts.textFile, failed: Boolean(opts.failed), json: Boolean(opts.json) },
+  registerProjection(
+    hightea
+      .command("read")
+      .description(
+        "Read Hightea rooms, room messages, or a thread for this seat without waiting for a mention. " +
+          "Caller identity is this seat's Tribe identity, never an argument.",
+      ),
+    CHAT_READ_CLI,
+  ).action(
+    async (opts: {
+      rooms?: boolean
+      room?: string
+      roomId?: string
+      thread?: string
+      messageId?: string
+      team?: string
+      limit?: string
+      before?: string
+      json?: boolean
+    }) => {
+      if (
+        (opts.room !== undefined && opts.roomId !== undefined) ||
+        (opts.thread !== undefined && opts.messageId !== undefined)
+      ) {
+        console.error("hightea read: --room/--room-id and --thread/--message-id are one option each; give one")
+        process.exitCode = 2
+        return
+      }
+      process.exitCode = await runHighteaRead(
+        {
+          rooms: Boolean(opts.rooms),
+          ...((opts.room ?? opts.roomId) === undefined ? {} : { room: opts.room ?? opts.roomId }),
+          ...((opts.thread ?? opts.messageId) === undefined ? {} : { thread: opts.thread ?? opts.messageId }),
+          ...(opts.team === undefined ? {} : { team: opts.team }),
+          ...(opts.limit === undefined ? {} : { limit: opts.limit }),
+          ...(opts.before === undefined ? {} : { before: opts.before }),
+          json: Boolean(opts.json),
+        },
         stdio,
       )
-    })
+    },
+  )
+  registerProjection(
+    hightea
+      .command("turn-end")
+      .description(
+        "End this seat's Hightea turn: post the reply and finish the turn. " +
+          "The caller is this seat's own Tribe identity, never an argument.",
+      ),
+    TURN_END_CLI,
+  ).action(turnEnd)
 }
