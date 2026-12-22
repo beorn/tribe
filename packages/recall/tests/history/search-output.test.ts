@@ -841,6 +841,9 @@ describe("recall search output", () => {
     const previousDbPath = process.env.RECALL_DB_PATH
     const dir = mkdtempSync(join(tmpdir(), "recall-session-scope-"))
     process.env.RECALL_DB_PATH = join(dir, "index.db")
+    vi.stubEnv("RECALL_PROFILE_ROOTS", "off")
+    vi.stubEnv("RECALL_SKIP_PROVIDER_TRANSCRIPTS", "1")
+    vi.stubEnv("CLAUDE_DIR", dir)
     const history = await import("../../src/history/search")
     const live = vi.spyOn(history, "searchLiveSession").mockReturnValue([
       {
@@ -896,6 +899,7 @@ describe("recall search output", () => {
       }
     } finally {
       live.mockRestore()
+      vi.unstubAllEnvs()
       closeDb()
       process.env.RECALL_DB_PATH = previousDbPath
       safeRemoveSync(dir, { within: tmpdir(), allowMissing: true })
