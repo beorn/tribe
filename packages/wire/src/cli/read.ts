@@ -2381,8 +2381,8 @@ async function cmdDoctor(
 }
 
 /**
- * Inbox status — count + age of unanswered actionable attention: unread
- * attention messages plus open balls without an owner TAKING receipt. JSON
+ * Inbox status — owed balls first, then unread attention (rows not yet read; a verdict or response opens no ball
+ * and stays unread until read). JSON
  * when `--json` is set; otherwise a human-readable summary. Used by
  * `tools/agent-rig/hooks/chief-drain-check.sh` and its installed
  * `.agents/hooks` twin.
@@ -2440,10 +2440,12 @@ interface InboxStatusSummary {
 
 export function formatInboxStatus(result: InboxStatusSummary): string {
   const n = result.unread_count
-  const attention =
-    n === 0
-      ? `${result.session}: no unanswered actionables.`
-      : `${result.session}: ${n} unanswered actionable item${n === 1 ? "" : "s"}, oldest ${result.oldest_unread_age_min}min ago.`
+  const owed = result.owed_count
+  const oldestOwedMin = result.oldest_owed ? ` (oldest ${Math.floor(result.oldest_owed.age_ms / 60_000)}min)` : ""
+  const owedPart =
+    owed === undefined ? "owed unknown (this daemon sends no owed_count)" : owed === 0 ? "nothing owed" : `${owed} owed${oldestOwedMin}`
+  const unreadPart = n === 0 ? "nothing unread" : `${n} unread (oldest ${result.oldest_unread_age_min}min)`
+  const attention = `${result.session}: ${owedPart}; ${unreadPart}.`
   const count = result.open_request_status_count
   const seq = result.latest_open_request_status_seq
   const acknowledged = result.acknowledged_incident_count
@@ -3163,7 +3165,7 @@ export function formatInboxWaitTimeoutLine(result: InboxWaitResult, timeoutMs: n
       `(oldest ${result.oldest_unread_age_min}min) — read ${n === 1 ? "it" : "them"} with \`tribe inbox\`.`
     )
   }
-  return `${result.session}: no unanswered actionables within ${Math.round(timeoutMs / 1000)}s (exit 64: wait window expired normally).`
+  return `${result.session}: nothing unread within ${Math.round(timeoutMs / 1000)}s (exit 64: wait window expired normally).`
 }
 
 const INBOX_WAIT_STOP_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const
@@ -3280,7 +3282,7 @@ async function cmdInboxWait(opts: {
     }
     const n = result.unread_count
     console.log(
-      `${result.session}: ${n} unanswered actionable item${n === 1 ? "" : "s"}, ` +
+      `${result.session}: ${n} unread actionable item${n === 1 ? "" : "s"}, ` +
         `oldest ${result.oldest_unread_age_min}min ago (waited ${Math.round(result.waited_ms / 1000)}s).`,
     )
   } finally {
