@@ -266,9 +266,9 @@ export function mergeRecallResults(results: readonly RecallSearchResult[], limit
 // Live session search — grep current session's JSONL (not yet indexed)
 // ============================================================================
 
-export function searchLiveSession(query: string, limit: number): RecallSearchResult[] {
+export function liveSessionPath(): string | null {
   const sessionId = process.env[CLAUDE_SESSION_ID_ENV]
-  if (!sessionId) return []
+  if (!sessionId) return null
 
   // Find the live JSONL — Claude Code stores sessions at ~/.claude/projects/{slug}/{id}.jsonl
   // The slug is the CWD with / replaced by - (e.g., /Users/beorn/Code → -Users-beorn-Code)
@@ -277,7 +277,13 @@ export function searchLiveSession(query: string, limit: number): RecallSearchRes
   const projectSlug = cwd.replaceAll("/", "-")
   const projectDir = resolve(home, ".claude/projects", projectSlug)
   const jsonlPath = resolve(projectDir, `${sessionId}.jsonl`)
-  if (!existsSync(jsonlPath)) return []
+  return existsSync(jsonlPath) ? jsonlPath : null
+}
+
+export function searchLiveSession(query: string, limit: number): RecallSearchResult[] {
+  const jsonlPath = liveSessionPath()
+  const sessionId = process.env[CLAUDE_SESSION_ID_ENV]
+  if (jsonlPath === null || !sessionId) return []
 
   try {
     const terms = query
@@ -412,7 +418,7 @@ export async function retrieveCandidates(request: CandidateRequest) {
   const legs: CandidateLeg[] = []
   const run = async <T>(leg: CandidateLeg, query: () => Promise<T> | T): Promise<T> => {
     legs.push(leg)
-    return request.measure ? await request.measure(leg, query) : await query()
+    return request.measure ? request.measure(leg, query) : query()
   }
   const messageOptions = request.messages
   const contentOptions = request.projectContent
@@ -509,7 +515,8 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     mode = "exact",
   } = options
   let provenance: IndexProvenance = options.provenance ?? "unknown"
-  const currentSessionId = excludeCurrentSession ? process.env[CLAUDE_SESSION_ID_ENV] : undefined
+  const currentSessionId =
+    excludeCurrentSession || liveSessionPath() !== null ? process.env[CLAUDE_SESSION_ID_ENV] : undefined
 
   const startTime = Date.now()
   const sinceLabel = since ?? "30d"
