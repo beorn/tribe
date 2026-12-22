@@ -145,7 +145,6 @@ export {
   isIncidentKey,
   INCIDENT_KEY_SEPARATOR,
   incidentConditionSummary,
-  parseEmitterIncidentSnapshot,
   type EmitterIncidentRow,
   type EmitterIncidentSnapshot,
   type IncidentIdentity,

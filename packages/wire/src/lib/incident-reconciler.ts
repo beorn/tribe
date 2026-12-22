@@ -18,7 +18,6 @@ export type AlertLedger<Family extends string = string> = Readonly<{
   open: Readonly<Record<string, LedgerEntry<Family>>>
 }>
 export const EMPTY_LEDGER: AlertLedger<never> = { reassertedAt: null, open: {} }
-export const REASSERT_EVERY_MS = 24 * 3_600_000
 
 /**
  * The one splitter for an alert-ledger key, `${emitter}:${subject}:${condition}` (hh #43413, @cto 76c6eb09): it splits
@@ -90,17 +89,12 @@ export type IncidentAlert<Family extends string = string> = Readonly<{
 }>
 export type AlertSend<Family extends string = string> = IncidentAlert<Family> & Readonly<{ cleared: boolean }>
 
-export function reassertDue(ledger: AlertLedger, now: number): boolean {
-  return ledger.reassertedAt === null || now - Date.parse(ledger.reassertedAt) >= REASSERT_EVERY_MS
-}
-
 /** Caller-built keys and family classifications; no metric or watchdog policy lives here. */
 export function planAlertSends<Family extends string>(
   emitter: string,
   alerts: readonly IncidentAlert<Family>[],
   ledger: AlertLedger<Family>,
   unmeasured: ReadonlySet<Family>,
-  reassert = false,
   holdings?: EmitterIncidentSnapshot["pending"],
   heldKeys?: ReadonlySet<string>,
 ): AlertSend<Family>[] {
@@ -142,7 +136,6 @@ export function planAlertSends<Family extends string>(
     if (heldKeys?.has(key)) continue
     const entry = ledger.open[key]
     if (
-      !reassert &&
       entry !== undefined &&
       entry.to === alert.to &&
       entry.revision === alert.revision &&
@@ -256,7 +249,6 @@ export async function reconcileAlertSends(input: {
             input.alerts,
             projection.ledger,
             input.unmeasured,
-            false,
             current.pending,
             input.heldKeys,
           ).find((send) => send.key === key)

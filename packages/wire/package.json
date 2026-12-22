@@ -50,6 +50,8 @@
     "./lib/incident-reconciler": "./src/lib/incident-reconciler.ts",
     "./lib/config": "./src/lib/config.ts",
     "./lib/config-light": "./src/lib/config-light.ts",
+    "./lib/tribe-db": "./src/lib/tribe-db.ts",
+    "./lib/inbox-status": "./src/lib/inbox-status.ts",
     "./lib/fetch-limits": "./src/lib/fetch-limits.ts",
     "./lib/tools-list": "./src/lib/tools-list.ts",
     "./lib/transcript": "./src/lib/transcript.ts",
@@ -153,6 +155,14 @@
       "./lib/config-light": {
         "types": "./dist/lib/config-light.d.mts",
         "import": "./dist/lib/config-light.mjs"
+      },
+      "./lib/tribe-db": {
+        "types": "./dist/lib/tribe-db.d.mts",
+        "import": "./dist/lib/tribe-db.mjs"
+      },
+      "./lib/inbox-status": {
+        "types": "./dist/lib/inbox-status.d.mts",
+        "import": "./dist/lib/inbox-status.mjs"
       },
       "./lib/fetch-limits": {
         "types": "./dist/lib/fetch-limits.d.mts",
@@ -319,6 +329,8 @@
       "src/lib/incident-reconciler.ts",
       "src/lib/config.ts",
       "src/lib/config-light.ts",
+      "src/lib/tribe-db.ts",
+      "src/lib/inbox-status.ts",
       "src/lib/fetch-limits.ts",
       "src/lib/tools-list.ts",
       "src/lib/transcript.ts",

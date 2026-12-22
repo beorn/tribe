@@ -4,8 +4,8 @@
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs"
-import { homedir } from "node:os"
 import { join } from "node:path"
+import { resolveTribeDbPathReadonly } from "./lib/tribe-db.ts"
 import type { Socket } from "node:net"
 
 export type StallSample = {
@@ -106,12 +106,8 @@ export async function readPeerPid(socket: Socket): Promise<PeerPidResult> {
   return { ok: true, pid }
 }
 
-/** Read-only tribe.db path. Does not create directories or migrate. */
-export function resolveDbPathReadonly(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.TRIBE_DB) return env.TRIBE_DB
-  const xdgData = env.XDG_DATA_HOME ?? join(env.HOME ?? homedir(), ".local/share")
-  return join(xdgData, "tribe", "tribe.db")
-}
+/** Read-only tribe.db path (one owner, `lib/tribe-db`); kept exported for this module's callers. */
+export { resolveTribeDbPathReadonly as resolveDbPathReadonly } from "./lib/tribe-db.ts"
 
 function readProcFile(
   procRoot: string,
@@ -169,7 +165,7 @@ export function readIoReadBytes(pid: number, procRoot = "/proc"): number | null 
 
 export function collectStallSample(input: CollectStallSampleInput): StallSample {
   const procRoot = input.procRoot ?? "/proc"
-  const dbPath = input.dbPath ?? resolveDbPathReadonly()
+  const dbPath = input.dbPath ?? resolveTribeDbPathReadonly()
   const errors: string[] = []
   const wchanFile = readProcFile(procRoot, input.pid, "wchan")
   const statusFile = readProcFile(procRoot, input.pid, "status")
