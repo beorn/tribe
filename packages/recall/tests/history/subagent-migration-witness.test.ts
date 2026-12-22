@@ -51,7 +51,9 @@ beforeEach(() => {
   for (const file of [path.join(projDir, "parent-sess.jsonl"), path.join(subagentDir, "agent-sub1.jsonl")]) {
     const text = fs
       .readFileSync(file, "utf8")
-      .replace(/2026-08-01T12:00:(\d\d)\.000Z/g, (_m, s: string) => new Date(recentBase + Number(s) * 1000).toISOString())
+      .replace(/2026-08-01T12:00:(\d\d)\.000Z/g, (_m, s: string) =>
+        new Date(recentBase + Number(s) * 1000).toISOString(),
+      )
     fs.writeFileSync(file, text)
   }
 
@@ -201,8 +203,16 @@ describe("Subagent Migration Witness (CTO Ruling 25158)", () => {
     })
     const subHitExcluded = excludedResult.results.find((r) => r.sessionId === "parent-sess:agent-sub1")
     expect(subHitExcluded).toBeUndefined()
-    const plain = await recall("subagent finished task", { raw: true, since: "180d" })
-    expect(plain.results.find((r) => r.sessionId === "parent-sess:agent-sub1"), "a plain search leaves out the caller's own session (#47327)").toBeUndefined()
+    const plain = async () =>
+      (await recall("subagent finished task", { raw: true, since: "180d" })).results.find(
+        (r) => r.sessionId === "parent-sess:agent-sub1",
+      )
+    expect(await plain(), "no live transcript to show it, so the own session stays (#47327)").toBeDefined()
+    const live = path.join(corpus.projects, "..", "home", ".claude/projects", process.cwd().replaceAll("/", "-"))
+    fs.mkdirSync(live, { recursive: true })
+    fs.writeFileSync(path.join(live, "parent-sess.jsonl"), "")
+    vi.stubEnv("HOME", path.join(corpus.projects, "..", "home"))
+    expect(await plain(), "the live leg shows it, so the index copy is left out").toBeUndefined()
     // A zero-hit answer says which roots it searched (#38420), so silence cannot read as "nothing exists".
     expect(stderrWrites.join("")).toContain("searched claude roots")
     expect(stderrWrites.join("")).toContain(corpus.projects)
