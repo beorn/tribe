@@ -25,6 +25,7 @@
  * never by testing a second, narrower pattern that can disagree about the
  * prefix, the separator or the casing rule.
  */
+import { TRIBE_AUTO_TRACK_TYPES } from "../command-descriptors.ts"
 export const WAKE_READ_DIRECTIVE_PREFIX = "read your tribe inbox now"
 /** Historical wake prefix, shared by the pane boundary and saved-history sanitation. */
 export const WAKE_READ_DIRECTIVE_SHAPE = /^read your (?:tribe )?inbox now\b/iu
@@ -45,7 +46,7 @@ export function isWakeReadDirectiveId(id: string): boolean {
 /**
  * The row kinds that OPEN A BALL for their recipient (29327, @cto 1eb4c66c).
  */
-export const BALL_OPENING_TYPES: ReadonlySet<string> = new Set(["request", "query", "assign"])
+export const BALL_OPENING_TYPES: ReadonlySet<string> = new Set(TRIBE_AUTO_TRACK_TYPES)
 
 /**
  * What the pane is handed for one row. A ball-opening row becomes the read

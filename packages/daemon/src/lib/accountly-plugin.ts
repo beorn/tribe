@@ -17,7 +17,7 @@ import { existsSync } from "node:fs"
 import { dirname } from "node:path"
 import { createLogger } from "loggily"
 import { HAB_CLI_BIN_ENV } from "tribe-wire/lib/hab-session-env"
-import { createTimers } from "./timers.ts"
+import { createTimers } from "tribe-wire/timers"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"
 
 const log = createLogger("tribe:accountly")
@@ -431,11 +431,12 @@ export const accountlyPlugin: TribePluginApi = {
 
     // Recursive setTimeout for adaptive polling
     const schedule = () => {
-      timers.setTimeout(async () => {
+      const tick = async () => {
         const interval = await check()
         schedule.interval = interval
         schedule()
-      }, schedule.interval)
+      }
+      timers.setTimeout(() => void tick(), schedule.interval)
     }
     schedule.interval = 120_000 // initial check after 2 min (gentler startup)
     schedule()

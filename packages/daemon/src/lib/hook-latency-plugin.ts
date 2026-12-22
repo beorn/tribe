@@ -13,7 +13,7 @@ import { join } from "node:path"
 import { createLogger } from "loggily"
 import { createEdgeAlertEmitter } from "tribe-wire/lib/alert-observation"
 import type { TribeClientApi, TribePluginApi } from "./plugin-api.ts"
-import { createTimers } from "./timers.ts"
+import { createTimers } from "tribe-wire/timers"
 import { startSingleFlightTicker } from "./single-flight-ticker.ts"
 import {
   clearHookLatencyIncident,

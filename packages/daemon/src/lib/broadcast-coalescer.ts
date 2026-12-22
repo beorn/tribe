@@ -19,9 +19,6 @@
  *    routing direct messages around the coalescer.
  */
 
-import { createGatherWindow, type GatherWindow } from "tribe-wire/lib/gather-window"
-import { boundedRetryDelayMs } from "tribe-wire/lib/retry-backoff"
-
 export type PendingBroadcast = {
   id: string
   ts: number
@@ -76,8 +73,7 @@ type Queue = {
   events: PendingBroadcast[]
   /** #38676 retry timer for a failed write. */
   timer: TimerHandle | null
-  /** #41281 - the batch window, through the one shared gather helper (fixed: opens on the first event). */
-  window: GatherWindow
+  batchTimer: TimerHandle | null
 }
 
 export function createCoalescer(opts: {
@@ -98,28 +94,27 @@ export function createCoalescer(opts: {
   const failures = new Map<string, number>()
 
   function retryDelayMs(attempt: number): number {
-    // #41281 - the one bounded backoff.
-    return boundedRetryDelayMs(attempt, { baseMs: batchMs, maxMs: maxRetryMs })
+    return Math.min((batchMs || 400) * 2 ** Math.min(attempt, 5), maxRetryMs)
   }
 
-  function newQueue(connId: string): Queue {
+  function newQueue(): Queue {
     return {
       events: [],
       timer: null,
-      window: createGatherWindow({
-        quietMs: batchMs,
-        maxMs: batchMs,
-        fire: () => flushOne(connId),
-        setTimer,
-        clearTimer,
-      }),
+      batchTimer: null,
     }
+  }
+
+  function cancelBatch(q: Queue): void {
+    if (q.batchTimer === null) return
+    clearTimer(q.batchTimer)
+    q.batchTimer = null
   }
 
   function flushOne(connId: string): void {
     const q = queues.get(connId)
     if (!q) return
-    q.window.cancel()
+    cancelBatch(q)
     if (q.timer) {
       clearTimer(q.timer)
       q.timer = null
@@ -163,7 +158,7 @@ export function createCoalescer(opts: {
         }
         let q = queues.get(connId)
         if (!q) {
-          q = newQueue(connId)
+          q = newQueue()
           queues.set(connId, q)
         }
         q.events.push(ev)
@@ -175,12 +170,18 @@ export function createCoalescer(opts: {
       }
       let q = queues.get(connId)
       if (!q) {
-        q = newQueue(connId)
+        q = newQueue()
         queues.set(connId, q)
       }
       q.events.push(ev)
       // A pending retry already carries this event; otherwise open (or keep) the batch window.
-      if (!q.timer) q.window.arm()
+      if (!q.timer && q.batchTimer === null) {
+        const queue = q
+        queue.batchTimer = setTimer(() => {
+          queue.batchTimer = null
+          flushOne(connId)
+        }, batchMs)
+      }
     },
     flush(connId) {
       flushOne(connId)
@@ -192,7 +193,7 @@ export function createCoalescer(opts: {
       const q = queues.get(connId)
       failures.delete(connId)
       if (!q) return []
-      q.window.cancel()
+      cancelBatch(q)
       if (q.timer) clearTimer(q.timer)
       queues.delete(connId)
       return q.events

@@ -30,10 +30,3 @@ export function resolveSocketTarget(socketArg?: string): { socketPath: string; s
 export function resolveSocketPath(socketArg?: string): string {
   return resolveSocketTarget(socketArg || undefined).socketPath
 }
-
-/** Resolve peer socket path for direct proxy-to-proxy connections */
-export function resolvePeerSocketPath(sessionId: string): string {
-  const xdg = process.env.XDG_RUNTIME_DIR
-  const dir = xdg ?? resolve(process.env.HOME ?? "/tmp", ".local/share/tribe")
-  return resolve(dir, `s-${sessionId.slice(0, 12)}.sock`)
-}

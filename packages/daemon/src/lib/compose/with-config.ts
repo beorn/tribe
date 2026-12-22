@@ -7,7 +7,7 @@
  * a fully-formed `TribeConfig`.
  */
 
-import { readFileSync } from "node:fs"
+import { readOperatorCapabilityFd } from "tribe-wire/lib/credential-file"
 import { isAbsolute } from "node:path"
 import { parseArgs } from "node:util"
 import { createLogger } from "loggily"
@@ -209,17 +209,6 @@ export function requireVoiceEnvFileForBoot(input: {
   return null
 }
 
-function readOperatorCapabilityFromInheritedFd(fdRaw: string | undefined): string | null {
-  if (fdRaw === undefined) return null
-  const fd = Number(fdRaw)
-  if (!Number.isSafeInteger(fd) || fd < 3) {
-    throw new Error(`TRIBE_OPERATOR_CAPABILITY_FD must name an inherited fd >= 3, received ${JSON.stringify(fdRaw)}`)
-  }
-  const capability = readFileSync(fd, "utf8").trim()
-  if (!capability) throw new Error("TRIBE_OPERATOR_CAPABILITY_FD contained an empty operator capability")
-  return capability
-}
-
 export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) => T & WithConfig {
   return (t) => {
     if (opts.override) return { ...t, config: opts.override }
@@ -295,7 +284,7 @@ export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) =
       summaryPollMs: Math.max(500, parseInt(String(daemonArgs["summary-poll-ms"]), 10) || 120_000),
       summarizerMode: resolveSummarizerMode(String(daemonArgs["summarizer-model"])),
       recallEnabled: !daemonArgs["no-lore"],
-      operatorCapability: readOperatorCapabilityFromInheritedFd(process.env.TRIBE_OPERATOR_CAPABILITY_FD),
+      operatorCapability: readOperatorCapabilityFd(process.env.TRIBE_OPERATOR_CAPABILITY_FD),
     }
 
     return { ...t, config }

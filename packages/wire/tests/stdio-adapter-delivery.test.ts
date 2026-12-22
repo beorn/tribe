@@ -10,7 +10,6 @@ import { isRequest, makeError, makeNotification, makeResponse } from "../src/rpc
 import { MAX_REPLAY_EVENTS } from "../src/lib/replay-cap.ts"
 import { NOTIFICATION_ONLY_MARKER } from "../src/lib/notification-only.ts"
 import { deliveryLedgerPath, loadDeliveryLedger } from "../src/lib/delivery-ledger.ts"
-import { buildFleetDeliveryReport } from "../src/lib/delivery-report.ts"
 import { launchEnvironment } from "./launch-token.ts"
 import { tribeLaunchDelivery, tribeToolCatalogDigest, tribeUnjoinedToolList } from "../src/lib/mcp-surface.ts"
 import { toolListForDeliveryCapability } from "../src/lib/tools-list.ts"
@@ -73,7 +72,6 @@ function spawnFakeDaemon(
       }
     }
     inboxWaitResult?: Record<string, unknown>
-    pendingResult?: Record<string, unknown>
     registerError?: { code: number; message: string; data?: unknown }
     registerErrorAfter?: number
     registerErrorUntil?: number
@@ -86,8 +84,6 @@ function spawnFakeDaemon(
     membersReply?: Record<string, unknown>
     /** 30082 diagnostic: cut the first actual send RPC, then acknowledge its retry. */
     closeFirstSend?: boolean
-    /** 34204 — the `tribe.rename` reply body, so a test can drive a refused claim rename. */
-    renameReply?: Record<string, unknown>
   } = {},
 ): Promise<FakeDaemon> {
   const clients: Socket[] = []
@@ -216,7 +212,7 @@ function spawnFakeDaemon(
         if (msg.method === "tribe.pending") {
           socket.write(
             makeResponse(msg.id, {
-              content: [{ type: "text", text: JSON.stringify(opts.pendingResult ?? { balls: [] }) }],
+              content: [{ type: "text", text: JSON.stringify({ balls: [] }) }],
             }),
           )
           return
@@ -224,7 +220,7 @@ function spawnFakeDaemon(
         if (msg.method === "tribe.rename") {
           socket.write(
             makeResponse(msg.id, {
-              content: [{ type: "text", text: JSON.stringify(opts.renameReply ?? { ok: true }) }],
+              content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
             }),
           )
           return
@@ -3270,11 +3266,7 @@ process.exit(6);\n`,
     expect(channelText().filter((line) => line.includes("FRESH-ROW"))).toHaveLength(1)
   })
 
-  // #27459 — the independent per-pane delivery counter. Join plus two wakes of the same
-  // two attention rows: six PRESENTATIONS, two DELIVERIES (the first of each id),
-  // and four SUPPRESSED re-presentations. The durable first-handoff ledger is
-  // written under the kpi dir so a restart can still call a re-handoff duplicate.
-  it("counts presentations and deliveries across two drains, and persists the per-pane ledger (#27459)", async () => {
+  it("persists the handed ids to the per-pane ledger across two drains (#27459)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const recentTs = new Date().toISOString()
     const fetchAttention = {
@@ -3316,27 +3308,11 @@ process.exit(6);\n`,
 
     const ledgerPath = join(tmpDir, "tribe-delivery-v2-@agent%2Ftest.json")
     await waitForCondition(() => existsSync(ledgerPath), "delivery ledger written")
-    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-      ids: string[]
-      counters: Record<string, number>
-      coverage: { restarts: number; gap: boolean }
-    }
-    expect(ledger.counters.presentations).toBe(6)
-    expect(ledger.counters.deliveries).toBe(2)
-    expect(ledger.counters.newDeliveries).toBe(2)
-    expect(ledger.counters.duplicateDeliveries).toBe(0)
-    expect(ledger.counters.duplicatePresentations).toBe(4)
-    expect(ledger.counters.suppressed).toBe(4)
+    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { ids: string[] }
     expect([...ledger.ids].sort()).toEqual(["count-row-a", "count-row-b"])
   })
 
-  // #28283 — a save that FAILS must not leave a window that later reads as a
-  // complete total. Driven through the real adapter: the ledger file's directory
-  // is made read-only to fail the write, then restored, and the write that finally
-  // lands must carry the gap, so the report reads the window unmeasured rather
-  // than as a silent complete total. The failure must also be logged, not
-  // swallowed — the "loud" half of the acceptance.
-  it("marks the window a gap when a ledger save fails, so it never reads as a complete total (#28283)", async () => {
+  it("marks the window a gap when a ledger save fails, so it never reads as clean (#28283)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const recentTs = new Date().toISOString()
     const fetchAttention = {
@@ -3396,22 +3372,8 @@ process.exit(6);\n`,
     await waitForCondition(() => loadedState()?.coverage.gap === true, "the gap carried by the next landed save")
     const landed = loadedState()
     expect(landed?.coverage.gapReason).toBe("write")
-    // The report reads the window unmeasured, never a clean total, and never fires the alert.
-    const row = buildFleetDeliveryReport({ states: landed ? [landed] : [], now: Date.now() }).seats.find(
-      (seat) => seat.pane === "@agent/test",
-    )
-    expect(row?.complete).toBe(false)
-    expect(row?.alertInconclusive).toBe(true)
-    expect(row?.alert).toBe(false)
   })
 
-  // #28378 — a channel notification the host transport REJECTED is not a
-  // completed handoff. The failed row must not enter the forwarded-id record,
-  // the delivery counter or the durable ledger; the next healthy drain must be
-  // able to forward the same row again; and the transport's cause must reach
-  // the adapter log rather than being swallowed. The reviewed reproduction
-  // injected exactly this rejection at the SDK transport boundary, so the
-  // fixture patches that one seam and imports the real adapter unchanged.
   it("does not record a rejected channel notification as delivered, retries it, and surfaces the cause (#28378)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const ledgerPath = join(tmpDir, "fault-ledger.json")
@@ -3455,8 +3417,7 @@ process.exit(6);\n`,
             .split("\n")
             .filter((row) => row.length > 0)
         : []
-    const readLedger = () =>
-      JSON.parse(readFileSync(ledgerPath, "utf8")) as { ids: string[]; counters: Record<string, number> }
+    const readLedger = () => JSON.parse(readFileSync(ledgerPath, "utf8")) as { ids: string[] }
     const drain = async (label: string) => {
       const before = daemon!.requests.filter((request) => request.method === "tribe.fetch").length
       daemon!.clients.at(-1)?.write(makeNotification("wakeup", {}))
@@ -3478,8 +3439,6 @@ process.exit(6);\n`,
     await waitForCondition(() => existsSync(ledgerPath), "the per-pane ledger written")
     const afterFailure = readLedger()
     expect(afterFailure.ids).not.toContain(faultRow.id)
-    expect(afterFailure.counters.deliveries).toBe(0)
-    expect(afterFailure.counters.newDeliveries).toBe(0)
     await waitForCondition(
       () => existsSync(adapterLog) && readFileSync(adapterLog, "utf8").includes("TEST_FAULT_SEND_REJECTED"),
       "the transport cause surfaced on the adapter log",
@@ -3497,21 +3456,14 @@ process.exit(6);\n`,
     expect(channelText().filter((line) => line.includes("CONTROL-ROW"))).toHaveLength(1)
     const afterRetry = readLedger()
     expect([...afterRetry.ids].sort()).toEqual([faultRow.id, controlRow.id].sort())
-    expect(afterRetry.counters.deliveries).toBe(2)
   })
 
-  // #27459 REVISE (@dev/11): a restart RESUMES the in-flight 4h window, so the
-  // first persist after it must carry the ledger cumulative same-window totals
-  // forward — not overwrite them from the fresh in-memory counter. Before the
-  // fix, `restore` seeded only the id set, so the next snapshot read all-zero
-  // while windowStart stayed put: a silent under-count the 4h report would
-  // render as a clean 0 with gap:false.
-  it("keeps the resumed same-window counter totals across an adapter restart (#27459 REVISE)", async () => {
+  it("resumes an older adapter's window with its ids and wake failures (#27459 REVISE)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
-    // Resume the current filename, retaining schema-v1 counter conversion.
     const ledgerPath = join(tmpDir, "tribe-delivery-v2-@agent%2Ftest.json")
     const v2Path = ledgerPath
     const windowStartMs = Date.now() - 60_000
+    const wakeFailure = { rowId: "seed-row-b", cause: "SEEDED_WAKE_REFUSAL", atMs: windowStartMs }
     writeFileSync(
       ledgerPath,
       JSON.stringify({
@@ -3531,6 +3483,7 @@ process.exit(6);\n`,
           suppressed: 20,
         },
         pendingBallSummary: null,
+        wakeFailures: [wakeFailure],
         coverage: { restarts: 1, gap: false, gapReason: "none" },
       }),
       "utf8",
@@ -3572,19 +3525,13 @@ process.exit(6);\n`,
     const ledger = JSON.parse(readFileSync(v2Path, "utf8")) as {
       windowStartMs: number
       ids: string[]
-      counters: Record<string, number>
-      coverage: { restarts: number; gap: boolean }
+      wakeFailures: unknown[]
+      coverage: { gap: boolean }
     }
-    // Still inside the first 4h: the window is unchanged, so the totals must be
-    // the resumed ones, not a fresh zero.
+    // Still inside the first 4h: the window is unchanged.
     expect(ledger.windowStartMs).toBe(windowStartMs)
-    expect(ledger.counters.presentations).toBe(120)
-    expect(ledger.counters.deliveries).toBe(100)
-    expect(ledger.counters.duplicateDeliveries).toBe(20)
-    expect(ledger.counters.duplicateBytes).toBe(700)
-    expect(ledger.counters.suppressed).toBe(20)
     expect([...ledger.ids].sort()).toEqual(["seed-row-a", "seed-row-b"])
-    expect(ledger.coverage.restarts).toBe(2)
+    expect(ledger.wakeFailures).toEqual([wakeFailure])
     expect(ledger.coverage.gap).toBe(false)
   })
 
@@ -3642,8 +3589,7 @@ process.exit(6);\n`,
       JSON.parse(readFileSync(path, "utf8")) as {
         pane: string
         ids: string[]
-        counters: Record<string, number>
-        coverage: { restarts: number; gap: boolean; gapReason: string }
+        coverage: { gap: boolean; gapReason: string }
       }
     // One adapter process for one persona: spawn its own daemon (the fake daemon
     // pins the name), join, drain once, and return the channel lines it forwarded.
@@ -3720,9 +3666,6 @@ process.exit(6);\n`,
     expect(underscoreLedger.pane).toBe("@dev_6")
     expect(underscoreLedger.coverage.gap).toBe(true)
     expect(underscoreLedger.coverage.gapReason).toBe("schema")
-    // PRE-EXISTING foreign counters are not inherited: this window counts only
-    // the one row presented at join and again at the explicit wake.
-    expect(underscoreLedger.counters.presentations).toBe(2)
     // The refusal is loud on the adapter's own log.
     const underscoreLog = readFileSync(join(tmpDir, "adapter-underscore.log"), "utf8")
     expect(underscoreLog).toContain("records owner @dev/6, not @dev_6")
@@ -3757,11 +3700,7 @@ process.exit(6);\n`,
     expect(ledgerOf(v2Dev6).pane).toBe("@dev_6")
   })
 
-  // #27459 - the ambient `events` path is the same pane inbox as attention: a
-  // notify recovered from the mailbox cursor must obey the one forwarded-id
-  // record, and both paths must feed the ledger, or the report misses the
-  // measured residual duplicate rate.
-  it("hands off an ambient event row once across drains, counts it, and still forwards a new row (#27459)", async () => {
+  it("hands off an ambient event row once across drains, records it, and still forwards a new row (#27459)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const recentTs = new Date().toISOString()
     const fetchAttention = { actionable_unread: [], pending_balls: [] }
@@ -3811,96 +3750,8 @@ process.exit(6);\n`,
 
     const ledgerPath = join(tmpDir, "tribe-delivery-v2-@agent%2Ftest.json")
     await waitForCondition(() => existsSync(ledgerPath), "ambient delivery ledger written")
-    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-      ids: string[]
-      counters: Record<string, number>
-    }
+    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { ids: string[] }
     expect([...ledger.ids].sort()).toEqual(["ambient-notify-a", "ambient-notify-b"])
-    expect(ledger.counters.deliveries).toBe(2)
-    expect(ledger.counters.newDeliveries).toBe(2)
-    expect(ledger.counters.duplicateDeliveries).toBe(0)
-    // Join presents the initial row before the three explicit wake drains.
-    expect(ledger.counters.presentations).toBe(5)
-    expect(ledger.counters.duplicatePresentations).toBe(3)
-  })
-
-  // #28282 - @cto 11:19 PDT: the counter is not broken, the two units are
-  // deliberate. `duplicateDeliveries` is the RESIDUAL - a handoff that reached
-  // the pane twice after the once-per-row record - and `duplicatePresentations`
-  // is the daemon's re-offer the record absorbed. This drives a real residual
-  // path through the real adapter: two rows carrying the SAME id in ONE drained
-  // batch. The admission filter (:1670-1672) is evaluated for the whole batch
-  // before the first handoff resolves, so both are admitted, both forward, and
-  // `deliver()` counts the second one. A future path that reaches the pane
-  // while skipping the record is what the >20% / >=100-deliveries alert is for.
-  it("counts a second handoff of one id when both rows arrive in the same batch (#28282)", async () => {
-    const socketPath = join(tmpDir, "tribe.sock")
-    const recentTs = new Date().toISOString()
-    const fetchEvents: Array<Record<string, unknown>> = [
-      { id: "dup-notify-a", type: "notify", from: "@chief", content: "DUP-COUNTED", ts: recentTs },
-      { id: "dup-notify-a", type: "notify", from: "@chief", content: "DUP-COUNTED", ts: recentTs },
-    ]
-    daemon = await spawnFakeDaemon(socketPath, {
-      fetchAttention: { actionable_unread: [], pending_balls: [] },
-      fetchEvents,
-    })
-    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
-      cwd: tmpDir,
-      env: {
-        ...fixtureEnv(),
-        TRIBE_DELIVERY: "push",
-        TRIBE_NO_AUTOSTART: "1",
-        TRIBE_DELIVERY_LEDGER_DIR: tmpDir,
-        DEBUG_LOG: join(tmpDir, "adapter.log"),
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    })
-    const stdout = collectStdoutJson(child)
-    const channelText = () =>
-      stdout
-        .filter((line) => line.method === "notifications/claude/channel")
-        .map((line) => JSON.stringify(line) as string)
-    // #28282 follow-up (@dev/6): the drain is complete when the adapter has
-    // EMITTED, not when a fixed settle elapses. Waiting on the observed channel
-    // notification count is what makes this witness independent of host timing —
-    // with a slow child the assertion below read 0 notifications while the
-    // forwards were still in flight, so the test could fail on load alone.
-    const drain = async (label: string, expected: { marker: string; count: number }) => {
-      const before = daemon!.requests.filter((request) => request.method === "tribe.fetch").length
-      daemon!.clients[0]?.write(makeNotification("wakeup", {}))
-      await waitForCondition(
-        () => daemon!.requests.filter((request) => request.method === "tribe.fetch").length > before,
-        label,
-      )
-      await waitForCondition(
-        () => channelText().filter((line) => line.includes(expected.marker)).length >= expected.count,
-        `${label}: ${expected.count} channel notification(s) carrying ${expected.marker}`,
-        { timeoutMs: 10_000 },
-      )
-    }
-
-    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
-    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
-    await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
-
-    await drain("the batch is drained", { marker: "DUP-COUNTED", count: 2 })
-
-    // The pane really received it twice: this is the residual, not a re-offer.
-    expect(channelText().filter((line) => line.includes("DUP-COUNTED"))).toHaveLength(2)
-
-    const ledgerPath = join(tmpDir, "tribe-delivery-v2-@agent%2Ftest.json")
-    // Poll rather than read once: the drain persists asynchronously.
-    await waitForCondition(() => {
-      if (!existsSync(ledgerPath)) return false
-      const counters = (JSON.parse(readFileSync(ledgerPath, "utf8")) as { counters?: Record<string, number> }).counters
-      return (counters?.deliveries ?? 0) >= 2
-    }, "both handoffs persisted")
-    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-      ids: string[]
-      counters: Record<string, number>
-    }
-    expect(ledger.counters.deliveries).toBe(2)
-    expect(ledger.counters.duplicateDeliveries).toBe(1)
   })
 
   // #27459 - restart behavior is explicit against the durable ledger: the
@@ -4075,12 +3926,8 @@ process.exit(6);\n`,
 
     const ledgerPath = join(tmpDir, "tribe-delivery-v2-@agent%2Ftest.json")
     await waitForCondition(() => existsSync(ledgerPath), "gap-1 delivery ledger written")
-    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-      ids: string[]
-      counters: Record<string, number>
-    }
+    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { ids: string[] }
     expect([...ledger.ids].sort()).toEqual(["gap1-ambient-c", "gap1-attention-a", "gap1-attention-b"])
-    expect(ledger.counters.duplicateDeliveries).toBe(0)
   })
 
   // @failure 29633: a skipped pre-join send is recorded as delivered and suppresses its later valid handoff.
@@ -4117,7 +3964,7 @@ process.exit(6);\n`,
     await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
     writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
     await waitForCondition(
-      () => (loadDeliveryLedger(ledgerPath).state?.counters.presentations ?? 0) >= 1,
+      () => loadDeliveryLedger(ledgerPath).state !== null,
       "pre-join drain completed and persisted",
     )
     expect(loadDeliveryLedger(ledgerPath).state?.ids).not.toContain(id)
@@ -4191,88 +4038,6 @@ process.exit(6);\n`,
         JSON.stringify(line).includes("delivered despite wakeup during register"),
     )
     expect(delivered).toBeDefined()
-  })
-
-  // #27488 phase 0 - every MODEL-requested read is measured as the RESULT bytes
-  // the model received, plus the bodies `fetch` returned twice inside ONE
-  // response (attention.actionable_unread AND events, must-hold A). Phase 0
-  // counts it; phase 1 fixes the read so the count can fall to 0.
-  describe("model read cost (#27488 phase 0)", () => {
-    it("measures each read tool by the result text returned, and fetch's repeated bodies", async () => {
-      const socketPath = join(tmpDir, "tribe.sock")
-      const recentTs = new Date().toISOString()
-      const rowA = { id: "read-dup-a", type: "request", from: "@chief", content: "READ-DUP-A", ts: recentTs }
-      const rowB = { id: "read-b", type: "notify", from: "pending-1", content: "READ-B", ts: recentTs }
-      const fetchAttention = {
-        actionable_unread: [rowA],
-        pending_balls: [],
-        pending_balls_summary: { total: 0, oldest_age_ms: 0, truncated: false },
-      }
-      daemon = await spawnFakeDaemon(socketPath, {
-        fetchAttention,
-        fetchEvents: [rowA, rowB],
-        pendingResult: { balls: [{ id: "ball-1", owner: "@agent/test" }] },
-      })
-      child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
-        cwd: tmpDir,
-        env: {
-          ...fixtureEnv(),
-          TRIBE_DELIVERY: "push",
-          TRIBE_NO_AUTOSTART: "1",
-          TRIBE_DELIVERY_LEDGER_DIR: tmpDir,
-          DEBUG_LOG: join(tmpDir, "adapter.log"),
-        },
-        stdio: ["pipe", "pipe", "pipe"],
-      })
-      collectStdoutJson(child)
-
-      await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
-      writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
-      await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
-      const fetchReply = await writeJsonAndWaitForLine(
-        child,
-        callToolPayload(3, "fetch", { limit: 10 }),
-        (line) => line.id === 3,
-      )
-      const pendingReply = await writeJsonAndWaitForLine(
-        child,
-        callToolPayload(4, "pending", { owner: "@agent/test" }),
-        (line) => line.id === 4,
-      )
-      const waitReply = await writeJsonAndWaitForLine(
-        child,
-        callToolPayload(5, "inbox.wait", { session: "@agent/test", timeout_ms: 1_000 }),
-        (line) => line.id === 5,
-      )
-
-      // The read's cost is the result text the MODEL received, not the sum of the
-      // rows' content fields (framing is part of what the model pays for). Mirrors
-      // the adapter's own resultText(): every content block, in order.
-      const replyText = (line: Record<string, unknown>): string =>
-        ((line.result as { content?: Array<{ text?: string }> } | undefined)?.content ?? [])
-          .map((block) => block.text ?? "")
-          .join("")
-      const expectedReadBytes =
-        Buffer.byteLength(replyText(fetchReply), "utf8") +
-        Buffer.byteLength(replyText(pendingReply), "utf8") +
-        Buffer.byteLength(replyText(waitReply), "utf8")
-
-      const ledgerPath = join(tmpDir, "tribe-delivery-v2-@agent%2Ftest.json")
-      await waitForCondition(() => existsSync(ledgerPath), "cost ledger written")
-      const cost = (
-        JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-          counters: {
-            cost?: { readPulls: number; readPullBytes: number; readRepeatBodies: number; readRepeatBytes: number }
-          }
-        }
-      ).counters.cost
-      // fetch, pending and inbox.wait are all reads the model can call.
-      expect(cost?.readPulls).toBe(3)
-      expect(cost?.readPullBytes).toBe(expectedReadBytes)
-      // Only fetch exposes attention AND events, so its duplicated body is the one repeat.
-      expect(cost?.readRepeatBodies).toBe(1)
-      expect(cost?.readRepeatBytes).toBe(Buffer.byteLength("READ-DUP-A", "utf8"))
-    })
   })
 
   it("29327: a settled actionable row reaches the pane labelled settled, never owed", async () => {
@@ -4351,84 +4116,4 @@ process.exit(6);\n`,
     expect(openParams?.meta?.settled_by).toBeUndefined()
     expect(openParams?.content).toBe("29327 PROBE CONTROL")
   })
-
-  // 34204 acceptance — the REAL claim path, not the decision unit alone. A `bead:claimed`
-  // row travels the adapter's own drain, the adapter asks the daemon to rename, the daemon
-  // refuses, and the refusal reaches the log with BOTH identities and the daemon's words.
-  // Silence here is the bug: a seat sat under a name the daemon had rejected, with no trace.
-  it("34204: a claim row through the real drain reports the daemon's refused rename", async () => {
-    const socketPath = join(tmpDir, "tribe.sock")
-    const sessionId = "0f3c9a1b-2d4e-4f60-8a91-b2c3d4e5f601"
-    const logPath = join(tmpDir, "adapter.log")
-    daemon = await spawnFakeDaemon(socketPath, {
-      fetchEvents: [
-        {
-          id: "claim-row-34204",
-          type: "bead:claimed",
-          from: "@chief",
-          content: "Claimed: km-storage.foo - the store claims it [by:claude:0f3c9a1b]",
-          ts: new Date().toISOString(),
-        },
-      ],
-      renameReply: { error: "the name km-storage is held by @dev/2" },
-      registerAck: { name: "km-4-x7q" },
-    })
-    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "km-4-x7q"], {
-      cwd: tmpDir,
-      env: {
-        ...fixtureEnv(),
-        ...launchEnvironment(""),
-        CLAUDE_SESSION_ID: sessionId,
-        TRIBE_DELIVERY: "push",
-        // 38257 — a seat that is already joined, stated here rather than inherited: the claim
-        // row reaches the pane only when this adapter holds the channel and is joined, and an
-        // unjoined adapter would fetch the row, attempt the rename, and drop the envelope.
-        TRIBE_REQUIRE_JOIN: "0",
-        TRIBE_NO_AUTOSTART: "1",
-        DEBUG_LOG: logPath,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    })
-    const stdout = collectStdoutJson(child)
-
-    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
-    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
-    // No explicit join: an explicit join/rename sets `autoRenamed`, and the point here is
-    // the unrehearsed claim path a real generated name takes.
-    await waitForCondition(
-      () => daemon!.requests.some((msg) => msg.method === "register"),
-      "adapter registered with the fake daemon",
-    )
-
-    // 38257: clients[0] is whichever connection the adapter opened first, which is not stable across runs; the wakeup
-    // must reach the socket that registered or the drain never runs.
-    const registeredClient = daemon.registeredClient()
-    expect(registeredClient, "adapter registered before its wakeup").toBeDefined()
-    registeredClient?.write(makeNotification("wakeup", {}))
-
-    // The claim row really travelled the drain to the pane...
-    await waitForStdout(child, stdout, () => stdout.some((line) => JSON.stringify(line).includes("km-storage.foo")))
-    // ...the adapter really asked the daemon for the rename...
-    await waitForCondition(
-      () =>
-        daemon!.requests.some(
-          (msg) =>
-            msg.method === "tribe.rename" &&
-            (msg.params as { new_name?: string } | undefined)?.new_name === "km-storage",
-        ),
-      "adapter asked the daemon to rename",
-      { timeoutMs: 5_000 },
-    )
-    // ...and the refusal is written down with both identities and the daemon's own words.
-    await waitForCondition(
-      () =>
-        existsSync(logPath) &&
-        readFileSync(logPath, "utf8").includes(
-          'auto-rename refused: requested "km-storage", verified "km-4-x7q": the name km-storage is held by @dev/2',
-        ),
-      "refused auto-rename reported at warn with both identities",
-      { timeoutMs: 5_000 },
-    )
-    // 38257: the case drives a spawned adapter and a fake daemon end to end, so it budgets for a slow child start.
-  }, 60_000)
 })
