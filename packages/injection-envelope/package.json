@@ -31,6 +31,7 @@
   "dependencies": {
     "@bearly/durable-file": "0.2.0",
     "@bearly/flock": "0.2.3",
-    "loggily": "0.14.0"
+    "loggily": "0.14.0",
+    "tribe-wire": "workspace:*"
   }
 }

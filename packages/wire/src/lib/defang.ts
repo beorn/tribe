@@ -3,11 +3,8 @@
  * lands in user-role context, breaking the autocatalytic role-prefix
  * hallucination trigger.
  *
- * NOTE: this is a vendored copy of the canonical implementation in
- * `@bearly/injection-envelope` (`plugins/injection-envelope/src/defang.ts`).
- * Kept in sync by convention — the two functions must remain
- * byte-identical. Tribe-client carries its own copy so the published
- * package has no plugin-cross dependency.
+ * This is the ONE implementation (E2): `packages/injection-envelope/src/defang.ts`
+ * re-exports it, and the daemon takes the surrogate pattern from here.
  *
  * Three transformations, applied in order:
  *
@@ -25,7 +22,7 @@ const ROLE_PREFIX_RE = /(^|\n)(Human|Assistant|User|H):(?=\s|$)/g
 
 const ZWSP = String.fromCharCode(0x200b)
 
-const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
+export const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
 
 function defangRolePrefix(_match: string, lead: string, role: string): string {
   return `${lead}${role[0]}${ZWSP}${role.slice(1)}:`
