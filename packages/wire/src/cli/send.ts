@@ -303,7 +303,9 @@ export async function resolveRequestAddress(
         error?: string
       }
       if (typeof res.error === "string" && res.error.length > 0) return { error: res.error }
-      const prefixed = (res.events ?? []).filter((event) => typeof event.id === "string" && event.id.startsWith(normalizedId))
+      const prefixed = (res.events ?? []).filter(
+        (event) => typeof event.id === "string" && event.id.startsWith(normalizedId),
+      )
       if (prefixed.length > 1) {
         const ids = prefixed.map((event) => event.id).filter((id): id is string => typeof id === "string")
         return {
@@ -356,6 +358,7 @@ async function lookupRequestSender(
       return await read()
     } catch (error) {
       failures.push(`${name}: ${errorText(error)}`)
+      // silent-fallback-allow: not silent; the failure is recorded above and named in the caller's refusal
       return undefined
     }
   }
@@ -1166,7 +1169,11 @@ async function cmdRetro(opts: { since?: string; format: string; db?: string }): 
   db.close()
 }
 
-async function resolveOrExit(verb: "reply" | "taking", requestId: string, explicit: string): Promise<{ sender: string; id: string }> {
+async function resolveOrExit(
+  verb: "reply" | "taking",
+  requestId: string,
+  explicit: string,
+): Promise<{ sender: string; id: string }> {
   const resolved = await resolveRequestAddress(requestId, await resolveCallerNameHint())
   if (!resolved) {
     console.error(
@@ -1189,7 +1196,11 @@ async function cmdReply(requestId: string, messageWords: string[], opts: { summa
     console.error("tribe.reply: invalid message - message content must not be empty.")
     process.exit(2)
   }
-  const resolved = await resolveOrExit("reply", requestId, `tribe send <recipient> --type response --reply ${requestId} <message>`)
+  const resolved = await resolveOrExit(
+    "reply",
+    requestId,
+    `tribe send <recipient> --type response --reply ${requestId} <message>`,
+  )
   const summary = opts.summary ?? deriveFirstLineSummary(message)
   await cmdSend({
     to: resolved.sender,
@@ -1200,9 +1211,17 @@ async function cmdReply(requestId: string, messageWords: string[], opts: { summa
   })
 }
 
-async function cmdTaking(requestId: string, messageWords: string[] | undefined, opts: { summary?: string }): Promise<void> {
+async function cmdTaking(
+  requestId: string,
+  messageWords: string[] | undefined,
+  opts: { summary?: string },
+): Promise<void> {
   const message = messageWords && messageWords.length > 0 ? messageWords.join(" ") : "TAKING"
-  const resolved = await resolveOrExit("taking", requestId, `tribe send <recipient> --type status --ref ${requestId} [message]`)
+  const resolved = await resolveOrExit(
+    "taking",
+    requestId,
+    `tribe send <recipient> --type status --ref ${requestId} [message]`,
+  )
   const summary = opts.summary ?? deriveFirstLineSummary(message, "TAKING")
   await cmdSend({
     to: resolved.sender,

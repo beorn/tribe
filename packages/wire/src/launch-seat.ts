@@ -140,7 +140,9 @@ export function oneShotRegisterParams(
  * #44809 (@cto ruling c8c81c33): why a register reply left the socket an unidentified `pending-*` transport, which the
  * daemon refuses to send on (#38022); undefined when it is identified, or when a daemon that predates the field said nothing.
  */
-export function unidentifiedSocketReason(reply: { readonly identified?: unknown; readonly identificationRefusal?: unknown } | null | undefined): string | undefined {
+export function unidentifiedSocketReason(
+  reply: { readonly identified?: unknown; readonly identificationRefusal?: unknown } | null | undefined,
+): string | undefined {
   if (reply?.identified !== false) return undefined
   return typeof reply.identificationRefusal === "string" && reply.identificationRefusal !== ""
     ? reply.identificationRefusal

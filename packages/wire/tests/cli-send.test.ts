@@ -2133,7 +2133,9 @@ describe("reply and taking convenience commands (25028)", () => {
             result = {
               name: (request.params?.name as string) ?? "@dev/8",
               role: "member",
-              ...(opts.registerUnidentified === undefined ? {} : { identified: false, identificationRefusal: opts.registerUnidentified }),
+              ...(opts.registerUnidentified === undefined
+                ? {}
+                : { identified: false, identificationRefusal: opts.registerUnidentified }),
             }
           } else if (request.method === "tribe.pending") {
             const p = request.params ?? {}
@@ -2443,7 +2445,9 @@ describe("reply and taking convenience commands (25028)", () => {
       registerUnidentified: "pending-7 was never identified",
     })
     expect(res.code).toBe(1)
-    expect(res.stderr).toContain("registered as an unidentified socket (pending-7 was never identified); no message was sent")
+    expect(res.stderr).toContain(
+      "registered as an unidentified socket (pending-7 was never identified); no message was sent",
+    )
     expect(res.sent).toHaveLength(0)
   })
 
