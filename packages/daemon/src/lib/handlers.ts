@@ -1950,25 +1950,33 @@ function resolveDirectDelivery(
       detail: longDetail,
     }
   }
-  const longDetail =
-    `at admission snapshot ${snapshot}, no connected, PID-live transport was observed for ` +
-    `${JSON.stringify(recipient)} (${original.owner_transport_reason}); start or resume ${recipient}, ` +
-    "address a declared live holder, or retry later"
   // A name no session ever held is usually a typo of a live one (25807 row 1): name it. A known seat that is only
   // offline keeps the plain refusal, so its author is never steered to a different seat.
-  const nearest =
-    original.owner_transport_reason === "no-session-record"
-      ? nearestLiveName(
-          recipient,
-          [...transport.liveTransportNames].filter((name) => !transport.mailboxDeafNames.has(name)),
-        )
-      : undefined
+  if (original.owner_transport_reason === "no-session-record") {
+    const nearest = nearestLiveName(
+      recipient,
+      [...transport.liveTransportNames].filter((name) => !transport.mailboxDeafNames.has(name)),
+    )
+    return {
+      status: "unresolved",
+      reason:
+        `failed to deliver to ${recipient} - no seat is named ${recipient}` +
+        (nearest === undefined ? "" : `; did you mean ${nearest}?`),
+      detail:
+        `at admission snapshot ${snapshot}, no session ever held ${JSON.stringify(recipient)} ` +
+        `(no-session-record); ` +
+        (nearest === undefined
+          ? "address a name the team lists, or retry later"
+          : `address ${JSON.stringify(nearest)}, the nearest live seat, or retry later`),
+    }
+  }
   return {
     status: "unresolved",
-    reason:
-      `failed to deliver to ${recipient} - not online (no connected transport)` +
-      (nearest === undefined ? "" : `; nearest live seat: ${nearest}`),
-    detail: longDetail,
+    reason: `failed to deliver to ${recipient} - not online (no connected transport)`,
+    detail:
+      `at admission snapshot ${snapshot}, no connected, PID-live transport was observed for ` +
+      `${JSON.stringify(recipient)} (${original.owner_transport_reason}); start or resume ${recipient}, ` +
+      "address a declared live holder, or retry later",
   }
 }
 

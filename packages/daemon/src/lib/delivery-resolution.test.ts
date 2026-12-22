@@ -468,12 +468,12 @@ describe("generic direct-message delivery resolution", () => {
     )
 
     expect(refused).toMatchObject({
-      error: "tribe.send: failed to deliver to @ci - not online (no connected transport)",
+      error: "tribe.send: failed to deliver to @ci - no seat is named @ci",
       delivery_failure_id: expect.any(String),
       observed_at: expect.any(String),
     })
-    expect(refused.detail).toContain('no connected, PID-live transport was observed for "@ci"')
-    expect(refused.detail).toContain("start or resume @ci, address a declared live holder, or retry later")
+    expect(refused.detail).toContain('no session ever held "@ci" (no-session-record)')
+    expect(refused.detail).toContain("address a name the team lists, or retry later")
     expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = 'req-offline-ci'").get()).toBeNull()
     expect(
       db.prepare("SELECT id FROM messages WHERE kind = 'direct' AND content = 'run the integration gate'").get(),
@@ -498,7 +498,7 @@ describe("generic direct-message delivery resolution", () => {
       ),
     )
     expect(refusedUnknownPull).toMatchObject({
-      error: "tribe.send: failed to deliver to @never-seen - not online (no connected transport)",
+      error: "tribe.send: failed to deliver to @never-seen - no seat is named @never-seen",
       delivery_failure_id: expect.any(String),
     })
     expect(refusedUnknownPull.detail).toContain('"@never-seen" (no-session-record)')
@@ -514,9 +514,57 @@ describe("generic direct-message delivery resolution", () => {
       ),
     )
     expect(refusedBareName.error).toBe(
-      "tribe.send: failed to deliver to dev - not online (no connected transport); nearest live seat: @dev",
+      "tribe.send: failed to deliver to dev - no seat is named dev; did you mean @dev?",
     )
     expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = 'req-unknown-pull'").get()).toBeNull()
+
+    // The reported shape (#5242 follow-up, @cpo/plat 064e569f): an address typed without its at-sign names no seat,
+    // so the refusal says that and asks the typo question instead of claiming the seat is offline.
+    const dev24 = makeContext(db, stmts, "@dev/24", "sess-dev24")
+    registerSession(dev24, PROJECT_ID, () => true, null, 1003, "pull", "/repo", null, "codex", null, null)
+    db.prepare("UPDATE sessions SET identity_sid = ?, identity_gen = 1 WHERE id = ?").run(
+      `sid-${dev24.sessionId}`,
+      dev24.sessionId,
+    )
+    const withDev24 = (): HandlerOpts => {
+      const base = opts()
+      return {
+        ...base,
+        getActiveSessionIds: () => new Set(["sess-sender", "sess-manager", "sess-dev24"]),
+        hasActiveTransport: (sessionId) =>
+          sessionId === "sess-sender" || sessionId === "sess-manager" || sessionId === "sess-dev24",
+        getActiveSessionInfo: () => [
+          ...base.getActiveSessionInfo(),
+          {
+            id: "sess-dev24",
+            name: "@dev/24",
+            pid: process.pid,
+            cwd: "/repo",
+            role: "member",
+            claudeSessionId: null,
+            registeredAt: 1,
+            launchId: null,
+            launchParentPid: null,
+            transportPids: [process.pid],
+            pushTransportPids: [],
+          },
+        ],
+      }
+    }
+    const refusedNoAt = resultJson(
+      handleToolCall(
+        sender,
+        "tribe.send",
+        { to: "dev/24", message: "typo without the at-sign", type: "request", request: "req-bare-dev24" },
+        withDev24(),
+      ),
+    )
+    expect(refusedNoAt.error).toBe(
+      "tribe.send: failed to deliver to dev/24 - no seat is named dev/24; did you mean @dev/24?",
+    )
+    expect(refusedNoAt.detail).toContain('no session ever held "dev/24" (no-session-record)')
+    expect(refusedNoAt.detail).toContain('address "@dev/24", the nearest live seat')
+    expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = 'req-bare-dev24'").get()).toBeNull()
 
     const offlineNotice = resultJson(
       handleToolCall(sender, "tribe.send", { to: "@ci", message: "informational", type: "notify" }, opts()),
@@ -737,10 +785,10 @@ describe("generic direct-message delivery resolution", () => {
     )
 
     expect(refused).toMatchObject({
-      error: "tribe.send: failed to deliver to @stale - not online (no connected transport)",
+      error: "tribe.send: failed to deliver to @stale - no seat is named @stale",
       delivery_failure_id: expect.any(String),
     })
-    expect(refused.detail).toContain('no connected, PID-live transport was observed for "@stale"')
+    expect(refused.detail).toContain('no session ever held "@stale" (no-session-record)')
     expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = ?").get("req-stale")).toBeNull()
   })
 
