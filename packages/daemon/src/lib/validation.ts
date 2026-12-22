@@ -3,32 +3,21 @@
  */
 
 import { isTribeNameShape, TRIBE_NAME_SHAPE_ERROR } from "tribe-wire/lib/persona-name"
+import { LONE_SURROGATE_RE } from "tribe-wire/lib/defang"
 
 // ---------------------------------------------------------------------------
 // Surrogate-safe string helpers
 // ---------------------------------------------------------------------------
 
 /**
- * Matches a *lone* UTF-16 surrogate code unit — a high surrogate not followed
- * by a low surrogate, or a low surrogate not preceded by a high surrogate.
- *
- * Lone surrogates are legal in JavaScript strings but illegal in transmitted
- * JSON. When the Claude Code harness `JSON.stringify`s a conversation that
- * contains one, the Anthropic API rejects the request body with
- * `400 ... no low surrogate in string`. A single poisoned tribe channel
- * message therefore hard-blocks the receiving agent for the rest of its
- * session. This regex is the safety net: strip lone surrogates at the
- * tribe boundary so no truncation bug anywhere can poison an agent.
- */
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
-
-/**
  * Replace any lone UTF-16 surrogate with U+FFFD (REPLACEMENT CHARACTER).
  * Well-formed surrogate pairs (emoji, astral-plane characters) pass through
- * untouched.
+ * untouched. Lone surrogates are legal in JavaScript but illegal in transmitted
+ * JSON, so a single poisoned message would otherwise hard-block its receiver;
+ * the pattern has one owner, `tribe-wire/lib/defang` (E2).
  */
 export function stripLoneSurrogates(text: string): string {
-  return text.replace(LONE_SURROGATE, "�")
+  return text.replace(LONE_SURROGATE_RE, "�")
 }
 
 /**
