@@ -1,6 +1,7 @@
 /** Read and inspect verbs for the canonical `tribe-wire` CLI. */
 
-import { readFileSync, writeSync } from "node:fs"
+import { writeSync } from "node:fs"
+import { readOperatorCapabilityFd } from "../lib/credential-file.ts"
 import { constants as osConstants } from "node:os"
 import { parseMembersObservation, type MemberObservation } from "../lib/member-observation.ts"
 import { inspect } from "node:util"
@@ -2508,17 +2509,6 @@ async function cmdTurnEnded(opts: { json?: boolean }): Promise<void> {
   )
 }
 
-function readOperatorCapabilityFromInheritedFd(fdRaw: string | undefined): string | undefined {
-  if (fdRaw === undefined) return undefined
-  const fd = Number(fdRaw)
-  if (!Number.isSafeInteger(fd) || fd < 3) {
-    throw new Error(`TRIBE_OPERATOR_CAPABILITY_FD must name an inherited fd >= 3, received ${JSON.stringify(fdRaw)}`)
-  }
-  const capability = readFileSync(fd, "utf8").trim()
-  if (!capability) throw new Error("TRIBE_OPERATOR_CAPABILITY_FD contained an empty operator capability")
-  return capability
-}
-
 async function cmdInboxDrain(opts: {
   session?: string
   limit?: number
@@ -2531,7 +2521,7 @@ async function cmdInboxDrain(opts: {
     peek: opts.peek,
     // The fd number is public process metadata; the capability content never
     // enters env/argv, where another same-user process could inspect it.
-    operator_capability: readOperatorCapabilityFromInheritedFd(process.env.TRIBE_OPERATOR_CAPABILITY_FD),
+    operator_capability: readOperatorCapabilityFd(process.env.TRIBE_OPERATOR_CAPABILITY_FD) ?? undefined,
   })) as InboxDrainResult
   if (opts.json) {
     if (!opts.peek) {

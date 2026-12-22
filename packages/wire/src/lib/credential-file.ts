@@ -24,3 +24,19 @@ export function readCredentialFile(path: string | undefined): string | null {
   if (value === "") throw new Error(`credential file ${trimmed} is empty`)
   return value
 }
+
+/**
+ * The operator capability a launcher handed down on an inherited descriptor (`TRIBE_OPERATOR_CAPABILITY_FD`). Unset is
+ * no capability; a set value that is not an inherited fd >= 3, or a descriptor holding nothing, fails loudly. The one
+ * reader for the client, the standalone supervisor, the drain verb and the daemon.
+ */
+export function readOperatorCapabilityFd(raw: string | undefined): string | null {
+  if (raw === undefined) return null
+  const fd = Number(raw)
+  if (!Number.isSafeInteger(fd) || fd < 3) {
+    throw new Error(`TRIBE_OPERATOR_CAPABILITY_FD must name an inherited fd >= 3, received ${JSON.stringify(raw)}`)
+  }
+  const capability = readFileSync(fd, "utf8").trim()
+  if (!capability) throw new Error("TRIBE_OPERATOR_CAPABILITY_FD contained an empty operator capability")
+  return capability
+}

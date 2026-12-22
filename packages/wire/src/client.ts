@@ -14,7 +14,8 @@
  *     replaying registered notification handlers.
  */
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs"
+import { readOperatorCapabilityFd } from "./lib/credential-file.ts"
+import { closeSync, existsSync, mkdirSync, openSync, unlinkSync } from "node:fs"
 import { createConnection, type Socket } from "node:net"
 import { spawn } from "node:child_process"
 import { dirname, resolve } from "node:path"
@@ -579,19 +580,7 @@ function createOperatorCapabilityReader(): () => string | null {
   let read = false
   let capability: string | null = null
   return () => {
-    if (read) return capability
-    const raw = process.env[OPERATOR_CAPABILITY_FD_ENV]
-    if (raw === undefined) {
-      read = true
-      return null
-    }
-    const fd = Number(raw)
-    if (!Number.isSafeInteger(fd) || fd < 3) {
-      throw new Error(`${OPERATOR_CAPABILITY_FD_ENV} must name an inherited fd >= 3, received ${JSON.stringify(raw)}`)
-    }
-    const loaded = readFileSync(fd, "utf8").trim()
-    if (!loaded) throw new Error(`${OPERATOR_CAPABILITY_FD_ENV} contained an empty operator capability`)
-    capability = loaded
+    if (!read) capability = readOperatorCapabilityFd(process.env[OPERATOR_CAPABILITY_FD_ENV])
     read = true
     return capability
   }
