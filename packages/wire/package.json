@@ -72,7 +72,6 @@
     "./lib/daemon-environment": "./src/lib/daemon-environment.ts",
     "./lib/inbox-wait-errors": "./src/lib/inbox-wait-errors.ts",
     "./lib/inbox-wait-gap": "./src/lib/inbox-wait-gap.ts",
-    "./lib/delivery-report": "./src/lib/delivery-report.ts",
     "./lib/delivery-ledger": "./src/lib/delivery-ledger.ts",
     "./lib/github-watchlist": "./src/lib/github-watchlist.ts",
     "./lib/alert-observation": "./src/lib/alert-observation.ts",
@@ -248,10 +247,6 @@
         "types": "./dist/lib/delivery-ledger.d.mts",
         "import": "./dist/lib/delivery-ledger.mjs"
       },
-      "./lib/delivery-report": {
-        "types": "./dist/lib/delivery-report.d.mts",
-        "import": "./dist/lib/delivery-report.mjs"
-      },
       "./lib/github-watchlist": {
         "types": "./dist/lib/github-watchlist.d.mts",
         "import": "./dist/lib/github-watchlist.mjs"
@@ -352,7 +347,6 @@
       "src/lib/inbox-wait-errors.ts",
       "src/lib/inbox-wait-gap.ts",
       "src/lib/delivery-ledger.ts",
-      "src/lib/delivery-report.ts",
       "src/lib/github-watchlist.ts",
       "src/lib/alert-observation.ts",
       "src/lib/ahp-host-join.ts",

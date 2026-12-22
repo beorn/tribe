@@ -80,7 +80,6 @@ import { composeForwardedRowContent, isWakeReadDirectiveId, wakeReadDirective } 
 import { FOREIGN_REFUSAL_KINDS } from "./lib/foreign-refusal-kinds.ts"
 import { refuseRemovedHostedWebhookSettings } from "./lib/removed-hosted-webhook-settings.ts"
 import {
-  createDeliveryCounter,
   createForwardedAttentionTracker,
   decidePendingBallSummary,
   directiveEnvelopeMeta,
@@ -1644,7 +1643,6 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         /* parse error, ignore */
       }
     }
-    if (READ_TOOL_NAMES.has(name)) recordModelRead(result)
     return result as { content: Array<{ type: string; text: string }> }
   } catch (err) {
     return {
@@ -1879,12 +1877,9 @@ let pendingBallSummaryPreviewWarned = false
 // never-delivered recovery row read `replay:true` (see createForwardedAttentionTracker).
 const forwardedAttention = createForwardedAttentionTracker()
 
-// #27459 — the per-pane delivery counter (@cto 9a077460): `presented` is every
-// actionable row the daemon exposes to this adapter (forwarded or suppressed);
-// `delivered` is a successful handoff. The durable half is the per-pane
-// first-successful-handoff ledger under habitat kpi state, so a handoff after a
-// restart still reads as a duplicate rather than a fresh delivery.
-const deliveryCounter = createDeliveryCounter()
+// #27459 — the per-pane delivery ledger (@cto 9a077460) under habitat kpi state:
+// the durable half of the forwarded-id record, the summary throttle and the
+// hosted-wake records.
 let deliveryLedgerFilePath: string | null = null
 let deliveryLedgerState: DeliveryLedgerState | null = null
 let deliveryLedgerReady = false
@@ -1894,16 +1889,16 @@ function ensureDeliveryLedger(now: number): void {
   const pane = myName !== "" ? myName : process.env[TRIBE_NAME_ENV]?.trim() || "@unknown"
   const resume = resumeDeliveryLedger({ pane, env: process.env })
   if (resume === null) {
-    // No habitat kpi root and no override: count in memory only, and never invent
-    // a $HOME location (25231). The counters still work; only durability is off.
+    // No habitat kpi root and no override: track in memory only, and never invent
+    // a $HOME location (25231). Only durability is off.
     deliveryLedgerReady = true
     return
   }
   // #28376 — the persisted `pane` is the ledger's OWNER and the file name is a
   // hint at best: the pre-fix key sanitized `/` to `_`, so two distinct valid
   // personas (`@dev/6`, `@dev_6`) named ONE file and the second resumed the
-  // first's forwarded ids and counters. A window recorded for another persona is
-  // ignored with one line and never resumed.
+  // first's forwarded ids. A window recorded for another persona is ignored with
+  // one line and never resumed.
   if (resume.foreign !== null) {
     log.warn?.(
       `Tribe delivery ledger ${resume.foreign.path} records owner ${resume.foreign.owner}, not ${pane}; ignoring it (28376).`,
@@ -1915,9 +1910,6 @@ function ensureDeliveryLedger(now: number): void {
     pane,
     now,
   })
-  // #27459 REVISE — seed the cumulative same-window totals too, not just the
-  // id set, or the first persist of a resumed window reads as all-zero.
-  deliveryCounter.restore(opened.ids, opened.counters)
   forwardedAttention.restore(opened.ids)
   // #27459 gap-7 — the summary throttle is restored too, or a restart re-presents
   // an unchanged "You own N balls ..." line (the class the id set just closed).
@@ -1930,7 +1922,6 @@ function ensureDeliveryLedger(now: number): void {
 function persistDeliveryLedger(now: number): void {
   if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
   if (now - deliveryLedgerState.windowStartMs >= DELIVERY_LEDGER_WINDOW_MS) {
-    deliveryCounter.resetCounters()
     deliveryLedgerState = openDeliveryLedgerWindow({
       existing: deliveryLedgerState,
       coverage: deliveryLedgerState.coverage,
@@ -1941,8 +1932,7 @@ function persistDeliveryLedger(now: number): void {
   deliveryLedgerState = {
     ...deliveryLedgerState,
     updatedAtMs: now,
-    ids: deliveryCounter.firstHandoffIds(),
-    counters: deliveryCounter.snapshot(),
+    ids: forwardedAttention.ids(),
     // #27459 gap-7 — persisted with the ids so an adapter restart resumes the
     // throttle instead of re-presenting an unchanged summary.
     pendingBallSummary: pendingBallSummaryState,
@@ -1950,14 +1940,12 @@ function persistDeliveryLedger(now: number): void {
   try {
     saveDeliveryLedger(deliveryLedgerFilePath, deliveryLedgerState)
   } catch (err) {
-    // NO SILENT ERRORS: a ledger we could not persist must not read as a clean 0.
+    // NO SILENT ERRORS: a ledger we could not persist must not read as clean.
     const message = err instanceof Error ? err.message : String(err)
     // #28283 - the failed write leaves a HOLE in this window's durability: a
-    // restart resumes the last file that landed, so every count between that
-    // write and this one is gone with no signal on disk. Mark THIS window a gap
-    // in memory and carry it, so the next save that lands writes a window the
-    // report reads as unmeasured (complete:false, alertInconclusive) instead of
-    // a silent complete total.
+    // restart resumes the last file that landed, so everything recorded between
+    // that write and this one is gone with no signal on disk. Mark THIS window a
+    // gap in memory and carry it, so the next save that lands says so.
     deliveryLedgerState = {
       ...deliveryLedgerState,
       coverage: { ...deliveryLedgerState.coverage, gap: true, gapReason: "write" },
@@ -1970,7 +1958,7 @@ function persistDeliveryLedger(now: number): void {
  * #37430 - the durable half of a failed hosted wake. The stderr line stays (a
  * test and any attached terminal still see it), but a hosted seat's MCP launch
  * leaves that pipe with no reader; this writes the same row id and cause into
- * the per-pane ledger the delivery report reads. No kpi root means no durable
+ * the per-pane ledger `tribe health` reads. No kpi root means no durable
  * home (25231): the stderr line is then the only record, and the report says so
  * by showing no failure rows, never an invented zero.
  */
@@ -1987,58 +1975,6 @@ function recordHostedWakeFailure(rowId: string, cause: string, atMs = Date.now()
   if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
   deliveryLedgerState = recordDeliveryWakeFailure(deliveryLedgerState, { rowId, cause, atMs })
   persistDeliveryLedger(atMs)
-}
-
-/**
- * #27488 phase 0 - the ONE set of MCP tools whose result is model-requested
- * CONTEXT. Named once so the read cost and the "count every read tool" rule
- * cannot drift apart. `inbox.wait` is the dotted MCP tool name.
- */
-const READ_TOOL_NAMES = new Set(["fetch", "pending", "inbox.wait"])
-
-/** The text the adapter returns to the model (every content block, in order). */
-function resultText(result: unknown): string {
-  const content = (result as { content?: Array<{ text?: string }> } | null)?.content
-  if (!Array.isArray(content)) return ""
-  return content.map((block) => (typeof block?.text === "string" ? block.text : "")).join("")
-}
-
-/**
- * #27488 phase 0 - measure one MODEL-requested read at what the MODEL received:
- * the RESULT text's bytes (not the sum of the rows' content fields - framing is
- * part of what the model pays for), plus the bodies a response returned twice
- * inside ONE response (`attention.actionable_unread` AND `events`, #27488
- * must-hold A; only `fetch` exposes both). Phase 0 counts it; phase 1 fixes the
- * read so the count can fall to 0. A response that cannot be parsed is a LOUD
- * warn - an unmeasurable read must never read as a clean zero.
- */
-function recordModelRead(result: unknown): void {
-  try {
-    const bytes = Buffer.byteLength(resultText(result), "utf8")
-    const parsed = parseToolText<TribeFetchResult>(result)
-    const rows = [...(parsed?.attention?.actionable_unread ?? []), ...(parsed?.events ?? [])]
-    let repeatBodies = 0
-    let repeatBytes = 0
-    const seen = new Set<string>()
-    for (const row of rows) {
-      const id = row.id ? String(row.id) : undefined
-      if (id === undefined) continue
-      const rowBytes = Buffer.byteLength(String(row.content ?? ""), "utf8")
-      if (seen.has(id)) {
-        repeatBodies++
-        repeatBytes += rowBytes
-      } else {
-        seen.add(id)
-      }
-    }
-    ensureDeliveryLedger(Date.now())
-    deliveryCounter.recordReadPull({ bytes, repeatBodies, repeatBytes })
-    persistDeliveryLedger(Date.now())
-  } catch (err) {
-    log.warn?.(
-      `tribe read-cost: could not measure a read response: ${err instanceof Error ? err.message : String(err)}`,
-    )
-  }
 }
 
 function drainDaemonInbox(): void {
@@ -2091,11 +2027,6 @@ function drainDaemonInbox(): void {
         // events path either.
         const attentionEventsAll = (result?.attention?.actionable_unread ?? []).filter(isForwardableRow)
         const attentionIds = new Set(attentionEventsAll.map((event) => event.id).filter(Boolean))
-        // #27459 — every actionable row the daemon exposed this drain is a
-        // PRESENTATION; a row the once-per-row filter admits is also a DELIVERY.
-        for (const event of attentionEventsAll) {
-          deliveryCounter.present(event.id ? String(event.id) : undefined)
-        }
         const attentionEvents = attentionEventsAll.filter(
           (event) => !forwardedAttention.has(event.id ? String(event.id) : undefined),
         )
@@ -2107,9 +2038,9 @@ function drainDaemonInbox(): void {
             if (!(await forwardFetchedEvent(event))) continue
           } catch (error) {
             // #28378 — a REJECTED channel notification is not a completed
-            // handoff: it must not enter the forwarded-id record, the delivery
-            // counter or the durable ledger, and the next drain must be free to
-            // forward the same row again. The cause is surfaced, not swallowed.
+            // handoff: it must not enter the forwarded-id record or the durable
+            // ledger, and the next drain must be free to forward the same row
+            // again. The cause is surfaced, not swallowed.
             log.warn?.(
               `tribe drain: channel notification for ${eventId ?? "a row"} was rejected and is not recorded as delivered; it can be forwarded again next drain: ${errorMessage(error)}`,
             )
@@ -2117,7 +2048,6 @@ function drainDaemonInbox(): void {
           }
           // Marked only AFTER the handoff, so a throw re-delivers next drain.
           forwardedAttention.remember(eventId)
-          deliveryCounter.deliver(eventId, Buffer.byteLength(String(event.content ?? ""), "utf8"))
         }
         const currentPendingBalls = result?.attention?.pending_balls ?? []
         const currentPendingBallSummary = result?.attention?.pending_balls_summary
@@ -2160,13 +2090,9 @@ function drainDaemonInbox(): void {
         )
         // #27459 - the ambient events path is the SAME pane inbox as attention.
         // A notify recovered from the mailbox cursor re-appears on every
-        // receipt:false drain; it obeys the one forwarded-id record too, and both
-        // paths feed the delivery counter/ledger, or the report misses the
-        // measured residual duplicate rate. The filter runs BEFORE the age/count
-        // cap, and a row with no id fails open (never withheld).
-        for (const event of events) {
-          deliveryCounter.present(event.id ? String(event.id) : undefined)
-        }
+        // receipt:false drain; it obeys the one forwarded-id record too. The
+        // filter runs BEFORE the age/count cap, and a row with no id fails open
+        // (never withheld).
         const freshEvents = events.filter((event) => !forwardedAttention.has(event.id ? String(event.id) : undefined))
         const { forward, skippedOld, capped } = selectReplayEvents(freshEvents, { now: Date.now() })
         for (const event of forward) {
@@ -2183,14 +2109,13 @@ function drainDaemonInbox(): void {
             if (!(await forwardFetchedEvent(event))) continue
           } catch (error) {
             // #28378 — same rule on the ambient path: no completed handoff, no
-            // record, no count; the row stays deliverable and the cause is loud.
+            // record; the row stays deliverable and the cause is loud.
             log.warn?.(
               `tribe drain: channel notification for ${eventId ?? "a row"} was rejected and is not recorded as delivered; it can be forwarded again next drain: ${errorMessage(error)}`,
             )
             continue
           }
           forwardedAttention.remember(eventId)
-          deliveryCounter.deliver(eventId, Buffer.byteLength(String(event.content ?? ""), "utf8"))
         }
         if (skippedOld > 0 || capped > 0) {
           log.warn?.(
