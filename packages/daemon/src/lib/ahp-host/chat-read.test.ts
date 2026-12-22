@@ -427,6 +427,7 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     expect(await readHighteaChat("@xpilot/pm", { op: "rooms" }, [emptySeats.reader])).toMatchObject({
       ok: false,
       code: "AHP_SEAT_NOT_MAPPED",
+      error: expect.stringContaining("Use the hightea tools instead (thread_read, room_read, room_post"),
     })
     expect(await readHighteaChat("@xpilot/pm", { op: "rooms", team: "bearlymade" }, [emptySeats.reader])).toMatchObject(
       {

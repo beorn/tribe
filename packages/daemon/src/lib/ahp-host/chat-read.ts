@@ -133,10 +133,17 @@ export type ChatReadAnswer =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
+/**
+ * #47109 (@cto 987cfd5a): a seat shared to the Hightea agents host, as nearly every seat is, has no member here.
+ * Its working path is the agents host's own tools with the wake's deliveryId, so the refusal says where to go.
+ */
+export const SEAT_NOT_MAPPED_NEXT =
+  "Use the hightea tools instead (thread_read, room_read, room_post; answer a chat wake with its deliveryId): this seat's Hightea share is on the agents host, which these Tribe chat tools do not read."
+
 const refused = (code: string, message: string): Extract<ChatReadAnswer, { ok: false }> => ({
   ok: false,
   code,
-  error: `${code}: ${message}`,
+  error: code === "AHP_SEAT_NOT_MAPPED" ? `${code}: ${message}. ${SEAT_NOT_MAPPED_NEXT}` : `${code}: ${message}`,
 })
 
 function formatUntrustedMessage(raw: unknown, where: string, maxBytes: number): ChatReadMessageItem | string {
