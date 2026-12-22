@@ -1271,6 +1271,10 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
     const refusal = misaddressedReplyRefusal(ctx, sender, replyId, recipients)
     if (refusal !== null) return jsonResult({ error: refusal })
   }
+  if (replyId === null && (msgType === "response" || msgType === "verdict")) {
+    const refusal = refNamesOwnOpenBallRefusal(ctx, sender, msgType, recipients, a.ref as string | undefined)
+    if (refusal !== null) return jsonResult({ error: refusal })
+  }
   // #34150: write-path expiry conversion for unclaimed solicitations.
   settleExpiredSolicitations(ctx, Date.now())
   // An authenticated broadcast uses the same owner snapshot and transaction as explicit tracking.
@@ -1492,7 +1496,6 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
     maybeDerivedSummaryWarning(summaryDerived),
     maybeTruncationWarning(truncation),
     maybeProgressReplyNote(ctx, sender, msgType, replyId, a.ref as string | undefined),
-    maybeRefIsOwnOpenBallNote(ctx, sender, msgType, replyId, a.ref as string | undefined),
     replyReport.warning,
     maybeDeliveryNote(
       msgType,
@@ -1757,13 +1760,6 @@ function handleMultiSend(input: {
     maybeDerivedSummaryWarning(input.summaryDerived),
     maybeTruncationWarning(input.truncation),
     maybeProgressReplyNote(input.ctx, input.sender, input.msgType, input.replyId, input.args.ref as string | undefined),
-    maybeRefIsOwnOpenBallNote(
-      input.ctx,
-      input.sender,
-      input.msgType,
-      input.replyId,
-      input.args.ref as string | undefined,
-    ),
     replyReport.warning,
     maybeDeliveryNote(
       input.msgType,
@@ -2184,24 +2180,14 @@ function maybeProgressReplyNote(
   return `${type} settles nothing: ${formatPendingCloseCause(cause, reply, owner)}${tail}`
 }
 
-/**
- * #31416: a `response` or `verdict` carrying `--ref <own open ball>` with no
- * `--reply` leaves that ball owed while returning `sent: true` with no
- * `tracker` or `ball` field. Name the open ball and the settling `--reply`
- * form in `warning`. Already-settled balls in history are not in
- * `pending_request`, so historical correlation refs stay silent; incident
- * balls do not settle via `response + reply` (#27123) and stay silent here too.
- */
-function maybeRefIsOwnOpenBallNote(
+function refNamesOwnOpenBallRefusal(
   ctx: TribeContext,
   owner: string,
   type: string,
-  reply: string | null,
+  recipients: string | readonly string[],
   ref?: string,
-): string | undefined {
-  if (reply !== null || (type !== "response" && type !== "verdict") || typeof ref !== "string" || ref.length === 0) {
-    return undefined
-  }
+): string | null {
+  if (typeof ref !== "string" || ref.length === 0) return null
   let open = ctx.stmts.selectPendingForReplyRecipient.get({
     $reply_id: ref,
     $recipient: owner,
@@ -2219,8 +2205,17 @@ function maybeRefIsOwnOpenBallNote(
       }) as { request_id: string; request_kind: "request" | "incident" | "solicitation" } | null
     }
   }
-  if (open === null || open.request_kind === "incident") return undefined
-  return `${type} with --ref ${ref} does not settle your open ball ${open.request_id}; it stays open (settle it with --type ${type} --reply ${open.request_id})`
+  if (open === null || open.request_kind === "incident") return null
+  const requester = pendingBallsForOwner(ctx, owner, Date.now()).find(
+    (ball) => ball.request_id === open.request_id,
+  )?.sender
+  const addressed = typeof recipients === "string" ? [recipients] : recipients
+  if (requester === undefined || !addressed.includes(requester)) return null
+  return (
+    `tribe.send: --ref ${ref} names your open ball ${open.request_id}, and --ref never settles a ball; nothing was sent. ` +
+    `To answer and settle it: --type ${type} --reply ${open.request_id}. ` +
+    `For a progress update that leaves it open: --type status --ref ${open.request_id}`
+  )
 }
 
 type Tracker = {
@@ -2230,6 +2225,7 @@ type Tracker = {
    *  added by `withCloseCause` below. Never set by `sendMessage` itself. */
   cause?: string
   cause_fact?: PendingCloseCause
+  nothing_owed?: true
 }
 
 function aggregateReplyTracker(results: readonly { tracker?: Tracker }[], replyId: string | null): Tracker | undefined {
@@ -3252,11 +3248,46 @@ function committedReplyReport(
     return { tracker: { ...tracker, cause: incidentWarning }, warning: incidentWarning }
   }
   const withCause = withCloseCause(ctx, owner, tracker)
+  const nothingOwed = nothingOwedCause(ctx, owner, peers, withCause)
+  if (nothingOwed !== undefined && withCause !== undefined) {
+    return { tracker: { ...withCause, cause: nothingOwed, nothing_owed: true }, warning: nothingOwed }
+  }
+  const warning = trackerMissWarning(ctx, owner, peers, withCause)
   return {
-    tracker: withCause,
-    warning: trackerMissWarning(ctx, owner, peers, withCause),
+    tracker: withCause === undefined || warning === undefined ? withCause : { ...withCause, cause: warning },
+    warning,
     replyCloseFailed: replyCloseFailure(withCause),
   }
+}
+
+function nothingOwedCause(
+  ctx: TribeContext,
+  owner: string,
+  peers: readonly string[],
+  tracker: Tracker | undefined,
+): string | undefined {
+  const fact = tracker?.cause_fact
+  if (
+    tracker !== undefined &&
+    fact?.kind === "settled" &&
+    fact.settlement === "answered" &&
+    fact.settled_by === owner
+  ) {
+    return `closed 0 rows for ${tracker.request_id}: nothing was owed — you answered it at ${new Date(fact.settled_at).toISOString()}`
+  }
+  const kind = fact?.kind
+  if (tracker === undefined || (kind !== "never-tracked" && kind !== "settled-for-other-owner")) return undefined
+  const peerSet = new Set(peers)
+  if (pendingBallsForOwner(ctx, owner, Date.now()).some((ball) => peerSet.has(ball.sender))) return undefined
+  const head = ctx.stmts.selectMessageHeadById.get({ $id: tracker.request_id }) as {
+    type: string
+    sender: string
+    recipient: string
+  } | null
+  if (head === null) return undefined
+  const what =
+    head.sender === owner ? `your own ${head.type} to ${head.recipient}` : `a ${head.type} from ${head.sender}`
+  return `closed 0 rows for ${tracker.request_id}: nothing was owed — it is ${what}, and no ball of yours came from it`
 }
 
 function allPendingBalls(ctx: TribeContext, now: number): PendingBall[] {

@@ -244,3 +244,99 @@ describe("#42344 a reply that settles a ball must be addressed to the ball's req
     expect(rowsTo("@dev/40")).toBeGreaterThan(0)
   })
 })
+
+describe("#47392 a reply that settles nothing says why, and --ref never answers your own ball", () => {
+  let tmpDir: string
+  let db: Database
+  let stmts: TribeStatements
+  let dev4: TribeContext
+  let dev2: TribeContext
+  let dev14: TribeContext
+  const allLive = () => makeOpts(["sess-dev4", "sess-dev2", "sess-dev14"])
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "47392-"))
+    db = openDatabase(join(tmpDir, "tribe.db"))
+    stmts = createStatements(db)
+    dev4 = makeContext(db, stmts, "@dev/4", "sess-dev4")
+    dev2 = makeContext(db, stmts, "@dev/2", "sess-dev2")
+    dev14 = makeContext(db, stmts, "@dev/14", "sess-dev14")
+    let pid = 1001
+    for (const ctx of [dev4, dev2, dev14]) {
+      registerSession(ctx, PROJECT_ID, () => true, null, pid++, "push", "/repo", null, "claude", null, null)
+      db.prepare("UPDATE sessions SET identity_sid = ?, identity_gen = 1 WHERE id = ?").run(
+        `sid-${ctx.sessionId}`,
+        ctx.sessionId,
+      )
+    }
+  })
+
+  afterEach(() => {
+    db.close()
+    rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  function send(from: TribeContext, args: Record<string, unknown>): Record<string, unknown> {
+    return parseToolJson(handleToolCall(from, "tribe.send", args, allLive()))
+  }
+
+  function opened(from: TribeContext, to: string, type: string): string {
+    const sent = send(from, { to, message: `a ${type}`, type })
+    return (sent.request_id ?? sent.id) as string
+  }
+
+  it("refuses a response whose --ref names the sender's own open ball, stores nothing, and names --reply", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    const refused = send(dev2, { to: "@dev/4", message: "done", type: "response", ref: ball })
+    expect(refused.error).toContain(`names your open ball ${ball}`)
+    expect(refused.error).toContain(`nothing was sent. To answer and settle it: --type response --reply ${ball}`)
+    expect(refused.error).toContain(`--type status --ref ${ball}`)
+    const toDev4 = db.prepare("SELECT COUNT(*) AS n FROM messages WHERE recipient = '@dev/4'").get() as { n: number }
+    expect(toDev4.n).toBe(0)
+    expect(send(dev2, { to: "@dev/4", message: "working", type: "status", ref: ball }).sent).toBe(true)
+  })
+
+  it("a response to someone else that cites the ball as context is sent", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    const cited = send(dev2, { to: "@dev/14", message: "about this one", type: "response", ref: ball })
+    expect(cited.error).toBeUndefined()
+    expect(cited.sent).toBe(true)
+  })
+
+  it("a reply to a notify that owed nothing is a complete send, not a failed close", () => {
+    const notify = opened(dev4, "@dev/2", "notify")
+    const reply = send(dev2, { to: "@dev/4", message: "thanks", type: "response", reply: notify })
+    expect(reply.sent).toBe(true)
+    expect(reply.reply_close_failed).toBeUndefined()
+    expect(reply.tracker).toMatchObject({ closed: 0, nothing_owed: true })
+    expect(String((reply.tracker as { cause: string }).cause)).toContain(
+      "nothing was owed — it is a notify from @dev/4",
+    )
+  })
+
+  it("a reply to the sender's own request owed it nothing", () => {
+    const own = opened(dev2, "@dev/4", "request")
+    send(dev4, { to: "@dev/2", message: "answer", type: "response", reply: own })
+    const reply = send(dev2, { to: "@dev/4", message: "thanks", type: "response", reply: own })
+    expect(reply.reply_close_failed).toBeUndefined()
+    expect(String((reply.tracker as { cause: string }).cause)).toContain("it is your own request to @dev/4")
+  })
+
+  it("a final answer after a TAKING owed nothing more", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    expect(send(dev2, { to: "@dev/4", message: "TAKING", type: "response", reply: ball }).tracker).toMatchObject({
+      closed: 1,
+    })
+    const final = send(dev2, { to: "@dev/4", message: "done", type: "verdict", reply: ball })
+    expect(final.reply_close_failed).toBeUndefined()
+    expect(String((final.tracker as { cause: string }).cause)).toContain("nothing was owed — you answered it at")
+  })
+
+  it("a reply to the wrong id while a ball from that peer is owed still fails, and names the owed ball", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    const notify = opened(dev4, "@dev/2", "notify")
+    const reply = send(dev2, { to: "@dev/4", message: "done", type: "response", reply: notify })
+    expect(reply.reply_close_failed).toBe(true)
+    expect(String((reply.tracker as { cause: string }).cause)).toContain(ball)
+  })
+})
