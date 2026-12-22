@@ -22,7 +22,7 @@ import { dirname, join } from "node:path"
 import { resolveGitHubWatchlistPath } from "tribe-wire/lib/github-watchlist"
 import { resolveGitHubWatchlistCursorPath, openGitHubWatchlistCursorStore } from "./github-watchlist-cursor-store.ts"
 import { createWatchlistPoller, type WatchlistFetchResult } from "./github-watchlist-poller.ts"
-import { createTimers } from "./timers.ts"
+import { createTimers } from "tribe-wire/timers"
 import { startSingleFlightTicker } from "./single-flight-ticker.ts"
 import type { TribePluginApi } from "./plugin-api.ts"
 

@@ -29,7 +29,7 @@ import {
   reloadMaxDeclaredForDeadlineMs,
 } from "tribe-wire/lib/reload-pacing"
 import { cpuPressureReading, type CpuPressureReading } from "./cpu-pressure.ts"
-import { createTimers } from "./timers.ts"
+import { createTimers } from "tribe-wire/timers"
 import { createEdgeAlertEmitter, type EdgeAlertObservationEmitter } from "tribe-wire/lib/alert-observation"
 import { startSingleFlightTicker, type SingleFlightRunner, type SingleFlightStats } from "./single-flight-ticker.ts"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"

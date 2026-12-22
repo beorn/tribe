@@ -17,7 +17,7 @@ import { existsSync } from "node:fs"
 import { dirname } from "node:path"
 import { createLogger } from "loggily"
 import { HAB_CLI_BIN_ENV } from "tribe-wire/lib/hab-session-env"
-import { createTimers } from "./timers.ts"
+import { createTimers } from "tribe-wire/timers"
 import type { TribePluginApi, TribeClientApi } from "./plugin-api.ts"
 
 const log = createLogger("tribe:accountly")
