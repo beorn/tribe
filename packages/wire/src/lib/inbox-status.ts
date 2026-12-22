@@ -15,10 +15,12 @@ export interface TribeInboxOwedBall {
 
 export interface TribeInboxStatus {
   readonly session: string | null
-  readonly unreadCount: number
+  /** Absent when the answer carries no `unread_count`; a reader that needs it refuses on undefined. */
+  readonly unreadCount?: number
   /** Absent on an older daemon; absence is UNKNOWN, never an empty set. */
   readonly unreadIds?: readonly string[]
-  readonly owedCount: number
+  /** Absent when the answer carries no `owed_count`; a reader that needs it refuses on undefined. */
+  readonly owedCount?: number
   /** Absent when the answer carries no valid `owed_alarm_count`; a reader that needs it refuses on undefined. */
   readonly owedAlarmCount?: number
   /** `null` when the answer says explicitly none; absent when the answer carries no usable value. */
@@ -64,9 +66,9 @@ export function parseTribeInboxStatusJson(rawStdout: string): TribeInboxStatusPa
     return { ok: false, reason: "source read returned no valid JSON object" }
   }
   const record = parsed as Record<string, unknown>
-  const unreadCount = readNonNegativeSafeInt(record.unread_count)
+  const unreadCount = record.unread_count === undefined ? undefined : readNonNegativeSafeInt(record.unread_count)
   if (unreadCount === null) return { ok: false, reason: "source read returned no valid unread_count" }
-  const owedCount = readNonNegativeSafeInt(record.owed_count)
+  const owedCount = record.owed_count === undefined ? undefined : readNonNegativeSafeInt(record.owed_count)
   if (owedCount === null) return { ok: false, reason: "source read returned no valid owed_count" }
   const owedAlarmCount =
     record.owed_alarm_count === undefined ? undefined : readNonNegativeSafeInt(record.owed_alarm_count)
@@ -98,9 +100,9 @@ export function parseTribeInboxStatusJson(rawStdout: string): TribeInboxStatusPa
     ok: true,
     status: {
       session: typeof record.session === "string" && record.session.length > 0 ? record.session : null,
-      unreadCount,
+      ...(unreadCount === undefined ? {} : { unreadCount }),
       ...(unreadIds === undefined ? {} : { unreadIds }),
-      owedCount,
+      ...(owedCount === undefined ? {} : { owedCount }),
       ...(owedAlarmCount === undefined ? {} : { owedAlarmCount }),
       ...(oldestOwed === undefined ? {} : { oldestOwed }),
       ...(owedBalls === undefined ? {} : { owedBalls }),
