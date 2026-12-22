@@ -1867,6 +1867,7 @@ interface ProjectDocumentationRoot {
     | "doc:arch-decisions:"
     | "doc:standing:"
     | "doc:operator-answers:"
+    | "doc:operator-telegram:"
   readonly displayPrefix: string
   /** Single files under `root`, when the source is a list of documents instead of a tree. */
   readonly files?: readonly string[]
@@ -1884,7 +1885,14 @@ function projectDocumentationSourceId(
 }
 
 // `doc:` is a textual prefix of `doc:hub:` and the other named kinds, so a reconcile classifies.
-const NAMED_DOC_PREFIXES = new Set(["container", "hub", "arch-decisions", "standing", "operator-answers"])
+const NAMED_DOC_PREFIXES = new Set([
+  "container",
+  "hub",
+  "arch-decisions",
+  "standing",
+  "operator-answers",
+  "operator-telegram",
+])
 const RETIRED_DOC_PREFIXES = ["doc:container:"] as const
 function docSourcePrefix(sourceId: string): ProjectDocumentationRoot["sourcePrefix"] {
   const named = /^doc:([^:]+):/.exec(sourceId)?.[1]
@@ -1953,7 +1961,13 @@ function containerProseRoots(containerRoot: string): readonly ProjectDocumentati
   tree(".claude/arch-decisions", "doc:arch-decisions:")
   const files = ["GLOSSARY.md", "laser/principles.md"].filter((file) => fs.existsSync(path.join(containerRoot, file)))
   if (files.length > 0) {
-    roots.push({ root: containerRoot, sourcePrefix: "doc:standing:", displayPrefix: "", files, scopeRoot: containerRoot })
+    roots.push({
+      root: containerRoot,
+      sourcePrefix: "doc:standing:",
+      displayPrefix: "",
+      files,
+      scopeRoot: containerRoot,
+    })
   }
   for (const [dir, file] of [
     ["main.hab/channels/telegram", "telegram-decisions.jsonl"],
@@ -1979,6 +1993,17 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
   const walked = new Map<string, { active: Set<string>; prefixes: Set<string>; shared: Set<string> }>()
   const docRowExists = db.prepare("SELECT 1 AS one FROM content WHERE content_type = 'doc' AND source_id = ?")
 
+  function track(source: ProjectDocumentationRoot, sourceId: string, scope: string): void {
+    let entry = walked.get(scope)
+    if (entry === undefined) {
+      entry = { active: new Set<string>(), prefixes: new Set<string>(), shared: new Set<string>() }
+      walked.set(scope, entry)
+    }
+    entry.active.add(sourceId)
+    entry.prefixes.add(source.sourcePrefix)
+    if (source.scopeRoot !== undefined) entry.shared.add(source.sourcePrefix)
+  }
+
   function indexOne(source: ProjectDocumentationRoot, filePath: string, relPath: string): void {
     const stats = fs.statSync(filePath)
     // The content table's identity is globally unique on
@@ -1989,14 +2014,7 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     const scope = source.scopeRoot ?? projectPath
     const sourceId = projectDocumentationSourceId(source.sourcePrefix, scope, relPath)
     const metaKey = `mtime:doc:${sourceId}`
-    let entry = walked.get(scope)
-    if (entry === undefined) {
-      entry = { active: new Set<string>(), prefixes: new Set<string>(), shared: new Set<string>() }
-      walked.set(scope, entry)
-    }
-    entry.active.add(sourceId)
-    entry.prefixes.add(source.sourcePrefix)
-    if (source.scopeRoot !== undefined) entry.shared.add(source.sourcePrefix)
+    track(source, sourceId, scope)
 
     if (!hasChanged(db, metaKey, stats.mtime.getTime()) && docRowExists.get(sourceId) !== null) return
 
@@ -2011,6 +2029,53 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     } catch (error) {
       throw new Error(`recall docs index: cannot read or index ${filePath}`, { cause: error })
     }
+  }
+
+  function indexOperatorTelegram(containerRoot: string): void {
+    const file = path.join(containerRoot, "main.hab/channels/telegram/inbound.jsonl")
+    if (!fs.existsSync(file)) return
+    const mtime = fs.statSync(file).mtime.getTime()
+    if (!hasChanged(db, `mtime:doc:operator-telegram:${file}`, mtime)) return
+    const source: ProjectDocumentationRoot = {
+      root: path.dirname(file),
+      sourcePrefix: "doc:operator-telegram:",
+      displayPrefix: "",
+      scopeRoot: containerRoot,
+    }
+    const lines = fs.readFileSync(file, "utf8").split("\n")
+    lines.forEach((line, index) => {
+      if (line.trim() === "") return
+      let message:
+        | { message_id: number; date: number; text?: string; caption?: string; from?: { is_bot?: boolean } }
+        | undefined
+      try {
+        message = (JSON.parse(line) as { update?: { message?: typeof message } }).update?.message
+      } catch (error) {
+        if (index === lines.length - 1) return
+        throw new Error(`recall docs index: ${file}:${index + 1} is not JSON`, { cause: error })
+      }
+      const text = message?.text ?? message?.caption
+      if (message === undefined || message.from?.is_bot !== false || text === undefined || text.trim() === "") return
+      const sourceId = projectDocumentationSourceId(
+        source.sourcePrefix,
+        containerRoot,
+        `telegram/${message.message_id}`,
+      )
+      track(source, sourceId, containerRoot)
+      if (docRowExists.get(sourceId) !== null) return
+      const day = new Date(message.date * 1000).toISOString().slice(0, 10)
+      upsertContent(
+        db,
+        "doc",
+        sourceId,
+        containerRoot,
+        `Operator Telegram ${message.message_id} · ${day}`,
+        text,
+        message.date * 1000,
+      )
+      count++
+    })
+    recordMtime(db, `mtime:doc:operator-telegram:${file}`, mtime)
   }
 
   function indexDir(source: ProjectDocumentationRoot, dir: string): void {
@@ -2034,6 +2099,7 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     }
     for (const file of source.files) indexOne(source, path.join(source.root, file), `docs/${file}`)
   }
+  if (discovered.containerRoot !== null) indexOperatorTelegram(discovered.containerRoot)
 
   // Incremental indexing used to leave deleted/moved docs searchable forever.
   // Reconcile only the scopes and prefixes this walk actually covered, after a complete walk.
