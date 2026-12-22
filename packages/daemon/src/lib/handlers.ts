@@ -1103,6 +1103,16 @@ function requesterCurrentName(ctx: TribeContext, messageId: string, storedSender
   return row.name
 }
 
+/** The requester of the caller's open ball `reply` names: a reply needs no `to`, because the daemon knows who asked. */
+function replyRequester(ctx: TribeContext, reply: unknown): string | undefined {
+  if (typeof reply !== "string") return undefined
+  const open = ctx.stmts.selectPendingForReplyRecipient.get({ $reply_id: reply, $recipient: ctx.getName() }) as {
+    sender: string
+    message_id: string
+  } | null
+  return open === null ? undefined : requesterCurrentName(ctx, open.message_id, open.sender)
+}
+
 function misaddressedReplyRefusal(
   ctx: TribeContext,
   sender: string,
@@ -1132,7 +1142,7 @@ function misaddressedReplyRefusal(
     })
   return (
     `tribe.send: delivery refused - this reply settles ${open.request_id} from ${requester}; ` +
-    `address it to ${requester} (to was ${to.join(", ")})` +
+    `address it to ${requester}, or leave to out and the daemon fills it in (CLI: tribe reply ${open.request_id} "<text>"; to was ${to.join(", ")})` +
     (hints.length === 0 ? "" : `; ${hints.join("; ")}`) +
     "; nothing was stored and the ball stays open"
   )
@@ -1143,9 +1153,15 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   // @km/tribe/15496-coordination-drift): every message type is delivered to
   // every session with no role gate. `assign` / `verdict` are ordinary
   // message types — coordination authority is an L3 concern, not a daemon one.
-  const recipients = normalizeRecipients(a.to)
+  const recipients = normalizeRecipients(a.to ?? replyRequester(ctx, a.reply))
   if (recipients === null) {
-    return jsonResult({ error: "tribe.send: invalid to - must be a non-empty string or array of non-empty strings" })
+    return jsonResult({
+      error:
+        "tribe.send: invalid to - must be a non-empty string or array of non-empty strings" +
+        (a.to === undefined && typeof a.reply === "string"
+          ? `; to may be left out only when reply names an open ball of yours, and ${a.reply} names none`
+          : ""),
+    })
   }
   // The MCP surface is where a model writes `type` by hand, so it is the ONE
   // place an unknown value can arrive; the CLI already refuses it
@@ -1168,7 +1184,10 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   // Every neighbouring argument refuses by name; so does this one
   // (@i/21-wire/34396-missing-message-throws-typeerror).
   if (typeof a.message !== "string") {
-    return jsonResult({ error: "tribe.send: invalid message - must be a string" })
+    const keys = Object.keys(a).filter((key) => a[key] !== undefined)
+    return jsonResult({
+      error: `tribe.send: invalid message - must be a string; the call carried ${keys.length === 0 ? "no keys" : keys.join(", ")}, so send the text as message`,
+    })
   }
   const truncation = sanitizeMessageWithReport(a.message)
   const sanitized = truncation.content
@@ -1305,16 +1324,19 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
         "or omit expires_in_ms to send a tracked message",
     })
   }
+  let ignoredExpiry: string | undefined
   if (expiresInMs !== undefined && !willTrack) {
     // The ref is matched exactly as it is stored, because only an exact ref makes this message a TAKING receipt.
     const ref = typeof a.ref === "string" ? a.ref : ""
     if (msgType !== "status" || ref === "" || typeof recipients !== "string" || recipients === "*") {
-      return jsonResult({
-        error:
-          "tribe.send: invalid options - expires_in_ms requires a tracked request, or a status + ref TAKING receipt " +
-          "on an open ball you own",
-      })
+      ignoredExpiry =
+        `expires_in_ms ignored: this ${msgType} opens no ball, and only a tracked request or a status + ref TAKING ` +
+        "receipt on an open ball you own takes a due"
+      expiresInMs = undefined
     }
+  }
+  if (expiresInMs !== undefined && !willTrack && typeof recipients === "string") {
+    const ref = typeof a.ref === "string" ? a.ref : ""
     if (replyId !== null) {
       return jsonResult({
         error:
@@ -1383,6 +1405,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
       expiresInMs,
       summary,
       summaryDerived,
+      ignoredExpiry,
       truncation,
       resolveRecipient,
       transport,
@@ -1494,6 +1517,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   })
   const warning = combineWarnings(
     maybeDerivedSummaryWarning(summaryDerived),
+    ignoredExpiry,
     maybeTruncationWarning(truncation),
     maybeProgressReplyNote(ctx, sender, msgType, replyId, a.ref as string | undefined),
     replyReport.warning,
@@ -1674,6 +1698,7 @@ function handleMultiSend(input: {
   expiresInMs: number | undefined
   summary: string
   summaryDerived: boolean
+  ignoredExpiry?: string
   truncation: SanitizedMessage
   resolveRecipient: (recipient: string, tracked: boolean) => DirectDeliveryResolution
   transport: OwnerTransportProjector
@@ -1692,27 +1717,55 @@ function handleMultiSend(input: {
     if (conflict !== null) return jsonResult({ error: conflict })
   }
   const explicitlyTracked = input.requestFlag || input.requestId !== null
-  const resolutions = resolveDirectRecipients(input.recipients, (recipient) =>
+  const {
+    resolved: resolutions,
+    refused,
+    misaddressed,
+  } = resolveDirectRecipients(input.recipients, (recipient) =>
     input.resolveRecipient(
       recipient,
       explicitlyTracked || (AUTO_TRACK_TYPES_SET.has(input.msgType) && recipient !== input.sender),
     ),
   )
-  if (!Array.isArray(resolutions)) {
+  const firstRefusal = misaddressed ?? (resolutions.length === 0 ? refused[0] : undefined)
+  if (firstRefusal !== undefined) {
+    const others = misaddressed === undefined ? refused.slice(1).map((entry) => entry.recipient) : []
+    const resolutionFailure = {
+      message: firstRefusal.message + (others.length === 0 ? "" : `; not delivered either: ${others.join(", ")}`),
+      detail: firstRefusal.detail,
+    }
     if (sharedRequestId !== null) {
       return trackedDeliveryFailure(input.ctx, {
         recipients: input.recipients,
-        reason: resolutions.message.replace(/^tribe\.send:\s*/u, ""),
-        detail: resolutions.detail,
+        reason: resolutionFailure.message.replace(/^tribe\.send:\s*/u, ""),
+        detail: resolutionFailure.detail,
         observedAt: input.observedAt,
         args: input.args,
         requestId: sharedRequestId,
       })
     }
     return jsonResult({
-      error: resolutions.message,
-      ...(resolutions.detail ? { detail: resolutions.detail } : {}),
+      error: resolutionFailure.message,
+      ...(resolutionFailure.detail ? { detail: resolutionFailure.detail } : {}),
     })
+  }
+  const delivered = resolutions.map((entry) => entry.recipient)
+  // A recipient a tracked list could not reach is the same delivery failure a whole-list refusal records.
+  if (sharedRequestId !== null && refused.length > 0) {
+    logEvent(
+      input.ctx,
+      "message.delivery-failed",
+      input.args.bead as string | undefined,
+      {
+        schema_version: 1,
+        recipients: refused.map((entry) => entry.recipient),
+        reason: refused.map((entry) => entry.message.replace(/^tribe\.send:\s*/u, "")).join("; "),
+        detail: refused.map((entry) => entry.detail ?? entry.message).join("; "),
+        observed_at: input.observedAt,
+        request_id: sharedRequestId,
+      },
+      { sender: input.sender, ref: input.args.ref as string | undefined, ts: input.observedAt },
+    )
   }
   const results = resolutions.map(({ recipient, resolution }) => {
     const recipientClassification =
@@ -1751,13 +1804,17 @@ function handleMultiSend(input: {
   const replyReport = committedReplyReport(
     input.ctx,
     input.sender,
-    input.recipients,
+    delivered,
     input.msgType === "response" || input.msgType === "verdict"
       ? aggregateReplyTracker(results, input.replyId)
       : undefined,
   )
   const warning = combineWarnings(
+    refused.length === 0
+      ? undefined
+      : `PARTIAL: not delivered to ${refused.map((entry) => entry.message.replace(/^tribe\.send:\s*(failed to deliver to\s*)?/u, "")).join("; ")}; delivered to ${delivered.join(", ")}`,
     maybeDerivedSummaryWarning(input.summaryDerived),
+    input.ignoredExpiry,
     maybeTruncationWarning(input.truncation),
     maybeProgressReplyNote(input.ctx, input.sender, input.msgType, input.replyId, input.args.ref as string | undefined),
     replyReport.warning,
@@ -1774,7 +1831,7 @@ function handleMultiSend(input: {
   )
   if (!allDeduplicated) {
     logEvent(input.ctx, `message.sent.${input.msgType}`, input.args.bead as string | undefined, {
-      to: input.recipients,
+      to: delivered,
       message_ids: results.map((result) => result.id),
       ...(sharedRequestId ? { request_id: sharedRequestId } : {}),
       deliveries,
@@ -1793,6 +1850,16 @@ function handleMultiSend(input: {
     summary: input.summary,
     ...(input.summaryDerived ? { summary_derived: true } : {}),
     ...truncationReport(input.truncation),
+    ...(refused.length === 0
+      ? {}
+      : {
+          partial: true,
+          not_delivered: refused.map((entry) => ({
+            recipient: entry.recipient,
+            reason: entry.message,
+            ...(entry.detail ? { detail: entry.detail } : {}),
+          })),
+        }),
     ...(warning ? { warning } : {}),
   })
 }
@@ -1939,7 +2006,8 @@ function trackedDeliveryFailure(
   })
 }
 
-interface DirectRecipientResolutionFailure {
+interface DirectRecipientRefusal {
+  readonly recipient: string
   readonly message: string
   readonly detail?: string
 }
@@ -1947,22 +2015,23 @@ interface DirectRecipientResolutionFailure {
 function resolveDirectRecipients(
   recipients: readonly string[],
   resolve: (recipient: string) => DirectDeliveryResolution,
-): ResolvedDirectRecipient[] | DirectRecipientResolutionFailure {
+): { resolved: ResolvedDirectRecipient[]; refused: DirectRecipientRefusal[]; misaddressed?: DirectRecipientRefusal } {
   const resolved: ResolvedDirectRecipient[] = []
+  const refused: DirectRecipientRefusal[] = []
   for (const recipient of recipients) {
     const resolution = resolve(recipient)
     if (resolution.status !== "accepted") {
       const shortReason = resolution.reason.startsWith("failed to deliver to")
         ? resolution.reason
         : `failed to deliver to ${recipient} - ${resolution.reason}`
-      return {
-        message: `tribe.send: ${shortReason}`,
-        detail: resolution.detail,
-      }
+      const refusal = { recipient, message: `tribe.send: ${shortReason}`, detail: resolution.detail }
+      if (resolution.status !== "unresolved") return { resolved: [], refused: [], misaddressed: refusal }
+      refused.push(refusal)
+      continue
     }
     resolved.push({ recipient, resolution })
   }
-  return resolved
+  return { resolved, refused }
 }
 
 function persistDeadLetter(
@@ -2168,7 +2237,10 @@ function maybeProgressReplyNote(
     $recipient: owner,
   }) as { request_id: string } | null
   if (open !== null) {
-    return `${type} does not settle ball ${reply}; it stays open (settle it with --type response or verdict)` + tail
+    return (
+      `${type} leaves ball ${reply} open; to settle it: tribe taking ${reply} (or --type response --reply ${reply})` +
+      tail
+    )
   }
   const cause = pendingCloseCause(ctx, reply, owner)
   if (cause.kind === "never-tracked") {

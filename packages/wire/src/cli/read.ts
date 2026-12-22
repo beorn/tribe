@@ -6,7 +6,13 @@ import { constants as osConstants } from "node:os"
 import { parseMembersObservation, type MemberObservation } from "../lib/member-observation.ts"
 import { inspect } from "node:util"
 import { Command, int } from "@silvery/commander"
-import { cliOption, visibleCliProjectionForMcp } from "../command-descriptors.ts"
+import {
+  cliOption,
+  JSON_TO_FILE_DESCRIPTION,
+  JSON_TO_FILE_FLAGS,
+  visibleCliProjectionForMcp,
+} from "../command-descriptors.ts"
+import { registerProjection } from "./projection.ts"
 import {
   DEFAULT_INBOX_WAIT_TIMEOUT_MS,
   DEFAULT_INBOX_WAIT_READINESS_MS,
@@ -469,13 +475,15 @@ function parseCommaList(value: string | undefined): string[] | undefined {
     .filter((entry) => entry.length > 0)
 }
 
-/**
- * 28909 — one shared definition for the file-output flag on the one-shot reads
- * (fetch, pending, inbox), whose stdout the harness truncates at 69,632 bytes.
- */
-const JSON_TO_FILE_FLAG = "--json-to-file <path>"
-const JSON_TO_FILE_DESCRIPTION =
-  "Write the full JSON result to PATH and print only a one-line summary (row count, cursor, path) instead of the payload"
+function snapshotOnly(flag: string, does: string): (value: string) => string {
+  return (value) => {
+    if (value === "false") return value
+    console.error(
+      `tribe fetch: ${flag} ${value} refused - this snapshot ${does}; read your mailbox with tribe inbox --consume`,
+    )
+    process.exit(2)
+  }
+}
 
 /** The rows a `tribe fetch` result carries (28909): its chronological event window. */
 function fetchRowCount(payload: object): number {
@@ -923,11 +931,13 @@ async function cmdLog(
  * with an error so the bad arg is loud.
  */
 function parseStaleMs(spec: string): number | undefined {
-  const match = spec.match(/^(\d+)([smh])$/)
+  const match = spec.match(/^(\d+)(ms|[smh])$/)
   if (!match) return undefined
   const n = Number(match[1])
   if (!Number.isFinite(n) || n < 0) return undefined
   switch (match[2]) {
+    case "ms":
+      return n
     case "s":
       return n * 1000
     case "m":
@@ -2388,7 +2398,11 @@ export function formatInboxStatus(result: InboxStatusSummary): string {
   const owed = result.owed_count
   const oldestOwedMin = result.oldest_owed ? ` (oldest ${Math.floor(result.oldest_owed.age_ms / 60_000)}min)` : ""
   const owedPart =
-    owed === undefined ? "owed unknown (this daemon sends no owed_count)" : owed === 0 ? "nothing owed" : `${owed} owed${oldestOwedMin}`
+    owed === undefined
+      ? "owed unknown (this daemon sends no owed_count)"
+      : owed === 0
+        ? "nothing owed"
+        : `${owed} owed${oldestOwedMin}`
   const unreadPart = n === 0 ? "nothing unread" : `${n} unread (oldest ${result.oldest_unread_age_min}min)`
   const attention = `${result.session}: ${owedPart}; ${unreadPart}.`
   const count = result.open_request_status_count
@@ -3390,27 +3404,15 @@ export function registerReadCommands(
     .option("-a, --all", "Include historical (disconnected) sessions")
     .action((opts: { all?: boolean }) => void cmdSessions(!!opts.all))
 
-  const membersAll = cliOption(MEMBERS_CLI, "all")
-  const membersJson = cliOption(MEMBERS_CLI, "json")
-  program
-    .command(MEMBERS_CLI.name)
-    .description(MEMBERS_CLI.description)
-    .option(membersAll.flags, membersAll.description)
-    .option(membersJson.flags, membersJson.description)
-    .action((opts: { all?: boolean }) => cmdMembers(!!opts.all))
+  registerProjection(program.command(MEMBERS_CLI.name).description(MEMBERS_CLI.description), MEMBERS_CLI).action(
+    (opts: { all?: boolean }) => cmdMembers(!!opts.all),
+  )
 
-  const fetchIds = cliOption(FETCH_CLI, "ids")
-  const fetchTopics = cliOption(FETCH_CLI, "topics")
-  const fetchSince = cliOption(FETCH_CLI, "since")
-  const fetchBefore = cliOption(FETCH_CLI, "before")
-  const fetchWith = cliOption(FETCH_CLI, "with")
-  const fetchFrom = cliOption(FETCH_CLI, "from")
-  const fetchTo = cliOption(FETCH_CLI, "to")
-  const fetchLimit = cliOption(FETCH_CLI, "limit")
-  const fetchJson = cliOption(FETCH_CLI, "json")
-  program
-    .command(FETCH_CLI.name)
-    .description(FETCH_CLI.description)
+  registerProjection(program.command(FETCH_CLI.name).description(FETCH_CLI.description), FETCH_CLI, {
+    limit: int,
+    receipt: snapshotOnly("--receipt", "records no receipt"),
+    advance: snapshotOnly("--advance", "never moves your cursor"),
+  })
     .addHelpText(
       "after",
       "\nHistory pages:\n" +
@@ -3424,16 +3426,6 @@ export function registerReadCommands(
         "  history queries (--from/--with/--since/--before/--topics) do not acknowledge your inbox. Before a new wait,\n" +
         "  read your mailbox with inbox --consume --json (or default MCP fetch, receipt on).\n",
     )
-    .option(fetchIds.flags, fetchIds.description)
-    .option(fetchTopics.flags, fetchTopics.description)
-    .option(fetchSince.flags, fetchSince.description)
-    .option(fetchBefore.flags, fetchBefore.description)
-    .option(fetchWith.flags, fetchWith.description)
-    .option(fetchFrom.flags, fetchFrom.description)
-    .option(fetchTo.flags, fetchTo.description)
-    .option(fetchLimit.flags, fetchLimit.description, int)
-    .option(fetchJson.flags, fetchJson.description)
-    .option(JSON_TO_FILE_FLAG, JSON_TO_FILE_DESCRIPTION)
     .action(
       async (opts: {
         ids?: string
@@ -3449,19 +3441,7 @@ export function registerReadCommands(
       }) => cmdFetch(opts),
     )
 
-  const pendingOwner = cliOption(PENDING_CLI, "owner")
-  const pendingAll = cliOption(PENDING_CLI, "all")
-  const pendingJson = cliOption(PENDING_CLI, "json")
-  const pendingExpired = cliOption(PENDING_CLI, "expired")
-  const pendingOwed = cliOption(PENDING_CLI, "owed")
-  const pendingStale = cliOption(PENDING_CLI, "stale")
-  const pendingClose = cliOption(PENDING_CLI, "close")
-  const pendingClaim = cliOption(PENDING_CLI, "claim")
-  const pendingUnclaim = cliOption(PENDING_CLI, "unclaim")
-  const pendingEvidence = cliOption(PENDING_CLI, "evidence")
-  program
-    .command(PENDING_CLI.name)
-    .description(PENDING_CLI.description)
+  registerProjection(program.command(PENDING_CLI.name).description(PENDING_CLI.description), PENDING_CLI)
     // 27235: a documented exit-code contract. Every non-zero path above prints its cause first; this
     // footer is what a caller reads before deciding whether non-zero means "failure" or "finding".
     .addHelpText(
@@ -3471,31 +3451,36 @@ export function registerReadCommands(
         "  2  the daemon refused or returned an unusable snapshot; the reason is on stderr\n" +
         "  1  the JSON payload could not be written\n",
     )
-    .option(pendingAll.flags, pendingAll.description)
-    .option(pendingJson.flags, pendingJson.description)
-    .option(pendingExpired.flags, pendingExpired.description)
-    .option(pendingOwed.flags, pendingOwed.description)
-    .option(pendingOwner.flags, pendingOwner.description)
-    .option(pendingStale.flags, pendingStale.description)
-    .option(pendingClose.flags, pendingClose.description)
-    .option(pendingClaim.flags, pendingClaim.description)
-    .option(pendingUnclaim.flags, pendingUnclaim.description)
-    .option(pendingEvidence.flags, pendingEvidence.description)
-    .option(JSON_TO_FILE_FLAG, JSON_TO_FILE_DESCRIPTION)
     .action(
-      async (opts: {
+      async (raw: {
         all?: boolean
         expired?: boolean
         owed?: boolean
         json?: boolean
         owner?: string
         stale?: string
+        staleMs?: string
         close?: string
         evidence?: string
+        closeEvidence?: string
         jsonToFile?: string
         claim?: string
         unclaim?: string
       }) => {
+        for (const [flag, alias, a, b] of [
+          ["--stale", "--stale-ms", raw.stale, raw.staleMs],
+          ["--evidence", "--close-evidence", raw.evidence, raw.closeEvidence],
+        ] as const) {
+          if (a !== undefined && b !== undefined) {
+            console.error(`tribe pending: ${flag} and ${alias} are one option; give one`)
+            process.exit(2)
+          }
+        }
+        const opts = {
+          ...raw,
+          stale: raw.stale ?? (raw.staleMs === undefined ? undefined : `${raw.staleMs}ms`),
+          evidence: raw.evidence ?? raw.closeEvidence,
+        }
         if (
           opts.evidence !== undefined &&
           (!opts.close || opts.all || opts.expired || opts.owed || opts.stale !== undefined)
@@ -3511,7 +3496,7 @@ export function registerReadCommands(
           console.error(`tribe pending: bad --stale '${opts.stale}' (expected NNs|NNm|NNh)`)
           process.exit(2)
         }
-        if (opts.close && pendingClose.requires?.includes("owner") && !opts.owner) {
+        if (opts.close && cliOption(PENDING_CLI, "close").requires?.includes("owner") && !opts.owner) {
           console.error(
             "tribe pending: --close requires --owner because one-shot CLI callers are not a registered session",
           )
@@ -3603,7 +3588,7 @@ export function registerReadCommands(
     .option("--json", "Emit the canonical machine-readable attention projection")
     .option("--peek", "Inspect without consuming: rows stay actionable and this read does not count as your read")
     .option("--consume", "Read and acknowledge the inbox; --peek takes precedence")
-    .option(JSON_TO_FILE_FLAG, JSON_TO_FILE_DESCRIPTION)
+    .option(JSON_TO_FILE_FLAGS, JSON_TO_FILE_DESCRIPTION)
     .action(
       async (opts: { limit?: number; json?: boolean; peek?: boolean; consume?: boolean; jsonToFile?: string }) => {
         try {
@@ -3659,45 +3644,41 @@ export function registerReadCommands(
     .option("--json", "Emit machine-readable JSON (for hooks)")
     .action((opts: { json?: boolean }) => cmdTurnEnded(opts))
 
+  registerProjection(
+    program.command(INBOX_WAIT_CLI.name).description(INBOX_WAIT_CLI.description),
+    INBOX_WAIT_CLI,
+  ).action(
+    async (opts: {
+      session?: string
+      timeout?: string
+      timeoutMs?: string
+      wakeOnCorrelatedReply?: boolean
+      json?: boolean
+    }) => {
+      const selected = opts.timeoutMs ?? opts.timeout
+      const timeoutMs = selected === undefined ? undefined : parseDurationMs(selected, opts.timeoutMs !== undefined)
+      if (selected !== undefined && timeoutMs === undefined) {
+        console.error(
+          `tribe inbox-wait: bad ${opts.timeoutMs !== undefined ? "--timeout-ms" : "--timeout"} '${selected}' (expected integer milliseconds${opts.timeoutMs !== undefined ? "" : " or NNs|NNm|NNh"})`,
+        )
+        process.exit(2)
+      }
+      await cmdInboxWait({
+        session: opts.session,
+        timeoutMs,
+        wakeOnCorrelatedReply: opts.wakeOnCorrelatedReply,
+        json: opts.json,
+        clock,
+      })
+    },
+  )
+
+  // `wait` is inbox-wait's alias with its own defaults and one extra flag, so it reads the same rows by hand.
   const inboxWaitSession = cliOption(INBOX_WAIT_CLI, "session")
   const inboxWaitTimeout = cliOption(INBOX_WAIT_CLI, "timeout")
   const inboxWaitTimeoutMs = cliOption(INBOX_WAIT_CLI, "timeout-ms")
   const inboxWaitWakeOnCorrelatedReply = cliOption(INBOX_WAIT_CLI, "wake-on-correlated-reply")
   const inboxWaitJson = cliOption(INBOX_WAIT_CLI, "json")
-  program
-    .command(INBOX_WAIT_CLI.name)
-    .description(INBOX_WAIT_CLI.description)
-    .option(inboxWaitSession.flags, inboxWaitSession.description, inboxWaitSession.default)
-    .option(inboxWaitTimeout.flags, inboxWaitTimeout.description, inboxWaitTimeout.default)
-    .option(inboxWaitTimeoutMs.flags, inboxWaitTimeoutMs.description)
-    .option(inboxWaitWakeOnCorrelatedReply.flags, inboxWaitWakeOnCorrelatedReply.description)
-    .option(inboxWaitJson.flags, inboxWaitJson.description)
-    .action(
-      async (opts: {
-        session?: string
-        timeout?: string
-        timeoutMs?: string
-        wakeOnCorrelatedReply?: boolean
-        json?: boolean
-      }) => {
-        const selected = opts.timeoutMs ?? opts.timeout
-        const timeoutMs = selected === undefined ? undefined : parseDurationMs(selected, opts.timeoutMs !== undefined)
-        if (selected !== undefined && timeoutMs === undefined) {
-          console.error(
-            `tribe inbox-wait: bad ${opts.timeoutMs !== undefined ? "--timeout-ms" : "--timeout"} '${selected}' (expected integer milliseconds${opts.timeoutMs !== undefined ? "" : " or NNs|NNm|NNh"})`,
-          )
-          process.exit(2)
-        }
-        await cmdInboxWait({
-          session: opts.session,
-          timeoutMs,
-          wakeOnCorrelatedReply: opts.wakeOnCorrelatedReply,
-          json: opts.json,
-          clock,
-        })
-      },
-    )
-
   program
     .command("wait")
     .description(
@@ -3742,20 +3723,9 @@ export function registerReadCommands(
       },
     )
 
-  const repairSession = cliOption(REPAIR_CLI, "session")
-  const repairInboxCursor = cliOption(REPAIR_CLI, "inbox-cursor")
-  const repairReapStaleTransports = cliOption(REPAIR_CLI, "reap-stale-transports")
-  const repairDryRun = cliOption(REPAIR_CLI, "dry-run")
-  const repairJson = cliOption(REPAIR_CLI, "json")
-  program
-    .command(REPAIR_CLI.name)
-    .description(REPAIR_CLI.description)
-    .option(repairSession.flags, repairSession.description, repairSession.default)
-    .option(repairInboxCursor.flags, repairInboxCursor.description)
-    .option(repairReapStaleTransports.flags, repairReapStaleTransports.description)
-    .option(repairDryRun.flags, repairDryRun.description)
-    .option(repairJson.flags, repairJson.description)
-    .action((opts: RepairCliOptions) => cmdRepair(opts))
+  registerProjection(program.command(REPAIR_CLI.name).description(REPAIR_CLI.description), REPAIR_CLI).action(
+    (opts: RepairCliOptions) => cmdRepair(opts),
+  )
 
   program
     .command("restart")

@@ -38,7 +38,12 @@ describe("generic direct-message delivery resolution", () => {
     const live = ["@chief", "@cto", "@dev/1", "@dev/review-adhoc5"]
     expect(nearestLiveName("review-adhoc5", live)).toBe("@dev/review-adhoc5")
     expect(nearestLiveName("@review-adhoc5", live)).toBe("@dev/review-adhoc5")
-    expect(nearestLiveName("@chef", live)).toBe("@chief")
+    expect(nearestLiveName("@dev/revew-adhoc5", live)).toBe("@dev/review-adhoc5")
+    expect(nearestLiveName("@chef", live)).toBeUndefined()
+    expect(nearestLiveName("@cpo", live)).toBeUndefined()
+    expect(nearestLiveName("@cto/hightea", ["@cpo/hightea"])).toBeUndefined()
+    expect(nearestLiveName("@dev/14", live)).toBeUndefined()
+    expect(nearestLiveName("@hightea", ["@cpo/hightea", "@cto/hightea"])).toBeUndefined()
     expect(nearestLiveName("@ci", live)).toBeUndefined()
     expect(nearestLiveName("@never-seen", live)).toBeUndefined()
   })

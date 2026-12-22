@@ -147,8 +147,10 @@ export function parseDeliveryFallbackPolicy(raw: string | undefined): DeliveryFa
 /**
  * The live name a refused recipient most likely meant, for the refusal's hint (25807 row 1): "review-adhoc5" means
  * "@dev/review-adhoc5". A live name whose trailing path segments equal the recipient wins, fewest segments first;
- * otherwise the nearest within a few edits, scaled so a two-letter name never borrows a neighbour. Undefined when
- * nothing is that close, because a guess from further away sends the author to the wrong seat.
+ * otherwise the nearest within a few edits, scaled so a two-letter name never borrows a neighbour, and only inside the
+ * recipient's own role, never from one numbered seat to another (#47392 c): @cto is one edit from @cpo and @dev/14 one
+ * from @dev/1, and each is someone else. Undefined when nothing qualifies, because a wrong guess sends the author to
+ * the wrong seat.
  */
 export function nearestLiveName(recipient: string, liveNames: Iterable<string>): string | undefined {
   const bare = (name: string): string => name.replace(/^@/, "")
@@ -158,11 +160,17 @@ export function nearestLiveName(recipient: string, liveNames: Iterable<string>):
   const bySegments = live
     .filter((name) => bare(name) === wanted || bare(name).endsWith(`/${wanted}`))
     .sort((a, b) => a.split("/").length - b.split("/").length)
+  const fewest = bySegments.filter((name) => name.split("/").length === bySegments[0]?.split("/").length)
+  if (fewest.length > 1) return undefined
   if (bySegments[0] !== undefined) return bySegments[0]
   const reach = Math.min(2, Math.floor(wanted.length / 3))
+  const [wantedRole, ...wantedSeat] = wanted.split("/")
+  const numbered = (seat: string[]): boolean => /^\d+$/.test(seat.join("/"))
   let nearest: string | undefined
   let nearestDistance = reach + 1
   for (const name of live) {
+    const [role, ...seat] = bare(name).split("/")
+    if (role !== wantedRole || (numbered(seat) && numbered(wantedSeat))) continue
     const distance = editDistance(bare(name), wanted)
     if (distance < nearestDistance) {
       nearest = name
