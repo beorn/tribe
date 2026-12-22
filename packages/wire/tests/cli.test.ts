@@ -1485,7 +1485,7 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       }
 
       expect(code).toBe(0)
-      expect(logged.join("\n")).toMatch(/1 unanswered actionable item/)
+      expect(logged.join("\n")).toMatch(/1 unread/)
       expect(outageBegan).toBe(true)
       expect(serverRestarted).toBe(true)
       const virtualElapsed = virtualNow - clockStartedAt
