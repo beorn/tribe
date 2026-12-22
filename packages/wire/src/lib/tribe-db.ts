@@ -9,6 +9,7 @@ import { homedir } from "node:os"
 
 export function resolveTribeDbPathReadonly(env: NodeJS.ProcessEnv = process.env): string {
   if (env.TRIBE_DB !== undefined && env.TRIBE_DB !== "") return env.TRIBE_DB
-  const xdgData = env.XDG_DATA_HOME !== undefined && env.XDG_DATA_HOME !== "" ? env.XDG_DATA_HOME : join(homedir(), ".local", "share")
+  const home = env.HOME !== undefined && env.HOME !== "" ? env.HOME : homedir()
+  const xdgData = env.XDG_DATA_HOME !== undefined && env.XDG_DATA_HOME !== "" ? env.XDG_DATA_HOME : join(home, ".local", "share")
   return join(xdgData, "tribe", "tribe.db")
 }
