@@ -43,11 +43,6 @@ export type DeliveryGapReason =
   | "none"
   | "unreadable"
   | "schema"
-  /**
-   * #28283 - a save of this window could not be written, so the durable copy was
-   * behind memory. Set in memory by the adapter at the failed save and carried by
-   * the next save that lands.
-   */
   | "write"
 
 export type DeliveryLedgerCoverage = {
@@ -212,7 +207,7 @@ function parsePendingBallSummary(value: unknown): PendingBallSummaryState | null
  * #37430 - a lenient read of the failed-wake list. The field is optional (an
  * older v2 file has none), and a malformed ENTRY is dropped rather than making
  * the whole window a schema gap: these rows are diagnostics, and losing one
- * costs a name, never a forwarded id.
+ * costs a name, never a delivery count.
  */
 function parseWakeFailures(value: unknown): DeliveryWakeFailure[] {
   if (!Array.isArray(value)) return []
@@ -229,11 +224,6 @@ function parseWakeFailures(value: unknown): DeliveryWakeFailure[] {
   return failures
 }
 
-/**
- * #37430 - append one failed hosted wake, newest first and capped. The caller
- * persists the returned state through the same atomic save as the ids, so
- * a failure and the window it belongs to are one write.
- */
 function parseWakeQueued(value: unknown): DeliveryWakeQueued[] {
   return parseWakeFailures(value)
 }
@@ -406,10 +396,6 @@ export function openDeliveryLedgerWindow(input: {
   now: number
 }): DeliveryLedgerState {
   const { existing: loaded, coverage: loadedCoverage, pane, now } = input
-  // #28376 — a file whose recorded owner is another persona is a LOST window,
-  // never an adopted one: it is ignored here, and its gap is NAMED rather than
-  // reading as this pane's clean start. Nothing is deleted: the file still
-  // belongs to the owner it records.
   const existing = deliveryLedgerOwnerMismatch(loaded, pane) ? null : loaded
   const coverage: DeliveryLedgerCoverage =
     existing === null && loaded !== null ? { gap: true, gapReason: "schema" } : loadedCoverage
@@ -428,8 +414,6 @@ export function openDeliveryLedgerWindow(input: {
       windowStartMs: now,
       updatedAtMs: now,
       ids: existing.ids,
-      // The summary throttle is orthogonal to the 4h window: carry its
-      // fingerprint across a roll so a roll does not re-present an unchanged line.
       pendingBallSummary: existing.pendingBallSummary,
       // #37430 - a failed wake is evidence for the NEXT window too: the row is
       // still unread, so dropping the record at the 4h roll would hide exactly

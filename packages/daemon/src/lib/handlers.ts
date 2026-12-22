@@ -918,7 +918,7 @@ function activeBroadcastRecipients(ctx: TribeContext, answerableNames: ReadonlyS
 }
 
 /**
- * F23 (@cto 4da05ac8 + GO amendment): the actionable send types, whose body must therefore carry the ask
+ * F23 (@cto 4da05ac8 + GO amendment): the send types that owe an answer, whose body must therefore carry the ask
  * itself. A request, assign, query or verdict whose body is shorter than {@link ANSWER_OWING_MIN_BODY} while its
  * summary is longer is refused by name: the summary is what the recipient sees first, the body is what they act on,
  * and an empty body leaves the ball with no statement of what is asked.

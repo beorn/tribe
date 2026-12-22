@@ -1717,8 +1717,6 @@ import { createTranscriptSlugSync } from "./lib/transcript-slug-sync.ts"
 {
   const transcriptPath = resolveTranscriptPath(CLAUDE_SESSION_ID)
   if (transcriptPath) {
-    // wire-rename-refuse (@cto 5d2291ef item c): this adapter cannot know whether its session is verified, so the call
-    // stays; a refusal is logged once per slug and the name changes only after the daemon applied the rename.
     const checkSlug = createTranscriptSlugSync({
       readSlug: () => readTranscriptSlug(transcriptPath),
       currentName: () => myName,
@@ -1844,9 +1842,6 @@ let pendingBallSummaryPreviewWarned = false
 // never-delivered recovery row read `replay:true` (see createForwardedAttentionTracker).
 const forwardedAttention = createForwardedAttentionTracker()
 
-// #27459 — the per-pane delivery ledger (@cto 9a077460) under habitat kpi state:
-// the durable half of the forwarded-id record, the summary throttle and the
-// hosted-wake records.
 let deliveryLedgerFilePath: string | null = null
 let deliveryLedgerState: DeliveryLedgerState | null = null
 let deliveryLedgerReady = false
@@ -1856,16 +1851,9 @@ function ensureDeliveryLedger(now: number): void {
   const pane = myName !== "" ? myName : process.env[TRIBE_NAME_ENV]?.trim() || "@unknown"
   const resume = resumeDeliveryLedger({ pane, env: process.env })
   if (resume === null) {
-    // No habitat kpi root and no override: track in memory only, and never invent
-    // a $HOME location (25231). Only durability is off.
     deliveryLedgerReady = true
     return
   }
-  // #28376 — the persisted `pane` is the ledger's OWNER and the file name is a
-  // hint at best: the pre-fix key sanitized `/` to `_`, so two distinct valid
-  // personas (`@dev/6`, `@dev_6`) named ONE file and the second resumed the
-  // first's forwarded ids. A window recorded for another persona is ignored with
-  // one line and never resumed.
   if (resume.foreign !== null) {
     log.warn?.(
       `Tribe delivery ledger ${resume.foreign.path} records owner ${resume.foreign.owner}, not ${pane}; ignoring it (28376).`,
@@ -1909,10 +1897,6 @@ function persistDeliveryLedger(now: number): void {
   } catch (err) {
     // NO SILENT ERRORS: a ledger we could not persist must not read as clean.
     const message = err instanceof Error ? err.message : String(err)
-    // #28283 - the failed write leaves a HOLE in this window's durability: a
-    // restart resumes the last file that landed, so everything recorded between
-    // that write and this one is gone with no signal on disk. Mark THIS window a
-    // gap in memory and carry it, so the next save that lands says so.
     deliveryLedgerState = {
       ...deliveryLedgerState,
       coverage: { ...deliveryLedgerState.coverage, gap: true, gapReason: "write" },
@@ -1921,14 +1905,6 @@ function persistDeliveryLedger(now: number): void {
   }
 }
 
-/**
- * #37430 - the durable half of a failed hosted wake. The stderr line stays (a
- * test and any attached terminal still see it), but a hosted seat's MCP launch
- * leaves that pipe with no reader; this writes the same row id and cause into
- * the per-pane ledger `tribe health` reads. No kpi root means no durable
- * home (25231): the stderr line is then the only record, and the report says so
- * by showing no failure rows, never an invented zero.
- */
 function recordHostedWakeQueued(rowId: string, cause: string): void {
   const now = Date.now()
   ensureDeliveryLedger(now)
@@ -2004,10 +1980,6 @@ function drainDaemonInbox(): void {
           try {
             if (!(await forwardFetchedEvent(event))) continue
           } catch (error) {
-            // #28378 — a REJECTED channel notification is not a completed
-            // handoff: it must not enter the forwarded-id record or the durable
-            // ledger, and the next drain must be free to forward the same row
-            // again. The cause is surfaced, not swallowed.
             log.warn?.(
               `tribe drain: channel notification for ${eventId ?? "a row"} was rejected and is not recorded as delivered; it can be forwarded again next drain: ${errorMessage(error)}`,
             )
@@ -2055,11 +2027,6 @@ function drainDaemonInbox(): void {
         const events = (result?.events ?? []).filter(
           (event) => isForwardableRow(event) && (!event.id || !attentionIds.has(event.id)),
         )
-        // #27459 - the ambient events path is the SAME pane inbox as attention.
-        // A notify recovered from the mailbox cursor re-appears on every
-        // receipt:false drain; it obeys the one forwarded-id record too. The
-        // filter runs BEFORE the age/count cap, and a row with no id fails open
-        // (never withheld).
         const freshEvents = events.filter((event) => !forwardedAttention.has(event.id ? String(event.id) : undefined))
         const { forward, skippedOld, capped } = selectReplayEvents(freshEvents, { now: Date.now() })
         for (const event of forward) {
@@ -2075,8 +2042,6 @@ function drainDaemonInbox(): void {
           try {
             if (!(await forwardFetchedEvent(event))) continue
           } catch (error) {
-            // #28378 — same rule on the ambient path: no completed handoff, no
-            // record; the row stays deliverable and the cause is loud.
             log.warn?.(
               `tribe drain: channel notification for ${eventId ?? "a row"} was rejected and is not recorded as delivered; it can be forwarded again next drain: ${errorMessage(error)}`,
             )

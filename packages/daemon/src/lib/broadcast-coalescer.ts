@@ -73,7 +73,6 @@ type Queue = {
   events: PendingBroadcast[]
   /** #38676 retry timer for a failed write. */
   timer: TimerHandle | null
-  /** #41281 batch window: opens on the first event and never moves. */
   batchTimer: TimerHandle | null
 }
 

@@ -3266,8 +3266,6 @@ process.exit(6);\n`,
     expect(channelText().filter((line) => line.includes("FRESH-ROW"))).toHaveLength(1)
   })
 
-  // #27459 — two wakes of the same two attention rows: the handed ids are
-  // persisted under the kpi dir so a restart does not forward them again.
   it("persists the handed ids to the per-pane ledger across two drains (#27459)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const recentTs = new Date().toISOString()
@@ -3314,11 +3312,6 @@ process.exit(6);\n`,
     expect([...ledger.ids].sort()).toEqual(["count-row-a", "count-row-b"])
   })
 
-  // #28283 — a save that FAILS must not leave a window that later reads as
-  // clean. Driven through the real adapter: the ledger file's directory
-  // is made read-only to fail the write, then restored, and the write that finally
-  // lands must carry the gap. The failure must also be logged, not
-  // swallowed — the "loud" half of the acceptance.
   it("marks the window a gap when a ledger save fails, so it never reads as clean (#28283)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const recentTs = new Date().toISOString()
@@ -3381,13 +3374,6 @@ process.exit(6);\n`,
     expect(landed?.coverage.gapReason).toBe("write")
   })
 
-  // #28378 — a channel notification the host transport REJECTED is not a
-  // completed handoff. The failed row must not enter the forwarded-id record,
-  // or the durable ledger; the next healthy drain must be
-  // able to forward the same row again; and the transport's cause must reach
-  // the adapter log rather than being swallowed. The reviewed reproduction
-  // injected exactly this rejection at the SDK transport boundary, so the
-  // fixture patches that one seam and imports the real adapter unchanged.
   it("does not record a rejected channel notification as delivered, retries it, and surfaces the cause (#28378)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const ledgerPath = join(tmpDir, "fault-ledger.json")
@@ -3472,9 +3458,6 @@ process.exit(6);\n`,
     expect([...afterRetry.ids].sort()).toEqual([faultRow.id, controlRow.id].sort())
   })
 
-  // #27459 REVISE (@dev/11): a restart RESUMES the in-flight 4h window. A file
-  // from an older adapter still carries delivery counters: they are ignored, and
-  // its ids and wake failures survive the first persist.
   it("resumes an older adapter's window with its ids and wake failures (#27459 REVISE)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const ledgerPath = join(tmpDir, "tribe-delivery-v2-@agent%2Ftest.json")
@@ -3553,7 +3536,7 @@ process.exit(6);\n`,
   })
 
   // @failure A foreign owner at the current filename suppresses unseen handoffs.
-  // @level l3 @consumer adapter delivery
+  // @level l3 @consumer adapter delivery and four-hour report
   // The first persona rejects a foreign v2 window with a named gap; the second
   // resumes its own v2 window and suppresses an already delivered row.
   it("keeps two colliding personas on separate delivery windows through the real adapter (#28376)", async () => {
@@ -3717,9 +3700,6 @@ process.exit(6);\n`,
     expect(ledgerOf(v2Dev6).pane).toBe("@dev_6")
   })
 
-  // #27459 - the ambient `events` path is the same pane inbox as attention: a
-  // notify recovered from the mailbox cursor must obey the one forwarded-id
-  // record, and both paths must feed the ledger.
   it("hands off an ambient event row once across drains, records it, and still forwards a new row (#27459)", async () => {
     const socketPath = join(tmpDir, "tribe.sock")
     const recentTs = new Date().toISOString()
