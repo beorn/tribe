@@ -4,7 +4,6 @@
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs"
-import { homedir } from "node:os"
 import { join } from "node:path"
 import type { Socket } from "node:net"
 
@@ -106,12 +105,8 @@ export async function readPeerPid(socket: Socket): Promise<PeerPidResult> {
   return { ok: true, pid }
 }
 
-/** Read-only tribe.db path. Does not create directories or migrate. */
-export function resolveDbPathReadonly(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.TRIBE_DB) return env.TRIBE_DB
-  const xdgData = env.XDG_DATA_HOME ?? join(env.HOME ?? homedir(), ".local/share")
-  return join(xdgData, "tribe", "tribe.db")
-}
+/** Read-only tribe.db path (one owner, `lib/tribe-db`); kept exported for this module's callers. */
+export { resolveTribeDbPathReadonly as resolveDbPathReadonly } from "./lib/tribe-db.ts"
 
 function readProcFile(
   procRoot: string,
