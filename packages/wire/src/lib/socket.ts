@@ -131,7 +131,7 @@ export {
   makeRequest,
   makeResponse,
 } from "../rpc.ts"
-export { resolvePeerSocketPath, resolveSocketPath } from "../paths.ts"
+export { resolveSocketPath } from "../paths.ts"
 
 export type { DaemonCallOpts, DaemonClient } from "../client.ts"
 export type { JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse } from "../rpc.ts"

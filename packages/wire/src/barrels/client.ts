@@ -37,7 +37,7 @@ export type { DaemonCallOutcome, WithDaemonCallOpts } from "../util.ts"
 export { withDaemonCall } from "../util.ts"
 
 // Socket path discovery
-export { resolvePeerSocketPath, resolveSocketPath } from "../paths.ts"
+export { resolveSocketPath } from "../paths.ts"
 
 // Launch registration
 export { connectTribeLaunch } from "../launch-registration.ts"

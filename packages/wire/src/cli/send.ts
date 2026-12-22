@@ -160,8 +160,6 @@ type SendPayloadInput = {
   fanout?: Fanout
   expiresInMs?: number
   solicitation?: boolean
-  /** Verbose output on refusal or delivery failure. */
-  verbose?: boolean
   /** CLI control only; never forwarded to the daemon payload. */
   json?: boolean
 }
@@ -1184,7 +1182,7 @@ async function cmdRetro(opts: { since?: string; format: string; db?: string }): 
 async function cmdReply(
   requestId: string,
   messageWords: string[],
-  opts: { summary?: string; verbose?: boolean },
+  opts: { summary?: string },
 ): Promise<void> {
   const message = messageWords.join(" ")
   if (message.trim().length === 0) {
@@ -1212,14 +1210,13 @@ async function cmdReply(
     type: "response",
     reply: resolved.id,
     summary: summary.length > 0 ? summary : undefined,
-    verbose: opts.verbose,
   })
 }
 
 async function cmdTaking(
   requestId: string,
   messageWords: string[] | undefined,
-  opts: { summary?: string; verbose?: boolean },
+  opts: { summary?: string },
 ): Promise<void> {
   const message = messageWords && messageWords.length > 0 ? messageWords.join(" ") : "TAKING"
   const caller = await resolveCallerNameHint()
@@ -1243,7 +1240,6 @@ async function cmdTaking(
     type: "status",
     ref: resolved.id,
     summary: summary.length > 0 ? summary : "TAKING",
-    verbose: opts.verbose,
   })
 }
 
@@ -1312,7 +1308,6 @@ export function registerSendCommands(program: Command): void {
   const sendFanout = cliOption(SEND_CLI, "fanout")
   const sendExpiresInMs = cliOption(SEND_CLI, "expires-in-ms")
   const sendSolicitation = cliOption(SEND_CLI, "solicitation")
-  const sendVerbose = cliOption(SEND_CLI, "verbose")
   const sendJson = cliOption(SEND_CLI, "json")
   program
     .command(SEND_CLI.name)
@@ -1330,7 +1325,6 @@ export function registerSendCommands(program: Command): void {
     .option(sendFanout.flags, sendFanout.description)
     .option(sendExpiresInMs.flags, sendExpiresInMs.description)
     .option(sendSolicitation.flags, sendSolicitation.description)
-    .option(sendVerbose.flags, sendVerbose.description)
     .option(sendJson.flags, sendJson.description)
     .configureOutput({
       outputError: (str, write) => {
@@ -1363,7 +1357,6 @@ export function registerSendCommands(program: Command): void {
           fanout?: string
           expiresInMs?: string
           solicitation?: boolean
-          verbose?: boolean
           json?: boolean
         },
       ) => {
@@ -1453,7 +1446,6 @@ export function registerSendCommands(program: Command): void {
           fanout: opts.fanout as Fanout | undefined,
           expiresInMs,
           solicitation: opts.solicitation,
-          verbose: opts.verbose,
           json: opts.json,
         })
       },
@@ -1463,8 +1455,7 @@ export function registerSendCommands(program: Command): void {
     .command("reply <request-id> <message...>")
     .description("Settle an open request ball — send response to the request's sender")
     .option("-s, --summary <summary>", "One-line summary for channel attention (default: first line of message)")
-    .option("--verbose", "Verbose output on refusal or delivery failure")
-    .action((requestId: string, message: string[], opts: { summary?: string; verbose?: boolean }) =>
+    .action((requestId: string, message: string[], opts: { summary?: string }) =>
       cmdReply(requestId, message, opts),
     )
 
@@ -1475,8 +1466,7 @@ export function registerSendCommands(program: Command): void {
       "-s, --summary <summary>",
       "One-line summary for channel attention (default: first line of message or 'TAKING')",
     )
-    .option("--verbose", "Verbose output on refusal or delivery failure")
-    .action((requestId: string, message: string[], opts: { summary?: string; verbose?: boolean }) =>
+    .action((requestId: string, message: string[], opts: { summary?: string }) =>
       cmdTaking(requestId, message, opts),
     )
 

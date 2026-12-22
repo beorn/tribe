@@ -1642,8 +1642,6 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       } catch {
         /* parse error, ignore */
       }
-      // Explicit rename by the agent — don't auto-rename later
-      autoRenamed = true
     }
     if (READ_TOOL_NAMES.has(name)) recordModelRead(result)
     return result as { content: Array<{ type: string; text: string }> }
@@ -1750,12 +1748,11 @@ if (CWD_EVAL.kind === "warn" || CWD_EVAL.kind === "refuse") {
 // Watch transcript file for /rename slug changes and auto-sync to tribe
 import { resolveTranscriptPath, readTranscriptSlug } from "./lib/transcript.ts"
 import { createTranscriptSlugSync } from "./lib/transcript-slug-sync.ts"
-import { createClaimAutoRename } from "./lib/claim-auto-rename.ts"
 {
   const transcriptPath = resolveTranscriptPath(CLAUDE_SESSION_ID)
   if (transcriptPath) {
     // wire-rename-refuse (@cto 5d2291ef item c): this adapter cannot know whether its session is verified, so the call
-    // stays; a refusal is logged once per slug and autoRenamed is set only after the daemon applied the rename.
+    // stays; a refusal is logged once per slug and the name changes only after the daemon applied the rename.
     const checkSlug = createTranscriptSlugSync({
       readSlug: () => readTranscriptSlug(transcriptPath),
       currentName: () => myName,
@@ -1773,7 +1770,6 @@ import { createClaimAutoRename } from "./lib/claim-auto-rename.ts"
         }
       },
       onRenamed: (name) => {
-        autoRenamed = true
         myName = name
         reportSupervisedIdentity(myName)
         log.info?.(`auto-renamed from /rename slug: ${myName}`)
@@ -1785,44 +1781,6 @@ import { createClaimAutoRename } from "./lib/claim-auto-rename.ts"
   }
 }
 
-// Auto-rename: when this session claims a bead, rename to the bead scope
-// e.g., claiming "km-storage.foo" renames session to "km-storage".
-// 34204: the decision lives in claim-auto-rename.ts so its refusals are testable; nothing here swallows one.
-let autoRenamed = false
-const claimAutoRename = createClaimAutoRename({
-  currentName: () => myName,
-  sessionId: () => CLAUDE_SESSION_ID ?? undefined,
-  rename: async (scope) => {
-    if (!daemon) throw new Error("the tribe daemon is not connected")
-    const result = (await daemon.call("tribe.rename", { new_name: scope })) as {
-      content: Array<{ type: string; text: string }>
-    }
-    const text = result.content[0]?.text ?? "{}"
-    try {
-      const data = JSON.parse(text) as { name?: string; new_name?: string; error?: string }
-      const name = data.name ?? data.new_name
-      return {
-        ...(name === undefined ? {} : { name }),
-        ...(data.error === undefined ? {} : { error: data.error }),
-      }
-    } catch {
-      return { error: "unparseable tribe.rename answer: " + text.slice(0, 200) }
-    }
-  },
-  onRenamed: (name) => {
-    myName = name
-    reportSupervisedIdentity(myName)
-  },
-  warn: (message) => log.warn?.(message),
-  renamed: () => autoRenamed,
-  markRenamed: () => {
-    autoRenamed = true
-  },
-})
-function tryAutoRenameOnClaim(content: string): void {
-  claimAutoRename(content)
-}
-
 async function forwardFetchedEvent(event: NonNullable<TribeFetchResult["events"]>[number]): Promise<boolean> {
   const kind = String(event.type ?? "notify")
   const type = markedType(kind, event.settled === true)
@@ -1832,7 +1790,6 @@ async function forwardFetchedEvent(event: NonNullable<TribeFetchResult["events"]
     log.warn?.(`tribe drain: ${kind} row ${rowId} cannot be named in a read directive; forwarding its body unchanged`)
   }
   const content = composed.content
-  if (type === "bead:claimed") tryAutoRenameOnClaim(content)
   const handoff = sendChannel(content, {
     from: String(event.from ?? "unknown"),
     type,

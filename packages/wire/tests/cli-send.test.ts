@@ -76,7 +76,6 @@ describe("registerSendCommands", () => {
         "--request",
         "--fanout",
         "--expires-in-ms",
-        "--verbose",
       ]),
     )
     const summaryOpt = cmd!.options.find((o) => o.long === "--summary")
@@ -300,7 +299,7 @@ describe("registerSendCommands", () => {
     }
   }, 60_000)
 
-  test("send verb formats plain one-line error without duplicate prefix and reveals detail on --verbose (24994)", async () => {
+  test("send verb formats plain one-line error without duplicate prefix (24994)", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "tribe-wire-send-plain-error-"))
     const socketPath = join(tmp, "tribe.sock")
     const server = createServer((socket) => {
@@ -369,19 +368,6 @@ describe("registerSendCommands", () => {
       )
       expect(defaultSend.stderr).toContain("self-mailbox-authority-missing")
       expect(defaultSend.stderr).not.toContain("tribe-wire send:")
-
-      // --verbose: includes the short line plus detail
-      const verboseSend = await runSend(["--verbose"])
-      expect(verboseSend.code).toBe(1)
-      expect(verboseSend.stdout).toBe("")
-      expect(verboseSend.stderr).toContain(
-        "tribe.send: failed to deliver to @adhoc/1 - not online (last seen 4 mins ago)",
-      )
-      expect(verboseSend.stderr).toContain(
-        'detail: resolved owner "@adhoc/1" for recipient "@adhoc/1" at admission snapshot',
-      )
-      expect(verboseSend.stderr).toContain("self-mailbox-authority-missing")
-      expect(verboseSend.stderr).not.toContain("tribe-wire send:")
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
       safeRemoveSync(tmp, { within: TEST_ROOT, allowMissing: true })
@@ -2040,7 +2026,7 @@ describe("reply and taking convenience commands (25028)", () => {
     expect(args[1]!.name()).toBe("message")
     expect(args[1]!.variadic).toBe(true)
     expect(args[1]!.required).toBe(true)
-    expect(optionFlags(cmd!)).toEqual(expect.arrayContaining(["--summary", "--verbose"]))
+    expect(optionFlags(cmd!)).toEqual(expect.arrayContaining(["--summary"]))
   })
 
   test("taking verb declares <request-id> and optional [message...] arguments", () => {
@@ -2055,7 +2041,7 @@ describe("reply and taking convenience commands (25028)", () => {
     expect(args[1]!.name()).toBe("message")
     expect(args[1]!.variadic).toBe(true)
     expect(args[1]!.required).toBe(false)
-    expect(optionFlags(cmd!)).toEqual(expect.arrayContaining(["--summary", "--verbose"]))
+    expect(optionFlags(cmd!)).toEqual(expect.arrayContaining(["--summary"]))
   })
 
   type MockDaemonOptions = {

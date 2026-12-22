@@ -441,11 +441,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             "#34150: tracked broadcast nobody owes until claimed (recipient list or *); claim with tribe pending --claim",
         },
         {
-          name: "verbose",
-          flags: "-v, --verbose",
-          description: "Emit verbose diagnostic details on refusal or delivery failure",
-        },
-        {
           name: "json",
           flags: "--json",
           description: "Print the send result as JSON, including the message id and any ball id",
