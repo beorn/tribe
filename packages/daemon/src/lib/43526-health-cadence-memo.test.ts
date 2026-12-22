@@ -197,7 +197,7 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
     memo.project(recording, options(now))
     const coldPrepared = prepared.length
 
-    const latencySql = prepared.find((sql) => sql.includes("response_journal"))
+    const latencySql = prepared.find((sql) => sql.includes("event.ball.settled"))
     const growthSql = prepared.find((sql) => sql.includes("AS message_rows"))
     if (latencySql === undefined || growthSql === undefined) {
       throw new Error(`journal-half statements not prepared: got ${prepared.length} statements`)
@@ -205,7 +205,7 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
 
     memo.project(recording, options(now + 1_000))
     const warmPrepared = prepared.slice(coldPrepared)
-    expect(warmPrepared.filter((sql) => sql.includes("response_journal"))).toEqual([])
+    expect(warmPrepared.filter((sql) => sql.includes("event.ball.settled"))).toEqual([])
     expect(warmPrepared.filter((sql) => sql.includes("AS message_rows"))).toEqual([])
     expect(warmPrepared.filter((sql) => sql.startsWith("PRAGMA page_count"))).toEqual([])
 
@@ -217,47 +217,11 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
       ).map((row) => row.detail)
     expect(plan(latencySql)).toMatchInlineSnapshot(`
       [
-        "MERGE (UNION ALL)",
-        "LEFT",
-        "MERGE (UNION ALL)",
-        "LEFT",
-        "SEARCH messages USING COVERING INDEX idx_messages_reply_cover (ts>? AND ts<?)",
-        "SEARCH q USING COVERING INDEX idx_messages_request_cover (request=? AND ts<?)",
-        "SEARCH s USING INDEX sqlite_autoindex_sessions_2 (name=?) LEFT-JOIN",
-        "CORRELATED SCALAR SUBQUERY 3",
-        "SEARCH i USING COVERING INDEX idx_messages_incident_request (request=?)",
-        "CORRELATED SCALAR SUBQUERY 4",
-        "SEARCH a USING COVERING INDEX idx_messages_archive_incident_request (request=?)",
-        "USE TEMP B-TREE FOR ORDER BY",
-        "RIGHT",
-        "SEARCH messages_archive USING COVERING INDEX idx_messages_archive_reply_cover (ts>? AND ts<?)",
-        "SEARCH q USING COVERING INDEX idx_messages_request_cover (request=? AND ts<?)",
-        "SEARCH s USING INDEX sqlite_autoindex_sessions_2 (name=?) LEFT-JOIN",
-        "CORRELATED SCALAR SUBQUERY 3",
-        "SEARCH i USING COVERING INDEX idx_messages_incident_request (request=?)",
-        "CORRELATED SCALAR SUBQUERY 4",
-        "SEARCH a USING COVERING INDEX idx_messages_archive_incident_request (request=?)",
-        "USE TEMP B-TREE FOR ORDER BY",
-        "RIGHT",
-        "MERGE (UNION ALL)",
-        "LEFT",
-        "SEARCH messages USING COVERING INDEX idx_messages_reply_cover (ts>? AND ts<?)",
-        "SEARCH q USING COVERING INDEX idx_messages_archive_request_cover (request=? AND ts<?)",
-        "SEARCH s USING INDEX sqlite_autoindex_sessions_2 (name=?) LEFT-JOIN",
-        "CORRELATED SCALAR SUBQUERY 6",
-        "SEARCH i USING COVERING INDEX idx_messages_incident_request (request=?)",
-        "CORRELATED SCALAR SUBQUERY 7",
-        "SEARCH a USING COVERING INDEX idx_messages_archive_incident_request (request=?)",
-        "USE TEMP B-TREE FOR ORDER BY",
-        "RIGHT",
-        "SEARCH messages_archive USING COVERING INDEX idx_messages_archive_reply_cover (ts>? AND ts<?)",
-        "SEARCH q USING COVERING INDEX idx_messages_archive_request_cover (request=? AND ts<?)",
-        "SEARCH s USING INDEX sqlite_autoindex_sessions_2 (name=?) LEFT-JOIN",
-        "CORRELATED SCALAR SUBQUERY 6",
-        "SEARCH i USING COVERING INDEX idx_messages_incident_request (request=?)",
-        "CORRELATED SCALAR SUBQUERY 7",
-        "SEARCH a USING COVERING INDEX idx_messages_archive_incident_request (request=?)",
-        "USE TEMP B-TREE FOR ORDER BY",
+        "COMPOUND QUERY",
+        "LEFT-MOST SUBQUERY",
+        "SEARCH messages USING INDEX idx_messages_type_ts (type=? AND ts>? AND ts<?)",
+        "UNION ALL",
+        "SEARCH messages_archive USING INDEX idx_messages_archive_ts (ts>? AND ts<?)",
       ]
     `)
     expect(plan(growthSql)).toMatchInlineSnapshot(`

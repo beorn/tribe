@@ -9,6 +9,7 @@ import {
   unsettledAttentionPredicateSql,
 } from "./database.ts"
 import { TRIBE_SLA_ROLE_ENV } from "tribe-wire/lib/session-identity-env"
+import { parseBallOutcomeFact, type BallOutcomeFactRow } from "tribe-wire"
 import {
   type ActedAfterFacts,
   actedSinceDeliverySql,
@@ -582,10 +583,33 @@ function olderWakingCandidate(
 }
 
 /**
- * Exported for the 24284 equivalence test, which compares its rows against the
- * pre-fix `journal` UNION ALL query kept there as a frozen oracle. Bucketing,
- * percentile and warning logic below are unchanged. Not part of the daemon
- * package's public surface (package.json maps only `./src/daemon.ts`).
+ * The response-latency series: how long an OWED ball stayed open — the request
+ * row that opened it to its settling reply.
+ *
+ * 5242 (@chief 2026-12-22): the series used to pair every reply with EVERY
+ * request row carrying the same `request` key (`q.request = r.reply AND
+ * r.ts >= q.ts`). A sender that re-uses one correlation key per subject writes
+ * a fresh row for every notice, so each later reply paired against every
+ * earlier notice and reported days. Measured on the live journal: 165 of the
+ * 193 rows over 30 minutes were yrd-hightea's `slow-route:` notices, one key
+ * per route, whose balls were opened 12-17 and settled 20 seconds later; the
+ * phantom pairs made the member request p95 read 90m where the fresh series
+ * reads 12m.
+ *
+ * The tracker's own facts are the authority for "owed": every settlement
+ * writes one `event.ball.settled` event carrying opened_at, settled_at,
+ * settled_by and the message_id of the row that OPENED the ball. The series
+ * reads those facts, so a re-noticed key contributes only the balls it really
+ * opened, and a row that never opened a ball contributes nothing. Non-reply
+ * settlements (manual-close, gc-expired, sender-withdrawn, ...) are not
+ * answers and stay out, exactly as they had no reply row before. An incident
+ * edge is still excluded by its opener row (the standing condition the ball
+ * was opened on).
+ *
+ * Cost: one `ts`-windowed scan of the (type, ts) index per physical table
+ * (measured 4,150 facts in 24h on the live journal), a validated parse per
+ * fact, and one indexed opener lookup plus one cached role lookup per answered
+ * ball — all inside the 60 s cadence memo.
  */
 export function responseLatencyProjection(
   db: Database,
@@ -595,66 +619,54 @@ export function responseLatencyProjection(
   rows: ResponseLatencyRow[]
   warnings: string[]
 } {
-  // 24284 (@cto ruling 2026-10-03): the response half of the journal is
-  // bounded by the window this projection REPORTS, inside each physical arm,
-  // so each arm walks its existing `ts` index instead of unioning the whole
-  // live+archive journal into one materialized CTE (measured 470,867 page
-  // reads / ~1.9 GB for ONE call with zero connected sessions, which blocked
-  // the single-threaded daemon past the wire client's 10 s deadline).
-  //
-  // The request half is NOT windowed — a request older than $cutoff must still
-  // pair with an in-window response — so it is joined once per physical table
-  // through the partial `request IS NOT NULL` indexes (migration v39), the two
-  // joins combined with UNION ALL. Deliberately NOT one join against a second
-  // journal CTE, and NOT dual LEFT JOIN + COALESCE: `request` is not unique, so
-  // a request key present in BOTH tables must keep contributing one row per
-  // physical row, exactly as the old two-sided journal join did. Two separate
-  // indexed joins preserve that multiplicity, role, message_type and pairing.
-  const rows = db
+  const facts = db
     .prepare(
       assertSingleStatement(`
-      WITH response_journal AS (
-        SELECT sender, ts, reply FROM messages INDEXED BY idx_messages_reply_cover
-        WHERE reply IS NOT NULL AND ts >= $cutoff AND ts <= $now
-        UNION ALL
-        SELECT sender, ts, reply FROM messages_archive INDEXED BY idx_messages_archive_reply_cover
-        WHERE reply IS NOT NULL AND ts >= $cutoff AND ts <= $now
-      )
-      SELECT
-        COALESCE(s.role, 'unknown') AS role,
-        r.sender AS sender,
-        q.type AS message_type,
-        r.ts - q.ts AS latency_ms,
-        (
-          EXISTS (SELECT 1 FROM messages i INDEXED BY idx_messages_incident_request
-                   WHERE i.is_incident = 1 AND i.request = r.reply)
-          OR EXISTS (SELECT 1 FROM messages_archive a INDEXED BY idx_messages_archive_incident_request
-                      WHERE a.is_incident = 1 AND a.request = r.reply)
-        ) AS is_incident
-      FROM response_journal r
-      JOIN messages q INDEXED BY idx_messages_request_cover
-        ON q.request IS NOT NULL AND q.request = r.reply AND r.ts >= q.ts
-      LEFT JOIN sessions s ON s.name = r.sender
+      SELECT id, type, content, ts FROM messages INDEXED BY idx_messages_type_ts
+        WHERE type = 'event.ball.settled' AND ts >= $cutoff AND ts <= $now
       UNION ALL
-      SELECT
-        COALESCE(s.role, 'unknown') AS role,
-        r.sender AS sender,
-        q.type AS message_type,
-        r.ts - q.ts AS latency_ms,
-        (
-          EXISTS (SELECT 1 FROM messages i INDEXED BY idx_messages_incident_request
-                   WHERE i.is_incident = 1 AND i.request = r.reply)
-          OR EXISTS (SELECT 1 FROM messages_archive a INDEXED BY idx_messages_archive_incident_request
-                      WHERE a.is_incident = 1 AND a.request = r.reply)
-        ) AS is_incident
-      FROM response_journal r
-      JOIN messages_archive q INDEXED BY idx_messages_archive_request_cover
-        ON q.request IS NOT NULL AND q.request = r.reply AND r.ts >= q.ts
-      LEFT JOIN sessions s ON s.name = r.sender
-      ORDER BY role, message_type, latency_ms
+      SELECT id, type, content, ts FROM messages_archive INDEXED BY idx_messages_archive_ts
+        WHERE type = 'event.ball.settled' AND ts >= $cutoff AND ts <= $now
     `),
     )
-    .all({ $cutoff: now - DAY, $now: now }) as ResponseLatencyRow[]
+    .all({ $cutoff: now - DAY, $now: now }) as BallOutcomeFactRow[]
+
+  const openerById = db.prepare(
+    assertSingleStatement(`
+    SELECT type, is_incident FROM messages WHERE id = $id
+    UNION ALL SELECT type, is_incident FROM messages_archive WHERE id = $id LIMIT 1
+  `),
+  )
+  const roleBySeat = db.prepare("SELECT role FROM sessions WHERE name = $name ORDER BY updated_at DESC LIMIT 1")
+
+  const rows: ResponseLatencyRow[] = []
+  const roles = new Map<string, string>()
+  let unopened = 0
+  for (const factRow of facts) {
+    const fact = parseBallOutcomeFact(factRow)
+    if (fact.kind !== "settled" || fact.settlement !== "answered") continue
+    const opener = openerById.get({ $id: fact.message_id }) as { type: string; is_incident: number } | null
+    if (opener === null) {
+      unopened += 1
+      continue
+    }
+    let role = roles.get(fact.settled_by)
+    if (role === undefined) {
+      role = (roleBySeat.get({ $name: fact.settled_by }) as { role: string } | null)?.role ?? "unknown"
+      roles.set(fact.settled_by, role)
+    }
+    rows.push({
+      role,
+      sender: fact.settled_by,
+      message_type: opener.type,
+      latency_ms: fact.settled_at - fact.opened_at,
+      is_incident: opener.is_incident === 1 ? 1 : 0,
+    })
+  }
+  rows.sort(
+    (a, b) =>
+      a.role.localeCompare(b.role) || a.message_type.localeCompare(b.message_type) || a.latency_ms - b.latency_ms,
+  )
 
   // Incident edges are not latency. Their request row is a standing condition
   // with a quiet-until; the reply that finally lands on it measures how long the
@@ -676,14 +688,21 @@ export function responseLatencyProjection(
       message_type: group.messageType,
       ...summarizeLatencies(group.values),
     }))
-  const warnings = byRoleAndType.flatMap((group) => {
-    const p95 = group.p95_ms
-    return p95 !== null && p95 > RESPONSE_WARNING_MS
+  const warnings = [
+    ...(unopened > 0
       ? [
-          `response latency role=${group.role} type=${group.message_type} p95=${Math.floor(p95 / MINUTE)}m exceeds 30m (n=${group.count})`,
+          `response latency: ${unopened} settled ball(s) in the 24h window have no opener row in the journal; excluded because their type is unknown`,
         ]
-      : []
-  })
+      : []),
+    ...byRoleAndType.flatMap((group) => {
+      const p95 = group.p95_ms
+      return p95 !== null && p95 > RESPONSE_WARNING_MS
+        ? [
+            `response latency role=${group.role} type=${group.message_type} p95=${Math.floor(p95 / MINUTE)}m exceeds 30m (n=${group.count})`,
+          ]
+        : []
+    }),
+  ]
 
   return {
     summary: {
