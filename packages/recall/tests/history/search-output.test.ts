@@ -19,6 +19,10 @@ process.env.RECALL_DB_PATH = ":memory:"
 const emptyTranscriptRoot = mkdtempSync(join(tmpdir(), "recall-search-output-claude-"))
 mkdirSync(join(emptyTranscriptRoot, "projects"), { recursive: true })
 process.env.CLAUDE_DIR = emptyTranscriptRoot
+// #47362: the refresh also walks the machine's profile roots and asks `ag` for every provider's transcripts, which
+// costs seconds per child CLI on a busy host. Rows here are seeded, so both stay off unless a case opts back in.
+process.env.RECALL_PROFILE_ROOTS = "off"
+process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = "1"
 afterAll(() => {
   safeRemoveSync(emptyTranscriptRoot, { within: realpathSync(tmpdir()), allowMissing: true })
 })
@@ -1029,6 +1033,7 @@ describe("recall search output", () => {
         CLAUDE_DIR: claudeDir,
         RECALL_DB_PATH: dbPath,
         RECALL_PROFILE_ROOTS: "off",
+        RECALL_SKIP_PROVIDER_TRANSCRIPTS: "", // this case reads the provider catalog (from its ag stub)
         RECALL_AGENT: "0",
       }
       // Create the schema without a refresh, then stamp the index fresh so the age verdict on its own is complete.
@@ -1125,6 +1130,7 @@ describe("recall search output", () => {
         CLAUDE_DIR: claudeDir,
         RECALL_DB_PATH: dbPath,
         RECALL_PROFILE_ROOTS: "off",
+        RECALL_SKIP_PROVIDER_TRANSCRIPTS: "", // this case reads the provider catalog (from its ag stub)
         RECALL_AGENT: "0",
       }
       // Same schema seed the empty-answer test uses; only the schema is taken from it.
