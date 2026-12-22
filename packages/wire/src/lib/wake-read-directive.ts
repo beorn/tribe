@@ -25,7 +25,6 @@
  * never by testing a second, narrower pattern that can disagree about the
  * prefix, the separator or the casing rule.
  */
-import { TRIBE_AUTO_TRACK_TYPES } from "../command-descriptors.ts"
 export const WAKE_READ_DIRECTIVE_PREFIX = "read your tribe inbox now"
 /** Historical wake prefix, shared by the pane boundary and saved-history sanitation. */
 export const WAKE_READ_DIRECTIVE_SHAPE = /^read your (?:tribe )?inbox now\b/iu
@@ -42,6 +41,10 @@ export function isWakeReadDirectiveId(id: string): boolean {
   const trimmed = id.trim()
   return trimmed.length > 0 && WAKE_READ_DIRECTIVE_MESSAGE_ID.test(wakeReadDirective(trimmed))
 }
+
+/** Direct types that implicitly open a semantic response ball. Verdict wakes
+ * the recipient but opens a ball only when the sender explicitly requests it. */
+export const TRIBE_AUTO_TRACK_TYPES = ["request", "query", "assign"] as const
 
 /**
  * The row kinds that OPEN A BALL for their recipient (29327, @cto 1eb4c66c).
