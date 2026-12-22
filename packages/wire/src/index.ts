@@ -47,7 +47,7 @@ export type { DaemonCallOutcome, WithDaemonCallOpts } from "./barrels/client.ts"
 export { withDaemonCall } from "./barrels/client.ts"
 
 // Socket path discovery
-export { resolvePeerSocketPath, resolveSocketPath } from "./barrels/client.ts"
+export { resolveSocketPath } from "./barrels/client.ts"
 
 // Launch-environment scrub (25074 3d-2b): a launch id travels structurally, never in the environment.
 export {

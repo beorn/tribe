@@ -23,7 +23,12 @@ import {
   planMigration,
 } from "../lib/ahp-host-join.ts"
 import { readFileSync } from "node:fs"
-import { oneShotRegisterParams, readLaunchInboxTargetFromEnvironment, resolveLaunchSeat } from "../launch-seat.ts"
+import {
+  oneShotRegisterParams,
+  readLaunchInboxTargetFromEnvironment,
+  resolveLaunchSeat,
+  unidentifiedSocketReason,
+} from "../launch-seat.ts"
 import { readUnverifiedTokenClaims } from "../lib/identity-token.ts"
 import { callHostDoor, readAnswer, resolveHostDoor } from "../lib/agents-host-door.ts"
 import { withCliDaemonClient } from "./daemon-client.ts"
@@ -165,11 +170,18 @@ async function callAsSeat(
           launchParentPid: seat.launchParentPid,
         }),
       ),
-    ) as { name?: string } | null
+    ) as { name?: string; identified?: unknown; identificationRefusal?: unknown } | null
     if (registered?.name !== seat.session) {
       throw new TurnEndRefusal(
         "AHP_CALLER_NOT_JOINED",
         `could not take identity ${seat.session} (assigned ${registered?.name ?? "an anonymous session"}); ${nothingDoneNote}`,
+      )
+    }
+    const unidentified = unidentifiedSocketReason(registered)
+    if (unidentified !== undefined) {
+      throw new TurnEndRefusal(
+        "AHP_CALLER_NOT_JOINED",
+        `registered as an unidentified socket (${unidentified}); ${nothingDoneNote}`,
       )
     }
     return mcpJsonContent(await call(method, params)) as Record<string, unknown>

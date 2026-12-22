@@ -124,17 +124,6 @@ export function detectRole(_db: Database, args: TribeArgs): TribeRole {
   return "member"
 }
 
-/** Auto-generate name: members get "member-<N>" */
-export function detectName(db: Database, _role: TribeRole, args: TribeArgs): string {
-  if (args.name) return String(args.name)
-  // Use PID-based name to avoid race conditions (max+1 can collide)
-  const pidName = `member-${process.pid}`
-  const taken = db.prepare("SELECT id FROM sessions WHERE name = ?").get(pidName)
-  if (!taken) return pidName
-  // PID collision (unlikely) — fall back to random suffix
-  return `member-${process.pid}-${Math.random().toString(36).slice(2, 5)}`
-}
-
 /** Resolve the Claude Code session ID from env vars */
 export function resolveClaudeSessionId(): string | null {
   return process.env[CLAUDE_SESSION_ID_ENV] ?? process.env[BD_ACTOR_ENV]?.replace("claude:", "") ?? null

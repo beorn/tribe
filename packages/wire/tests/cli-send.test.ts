@@ -76,7 +76,6 @@ describe("registerSendCommands", () => {
         "--request",
         "--fanout",
         "--expires-in-ms",
-        "--verbose",
       ]),
     )
     const summaryOpt = cmd!.options.find((o) => o.long === "--summary")
@@ -300,7 +299,7 @@ describe("registerSendCommands", () => {
     }
   }, 60_000)
 
-  test("send verb formats plain one-line error without duplicate prefix and reveals detail on --verbose (24994)", async () => {
+  test("send verb formats plain one-line error without duplicate prefix (24994)", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "tribe-wire-send-plain-error-"))
     const socketPath = join(tmp, "tribe.sock")
     const server = createServer((socket) => {
@@ -369,19 +368,6 @@ describe("registerSendCommands", () => {
       )
       expect(defaultSend.stderr).toContain("self-mailbox-authority-missing")
       expect(defaultSend.stderr).not.toContain("tribe-wire send:")
-
-      // --verbose: includes the short line plus detail
-      const verboseSend = await runSend(["--verbose"])
-      expect(verboseSend.code).toBe(1)
-      expect(verboseSend.stdout).toBe("")
-      expect(verboseSend.stderr).toContain(
-        "tribe.send: failed to deliver to @adhoc/1 - not online (last seen 4 mins ago)",
-      )
-      expect(verboseSend.stderr).toContain(
-        'detail: resolved owner "@adhoc/1" for recipient "@adhoc/1" at admission snapshot',
-      )
-      expect(verboseSend.stderr).toContain("self-mailbox-authority-missing")
-      expect(verboseSend.stderr).not.toContain("tribe-wire send:")
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
       safeRemoveSync(tmp, { within: TEST_ROOT, allowMissing: true })
@@ -2040,7 +2026,7 @@ describe("reply and taking convenience commands (25028)", () => {
     expect(args[1]!.name()).toBe("message")
     expect(args[1]!.variadic).toBe(true)
     expect(args[1]!.required).toBe(true)
-    expect(optionFlags(cmd!)).toEqual(expect.arrayContaining(["--summary", "--verbose"]))
+    expect(optionFlags(cmd!)).toEqual(expect.arrayContaining(["--summary"]))
   })
 
   test("taking verb declares <request-id> and optional [message...] arguments", () => {
@@ -2055,7 +2041,7 @@ describe("reply and taking convenience commands (25028)", () => {
     expect(args[1]!.name()).toBe("message")
     expect(args[1]!.variadic).toBe(true)
     expect(args[1]!.required).toBe(false)
-    expect(optionFlags(cmd!)).toEqual(expect.arrayContaining(["--summary", "--verbose"]))
+    expect(optionFlags(cmd!)).toEqual(expect.arrayContaining(["--summary"]))
   })
 
   type MockDaemonOptions = {
@@ -2076,6 +2062,7 @@ describe("reply and taking convenience commands (25028)", () => {
     >
     pendingError?: string
     pendingRpcError?: string
+    registerUnidentified?: string
     fetchLookup?: { status: string; detail: string }
     fleetPendingRows?: Array<{
       request_id?: string
@@ -2143,7 +2130,13 @@ describe("reply and taking convenience commands (25028)", () => {
           if (request.method === "cli_inbox_status_by_launch_v1") {
             result = { session: "@dev/8", launch_id: "launch-25028", launch_parent_pid: 1234 }
           } else if (request.method === "register") {
-            result = { name: (request.params?.name as string) ?? "@dev/8", role: "member" }
+            result = {
+              name: (request.params?.name as string) ?? "@dev/8",
+              role: "member",
+              ...(opts.registerUnidentified === undefined
+                ? {}
+                : { identified: false, identificationRefusal: opts.registerUnidentified }),
+            }
           } else if (request.method === "tribe.pending") {
             const p = request.params ?? {}
             if (p.expired) {
@@ -2444,6 +2437,26 @@ describe("reply and taking convenience commands (25028)", () => {
     expect(res.code).toBe(1)
     expect(res.stderr).toContain("cannot resolve sender for request 'req-unknown'")
     expect(res.stderr).toContain("tribe send <recipient> --type response --reply req-unknown")
+  })
+
+  test("tribe reply sends nothing on a socket the daemon left unidentified (#47361 W11)", async () => {
+    const res = await runMockDaemon(["reply", "req-ball-1", "Done and verified"], {
+      pendingRows: [{ request_id: "req-ball-1", sender: "@chief", recipient: "@dev/8", status: "pending" }],
+      registerUnidentified: "pending-7 was never identified",
+    })
+    expect(res.code).toBe(1)
+    expect(res.stderr).toContain(
+      "registered as an unidentified socket (pending-7 was never identified); no message was sent",
+    )
+    expect(res.sent).toHaveLength(0)
+  })
+
+  test("tribe reply names a failed daemon lookup instead of calling the request not found (#47361 W10)", async () => {
+    const res = await runMockDaemon(["reply", "req-unknown", "some answer"], { pendingRpcError: "database is locked" })
+    expect(res.code).toBe(1)
+    expect(res.stderr).toContain("request 'req-unknown' was not found, and these lookups failed: ")
+    expect(res.stderr).toContain("fleet pending: database is locked")
+    expect(res.stderr).not.toContain("cannot resolve sender")
   })
 
   /**

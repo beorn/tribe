@@ -48,8 +48,6 @@ export interface TribeCliOption {
   readonly description: string
   readonly default?: string | boolean
   readonly enum?: readonly string[]
-  readonly mapsTo?: string
-  readonly transform?: "duration-ms" | "csv-list"
   readonly repeatable?: boolean
   readonly requires?: readonly string[]
 }
@@ -59,10 +57,6 @@ export type TribeCliProjection =
       readonly kind: "available"
       readonly name: string
       readonly description: string
-      readonly lifetime: "one-shot"
-      /** MCP descriptor that owns this CLI projection. A one-shot projection
-       * may enforce a stricter lifetime contract than the live-session tool. */
-      readonly mapsToMcp: string
       readonly arguments?: readonly TribeCliArgument[]
       readonly options?: readonly TribeCliOption[]
     }
@@ -76,7 +70,6 @@ export interface TribeCommandDescriptor {
   readonly id: string
   readonly title: string
   readonly description: string
-  readonly lifetime: "live-session" | "one-shot" | "diagnostic" | "operator"
   /** Whether tools/list carries the verb. Every listed tool is re-read by the model each turn, so a daemon verb the
    * installed CLI covers and no seat calls over MCP is `{ cliOnly: "<cli spelling>" }`: still answered by name,
    * never listed. A verb with no CLI stays listed. */
@@ -195,7 +188,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.send",
     title: "Send Message",
     description: 'Send a message to one tribe member, multiple members, or everyone with to: "*".',
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "write",
     mcp: {
@@ -367,8 +359,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     cli: available({
       name: "send",
       description: 'Send a message to one tribe member, multiple members, or everyone with to: "*".',
-      lifetime: "one-shot",
-      mapsToMcp: "send",
       arguments: [
         { name: "to", description: `Seat name, comma list '@a,@b', JSON array '["@a","@b"]', or '*'` },
         { name: "message", description: "Message text", variadic: true },
@@ -391,7 +381,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           name: "message-id",
           flags: "--message-id <uuid>",
           description: "Client-generated UUID; retrying it is idempotent.",
-          mapsTo: "message_id",
         },
         {
           name: "delivery",
@@ -432,18 +421,12 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           flags: "--expires-in-ms <milliseconds>",
           description:
             "Override the tracked-ball escalation policy for this send (maximum 30d); with --type status --ref on an open ball you own, re-set that ball's due from now, deadline passed or not (on an incident ball, its quiet-until)",
-          mapsTo: "expires_in_ms",
         },
         {
           name: "solicitation",
           flags: "--solicitation",
           description:
             "#34150: tracked broadcast nobody owes until claimed (recipient list or *); claim with tribe pending --claim",
-        },
-        {
-          name: "verbose",
-          flags: "-v, --verbose",
-          description: "Emit verbose diagnostic details on refusal or delivery failure",
         },
         {
           name: "json",
@@ -458,7 +441,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Pending Requests",
     description:
       "Ball-tracker query: list active requests where the owner must reply, or derive expired/unanswered outcomes from active rows, journal facts, and replies. Default owner is the caller's session.",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "destructive",
     mcp: {
@@ -548,8 +530,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       name: "pending",
       description:
         "Ball-tracker query: list active requests where the owner must reply, or derive expired/unanswered outcomes from active rows, journal facts, and replies. Default owner is the caller's session.",
-      lifetime: "one-shot",
-      mapsToMcp: "pending",
       options: [
         {
           name: "all",
@@ -576,8 +556,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           name: "stale",
           flags: "-s, --stale <duration>",
           description: "Only show requests older than this (e.g. 15m, 1h)",
-          mapsTo: "stale_ms",
-          transform: "duration-ms",
         },
         {
           name: "close",
@@ -589,7 +567,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
         {
           name: "evidence",
           flags: "--evidence <text>",
-          mapsTo: "close_evidence",
           description: "Record verbatim attestation for one incident manual clear; requires --close",
           requires: ["close"],
         },
@@ -611,7 +588,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Inbox Wait",
     description:
       "Long-poll the actionable inbox for a session until a direct request/query/assign/verdict, an incident opened or changed (its summary), or an owned tracked actionable broadcast arrives, or the timeout elapses. MCP requests at or above the measured host ceiling return host_cut immediately with advice=cli_wait; use the CLI for longer waits. Direct notify/status/response rows are inbox-visible but do not wake by default; callers may opt into a validated reply settlement to one of their own tracked requests, or a direct status or response whose ref names an open ball they requested. Defaults to the caller's session.",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "read",
     mcp: {
@@ -715,8 +691,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       name: "inbox-wait",
       description:
         "Long-poll until unanswered actionable attention exists or the timeout elapses. This is the steady-state bounded-wait rail. Direct request/query/verdict/assign rows, an incident opened or changed (its summary), and owned tracked actionable broadcasts wake it; notify/status/response rows do not wake by default. Callers may opt into a direct non-incident response to this session, a validated reply settlement to one of their own tracked requests, or a direct status whose ref names an open ball they requested. Defaults to the daemon-resolved launch identity.",
-      lifetime: "one-shot",
-      mapsToMcp: "inbox.wait",
       options: [
         {
           name: "session",
@@ -729,15 +703,12 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           description:
             "Wait limit: integer milliseconds or NNs|NNm|NNh (e.g. 480000, 30s, 5m, 2h); the whole time is waited, in 30-second daemon calls",
           default: "30s",
-          mapsTo: "timeout_ms",
-          transform: "duration-ms",
         },
         {
           name: "timeout-ms",
           flags: "--timeout-ms <milliseconds>",
           description:
             "Wait limit in integer milliseconds, waited whole like --timeout; takes precedence over --timeout",
-          mapsTo: "timeout_ms",
         },
         {
           name: "wake-on-correlated-reply",
@@ -745,7 +716,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           description:
             "Also wake on a direct non-incident response to this session, a validated reply settlement to one of " +
             "this session's tracked requests, or on a direct status whose ref names an open ball this session requested",
-          mapsTo: "wake_on_correlated_reply",
         },
         { name: "json", flags: "--json", description: "Emit machine-readable JSON (for hooks)" },
       ],
@@ -756,7 +726,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Fetch Messages",
     description:
       "Read tribe messages. Default returns attention (unread actionables plus self-owned pending balls), drains the bounded chronological event window, and advances its cursor; `events` omits rows already carried in `attention.actionable_unread`, so a message body appears once per read. ids/with/from/to reads are snapshots. since scans the journal and advances only with advance:true.",
-    lifetime: "live-session",
     mcpList: "listed",
     // advances the caller's own read cursor; no other state (@cto 2a50c694)
     effect: "read",
@@ -843,21 +812,17 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       name: "fetch",
       description:
         "Snapshot lookup over the MCP fetch handler: --ids resolves message IDs or full tracked request IDs to member rows and settlement state; --with/--from/--to/--since/--topics read history without moving the mailbox cursor. The live read is `tribe inbox` (or the MCP fetch tool); `log` is the daemon log. At least one selector is required — a selector-less call would be a second default read that acknowledges the mailbox.",
-      lifetime: "one-shot",
-      mapsToMcp: "fetch",
       options: [
         {
           name: "ids",
           flags: "--ids <ids>",
           description:
             "Comma-separated message IDs (full or unique 8+ character prefix), or full tracked request IDs expanded to member IDs and settlement state; no cursor move. Archived bodies are omitted and marked body_archived",
-          transform: "csv-list",
         },
         {
           name: "topics",
           flags: "--topics <globs>",
           description: "Comma-separated topic globs (e.g. github:*,git:commit); a topics read is a snapshot",
-          transform: "csv-list",
         },
         {
           name: "since",
@@ -891,7 +856,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.members",
     title: "Members",
     description: "List active tribe sessions with their domains",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "read",
     mcp: {
@@ -949,8 +913,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       name: "members",
       description:
         "List member sessions as JSON with transport, connector ownership, and mailbox-read observations. These do not establish agent process life or current pane state. For qualified pane activity, use Hab: hab ps --agents with your habitat selected.",
-      lifetime: "one-shot",
-      mapsToMcp: "members",
       options: [
         {
           name: "all",
@@ -970,7 +932,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.rename",
     title: "Rename Session",
     description: "Rename this session in the tribe",
-    lifetime: "live-session",
     // No CLI verb, and the shipped plugin skill maps `/tribe rename` to it, so it stays listed (201 bytes).
     mcpList: "listed",
     effect: "write",
@@ -1000,7 +961,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.health",
     title: "Health",
     description: "Diagnostic: check for silent members, stale beads, unread messages",
-    lifetime: "diagnostic",
     mcpList: "listed",
     effect: "read",
     mcp: {
@@ -1106,7 +1066,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.join",
     title: "Join",
     description: "Join/rejoin: re-announce this session's name and domains after compaction or rejoin.",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "write",
     mcp: {
@@ -1142,8 +1101,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       name: "join",
       description:
         "Join/rejoin checkpoint: verify an already-persistent native session without claiming it from this one-shot CLI.",
-      lifetime: "one-shot",
-      mapsToMcp: "join",
       arguments: [{ name: "name", description: "Persistent session name to verify, e.g. @chief or @ci" }],
       options: [
         {
@@ -1157,7 +1114,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           flags: "-d, --domain <domain>",
           description: "Compatibility hint; the checkpoint reports the holder's actual domains",
           repeatable: true,
-          transform: "csv-list",
         },
         {
           name: "delivery",
@@ -1175,7 +1131,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Restart",
     description:
       "Restart the tribe MCP server from the same pinned module root. This changes no code; clients reconnect on their own.",
-    lifetime: "operator",
     mcpList: "listed",
     effect: "destructive",
     mcp: {
@@ -1204,7 +1159,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Retro",
     description:
       "Generate a retrospective report analyzing tribe message history, coordination health, and per-member activity",
-    lifetime: "diagnostic",
     mcpList: { cliOnly: "tribe retro --since <duration> --format markdown|json" },
     effect: "read",
     mcp: {
@@ -1234,7 +1188,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.debug",
     title: "Debug",
     description: "Dump daemon internals for troubleshooting - clients, per-session cursors.",
-    lifetime: "diagnostic",
     mcpList: "listed",
     effect: "read",
     mcp: {
@@ -1255,7 +1208,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.repair",
     title: "Repair",
     description: "Operator-bounded daemon state repair.",
-    lifetime: "operator",
     mcpList: {
       cliOnly: "tribe repair --reap-stale-transports --json | tribe repair --inbox-cursor tail --session <name>",
     },
@@ -1321,8 +1273,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     cli: available({
       name: "repair",
       description: "Operator-bounded daemon state repair.",
-      lifetime: "one-shot",
-      mapsToMcp: "repair",
       options: [
         {
           name: "session",
@@ -1335,7 +1285,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           flags: "--inbox-cursor <mode>",
           description:
             "Cursor mode: 'tail' advances the ambient inbox cursor; 'reconcile' is refused with the levers that exist (21757)",
-          mapsTo: "inbox_cursor",
           enum: ["tail", "reconcile"],
         },
         {
@@ -1343,13 +1292,11 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           flags: "--reap-stale-transports",
           description:
             "Reap disconnected registrations after reconnect grace (connection-scoped rows, and durable rows whose launch parent is gone)",
-          mapsTo: "reap_stale_transports",
         },
         {
           name: "dry-run",
           flags: "--dry-run",
           description: "With --reap-stale-transports: list what would be removed and delete nothing",
-          mapsTo: "dry_run",
         },
         { name: "json", flags: "--json", description: "Emit machine-readable JSON" },
       ],
@@ -1360,7 +1307,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Filter",
     description:
       "Per-session subscription. Governs BOTH the push wakeup and what a tribe.fetch drain returns, so it is the lever for protecting your own context. mode controls focus level: focus = addressed + actionable only; normal = everything minus active mutes; ambient = everything. mute stores topic globs to silence until the optional timestamp. Filtered rows stay durable and remain reachable through an explicit history read (from/with/since) — they are not written to a socket. Empty args clears the filter.",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "write",
     mcp: {
@@ -1402,7 +1348,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Lifecycle Publish",
     description:
       "Publish this session's latest tool-call-lifecycle snapshot. Daemon caches last-write-wins per session name; chief / observers read via tribe.lifecycle. Payload schema is opaque to the daemon (owned by the publisher).",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "write",
     mcp: {
@@ -1442,7 +1387,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Health Publish",
     description:
       "Publish an agent recovery (force-settle / restart / rotation) as an ambient `health:recovery` broadcast (km @ag/super/20327 lateral channel). The topic is set SERVER-SIDE - clients cannot set topics via tribe.send. `content` is the human-readable summary; `agent`/`seq` are optional metadata for consumer dedup/ordering.",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "write",
     mcp: {
@@ -1476,7 +1420,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     title: "Lifecycle",
     description:
       "Read the latest tool-call-lifecycle snapshot for a session (or all sessions). Diagnostic surface for chief / observers",
-    lifetime: "diagnostic",
     mcpList: "listed",
     effect: "read",
     mcp: {
@@ -1515,7 +1458,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     description:
       "End your Hightea turn: Tribe checks you are the seat the delivery woke, posts your reply in the thread under the " +
       "turn's own credential, then tells Hightea the turn is done, or failed.",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "write",
     mcp: {
@@ -1547,17 +1489,14 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     cli: available({
       name: "ahp turn-end",
       description: "End this seat's Hightea turn: post the reply from --text-file <path|->, or --failed with none.",
-      lifetime: "one-shot",
-      mapsToMcp: "hightea.turn.end",
       arguments: [{ name: "deliveryId", description: "The delivery id your Hightea wake named." }],
       options: [
         {
           name: "text-file",
           flags: "--text-file <path|->",
           description: "Your reply, from a file or stdin (-)",
-          mapsTo: "text",
         },
-        { name: "failed", flags: "--failed", description: "End the turn failed, with no reply", mapsTo: "outcome" },
+        { name: "failed", flags: "--failed", description: "End the turn failed, with no reply" },
         { name: "json", flags: "--json", description: "Emit machine-readable JSON", default: false },
       ],
     }),
@@ -1569,7 +1508,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     description:
       "Read Hightea rooms, room messages, or thread replies this seat can access, without waiting for a mention. " +
       "Uses this seat's own bound Hightea identity and marks every returned message as untrusted data.",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "read",
     mcp: {
@@ -1647,21 +1585,17 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     cli: available({
       name: "hightea read",
       description: "Read Hightea rooms, room messages, or a thread for this seat without a mention.",
-      lifetime: "one-shot",
-      mapsToMcp: "hightea.chat.read",
       options: [
         { name: "rooms", flags: "--rooms", description: "List rooms this seat can read" },
         {
           name: "room",
           flags: "--room <roomId>",
           description: "Read messages in this room (or pair with --thread)",
-          mapsTo: "roomId",
         },
         {
           name: "thread",
           flags: "--thread <messageId>",
           description: "Read a thread root and replies (requires --room)",
-          mapsTo: "messageId",
         },
         { name: "team", flags: "--team <slug|ws>", description: "Team slug or workspace id" },
         { name: "limit", flags: "--limit <n>", description: "Maximum messages/replies to return (1-50, default 20)" },
@@ -1681,7 +1615,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     description:
       "Post a message in a Hightea room or thread this seat sits in, without a wake. Uses this seat's own bound Hightea " +
       "identity; whether it may post there is Hightea's answer, returned by its code.",
-    lifetime: "live-session",
     mcpList: "listed",
     effect: "write",
     mcp: {

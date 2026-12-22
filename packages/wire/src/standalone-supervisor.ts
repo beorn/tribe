@@ -29,7 +29,8 @@
  * where the supervisor's own forwarded stderr goes; `tribe doctor` names it.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs"
+import { readOperatorCapabilityFd } from "./lib/credential-file.ts"
+import { appendFileSync, existsSync, mkdirSync } from "node:fs"
 import { spawn, type ChildProcess } from "node:child_process"
 import { dirname } from "node:path"
 import { constants as osConstants } from "node:os"
@@ -122,16 +123,7 @@ function readInheritedOperatorCapability(env: NodeJS.ProcessEnv): string | null 
   const raw = env[TRIBE_OPERATOR_CAPABILITY_FD_ENV]
   delete env[TRIBE_OPERATOR_CAPABILITY_ENV]
   delete env[TRIBE_OPERATOR_CAPABILITY_FD_ENV]
-  if (raw === undefined) return null
-  const fd = Number(raw)
-  if (!Number.isSafeInteger(fd) || fd < 3) {
-    throw new Error(
-      `${TRIBE_OPERATOR_CAPABILITY_FD_ENV} must name an inherited fd >= 3, received ${JSON.stringify(raw)}`,
-    )
-  }
-  const capability = readFileSync(fd, "utf8").trim()
-  if (!capability) throw new Error(`${TRIBE_OPERATOR_CAPABILITY_FD_ENV} contained an empty operator capability`)
-  return capability
+  return readOperatorCapabilityFd(raw)
 }
 
 function pidExists(pid: number): boolean {
