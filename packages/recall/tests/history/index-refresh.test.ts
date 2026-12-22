@@ -368,20 +368,23 @@ describe("Recall refresh completion", () => {
     expect(getIndexMeta(db, `container-root:${alive}`)).toBe(container)
     const other = join(container, "other-project")
     mkdirSync(other, { recursive: true })
-    db.prepare("INSERT INTO content (content_type, source_id, project_path, title, content, timestamp) VALUES ('doc', ?, ?, 'stale guide', 'stale', 0)").run(
-      `doc:container:${createHash("sha256").update(other).digest("hex")}:docs/guide.md`,
-      other,
-    )
+    db.prepare(
+      "INSERT INTO content (content_type, source_id, project_path, title, content, timestamp) VALUES ('doc', ?, ?, 'stale guide', 'stale', 0)",
+    ).run(`doc:container:${createHash("sha256").update(other).digest("hex")}:docs/guide.md`, other)
     expect(indexProjectSources(db, alive).docs).toBe(0)
-    expect(db.prepare("SELECT COUNT(*) AS n FROM content WHERE source_id LIKE 'doc:container:%'").get()).toEqual({ n: 0 })
+    expect(db.prepare("SELECT COUNT(*) AS n FROM content WHERE source_id LIKE 'doc:container:%'").get()).toEqual({
+      n: 0,
+    })
     expect(indexProjectSources(db, container).docs).toBe(1)
     const mapped = getIndexMeta(db, `container-root:${alive}`) ?? ""
-    expect(db.prepare("SELECT project_path, title FROM content WHERE content_type = 'doc' AND project_path = ?").all(mapped)).toEqual([
-      { project_path: container, title: "Container guide" },
-    ])
+    expect(
+      db.prepare("SELECT project_path, title FROM content WHERE content_type = 'doc' AND project_path = ?").all(mapped),
+    ).toEqual([{ project_path: container, title: "Container guide" }])
     expect(
       db
-        .prepare("SELECT COUNT(*) AS n FROM content_fts WHERE content_fts MATCH ? AND rowid IN (SELECT id FROM content WHERE project_path = ?)")
+        .prepare(
+          "SELECT COUNT(*) AS n FROM content_fts WHERE content_fts MATCH ? AND rowid IN (SELECT id FROM content WHERE project_path = ?)",
+        )
         .get("containerguideword", mapped),
     ).toEqual({ n: 1 })
     safeRemoveSync(dead, { within: realpathSync(tmpdir()) })
@@ -395,6 +398,32 @@ describe("Recall refresh completion", () => {
     ])
     expect(db.prepare("SELECT title FROM content_fts WHERE content_fts MATCH ?").all("deadword")).toEqual([])
     expect(db.prepare("SELECT COUNT(*) AS n FROM index_meta WHERE key LIKE 'mtime:doc:%'").get()).toEqual({ n: 2 })
+  })
+
+  test("the operator's own Telegram messages are searchable one row each, never a bot's (#47327)", () => {
+    const container = join(root, "tg"),
+      inbox = join(container, "main.hab/channels/telegram")
+    for (const dir of [inbox, join(container, "app")]) mkdirSync(dir, { recursive: true })
+    for (const dir of [container, join(container, "app")]) execFileSync("git", ["init", "-q", dir])
+    const row = (id: number, isBot: boolean, text: string, chat = 1) =>
+      JSON.stringify({
+        update: { message: { message_id: id, date: 1797362123, from: { is_bot: isBot }, chat: { id: chat }, text } },
+      })
+    writeFileSync(
+      join(inbox, "inbound.jsonl"),
+      [
+        row(31073, false, "reach into web apps while pointing"),
+        row(31074, true, "pointing bot echo"),
+        row(31073, false, "pointing in the group", -100),
+        '{"update":',
+      ].join("\n"),
+    )
+    expect(indexProjectSources(db, join(container, "app")).docs).toBe(2)
+    expect(
+      db
+        .prepare("SELECT c.title FROM content_fts f JOIN content c ON c.id = f.rowid WHERE content_fts MATCH ?")
+        .all("pointing"),
+    ).toEqual([{ title: "Operator Telegram 31073 · 2026-12-15" }, { title: "Operator Telegram 31073 · 2026-12-15" }])
   })
 
   /** @failure Retired Claude session sources silently repopulated dead content types. */
