@@ -296,6 +296,13 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     expect(send(dev2, { to: "@dev/4", message: "working", type: "status", ref: ball }).sent).toBe(true)
   })
 
+  it("a response to someone else that cites the ball as context is sent", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    const cited = send(dev2, { to: "@dev/14", message: "about this one", type: "response", ref: ball })
+    expect(cited.error).toBeUndefined()
+    expect(cited.sent).toBe(true)
+  })
+
   it("a reply to a notify that owed nothing is a complete send, not a failed close", () => {
     const notify = opened(dev4, "@dev/2", "notify")
     const reply = send(dev2, { to: "@dev/4", message: "thanks", type: "response", reply: notify })

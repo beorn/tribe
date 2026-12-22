@@ -1272,7 +1272,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
     if (refusal !== null) return jsonResult({ error: refusal })
   }
   if (replyId === null && (msgType === "response" || msgType === "verdict")) {
-    const refusal = refNamesOwnOpenBallRefusal(ctx, sender, msgType, a.ref as string | undefined)
+    const refusal = refNamesOwnOpenBallRefusal(ctx, sender, msgType, recipients, a.ref as string | undefined)
     if (refusal !== null) return jsonResult({ error: refusal })
   }
   // #34150: write-path expiry conversion for unclaimed solicitations.
@@ -2180,7 +2180,13 @@ function maybeProgressReplyNote(
   return `${type} settles nothing: ${formatPendingCloseCause(cause, reply, owner)}${tail}`
 }
 
-function refNamesOwnOpenBallRefusal(ctx: TribeContext, owner: string, type: string, ref?: string): string | null {
+function refNamesOwnOpenBallRefusal(
+  ctx: TribeContext,
+  owner: string,
+  type: string,
+  recipients: string | readonly string[],
+  ref?: string,
+): string | null {
   if (typeof ref !== "string" || ref.length === 0) return null
   let open = ctx.stmts.selectPendingForReplyRecipient.get({
     $reply_id: ref,
@@ -2200,6 +2206,11 @@ function refNamesOwnOpenBallRefusal(ctx: TribeContext, owner: string, type: stri
     }
   }
   if (open === null || open.request_kind === "incident") return null
+  const requester = pendingBallsForOwner(ctx, owner, Date.now()).find(
+    (ball) => ball.request_id === open.request_id,
+  )?.sender
+  const addressed = typeof recipients === "string" ? [recipients] : recipients
+  if (requester === undefined || !addressed.includes(requester)) return null
   return (
     `tribe.send: --ref ${ref} names your open ball ${open.request_id}, and --ref never settles a ball; nothing was sent. ` +
     `To answer and settle it: --type ${type} --reply ${open.request_id}. ` +
