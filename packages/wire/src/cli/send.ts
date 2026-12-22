@@ -37,6 +37,7 @@ import {
   isLaunchUnroutable,
   oneShotRegisterParams,
   resolveLaunchSeat,
+  unidentifiedSocketReason,
 } from "../launch-seat.ts"
 import { randomUUID } from "node:crypto"
 import { isDaemonCallTimeoutError } from "../client.ts"
@@ -122,6 +123,13 @@ async function callDaemon(
       const registerAs = as.idToken === undefined ? as : { ...as, name: readUnverifiedTokenClaims(as.idToken).actor }
       const registered = mcpJsonContent(await client.call("register", oneShotRegisterParams(registerAs))) as {
         name?: string
+        identified?: unknown
+        identificationRefusal?: unknown
+      }
+      const unidentified = unidentifiedSocketReason(registered)
+      if (unidentified !== undefined) {
+        console.error(`tribe.send: registered as an unidentified socket (${unidentified}); no message was sent`)
+        process.exit(1)
       }
       const grant = classifyIdentityGrant(as.name, registered?.name, requireIdentity)
       if (!grant.ok) {

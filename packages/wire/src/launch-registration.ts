@@ -1,6 +1,7 @@
 /** One scoped, daemon-certified launch registration shared by agent hosts and service producers. */
 import { connectToDaemon, createReconnectingClient, type DaemonClient, type ReconnectingClientOpts } from "./client.ts"
 import { createLogger } from "loggily"
+import { unidentifiedSocketReason } from "./launch-seat.ts"
 import { resolveSocketPath } from "./paths.ts"
 import {
   deriveTribePersonaLaunchIdentity,
@@ -371,11 +372,8 @@ async function registerLaunch(
       // not a registration, and a send issued on it is refused by the daemon (#38022). Fail loud here, naming what the
       // daemon said, so the caller never sends on a socket the daemon has not identified. An absent field is a daemon
       // that predates it (rolling restart): the name above is then the whole proof, as before.
-      if (registration.identified === false) {
-        const why =
-          typeof registration.identificationRefusal === "string" && registration.identificationRefusal !== ""
-            ? registration.identificationRefusal
-            : "the daemon answered register with the socket still pending identification"
+      const why = unidentifiedSocketReason(registration)
+      if (why !== undefined) {
         throw new Error(
           `${request.name}: registered at ${deps.socketPath()} as an unidentified socket (${why}); no message was sent`,
         )

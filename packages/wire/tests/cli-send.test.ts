@@ -2062,6 +2062,7 @@ describe("reply and taking convenience commands (25028)", () => {
     >
     pendingError?: string
     pendingRpcError?: string
+    registerUnidentified?: string
     fetchLookup?: { status: string; detail: string }
     fleetPendingRows?: Array<{
       request_id?: string
@@ -2129,7 +2130,11 @@ describe("reply and taking convenience commands (25028)", () => {
           if (request.method === "cli_inbox_status_by_launch_v1") {
             result = { session: "@dev/8", launch_id: "launch-25028", launch_parent_pid: 1234 }
           } else if (request.method === "register") {
-            result = { name: (request.params?.name as string) ?? "@dev/8", role: "member" }
+            result = {
+              name: (request.params?.name as string) ?? "@dev/8",
+              role: "member",
+              ...(opts.registerUnidentified === undefined ? {} : { identified: false, identificationRefusal: opts.registerUnidentified }),
+            }
           } else if (request.method === "tribe.pending") {
             const p = request.params ?? {}
             if (p.expired) {
@@ -2430,6 +2435,16 @@ describe("reply and taking convenience commands (25028)", () => {
     expect(res.code).toBe(1)
     expect(res.stderr).toContain("cannot resolve sender for request 'req-unknown'")
     expect(res.stderr).toContain("tribe send <recipient> --type response --reply req-unknown")
+  })
+
+  test("tribe reply sends nothing on a socket the daemon left unidentified (#47361 W11)", async () => {
+    const res = await runMockDaemon(["reply", "req-ball-1", "Done and verified"], {
+      pendingRows: [{ request_id: "req-ball-1", sender: "@chief", recipient: "@dev/8", status: "pending" }],
+      registerUnidentified: "pending-7 was never identified",
+    })
+    expect(res.code).toBe(1)
+    expect(res.stderr).toContain("registered as an unidentified socket (pending-7 was never identified); no message was sent")
+    expect(res.sent).toHaveLength(0)
   })
 
   test("tribe reply names a failed daemon lookup instead of calling the request not found (#47361 W10)", async () => {

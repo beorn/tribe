@@ -14,6 +14,7 @@ import {
   readLaunchInboxTargetFromEnvironment,
   resolveLaunchSeat,
   type LaunchSeat,
+  unidentifiedSocketReason,
 } from "./launch-seat.ts"
 import { mcpJsonContent } from "./cli/mcp-json-content.ts"
 import { HAB_ID_TOKEN_ENV, readIdentityTokenFromEnvironment, readUnverifiedTokenClaims } from "./lib/identity-token.ts"
@@ -209,11 +210,8 @@ export async function registerLaunchSender(
     )
   }
   // #44809 (@cto ruling c8c81c33): never send on a socket the daemon has not identified. See launch-registration.ts.
-  if (registered.identified === false) {
-    const why =
-      typeof registered.identificationRefusal === "string" && registered.identificationRefusal !== ""
-        ? registered.identificationRefusal
-        : "the daemon answered register with the socket still pending identification"
+  const why = unidentifiedSocketReason(registered)
+  if (why !== undefined) {
     throw new Error(`${context.producer}: registered as an unidentified socket (${why}); no message was sent`)
   }
   return seat.session
