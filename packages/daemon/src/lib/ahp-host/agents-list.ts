@@ -29,12 +29,26 @@ export const AGENTS_CHANGED_THROTTLE_MS = 1000
 const KNOWN_READS = ["wake"] as const
 
 export interface AgentsListResult {
-  readonly rows: readonly { readonly id: string; readonly name: string }[]
+  readonly rows: readonly AgentRecordRow[]
   readonly inventoryCoverage: "all"
   readonly configuredAgents: {
     readonly kind: "ok"
     readonly entries: readonly { readonly memberId: string; readonly nativeAgentId: string; readonly wake?: SeatWake }[]
   }
+}
+
+/**
+ * #45361: the Gateway's host tab validates every row as an agent record (AgentRecordRowSchema, hi-ahp-ext
+ * agent-records.ts) and reads a missing `revision` as an ahpd that predates PR 6, refusing the whole list with
+ * HOST_ANSWER_INVALID. A seat this host does not count versions for reports revision 0, and `operations` stays empty:
+ * the Gateway's own edit verbs answer for the records it can write, and these are not they.
+ */
+export interface AgentRecordRow {
+  readonly id: string
+  readonly name: string
+  readonly revision: number
+  readonly state: string
+  readonly operations: readonly string[]
 }
 
 /** The answer to one agents read. Pure: the seats and each seat's wake are given. */
@@ -47,7 +61,13 @@ export function agentsListResult(
     left.nativeAgentId < right.nativeAgentId ? -1 : left.nativeAgentId > right.nativeAgentId ? 1 : 0,
   )
   return {
-    rows: sorted.map((seat) => ({ id: seat.nativeAgentId, name: seat.name ?? seat.seat })),
+    rows: sorted.map((seat) => ({
+      id: seat.nativeAgentId,
+      name: seat.name ?? seat.seat,
+      revision: 0,
+      state: "ready",
+      operations: [],
+    })),
     inventoryCoverage: "all",
     configuredAgents: {
       kind: "ok",
