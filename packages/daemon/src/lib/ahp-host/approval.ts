@@ -74,12 +74,12 @@ function writeTrustedKeys(dir: string, keys: readonly TrustedKey[]): void {
   writeAtomic(join(dir, TRUSTED_KEYS_FILE), keys)
 }
 
-/** The owner is reported by the same registration the host used for this link. */
+/** The owner is reported by the same registration the host used for this link; `memberId` while they are an active member. */
 export async function registrationOwner(
   record: { origin: string; workspaceId: string; hostId: string },
   secret: string,
   read: (url: string, init: RequestInit) => Promise<Response> = fetch,
-): Promise<string> {
+): Promise<{ readonly accountId: string; readonly memberId?: string }> {
   const url = new URL(`/gateway/${encodeURIComponent(record.workspaceId)}/host/state`, record.origin)
   const response = await read(url.href, {
     headers: { Authorization: `Bearer ${secret}`, "Hightea-Host": record.hostId },
@@ -91,7 +91,7 @@ export async function registrationOwner(
   if (!response.ok) throw new Error(`host state refused (HTTP ${response.status})`)
   const view = (await response.json().catch(() => {
     throw new Error("unreadable host state")
-  })) as { hostId?: unknown; link?: unknown; ownerAccountId?: unknown }
+  })) as { hostId?: unknown; link?: unknown; ownerAccountId?: unknown; ownerMemberId?: unknown }
   if (
     view?.hostId !== record.hostId ||
     view.link !== "ready" ||
@@ -100,7 +100,10 @@ export async function registrationOwner(
   ) {
     throw new Error("host state names no owner for this live registration")
   }
-  return view.ownerAccountId
+  return {
+    accountId: view.ownerAccountId,
+    ...(typeof view.ownerMemberId === "string" && view.ownerMemberId !== "" ? { memberId: view.ownerMemberId } : {}),
+  }
 }
 
 /** Only the gateway's list may name a filer. Recheck the pin, time and removals after the owner read. */

@@ -352,7 +352,7 @@ test("the trusted key is the listed one, never the approve's own fields", async 
 
 test("the host state must name the linked registration and its own account", async () => {
   const reg = { origin: "https://team.invalid", workspaceId: "ws_1", hostId: "host_1" }
-  const view = { hostId: "host_1", link: "ready", ownerAccountId: "acct_owner" }
+  const view = { hostId: "host_1", link: "ready", ownerAccountId: "acct_owner", ownerMemberId: "mem_owner" }
   expect(
     await registrationOwner(reg, "fixture", async (url, init) => {
       expect(url).toBe("https://team.invalid/gateway/ws_1/host/state")
@@ -362,7 +362,9 @@ test("the host state must name the linked registration and its own account", asy
       })
       return Response.json(view)
     }),
-  ).toBe("acct_owner")
+  ).toEqual({ accountId: "acct_owner", memberId: "mem_owner" })
+  const inactive = async () => Response.json({ ...view, ownerMemberId: undefined })
+  expect(await registrationOwner(reg, "fixture", inactive)).toEqual({ accountId: "acct_owner" })
   for (const change of [{ hostId: "other" }, { link: "none" }, { ownerAccountId: "" }]) {
     await expect(registrationOwner(reg, "fixture", async () => Response.json({ ...view, ...change }))).rejects.toThrow()
   }
