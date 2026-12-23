@@ -108,6 +108,11 @@ export interface SessionHostOptions {
   readonly workspaceId?: string
   /** #45361: the owner-approved keys this host verifies signed wakes against; absent enrols none. */
   readonly trustedKeys?: () => readonly TrustedKey[]
+  /**
+   * #48023: the member who owns this host in its team. An unsigned message wakes a seat only from them, from one of
+   * their agents or from the seat itself. Absent, or unreadable: every other unsigned message is refused.
+   */
+  readonly ownerMember?: () => Promise<string | undefined>
   /** Told when a wake is refused because its signer isn't trusted here, so a waiting browser gets this host's answer. */
   readonly untrusted?: () => void
   /** Absent: a finishTurn with reply text is refused AHP_REPLY_POST_UNWIRED. */
@@ -150,6 +155,8 @@ interface SessionRecord {
   readonly chat: string
   readonly memberId: string
 }
+
+type HostOwner = { readonly memberId: string } | { readonly why: string }
 
 interface OpenTurn {
   readonly session: string
@@ -707,25 +714,36 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     items: [...sessions.values()].map((record) => sessionRow(record.session, record.memberId, server)),
   })
 
+  /** Who owns this host, or why that can't be told. Read only when an unsigned message of somebody else woke the seat. */
+  const readOwner = async (
+    { seat }: OpenTurn,
+    { triggeringMessageIds: ids }: Record<string, unknown>,
+    room: RoomReadOutcome,
+  ): Promise<HostOwner> => {
+    const asking = room.ok && Array.isArray(ids) ? room.messages.filter((message) => ids.includes(message.id)) : []
+    if (!asking.some((message) => message.signed === undefined && message.authorMemberId !== seat.memberId)) {
+      return { why: "not read" }
+    }
+    try {
+      const memberId = await options.ownerMember?.()
+      return memberId === undefined ? { why: "Hightea names no active member" } : { memberId }
+    } catch (error) {
+      return { why: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
   // The Gateway freezes the triggers for this delivery. Later messages in the same room are unrelated.
   const checkTriggers = (
     { threadRef, seat, deliveryId }: OpenTurn,
     { triggeringMessageIds, triggering }: Record<string, unknown>,
     room: RoomReadOutcome,
     trustedKeys: readonly TrustedKey[],
+    owner: HostOwner,
   ) => {
     const unsigned = (why: string) => ({ ok: false, code: "ASK_UNSIGNED", why }) as const
     const thread = threadOfRef(threadRef)
     if (thread === undefined || !options.workspaceId) {
       return unsigned("the team or thread needed to verify the trigger is missing")
-    }
-    if (
-      triggeringMessageIds === undefined &&
-      triggering === undefined &&
-      room.ok &&
-      room.messages.every((message) => message.signed === undefined)
-    ) {
-      return { ok: true, admitted: [] } as const
     }
     if (
       !Array.isArray(triggeringMessageIds) ||
@@ -762,7 +780,18 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
           return unsigned(`the room omitted the signature for message ${triggerId}`)
         }
       }
-      if (trigger.signed === undefined) continue
+      if (trigger.signed === undefined) {
+        if (trigger.authorMemberId === seat.memberId) continue
+        if (!("memberId" in owner)) {
+          return unsigned(`message ${triggerId} has no signature, and this host's owner is unknown: ${owner.why}`)
+        }
+        if (trigger.authorMemberId !== owner.memberId && trigger.authorOwnerId !== owner.memberId) {
+          return unsigned(
+            `message ${triggerId} has no signature, and its author ${trigger.authorMemberId} is neither this host's owner nor one of the owner's agents`,
+          )
+        }
+        continue
+      }
       if (trigger.signed === null) return unsigned(`message ${trigger.id} has an invalid signature envelope`)
       const check = checkSignedMessage(
         {
@@ -873,6 +902,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     turns.set(deliveryId, turn)
     const room = await readRoom(turn)
+    const owner = await readOwner(turn, meta, room)
     if (turns.get(deliveryId) !== turn) {
       // Removed, revoked or forgotten while its room was read: no wake is stored, and nothing is acknowledged.
       say("info", "AHP_ROOM_READ_ABANDONED", `delivery ${deliveryId}: the turn ended while its room was read; no wake`)
@@ -880,7 +910,7 @@ export function createSessionHost(options: SessionHostOptions): SessionHost {
     }
     const dispatch = { deliveryId, retryable: false }
     if (options.trustedKeys !== undefined) {
-      const check = checkTriggers(turn, meta, room, options.trustedKeys())
+      const check = checkTriggers(turn, meta, room, options.trustedKeys(), owner)
       if (!check.ok) {
         if (check.code === "ROOM_ASKS_UNTRUSTED") options.untrusted?.()
         endTracking(turn, check.code, false)

@@ -157,7 +157,10 @@ describe("room-read: the request Tribe sends", () => {
           threadAnswer({
             root: toolMessage("m1", "2026-12-11T22:00:00Z", "Ana", "@Scout can you look?", { replies: 2 }),
             replies: [
-              toolMessage("m2", "2026-12-11T22:00:05Z", "Bo", "", { deleted: true }),
+              toolMessage("m2", "2026-12-11T22:00:05Z", "Bo", "", {
+                deleted: true,
+                from: { memberId: "mem_Bo", name: "Bo", kind: "agent", owner: { memberId: "mem_Ana", name: "Ana" } },
+              }),
               toolMessage("m3", "2026-12-11T22:00:09Z", "Ana", "Ana asked Scout", {
                 activity: { kind: "ask" },
                 attachments: [{ id: "f1" }],
@@ -200,6 +203,7 @@ describe("room-read: the request Tribe sends", () => {
           text: "(deleted)",
           id: "m2",
           authorMemberId: "mem_Bo",
+          authorOwnerId: "mem_Ana",
           replyTo: null,
         },
         {
