@@ -132,8 +132,6 @@ describe("25071 stopgap: recall that outlives its deadline is skipped, loudly", 
     }
   })
 
-  // @failure A few fresh Workers in a hundred lost the question sent while they were loading: the hook waited out its
-  // wall and the prompt got no recall (47934).
   test("a question asked while the Worker is still loading is answered", async () => {
     const recall = createDeadlineRecall({ deadlineMs: 5000, workerUrl: LATE })
     try {

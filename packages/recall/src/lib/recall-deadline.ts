@@ -55,8 +55,7 @@ export function createDeadlineRecall(
     { request: WorkerRequest; resolve: (answer: WorkerSuccess) => void; reject: (error: Error) => void }
   >()
   let worker: Worker | undefined
-  // Bun can lose a message sent to a Worker that is still loading its modules (47934, measured on 1.4.5: 9 of 224 fresh
-  // Workers never answered; none of 353 once the Worker spoke first). So a request waits in `pending` until then.
+  // Bun can lose a message sent to a Worker that is still loading its modules.
   let listening = false
   let deadlineAt = opts.startedAt === undefined ? undefined : opts.startedAt + workMs
   let expired = false
