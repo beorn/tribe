@@ -25,7 +25,6 @@ import type { TribePluginHandle } from "./lib/plugin-api.ts"
 
 import {
   createBaseTribe,
-  recallTools,
   messagingTools,
   probeAndCleanSocket,
   withBroadcast,
@@ -37,7 +36,6 @@ import {
   withHotReload,
   reloadReplacementForEnvironment,
   withIdleQuit,
-  withRecall,
   withMCPServer,
   withProjectRoot,
   withRuntime,
@@ -49,7 +47,6 @@ import { reloadDeadlineMs as deriveReloadDeadlineMs } from "tribe-wire/lib/reloa
 import { pruneOldActivityLogs } from "./lib/activity-log.ts"
 import { countDurableSessionRows } from "./lib/session.ts"
 import { gatherCodePin, STARTUP_SHA } from "./lib/code-pin.ts"
-import { pageVaultDbRefusal } from "./lib/vault-db-page.ts"
 import { boundedIdentityVerifier, loadIdentityVerifier, type LoadedIdentityVerifier } from "./lib/identity-verifier.ts"
 import { parseDeliveryFallbackPolicy } from "./lib/delivery-resolution.ts"
 import { createDeclaredRosterReader } from "./lib/membership-declared-roster.ts"
@@ -112,8 +109,8 @@ if (process.argv[2] === "install" || process.argv[2] === "uninstall") {
     console.log(
       `Usage: tribe ${sub} [--dry-run]${installing ? " [--autostart <mode>]" : ""} [--help|-h]\n\n` +
         (installing
-          ? "Install Claude hooks, MCP registration and autostart configuration.\n"
-          : "Remove Tribe's Claude hooks and MCP registration.\n") +
+          ? "Install Claude hooks and autostart configuration.\n"
+          : "Remove Tribe's Claude hooks.\n") +
         "  --dry-run           Show the plan without writing configuration.\n" +
         (installing ? "  --autostart <mode>  Set the daemon autostart mode.\n" : "") +
         "  -h, --help          Show this help.",
@@ -264,7 +261,6 @@ const partialShape = pipe(
   withProjectRoot(),
   withDatabase(),
   withDaemonContext(),
-  withRecall(),
   withTools(),
   withTool(messagingTools()),
   withClientRegistry(),
@@ -426,13 +422,6 @@ const tribe = withRuntime<typeof withSignalsShape>({
   },
 })(withSignalsShape)
 
-// Recall tools are conditional on recall being enabled — register them after the
-// pipe so the registry stays append-only when --no-recall is set. The dispatcher
-// reads the registry lazily, so late registration is safe.
-if (tribe.recall) {
-  for (const t of recallTools(tribe.recall)) tribe.tools.set(t.name, t)
-}
-
 // Loud startup identity: name the version+sha THIS process loaded so a stale
 // long-lived daemon is visible at a glance, not only on the code-pin stale path
 // below (@km/infra/20359). STARTUP_SHA is frozen at module import = process start.
@@ -441,13 +430,6 @@ log.info?.(`Starting tribe daemon`)
 log.info?.(`Socket: ${tribe.config.socketPath}`)
 log.info?.(`DB: ${tribe.config.dbPath}`)
 log.info?.(`PID: ${process.pid}`)
-if (tribe.recall) {
-  log.info?.(`Recall DB: ${tribe.config.recallDbPath}`)
-  const refusal = tribe.config.vaultDbRefusal
-  if (refusal) log.error?.(`Recall vault: REFUSED ${refusal.reason}`)
-  else log.info?.(`Recall vault: ${tribe.config.vaultDbPath ?? "not bound (pass --vault-db)"}`)
-  pageVaultDbRefusal(tribe.daemonCtx, refusal ?? null)
-}
 log.info?.(
   `Identity verifier: ${
     identityVerifier === null

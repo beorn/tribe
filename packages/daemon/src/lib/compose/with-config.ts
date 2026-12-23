@@ -1,5 +1,5 @@
 /**
- * withConfig — parse CLI args + env, resolve socket/db/lore paths, decide quit
+ * withConfig — parse CLI args + env, resolve socket/db paths, decide quit
  * timeout and inherited fd. Pure: returns a `config` field on the daemon value.
  *
  * Owns the boundary between "command line / env" and "structured options the
@@ -13,9 +13,6 @@ import { parseArgs } from "node:util"
 import { createLogger } from "loggily"
 import { resolveSocketPath } from "tribe-wire/lib/socket"
 import { parseTribeArgs, resolveDbPath } from "tribe-wire/lib/config"
-import { resolveRecallDbPath } from "../../../../../plugins/claude/recall/lib/config.ts"
-import { resolveSummarizerMode, type SummarizerMode } from "../../../../../plugins/claude/recall/lib/summarizer.ts"
-import { classifyVaultDbFlag, type VaultDbFlag } from "../../../../recall/src/lib/vault-db.ts"
 import type { BaseTribe } from "./base.ts"
 import { HAB_SERVICE_NAME_ENV } from "tribe-wire/lib/hab-session-env"
 
@@ -31,18 +28,6 @@ export interface TribeConfig {
   readonly dbPath: string
   /** True only for the default XDG path, whose legacy migration precedes open. */
   readonly migrateLegacyDb?: boolean
-  readonly recallDbPath: string
-  /**
-   * The km vault database the daemon's recall engine searches, from `--vault-db` on its launch line; null when
-   * the launch names none, and the injections then say "vault: not bound" (25149 a3).
-   */
-  readonly vaultDbPath: string | null
-  /**
-   * Set when `--vault-db` names no file. The bus outranks the vault (@cto 405805a7): the daemon boots, the boot
-   * line and the health document carry this refusal, every recall call that needs the vault refuses naming the
-   * path, and one incident page goes to @chief until a restart finds the file. vaultDbPath is then null.
-   */
-  readonly vaultDbRefusal?: { readonly path: string; readonly reason: string } | null
   /**
    * The composing layer's identity-verifier module, from `--identity-verifier` (25074 3b); null runs without one.
    * The daemon loads and checks it at boot (identity-verifier.ts) and refuses startup naming the path.
@@ -68,10 +53,6 @@ export interface TribeConfig {
   readonly idleQuitSource: IdleQuitSource
   /** Inherit an already-bound listening fd (set by the SIGHUP re-exec). */
   readonly inheritFd: number | null
-  readonly focusPollMs: number
-  readonly summaryPollMs: number
-  readonly summarizerMode: SummarizerMode
-  readonly recallEnabled: boolean
   /** Optional capability for unauthenticated operator-only mutating RPCs. */
   readonly operatorCapability?: string | null
 }
@@ -160,12 +141,6 @@ export function resolveIdleQuit(input: {
   return { idleQuitAfterSec: 1800, idleQuitSource: "default" }
 }
 
-/** An empty flag throws (the launch line is broken); a missing file boots with the vault refused, not bound. */
-function vaultDbConfig(flag: VaultDbFlag): Pick<TribeConfig, "vaultDbPath" | "vaultDbRefusal"> {
-  if (flag.state === "refused") return { vaultDbPath: null, vaultDbRefusal: { path: flag.path, reason: flag.reason } }
-  return { vaultDbPath: flag.state === "bound" ? flag.path : null, vaultDbRefusal: null }
-}
-
 /** Absent runs without a verifier; a bare or empty flag is a broken launch line, refused before anything binds. */
 function identityVerifierFlag(value: string | boolean | undefined): string | null {
   if (value === undefined) return null
@@ -226,16 +201,8 @@ export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) =
         // still passes `--quit-timeout -1`; it must keep parsing.
         "quit-timeout": { type: "string" },
         foreground: { type: "boolean", default: false },
-        "recall-db": { type: "string" },
-        // The vault recall searches, bound on the declared launch line (25149 a3); recall's own
-        // bindVaultDb applies it, so this is the option carried through, not a second resolver.
-        "vault-db": { type: "string" },
         "identity-verifier": { type: "string" },
         "voice-env-file": { type: "string" },
-        "focus-poll-ms": { type: "string", default: process.env.TRIBE_FOCUS_POLL_MS ?? "60000" },
-        "summary-poll-ms": { type: "string", default: process.env.TRIBE_SUMMARY_POLL_MS ?? "120000" },
-        "summarizer-model": { type: "string", default: process.env.TRIBE_SUMMARIZER_MODEL ?? "off" },
-        "no-lore": { type: "boolean", default: false },
       },
       strict: false,
     })
@@ -270,8 +237,6 @@ export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) =
       socketPath: resolveSocketPath(daemonArgs.socket as string | undefined),
       dbPath: String(resolveDbPath(tribeArgs, { migrateLegacy: false })),
       migrateLegacyDb,
-      recallDbPath: resolveRecallDbPath(daemonArgs["recall-db"] as string | undefined),
-      ...vaultDbConfig(classifyVaultDbFlag(daemonArgs["vault-db"])),
       identityVerifierPath: identityVerifierFlag(daemonArgs["identity-verifier"]),
       voiceEnvFilePath: voiceEnvFileFlag(daemonArgs["voice-env-file"]),
       duplicateIncidentOwner: duplicateIncidentOwner?.trim(),
@@ -280,10 +245,6 @@ export function withConfig<T extends BaseTribe>(opts: ConfigOpts = {}): (t: T) =
       idleQuitAfterSec: idleQuit.idleQuitAfterSec,
       idleQuitSource: idleQuit.idleQuitSource,
       inheritFd: daemonArgs.fd ? parseInt(String(daemonArgs.fd), 10) : null,
-      focusPollMs: Math.max(100, parseInt(String(daemonArgs["focus-poll-ms"]), 10) || 60_000),
-      summaryPollMs: Math.max(500, parseInt(String(daemonArgs["summary-poll-ms"]), 10) || 120_000),
-      summarizerMode: resolveSummarizerMode(String(daemonArgs["summarizer-model"])),
-      recallEnabled: !daemonArgs["no-lore"],
       operatorCapability: readOperatorCapabilityFd(process.env.TRIBE_OPERATOR_CAPABILITY_FD),
     }
 

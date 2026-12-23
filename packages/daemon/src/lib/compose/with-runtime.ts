@@ -43,7 +43,6 @@ import type { WithDaemonContext } from "./with-daemon-context.ts"
 import type { WithDispatcher } from "./with-dispatcher.ts"
 import type { WithDatabase } from "./with-database.ts"
 import type { WithIdleQuit } from "./with-idle-quit.ts"
-import type { WithRecall } from "./with-recall.ts"
 import type { WithSocketServer } from "./with-socket-server.ts"
 
 const log = createLogger("tribe:runtime")
@@ -54,7 +53,6 @@ type RuntimeShape = BaseTribe &
   WithDaemonContext &
   WithDispatcher &
   WithIdleQuit &
-  WithRecall &
   WithClientRegistry &
   WithBroadcast &
   WithSocketServer
@@ -395,10 +393,6 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
       // deliberately instead of discovering shutdown through EOF.
       t.dispatcher.shutdown()
       stopPlugins()
-      // Close recall explicitly for ordering (the scope.defer in withRecall would
-      // catch it too, but we want it before sockets so the focus poller and
-      // summarizer don't keep writing as the db closes).
-      void t.recall?.close()
       // Close all client sockets cleanly.
       for (const [, client] of t.registry.clients) {
         try {

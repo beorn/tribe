@@ -1034,7 +1034,6 @@ describe("stale transport registration repair (@ag/tribe/21669)", () => {
       db,
       stmts,
       daemonCtx: makeContext(db, stmts, "daemon", "daemon"),
-      recall: null,
       registry,
       broadcast: {},
       socket: {},

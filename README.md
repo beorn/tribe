@@ -208,27 +208,6 @@ zero configuration. The synthesized default ("pointer mode") and the `--agent`
 planner call an LLM — point `TRIBE_LLM_DIR` at an external backend (see
 [Configuration](#configuration)) to enable them. Without it, use `--raw`.
 
-### Recall as MCP tools (optional)
-
-The repo also carries an MCP server (`plugins/claude/recall/server.ts`) that
-exposes recall as `lore.*` tools — `lore.ask`, `lore.brief`, `lore.plan`,
-`lore.session`, `lore.workspace`, `lore.inject_delta`. It is **not** registered
-by the marketplace plugin; wire it in yourself if you want in-session recall:
-
-```json
-{
-  "mcpServers": {
-    "recall": {
-      "command": "bun",
-      "args": ["plugins/claude/recall/server.ts"]
-    }
-  }
-}
-```
-
-When a Tribe daemon is running it hosts the same recall RPC surface, so the MCP
-server proxies to it; otherwise it falls back to an in-process library call.
-
 ### Recall as Claude Code hooks (optional)
 
 The recall CLI exposes hook-shaped subcommands so you can index automatically

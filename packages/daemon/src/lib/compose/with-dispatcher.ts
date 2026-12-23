@@ -104,7 +104,6 @@ import {
   resolveName,
   type PriorSession,
 } from "../resolve-name.ts"
-import { type RecallConnState } from "../recall-handlers.ts"
 import type { BaseTribe } from "./base.ts"
 import type { WithBroadcast } from "./with-broadcast.ts"
 import type { WithClientRegistry, ClientSession } from "./with-client-registry.ts"
@@ -112,7 +111,6 @@ import type { WithConfig } from "./with-config.ts"
 import type { WithDaemonContext } from "./with-daemon-context.ts"
 import { recordTurnEndReceipt } from "../acted-after.ts"
 import type { WithDatabase } from "./with-database.ts"
-import type { WithRecall } from "./with-recall.ts"
 import type { WithSocketServer } from "./with-socket-server.ts"
 import type { DirectDeliveryResolver } from "../delivery-resolution.ts"
 import type { DeclaredRoster } from "../membership-declared-roster.ts"
@@ -275,13 +273,12 @@ export function withDispatcher<
     WithConfig &
     WithDatabase &
     WithDaemonContext &
-    WithRecall &
     WithClientRegistry &
     WithBroadcast &
     WithSocketServer,
 >(hooks: DispatcherRuntimeHooks = {}): (t: T) => T & WithDispatcher {
   return (t) => {
-    const { db, stmts, daemonCtx, recall: recallHandlers, registry, broadcast, socket } = t
+    const { db, stmts, daemonCtx, registry, broadcast, socket } = t
     const { clients, socketToClient } = registry
     // 33946 / #38997: the ledger of refused registrations that health reports (registration-refusals.ts).
     const registrationRefusals = createRegistrationRefusals(10 * 60_000)
@@ -1444,7 +1441,6 @@ export function withDispatcher<
       resolveDelivery: hooks.resolveDelivery,
       retiredNames: hooks.retiredNames,
       getExpectedMembers: hooks.getExpectedMembers,
-      recallVaultRefusal: t.config.vaultDbRefusal ?? null,
       identityVerifierPath: hooks.identityVerifier?.path ?? null,
       identityVerifierSuppliesGen: hooks.identityVerifier ? hooks.identityVerifier.suppliesGen : null,
       getIdentityVerifierFault: () => identityVerifierFaultIssue,
@@ -2550,7 +2546,6 @@ export function withDispatcher<
       channelJoinAnnounced.delete(client.id)
       registry.removeTransport(client.id)
       socketToClient.delete(client.socket)
-      if (recallHandlers) recallHandlers.dropConn(client.recall.sessionId)
       client.socket.destroy()
     }
 
@@ -2609,7 +2604,6 @@ export function withDispatcher<
         ctx: fields.ctx,
         registeredAt: Date.now(),
         lastActivityAt: Date.now(),
-        recall: existing.recall,
         protocolVersion: fields.protocolVersion,
         delivery: fields.delivery,
         showsText: fields.showsText,
@@ -5027,20 +5021,6 @@ export function withDispatcher<
               }
             }
 
-            // Lore (memory) RPC surface.
-            if (recallHandlers && recallHandlers.isRecallMethod(method)) {
-              const client = clients.get(connId)
-              const recallConn = client?.recall ?? ({ sessionId: null, claudePid: null } as RecallConnState)
-              try {
-                const result = await recallHandlers.dispatch(recallConn, method, p)
-                return makeResponse(id, result as Record<string, unknown>)
-              } catch (err) {
-                const errorWithCode = err as Error & { code?: number }
-                const code = typeof errorWithCode.code === "number" ? errorWithCode.code : -32603
-                const msg = errorWithCode.message ?? String(err)
-                return makeError(id, code, msg)
-              }
-            }
             return makeError(id, -32601, `Method not found: ${method}`)
           }
         }
@@ -5130,7 +5110,6 @@ export function withDispatcher<
         ctx: pendingCtx,
         registeredAt: Date.now(),
         lastActivityAt: Date.now(),
-        recall: { sessionId: null, claudePid: null },
         protocolVersion: null,
       }
       registry.attachTransport(connId, placeholder)
@@ -5253,7 +5232,6 @@ export function withDispatcher<
         if (client && client.role !== "pending" && !registry.hasActiveTransport(client.ctx.sessionId)) {
           registry.markTransportDisconnected(client.ctx.sessionId)
         }
-        if (recallHandlers && client) recallHandlers.dropConn(client.recall.sessionId)
         if (clients.size === 0) onIdle()
       })
 

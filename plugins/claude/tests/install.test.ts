@@ -37,9 +37,6 @@ function makeEnv(dir: string, overrides: Partial<InstallEnv> = {}): InstallEnv {
     claudeSettingsPath: resolve(dir, "claude/settings.json"),
     tribeCliPath: resolve(dir, "tribe/packages/daemon/src/daemon.ts"),
     bunPath: "/usr/local/bin/bun",
-    cwd: resolve(dir, "project"),
-    recallServerPath: resolve(dir, "tribe/plugins/claude/recall/server.ts"),
-    mcpName: "tribe",
     autostartConfigPath: resolve(dir, "claude/tribe/config.json"),
     ...overrides,
   }
@@ -53,11 +50,8 @@ function writeJson(path: string, data: unknown): void {
 function setupFixture(): string {
   const root = mkdtempSync(resolve(tmpdir(), "tribe-install-test-"))
   mkdirSync(resolve(root, "tribe/packages/daemon/src"), { recursive: true })
-  mkdirSync(resolve(root, "tribe/plugins/claude/recall"), { recursive: true })
-  mkdirSync(resolve(root, "project"), { recursive: true })
-  // Create the tribe-cli.ts and server.ts files so existence checks pass.
+  // Create the daemon.ts file so existence checks pass.
   writeFileSync(resolve(root, "tribe/packages/daemon/src/daemon.ts"), "// stub")
-  writeFileSync(resolve(root, "tribe/plugins/claude/recall/server.ts"), "// stub")
   return root
 }
 
@@ -172,7 +166,7 @@ describe("install CLI", () => {
     settings.hooks.SessionStart!.push(userHook)
     settings.permissions = { allow: ["Bash"] }
     writeJson(settingsPath, settings)
-    // An existing managed registration is valid uninstall input even when install skips optional MCP setup.
+    // .mcp.json belongs to the project's coordination adapter and is untouched by install/uninstall.
     const userMcp = { command: "/user/mcp" }
     const mcp = { mcpServers: { tribe: { command: "/fixture/tribe" }, user: userMcp }, other: "preserved" }
     writeJson(mcpPath, mcp)
@@ -185,7 +179,7 @@ describe("install CLI", () => {
       ...settings,
       hooks: { SessionStart: [userHook] },
     })
-    expect(JSON.parse(readFileSync(mcpPath, "utf8"))).toEqual({ ...mcp, mcpServers: { user: userMcp } })
+    expect(JSON.parse(readFileSync(mcpPath, "utf8"))).toEqual(mcp)
     expect(readFileSync(autostartPath, "utf8")).toBe(autostart)
   })
 
@@ -309,43 +303,6 @@ describe("planInstall", () => {
     expect(() => planInstall(env)).toThrow(/Invalid JSON in .*settings\.json/)
   })
 
-  test("skips .mcp.json when absent", () => {
-    const plan = planInstall(env)
-    expect(plan.mcp.action).toBe("skip")
-    expect(plan.nextMcp).toBeNull()
-  })
-
-  test("refuses malformed .mcp.json instead of planning an overwrite", () => {
-    writeJson(env.claudeSettingsPath, { hooks: {} })
-    writeFileSync(resolve(env.cwd, ".mcp.json"), "{ not json", "utf-8")
-
-    expect(() => planInstall(env)).toThrow(/Invalid JSON in .*\.mcp\.json/)
-  })
-
-  test("adds mcpServers.tribe when .mcp.json exists without it", () => {
-    writeJson(resolve(env.cwd, ".mcp.json"), { mcpServers: { tty: { command: "bun", args: ["foo.ts"] } } })
-    const plan = planInstall(env)
-    expect(plan.mcp.action).toBe("add")
-    const servers = plan.nextMcp!.mcpServers as Record<string, unknown>
-    expect(servers.tty).toBeDefined()
-    // cwd and server are siblings here (project/ vs tribe/) → relative starts
-    // with .., so absolute path is emitted.
-    expect(servers.tribe).toEqual({ command: "bun", args: [env.recallServerPath] })
-  })
-
-  test("emits project-relative path when server lives under cwd (km-style submodule)", () => {
-    // Simulate the km layout: the project root contains vendor/tribe/…
-    const kmEnv = makeEnv(root, {
-      cwd: root,
-      recallServerPath: resolve(root, "tribe/plugins/claude/recall/server.ts"),
-    })
-    writeJson(resolve(kmEnv.cwd, ".mcp.json"), { mcpServers: {} })
-    const plan = planInstall(kmEnv)
-    expect(plan.mcp.action).toBe("add")
-    const servers = plan.nextMcp!.mcpServers as Record<string, unknown>
-    expect(servers.tribe).toEqual({ command: "bun", args: ["tribe/plugins/claude/recall/server.ts"] })
-  })
-
   test("plans autostart: daemon when no config file exists", () => {
     const plan = planInstall(env, { autostart: "daemon" })
     expect(plan.autostart.action).toBe("add")
@@ -459,32 +416,6 @@ describe("planUninstall", () => {
     const se = plan.hooks.find((h) => h.event === "SessionEnd")
     expect(se?.action).toBe("none")
   })
-
-  test("removes mcpServers.tribe and legacy mcpServers.lore if it points at tribe/lore server", () => {
-    writeJson(resolve(env.cwd, ".mcp.json"), {
-      mcpServers: {
-        tribe: { command: "bun", args: [env.recallServerPath] },
-        lore: { command: "bun", args: ["vendor/tribe/plugins/claude/recall/server.ts"] },
-        other: { command: "bun", args: ["unrelated.ts"] },
-      },
-    })
-    const plan = planUninstall(env)
-    expect(plan.mcp.action).toBe("remove")
-    const servers = plan.nextMcp!.mcpServers as Record<string, unknown>
-    expect(servers.tribe).toBeUndefined()
-    expect(servers.lore).toBeUndefined()
-    expect(servers.other).toBeDefined()
-  })
-
-  test("leaves unrelated `lore` entries alone", () => {
-    writeJson(resolve(env.cwd, ".mcp.json"), {
-      mcpServers: { lore: { command: "bun", args: ["some-other-lore.ts"] } },
-    })
-    const plan = planUninstall(env)
-    const servers = plan.nextMcp!.mcpServers as Record<string, unknown>
-    // Shouldn't touch a `lore` server that doesn't point at tribe/lore/server.ts
-    expect(servers.lore).toBeDefined()
-  })
 })
 
 describe("doctorReport", () => {
@@ -521,16 +452,12 @@ describe("doctorReport", () => {
         ]),
       ),
     })
-    writeJson(resolve(env.cwd, ".mcp.json"), {
-      mcpServers: { tribe: { command: "bun", args: [env.recallServerPath] } },
-    })
     const report = await doctorReport(env)
     for (const { claudeName } of TRIBE_HOOK_EVENTS) {
       const c = report.checks.find((x) => x.name === `hook-${claudeName}`)
       expect(c?.level).toBe("pass")
     }
-    const mcp = report.checks.find((c) => c.name.startsWith("mcp-"))
-    expect(mcp?.level).toBe("pass")
+    expect(report.hasFailures).toBe(false)
   })
 
   test("reports FAIL when hook points at a missing file", async () => {
@@ -550,25 +477,6 @@ describe("doctorReport", () => {
     expect(c?.level).toBe("fail")
     expect(c?.message).toContain(missing)
     expect(report.hasFailures).toBe(true)
-  })
-
-  test("reports WARN when .mcp.json is missing", async () => {
-    writeJson(env.claudeSettingsPath, {
-      hooks: Object.fromEntries(
-        TRIBE_HOOK_EVENTS.map(({ claudeName, tribeArg }) => [
-          claudeName,
-          [
-            {
-              matcher: "",
-              hooks: [{ type: "command", command: `${env.bunPath} ${env.tribeCliPath} hook ${tribeArg}` }],
-            },
-          ],
-        ]),
-      ),
-    })
-    const report = await doctorReport(env)
-    const mcp = report.checks.find((c) => c.name === "mcp-json")
-    expect(mcp?.level).toBe("warn")
   })
 
   test("doctorReport names the default config path without repeating daemon liveness", async () => {
