@@ -665,12 +665,12 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       do {
         again = false
         const current = generation
-        let owner: Promise<string> | undefined
+        let owner: ReturnType<typeof registrationOwner> | undefined
         try {
           const lines = await answerBrowsers(folder.paths.dir, link, async () => {
-            const account = await (owner ??= registrationOwner(record, secret))
+            const { accountId } = await (owner ??= registrationOwner(record, secret))
             if (current !== generation || !link?.linkUp()) throw new Error("host link changed during owner read")
-            return account
+            return accountId
           })
           for (const line of lines) teamLog.info(`ahp-host: ${line}`)
         } catch (error) {
@@ -709,6 +709,7 @@ export function createAhpHostPlugin(options: AhpHostPluginOptions = {}): AhpHost
       // #45361: signed wakes are verified against the keys this host's owner approved in its team folder.
       workspaceId: record.workspaceId,
       trustedKeys: () => loadTrustedKeys(folder.paths.dir),
+      ownerMember: async () => (await registrationOwner(record, secret)).memberId,
       untrusted: answerWaitingSoon,
       log: teamLog,
       ...(options.link?.timers === undefined ? {} : { timers: options.link.timers }),
