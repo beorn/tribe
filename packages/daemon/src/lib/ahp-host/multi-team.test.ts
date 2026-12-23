@@ -119,7 +119,7 @@ function fakeGateway(workspaceId: string, hostId: string) {
         new URL(request.url).pathname === `/gateway/${workspaceId}/host/state` &&
         request.headers.get("Hightea-Host") === hostId
       ) {
-        return Response.json({ hostId, link: "ready", ownerAccountId: "acct_own" })
+        return Response.json({ hostId, link: "ready", ownerAccountId: "acct_own", ownerMemberId: "mem_own" })
       }
       return srv.upgrade(request) ? undefined : new Response("no", { status: 400 })
     },
@@ -185,6 +185,7 @@ function fakeGateway(workspaceId: string, hostId: string) {
       turnId,
       agentMemberId: memberId,
       threadRef: `hightea://thread/room-${workspaceId}/m1`,
+      triggeringMessageIds: ["m1"],
     }
     const created = await ask("createSession", { channel: session, _meta: routing })
     if (created.error !== undefined) return { created }
@@ -270,7 +271,12 @@ function startHost(root: string, options: { rescanMs?: number; pairing?: AhpHost
     if (body.params.name === "thread_read") {
       reads.push({ url, authorization: init.headers.authorization ?? "" })
       const thread = {
-        root: { at: "2026-12-12T09:00:00Z", from: { name: "Ann" }, text: `Question from ${url}` },
+        root: {
+          id: "m1",
+          at: "2026-12-12T09:00:00Z",
+          from: { memberId: "mem_own", name: "Ann" },
+          text: `Question from ${url}`,
+        },
         replies: [],
         more: false,
       }
@@ -338,7 +344,7 @@ async function twoTeams() {
   })
   joinFolder(root, b, { slug: "team-a", home: false, seats: [{ seat: "@dev/7", memberId: "mem_b7" }] })
   const host = startHost(root)
-  await until(() => host.upCount(a.workspaceId) === 1 && host.upCount(b.workspaceId) === 1, "both links up")
+  await until(() => [a, b].every((team) => team.frames.some((frame) => frame.id === "initialize:1")), "both links up")
   return { root, a, b, host }
 }
 
@@ -1052,7 +1058,7 @@ describe("#44572 S3: pairing a second team from the first team's link", () => {
     })
     // No rescan inside this test: only the pairing's onRegistered can start B.
     const host = startHost(root, { rescanMs: 60_000, pairing: { sleep: async () => {} } })
-    await until(() => host.upCount("ws_team_a") === 1, "A up")
+    await until(() => hightea.framesOf("ws_team_a").some((frame) => frame.id === "initialize:1"), "A up")
     const initialize = hightea.framesOf("ws_team_a").find((frame) => frame.id === "initialize:1")
     expect((initialize?.result as { _meta: { capabilities: string[] } })._meta.capabilities).toContain(
       COMPUTER_PAIRING_CAPABILITY,

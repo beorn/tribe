@@ -57,6 +57,8 @@ export interface RoomMessage {
   /** #45361: fields the signed-ask check needs, when thread_read carries them. */
   readonly id?: string
   readonly authorMemberId?: string
+  /** #48023: the member who owns the author, when the author is an agent. */
+  readonly authorOwnerId?: string
   readonly replyTo?: string | null
   readonly signed?: null | {
     readonly keyId: string
@@ -114,6 +116,7 @@ function messageOf(value: unknown, where: string): RoomMessage | string {
     text,
     ...(typeof value.id === "string" ? { id: value.id } : {}),
     ...(typeof from.memberId === "string" ? { authorMemberId: from.memberId } : {}),
+    ...(isRecord(from.owner) && typeof from.owner.memberId === "string" ? { authorOwnerId: from.owner.memberId } : {}),
     ...(typeof value.replyTo === "string" ? { replyTo: value.replyTo } : { replyTo: null }),
     ...(signed !== undefined &&
     typeof signed.keyId === "string" &&
