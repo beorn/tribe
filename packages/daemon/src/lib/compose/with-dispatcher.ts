@@ -456,6 +456,7 @@ export function withDispatcher<
       unread_ids: string[]
       oldest_unread_age_min: number
       oldest_unread_ts: number
+      own_send_ts: number | null
       latest_actionable_seq: number | null
       latest_message_id: string | null
       latest_type: string | null
@@ -520,12 +521,14 @@ export function withDispatcher<
       const owed_alarm_count = all_owed_balls.filter((ball) => ball.alarm).length
       const oldest_owed = all_owed_balls[0] ?? null
       const owed_balls = all_owed_balls.slice(0, 10)
+      const ownSend = stmts.getOwnSendTs.get({ $name: sessionName }) as { ts: number } | null
       return {
         session: sessionName,
         unread_count,
         unread_ids: unreadRows.map((row) => row.id),
         oldest_unread_age_min,
         oldest_unread_ts,
+        own_send_ts: ownSend?.ts ?? null,
         latest_actionable_seq: latest?.rowid ?? null,
         latest_message_id: latest?.id ?? null,
         latest_type: latest?.type ?? null,

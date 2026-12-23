@@ -2391,6 +2391,7 @@ interface InboxStatusSummary {
   /** True while this seat has a live inbox-wait parked on the daemon (#44960, @cto fd7b9a03).
    * Absent on older daemons. */
   inbox_wait_active?: boolean
+  own_send_ts?: number | null
 }
 
 export function formatInboxStatus(result: InboxStatusSummary): string {
@@ -2418,7 +2419,13 @@ export function formatInboxStatus(result: InboxStatusSummary): string {
       ? "Open-request status evidence unavailable."
       : `${count} status message${count === 1 ? "" : "s"} associated with your open requests` +
         (seq === null ? "." : ` (latest sequence ${seq}).`)
-  return `${attention}${incidents}\n${statuses}\nRecover a request's statuses: tribe log --ref-prefix <request-id> --json`
+  const sent =
+    result.own_send_ts === undefined
+      ? ""
+      : result.own_send_ts === null
+        ? "\nNo message from this seat in the live journal."
+        : `\nLast message from this seat: ${Math.floor((Date.now() - result.own_send_ts) / 60_000)}min ago.`
+  return `${attention}${incidents}\n${statuses}${sent}\nRecover a request's statuses: tribe log --ref-prefix <request-id> --json`
 }
 
 async function cmdInboxStatus(opts: { session?: string; json?: boolean }): Promise<void> {
