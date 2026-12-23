@@ -18,7 +18,13 @@ import { createTribeContext, type TribeContext } from "./context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
 import { handleToolCall, type HandlerOpts } from "./handlers.ts"
 
-function makeContext(db: Database, stmts: TribeStatements, name: string, sessionId: string, role: TribeRole): TribeContext {
+function makeContext(
+  db: Database,
+  stmts: TribeStatements,
+  name: string,
+  sessionId: string,
+  role: TribeRole,
+): TribeContext {
   return createTribeContext({
     db,
     stmts,
@@ -102,13 +108,55 @@ describe("a @cto ruling carries its Checked · Assumed line", () => {
     expect(ruled.sent).toBe(true)
 
     const peerVerdict = parseToolJson(
-      handleToolCall(peer, "tribe.send", { to: "@agent/7", message: "Looks right to me.", type: "verdict" }, makeOpts()),
+      handleToolCall(
+        peer,
+        "tribe.send",
+        { to: "@agent/7", message: "Looks right to me.", type: "verdict" },
+        makeOpts(),
+      ),
     )
     expect(peerVerdict.sent).toBe(true)
 
     const ctoNote = parseToolJson(
-      handleToolCall(cto, "tribe.send", { to: "@agent/7", message: "FYI, no ruling here.", type: "notify" }, makeOpts()),
+      handleToolCall(
+        cto,
+        "tribe.send",
+        { to: "@agent/7", message: "FYI, no ruling here.", type: "notify" },
+        makeOpts(),
+      ),
     )
     expect(ctoNote.sent).toBe(true)
+  })
+
+  it("sends a single-line ruling whose line sits mid-sentence", () => {
+    const res = parseToolJson(
+      handleToolCall(
+        cto,
+        "tribe.send",
+        {
+          to: "@agent/7",
+          message:
+            "This is right as written. Checked: the handlers.ts diff at 6cbf84fa. Assumed: nothing else calls it.",
+          type: "response",
+        },
+        makeOpts(),
+      ),
+    )
+
+    expect(res.sent).toBe(true)
+  })
+
+  it("refuses a body that says Checked but no Assumed, and names the half that is missing", () => {
+    const res = parseToolJson(
+      handleToolCall(
+        cto,
+        "tribe.send",
+        { to: "@agent/7", message: "Checked: handlers.ts:1160. Ship it.", type: "verdict" },
+        makeOpts(),
+      ),
+    )
+
+    expect(String(res.error)).toContain("has no Assumed:")
+    expect(res.sent).toBeUndefined()
   })
 })
