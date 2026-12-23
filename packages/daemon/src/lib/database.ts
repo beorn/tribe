@@ -3249,7 +3249,7 @@ export function createStatements(db: Database) {
 
     getOwnSendTs: db.prepare(
       assertSingleStatement(
-        `SELECT ts FROM messages WHERE sender = $name AND kind != 'event' ORDER BY ts DESC LIMIT 1`,
+        `SELECT ts FROM (SELECT ts, kind FROM messages WHERE sender = $name ORDER BY ts DESC LIMIT 64) WHERE kind != 'event' ORDER BY ts DESC LIMIT 1`,
       ),
     ),
 

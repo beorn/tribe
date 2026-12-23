@@ -52,7 +52,7 @@ describe("#33867 own_send_ts names when a seat last sent, cheaply", () => {
       db
         .prepare(
           assertSingleStatement(
-            "EXPLAIN QUERY PLAN SELECT ts FROM messages WHERE sender = ? AND kind != 'event' ORDER BY ts DESC LIMIT 1",
+            "EXPLAIN QUERY PLAN SELECT ts FROM (SELECT ts, kind FROM messages WHERE sender = ? ORDER BY ts DESC LIMIT 64) WHERE kind != 'event' ORDER BY ts DESC LIMIT 1",
           ),
         )
         .all("@dev/5") as { detail: string }[]
@@ -60,5 +60,19 @@ describe("#33867 own_send_ts names when a seat last sent, cheaply", () => {
       .map((row) => row.detail)
       .join(" | ")
     expect(plan).toContain("idx_messages_sender_ts")
+    expect(plan).not.toContain("SCAN messages")
+  })
+
+  it("stays fast for a service name whose 100,000 rows are all events", () => {
+    const { db, stmts } = fresh()
+    const insert = db.prepare(
+      "INSERT INTO messages(id, type, sender, recipient, content, ts, kind) VALUES (?, 'event.x', 'approve-run', '*', 'x', ?, 'event')",
+    )
+    db.transaction(() => {
+      for (let index = 0; index < 100_000; index += 1) insert.run(`bulk-${index}`, index)
+    })()
+    const started = performance.now()
+    expect(stmts.getOwnSendTs.get({ $name: "approve-run" })).toBeNull()
+    expect(performance.now() - started).toBeLessThan(5)
   })
 })
