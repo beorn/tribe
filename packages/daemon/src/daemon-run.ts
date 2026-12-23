@@ -10,7 +10,7 @@
 
 import { parseArgs } from "node:util"
 import { createLogger } from "loggily"
-import { pipe, withTool, withTools, createScope, formatRuntimeId } from "tribe-wire"
+import { pipe, createScope, formatRuntimeId } from "tribe-wire"
 import type { TribeAutostart } from "./lib/autostart-config.ts"
 import { githubPlugin } from "./lib/github-plugin.ts"
 import { healthMonitorPlugin } from "./lib/health-monitor-plugin.ts"
@@ -25,7 +25,6 @@ import type { TribePluginHandle } from "./lib/plugin-api.ts"
 
 import {
   createBaseTribe,
-  messagingTools,
   probeAndCleanSocket,
   withBroadcast,
   withClientRegistry,
@@ -36,13 +35,11 @@ import {
   withHotReload,
   reloadReplacementForEnvironment,
   withIdleQuit,
-  withMCPServer,
   withProjectRoot,
   withRuntime,
   withSignals,
   withSocketServer,
 } from "./lib/compose/index.ts"
-import { TOOLS_LIST } from "tribe-wire/lib/tools-list"
 import { reloadDeadlineMs as deriveReloadDeadlineMs } from "tribe-wire/lib/reload-pacing"
 import { pruneOldActivityLogs } from "./lib/activity-log.ts"
 import { countDurableSessionRows } from "./lib/session.ts"
@@ -108,9 +105,7 @@ if (process.argv[2] === "install" || process.argv[2] === "uninstall") {
     const installing = sub === "install"
     console.log(
       `Usage: tribe ${sub} [--dry-run]${installing ? " [--autostart <mode>]" : ""} [--help|-h]\n\n` +
-        (installing
-          ? "Install Claude hooks and autostart configuration.\n"
-          : "Remove Tribe's Claude hooks.\n") +
+        (installing ? "Install Claude hooks and autostart configuration.\n" : "Remove Tribe's Claude hooks.\n") +
         "  --dry-run           Show the plan without writing configuration.\n" +
         (installing ? "  --autostart <mode>  Set the daemon autostart mode.\n" : "") +
         "  -h, --help          Show this help.",
@@ -261,8 +256,6 @@ const partialShape = pipe(
   withProjectRoot(),
   withDatabase(),
   withDaemonContext(),
-  withTools(),
-  withTool(messagingTools()),
   withClientRegistry(),
   withBroadcast(),
 )
@@ -342,49 +335,11 @@ const withDispatcherShape = withDispatcher<typeof withIdleQuitShape>({
   getExpectedMembers,
   identityVerifier,
 })(withIdleQuitShape)
-// MCP-spec surface — reads the tool registry, registers initialize / tools/list
-// / tools/call on the dispatcher. tools/call routes through the dispatcher's
-// JSON-RPC handler when possible (preserves per-connection context wired up
-// by withDispatcher), then falls back to the tool's registry handler.
-const withMCPShape = withMCPServer<typeof withDispatcherShape>({
-  metadata: TOOLS_LIST.map((t) => ({
-    name: t.name,
-    description: t.description,
-    inputSchema: t.inputSchema,
-    // MCP outputSchema — paired with handler `structuredContent` emission.
-    // Tools published before @km/infra/15623 lacked outputSchema; the
-    // post-15623 TOOLS_LIST entries declare it for every tool.
-    outputSchema: t.outputSchema,
-  })),
-  dispatch: async (toolName, args, ctx) => {
-    // Route every other registered tool through the dispatcher's handleRequest.
-    // The dispatcher's tribe.* / recall cases own connection context; for
-    // unknown methods it returns -32601 which we surface as an MCP error.
-    if (!withDispatcherShape.tools.has(toolName)) return undefined
-    const responseLine = await withDispatcherShape.dispatcher.handleRequest(
-      { jsonrpc: "2.0", id: `mcp-${ctx.connId}-${Date.now()}`, method: toolName, params: args },
-      ctx.connId,
-    )
-    const parsed = JSON.parse(responseLine.trimEnd()) as
-      | { result: unknown; error?: undefined }
-      | { error: { code: number; message: string }; result?: undefined }
-    if ("error" in parsed && parsed.error) {
-      const err = new Error(parsed.error.message) as Error & { code: number }
-      err.code = parsed.error.code
-      throw err
-    }
-    return parsed.result
-  },
-})(withDispatcherShape)
-const withHotReloadShape = withHotReload<typeof withMCPShape>({
+const withHotReloadShape = withHotReload<typeof withDispatcherShape>({
   stopPlugins: () => refs.stopPlugins(),
   triggerShutdown: () => refs.shutdown(),
   replaceProcess: reloadReplacementForEnvironment(process.env, () => refs.shutdown()),
-})(withMCPShape)
-// Confirm withMCPShape carries the MCP server handle (for tests / status).
-log.debug?.(
-  `MCP server ready: ${withMCPShape.mcpServer.toolNames.length} tools, protocol ${withMCPShape.mcpServer.protocolVersion}`,
-)
+})(withDispatcherShape)
 
 const withSignalsShape = withSignals<typeof withHotReloadShape>({
   onShutdown: () => refs.shutdown(),

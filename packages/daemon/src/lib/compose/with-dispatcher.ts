@@ -484,13 +484,8 @@ export function withDispatcher<
         alarm: boolean
       }>
     } {
-      const {
-        attentionRows,
-        unreadRows,
-        untakenPendingBalls,
-        owedPendingBalls,
-        actionableCount,
-      } = readAttentionProjection(daemonCtx, sessionName, Date.now(), 0, DAEMON_HANDLER_OPTS)
+      const { attentionRows, unreadRows, untakenPendingBalls, owedPendingBalls, actionableCount } =
+        readAttentionProjection(daemonCtx, sessionName, Date.now(), 0, DAEMON_HANDLER_OPTS)
       // 38730: the count, the ids that explain it and their age all describe the
       // OWED set. A hand-closed row is still presented by the fetch (29327) but
       // is not unread work, so it must not re-block the Stop hook.
@@ -2010,9 +2005,6 @@ export function withDispatcher<
       "cli_protocol",
       "cli_status",
       "cli_health",
-      "initialize",
-      "tools/list",
-      "tools/call",
       "ping",
     ])
     /** fetch arguments that read the whole journal rather than the caller's own mailbox. */
@@ -2104,19 +2096,6 @@ export function withDispatcher<
         }
         return null
       }
-      // An MCP tools/call names its own method: gate that method and its arguments here, at the outer call, so a tool
-      // the registry runs directly (with-mcp-server path 2, the recall tools) holds the same rights as one the
-      // dispatcher re-enters (#30968 peer read f9d8f3a9). The inner dispatcher call re-verifies a protected method.
-      if (method === "tools/call") {
-        const inner = typeof p.name === "string" ? p.name : ""
-        if (inner === "tools/call" || !PARTICIPANT_PERMITTED_METHODS.has(inner)) {
-          return refuseRight(inner || "tools/call")
-        }
-        const args =
-          typeof p.arguments === "object" && p.arguments !== null ? (p.arguments as Record<string, unknown>) : {}
-        const refusedInner = participantRightRefusal(inner, args)
-        return refusedInner === null ? null : refuseRight(refusedInner)
-      }
       if (!PARTICIPANT_PERMITTED_METHODS.has(method)) {
         return refuseRight(
           method === TRIBE_COORD_METHODS.rename
@@ -2204,16 +2183,11 @@ export function withDispatcher<
       client: ClientSession,
       id: number | string,
     ): string | null {
-      const inner = method === "tools/call" ? (typeof p.name === "string" ? p.name : "") : method
-      if (inner !== TRIBE_COORD_METHODS.send) return null
-      const args =
-        method === "tools/call" && typeof p.arguments === "object" && p.arguments !== null
-          ? (p.arguments as Record<string, unknown>)
-          : p
-      const refusal = pendingSocketSendRefusal(args)
+      if (method !== TRIBE_COORD_METHODS.send) return null
+      const refusal = pendingSocketSendRefusal(p)
       if (refusal === null) return null
       const message =
-        `${inner} refused: ${client.name} is an unidentified socket, and ${refusal} is not one of its rights; an ` +
+        `${method} refused: ${client.name} is an unidentified socket, and ${refusal} is not one of its rights; an ` +
         "unidentified socket may only send a notify or verdict to a non-seat mailbox (#38022, @cto 66dbe7c4)"
       log.warn?.(message)
       return makeError(id, -32003, message, {
@@ -2238,17 +2212,12 @@ export function withDispatcher<
       client: ClientSession,
       id: number | string,
     ): string | null {
-      const inner = method === "tools/call" ? (typeof p.name === "string" ? p.name : "") : method
-      if (inner !== TRIBE_COORD_METHODS.send) return null
-      const args =
-        method === "tools/call" && typeof p.arguments === "object" && p.arguments !== null
-          ? (p.arguments as Record<string, unknown>)
-          : p
-      const refusal = claimedSendRefusal(client.name, args)
+      if (method !== TRIBE_COORD_METHODS.send) return null
+      const refusal = claimedSendRefusal(client.name, p)
       if (refusal === null) return null
       // #41051 (@cto 304459f5): the sender relays this word for word, so it says first that nothing was delivered,
       // then where the message can go instead, then which right was missing.
-      const named = (Array.isArray(args.to) ? args.to : [args.to]).filter(
+      const named = (Array.isArray(p.to) ? p.to : [p.to]).filter(
         (target): target is string => typeof target === "string" && target.length > 0,
       )
       const to = named.length === 0 ? "anyone" : named.includes("*") ? "everyone" : named.join(", ")
@@ -2256,7 +2225,7 @@ export function withDispatcher<
       const message =
         `This session (${client.name}) isn't a verified Wire member, so nothing was delivered to ${to}. ` +
         `${route === undefined ? "No other route to a seat is declared on this Wire (TRIBE_UNVERIFIED_SEND_ROUTE is unset)." : route.replaceAll("{to}", to)} ` +
-        `(${inner} refused: ${refusal} is not one of an unverified session's rights; it may only answer a ball it ` +
+        `(${method} refused: ${refusal} is not one of an unverified session's rights; it may only answer a ball it ` +
         "already owns, #37676.)"
       log.warn?.(message)
       return makeError(id, -32003, message, {
