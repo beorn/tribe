@@ -578,15 +578,8 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
         {
           name: "close",
           flags: "--close <request_id>",
-          description:
-            "Requires --owner. Close one ordinary request; an incident requires --evidence and its owner or dispatcher @chief",
+          description: "Requires --owner. Close one ordinary request",
           requires: ["owner"],
-        },
-        {
-          name: "evidence",
-          flags: "--evidence <text>",
-          description: "Record verbatim attestation for one incident manual clear; requires --close",
-          requires: ["close"],
         },
         {
           name: "claim",
@@ -605,12 +598,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           description: "MCP spelling of --stale, in milliseconds",
           hidden: true,
         },
-        {
-          name: "close-evidence",
-          flags: "--close-evidence <text>",
-          description: "MCP spelling of --evidence",
-          hidden: true,
-        },
       ],
       mcpOnly: {
         prune: "Bulk gc-expiry stays MCP-only, so no typed command settles a pile of balls; --close settles one",
@@ -621,12 +608,12 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.inbox.wait",
     title: "Inbox Wait",
     description:
-      "Long-poll the actionable inbox for a session until a direct request/query/assign/verdict, an incident opened or changed (its summary), or an owned tracked actionable broadcast arrives, or the timeout elapses. MCP requests at or above the measured host ceiling return host_cut immediately with advice=cli_wait; use the CLI for longer waits. Direct notify/status/response rows are inbox-visible but do not wake by default; callers may opt into a validated reply settlement to one of their own tracked requests, or a direct status or response whose ref names an open ball they requested. Defaults to the caller's session.",
+      "Long-poll the actionable inbox for a session until a direct request/query/assign/verdict or an owned tracked actionable broadcast arrives, or the timeout elapses. MCP requests at or above the measured host ceiling return host_cut immediately with advice=cli_wait; use the CLI for longer waits. Direct notify/status/response rows are inbox-visible but do not wake by default; callers may opt into a validated reply settlement to one of their own tracked requests, or a direct status or response whose ref names an open ball they requested. Defaults to the caller's session.",
     mcpList: "listed",
     effect: "read",
     mcp: {
       name: "inbox.wait",
-      description: `Short diagnostic wait for actionable inbox activity (default ${DEFAULT_MCP_INBOX_WAIT_TIMEOUT_MS}ms); a timeout at or above the ${MCP_INBOX_WAIT_HOST_CEILING_MS}ms host ceiling returns host_cut with advice=cli_wait, so use \`tribe inbox-wait\` for longer waits. Wakes on direct or owned tracked-broadcast request/query/assign/verdict rows and on an incident opened or changed; notify/status/response never wake by default.`,
+      description: `Short diagnostic wait for actionable inbox activity (default ${DEFAULT_MCP_INBOX_WAIT_TIMEOUT_MS}ms); a timeout at or above the ${MCP_INBOX_WAIT_HOST_CEILING_MS}ms host ceiling returns host_cut with advice=cli_wait, so use \`tribe inbox-wait\` for longer waits. Wakes on direct or owned tracked-broadcast request/query/assign/verdict rows; notify/status/response never wake by default.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -724,7 +711,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     cli: available({
       name: "inbox-wait",
       description:
-        "Long-poll until unanswered actionable attention exists or the timeout elapses. This is the steady-state bounded-wait rail. Direct request/query/verdict/assign rows, an incident opened or changed (its summary), and owned tracked actionable broadcasts wake it; notify/status/response rows do not wake by default. Callers may opt into a direct non-incident response to this session, a validated reply settlement to one of their own tracked requests, or a direct status whose ref names an open ball they requested. Defaults to the daemon-resolved launch identity.",
+        "Long-poll until unanswered actionable attention exists or the timeout elapses. This is the steady-state bounded-wait rail. Direct request/query/verdict/assign rows and owned tracked actionable broadcasts wake it; notify/status/response rows do not wake by default. Callers may opt into a direct non-incident response to this session, a validated reply settlement to one of their own tracked requests, or a direct status whose ref names an open ball they requested. Defaults to the daemon-resolved launch identity.",
       options: [
         {
           name: "session",
