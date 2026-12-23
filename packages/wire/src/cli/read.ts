@@ -1440,7 +1440,7 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
     const newest = seat.wakeFailures[0]
     if (newest !== undefined) {
       failed.push(
-        `    ${seat.pane}: ${seat.wakeFailures.length} failed hosted wake(s)${earlier}; newest ${newest.rowId} at ${new Date(newest.atMs).toISOString()}: ${newest.cause}`,
+        `    ${seat.pane}: ${seat.wakeFailures.length} failed deliveries${earlier}; newest ${newest.rowId} at ${new Date(newest.atMs).toISOString()}: ${newest.cause}`,
       )
     }
     const newestQueued = seat.wakeQueued[0]
@@ -1453,7 +1453,7 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
       )
     }
   }
-  if (failed.length > 0) lines.push("  Failed hosted wakes (a pushed row never started a turn):", ...failed)
+  if (failed.length > 0) lines.push("  Failed deliveries (no turn started, or the window's read failed):", ...failed)
   if (queued.length > 0) {
     lines.push("  Queued hosted wakes (held by the host until the running turn ends; not failures):", ...queued)
   }

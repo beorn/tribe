@@ -39,11 +39,7 @@ export const TRIBE_DELIVERY_LEDGER_DIR_ENV = "TRIBE_DELIVERY_LEDGER_DIR"
 export const DELIVERY_LEDGER_VERSION = 2
 const DELIVERY_LEDGER_VERSION_LEGACY = 1
 
-export type DeliveryGapReason =
-  | "none"
-  | "unreadable"
-  | "schema"
-  | "write"
+export type DeliveryGapReason = "none" | "unreadable" | "schema" | "write"
 
 export type DeliveryLedgerCoverage = {
   /** True while this window's record may be missing something. */
@@ -52,7 +48,7 @@ export type DeliveryLedgerCoverage = {
 }
 
 /**
- * #37430 - one FAILED hosted wake, kept so an operator can see why a pushed row
+ * #37430 - one FAILED hosted wake or window read, kept so an operator can see why a row
  * never started a turn. The adapter already names the failure on stderr, but a
  * hosted seat's MCP launch configures no reader for that pipe (no LOG_FILE, no
  * DEBUG_LOG, and no session log catches it), so stderr alone is a silent drop.
