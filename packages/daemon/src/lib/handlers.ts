@@ -1154,15 +1154,16 @@ function misaddressedReplyRefusal(
   )
 }
 
-const RULING_LINE_PRESENT = /(^|\n)[ \t]*(?:[-*+][ \t]+)?Checked:/u
-
 function ctoRulingLineRefusal(sender: string, msgType: string, body: string): string | null {
   if (sender !== "@cto" || (msgType !== "response" && msgType !== "verdict")) return null
-  if (RULING_LINE_PRESENT.test(body)) return null
+  const missing = [/\bChecked:/u.test(body) ? "" : "Checked:", /\bAssumed:/u.test(body) ? "" : "Assumed:"].filter(
+    (one) => one !== "",
+  )
+  if (missing.length === 0) return null
   return (
-    "tribe.send: delivery refused - a @cto response or verdict must carry its ruling line; " +
-    'add "Checked: … · Assumed: …" to the body (a ruling without that line carries no authority). ' +
-    "Nothing was stored."
+    "tribe.send: delivery refused - a @cto response or verdict must carry its ruling line, and this one has no " +
+    `${missing.join(" and ")}; add "Checked: … · Assumed: …" to the body ` +
+    "(a ruling without that line carries no authority). Nothing was stored."
   )
 }
 
