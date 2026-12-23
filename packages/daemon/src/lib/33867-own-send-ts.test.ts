@@ -39,6 +39,9 @@ describe("#33867 own_send_ts names when a seat last sent, cheaply", () => {
     insert.run("m1", "@dev/5", 1_000)
     insert.run("m2", "@dev/5", 9_000)
     insert.run("m3", "@others", 5_000)
+    db.prepare(
+      "INSERT INTO messages(id, type, sender, recipient, content, ts, kind) VALUES (?, 'event.session.joined', ?, '*', 'x', ?, 'event')",
+    ).run("e1", "@dev/nobody", 9_500)
     expect((stmts.getOwnSendTs.get({ $name: "@dev/5" }) as { ts: number } | null)?.ts).toBe(9_000)
     expect(stmts.getOwnSendTs.get({ $name: "@dev/nobody" })).toBeNull()
   })
@@ -48,7 +51,9 @@ describe("#33867 own_send_ts names when a seat last sent, cheaply", () => {
     const plan = (
       db
         .prepare(
-          assertSingleStatement("EXPLAIN QUERY PLAN SELECT ts FROM messages WHERE sender = ? ORDER BY ts DESC LIMIT 1"),
+          assertSingleStatement(
+            "EXPLAIN QUERY PLAN SELECT ts FROM messages WHERE sender = ? AND kind != 'event' ORDER BY ts DESC LIMIT 1",
+          ),
         )
         .all("@dev/5") as { detail: string }[]
     )

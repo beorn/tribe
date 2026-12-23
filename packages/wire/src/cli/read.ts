@@ -983,6 +983,7 @@ type PendingCliRow = {
   owner_answer_capability?: "observed" | "not-observed"
   owner_transport_reason?: string
   owner_last_mailbox_read_age_ms?: number | null
+  owner_last_send_age_ms?: number | null
   owner_transport_observed_at?: string
   owner_transport_offline_since?: string | null
 }
@@ -998,7 +999,7 @@ function pendingOwnerTransportWarning(row: PendingCliRow): string {
   const unresolved = "; obligation remains open; no automatic close/reroute"
   switch (row.owner_transport_reason) {
     case "connected-no-consumer":
-      return `  pull; ${mailboxReadAge(row.owner_last_mailbox_read_age_ms)}`
+      return `  pull; ${mailboxReadAge(row.owner_last_mailbox_read_age_ms)}${mailboxSendAge(row.owner_last_send_age_ms)}`
     case "mailbox-read-unavailable":
       return (
         `  MAILBOX UNREADABLE — current owner is connected but cannot read its own mailbox as of ${observedAt}` +
@@ -1037,6 +1038,12 @@ function mailboxReadAge(ageMs: number | null | undefined): string {
   if (ageMs === undefined) return "last read age not reported"
   const sec = Math.floor(ageMs / 1000)
   return `last read ${sec >= 60 ? `${Math.floor(sec / 60)}m` : `${sec}s`} ago`
+}
+
+function mailboxSendAge(ageMs: number | null | undefined): string {
+  if (ageMs === null || ageMs === undefined) return ""
+  const sec = Math.floor(ageMs / 1000)
+  return `; last sent ${sec >= 60 ? `${Math.floor(sec / 60)}m` : `${sec}s`} ago`
 }
 
 async function cmdPending(
