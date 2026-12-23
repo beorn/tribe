@@ -1,20 +1,16 @@
 /**
  * Tribe-daemon composition layer — `pipe + with*` factories that build the
- * daemon value top-down. Pairs with `tribe-wire`'s `pipe`, `Scope`,
- * and tool-registry primitives.
+ * daemon value top-down. Pairs with `tribe-wire`'s `pipe` and `Scope`
+ * primitives.
  *
  * Reading order matches the runtime topology in `hub/architecture.md` § "Tribe
  * — the runtime topology":
  *
  *   createBaseTribe → withConfig → withProjectRoot → withDatabase
- *     → withDaemonContext → withTools → withTool(messagingTools())
- *     → withClientRegistry → withBroadcast
+ *     → withDaemonContext → withClientRegistry → withBroadcast
  *
  * Each `withX` accepts a value extending its prerequisites (the type system
  * enforces order) and registers cleanup on the daemon's root `Scope`.
- *
- * Future surfaces (raw JSON-RPC, REST, hypothetical agent protocols) consume
- * the same `tools` registry — no per-surface re-implementation.
  */
 
 export { createBaseTribe } from "./base.ts"
@@ -32,9 +28,6 @@ export type { WithDatabase } from "./with-database.ts"
 export { withDaemonContext } from "./with-daemon-context.ts"
 export type { WithDaemonContext } from "./with-daemon-context.ts"
 
-export { messagingTools, MESSAGING_TOOL_NAMES } from "./messaging-tools.ts"
-export type { MessagingToolExtra } from "./messaging-tools.ts"
-
 export { withClientRegistry } from "./with-client-registry.ts"
 export type { ClientRegistry, ClientSession, WithClientRegistry } from "./with-client-registry.ts"
 
@@ -46,15 +39,6 @@ export type { SocketServer, WithSocketServer } from "./with-socket-server.ts"
 
 export { withDispatcher } from "./with-dispatcher.ts"
 export type { Dispatcher, DispatcherRuntimeHooks, MethodHandler, WithDispatcher } from "./with-dispatcher.ts"
-
-export { withMCPServer } from "./with-mcp-server.ts"
-export type {
-  McpServerCapabilities,
-  McpServerInfo,
-  McpToolMetadata,
-  WithMCPServer,
-  WithMCPServerOpts,
-} from "./with-mcp-server.ts"
 
 export { withSignals } from "./with-signals.ts"
 export type { SignalHooks, WithSignals } from "./with-signals.ts"

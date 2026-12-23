@@ -685,11 +685,7 @@ describe("ruling 5: ordinary own-mailbox rights only", () => {
     ["writing the coordination log", "log_event", { type: "x" }],
     ["discovering sessions", "discover", {}],
     ["reading coordination state", "get_state", {}],
-    // tools/call is gated on the method it names, so the registry's own handlers (recall) hold the same rights.
-    ["a recall tool through tools/call", "tools/call", { name: "tribe.ask", arguments: { query: "x" } }],
-    ["rename through tools/call", "tools/call", { name: "tribe.rename", arguments: { new_name: "@ext/other" } }],
-    ["a journal-wide fetch through tools/call", "tools/call", { name: "tribe.fetch", arguments: { since: 0 } }],
-    ["a nested tools/call", "tools/call", { name: "tools/call", arguments: { name: "tribe.fetch" } }],
+    ["tools/call", "tools/call", { name: "tribe.fetch", arguments: {} }],
   ] as const)("refuses %s by name", async (_what, method, params) => {
     const h = harness()
     const { mac } = await connectedPair(h)
@@ -818,7 +814,12 @@ describe("#44809 — a request parsed before register settled waits for the iden
       jsonrpc: "2.0",
       id: "send",
       method: "tribe.send",
-      params: { to: CHIEF, type: "request", summary: "sent while identifying", message: "this send waits for register" },
+      params: {
+        to: CHIEF,
+        type: "request",
+        summary: "sent while identifying",
+        message: "this send waits for register",
+      },
     })
     mac.socket.emit("data", Buffer.from(`${register}\n${send}\n`))
     const writes = () => (mac.socket as unknown as { writes: string[] }).writes

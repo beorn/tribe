@@ -104,9 +104,9 @@ export {
   trustTierForTopic,
 } from "./trust.ts"
 
-// Composition — pipe + Scope + tool registry. See `hub/composition.md`.
-export type { Plugin, Tool, ToolContext, ToolHandler, ToolRegistry, WithTools } from "./composition/index.ts"
-export { Scope, createScope, disposable, pipe, withTool, withTools } from "./composition/index.ts"
+// Composition — pipe + Scope. See `hub/composition.md`.
+export type { Plugin } from "./composition/index.ts"
+export { Scope, createScope, disposable, pipe } from "./composition/index.ts"
 
 // HTTP MCP adapter — local loopback bridge (Silvercode SSH/AgentProxy route).
 export type { StartTribeHttpMcpServerOptions, TribeHttpMcpServer } from "./http-adapter.ts"

@@ -3,8 +3,7 @@ import { resolveInboxWaitOptions } from "tribe-wire"
 import type { MessageInsertedInfo } from "./lib/context.ts"
 import { createTribeContext } from "./lib/context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./lib/database.ts"
-import { messagingTools } from "./lib/compose/messaging-tools.ts"
-import { readAttentionProjection, type AttentionProjection, type HandlerOpts } from "./lib/handlers.ts"
+import { handleToolCall, readAttentionProjection, type AttentionProjection, type HandlerOpts } from "./lib/handlers.ts"
 import { createInboxWaitManager, readInboxWaitWokenBy, type InboxStatus } from "./lib/inbox-wait.ts"
 import { sendMessage } from "./lib/messaging.ts"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -1833,7 +1832,7 @@ describe("createInboxWaitManager", () => {
 })
 
 describe("tribe.inbox.wait handler wiring", () => {
-  it("delegates through the registry with the transport connection as cancellation owner", async () => {
+  it("delegates through handleToolCall with the transport connection as cancellation owner", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "tribe-inbox-wait-"))
     const db = openDatabase(join(tmpDir, "tribe.db"))
     const stmts = createStatements(db)
@@ -1848,40 +1847,35 @@ describe("tribe.inbox.wait handler wiring", () => {
       | undefined
     try {
       const ctx = makeContext(db, stmts, "session-1", "@ci")
-      const tool = messagingTools().find((candidate) => candidate.name === "tribe.inbox.wait")
-      if (!tool) throw new Error("tribe.inbox.wait registry tool is missing")
-      const result = await tool.handler(
+      const result = await handleToolCall(
+        ctx,
+        "tribe.inbox.wait",
         { timeout_ms: 24 * 60 * 60_000, wake_on_correlated_reply: true },
-        {
-          connId: "transport-1",
-          extra: {
-            ctx,
-            opts: makeOpts({
-              wait: async (session, connId, timeoutMs, options) => {
-                observed = {
-                  session,
-                  connId,
-                  timeoutMs,
-                  wakeOnCorrelatedReply: options?.wakeOnCorrelatedReply,
-                  consumesMailbox: options?.consumesMailbox,
-                }
-                return {
-                  status: "woken",
-                  session,
-                  unread_count: 7,
-                  oldest_unread_age_min: 12,
-                  oldest_unread_ts: 42,
-                  waited_ms: timeoutMs,
-                  effective_timeout_ms: timeoutMs,
-                  timed_out: false,
-                  aborted: false,
-                  attention: EMPTY_ATTENTION,
-                }
-              },
-              hasLiveWaiter: () => false,
-            }),
+        makeOpts({
+          wait: async (session, connId, timeoutMs, options) => {
+            observed = {
+              session,
+              connId,
+              timeoutMs,
+              wakeOnCorrelatedReply: options?.wakeOnCorrelatedReply,
+              consumesMailbox: options?.consumesMailbox,
+            }
+            return {
+              status: "woken",
+              session,
+              unread_count: 7,
+              oldest_unread_age_min: 12,
+              oldest_unread_ts: 42,
+              waited_ms: timeoutMs,
+              effective_timeout_ms: timeoutMs,
+              timed_out: false,
+              aborted: false,
+              attention: EMPTY_ATTENTION,
+            }
           },
-        },
+          hasLiveWaiter: () => false,
+        }),
+        "transport-1",
       )
       const parsed = JSON.parse((result as { content: Array<{ text: string }> }).content[0]?.text ?? "{}") as {
         session?: string
