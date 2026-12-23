@@ -30,6 +30,9 @@ function fresh(): { db: Database; stmts: ReturnType<typeof createStatements> } {
   return { db, stmts: createStatements(db) }
 }
 
+const OWN_SEND_QUERY =
+  "SELECT ts FROM (SELECT ts, kind FROM messages WHERE sender = ? ORDER BY ts DESC LIMIT 64) WHERE kind != 'event' ORDER BY ts DESC LIMIT 1"
+
 describe("#33867 own_send_ts names when a seat last sent, cheaply", () => {
   it("answers the newest send of that seat only, and null for a seat that sent nothing", () => {
     const { db, stmts } = fresh()
@@ -49,13 +52,7 @@ describe("#33867 own_send_ts names when a seat last sent, cheaply", () => {
   it("is served by idx_messages_sender_ts, so no new index is needed", () => {
     const { db } = fresh()
     const plan = (
-      db
-        .prepare(
-          assertSingleStatement(
-            "EXPLAIN QUERY PLAN SELECT ts FROM (SELECT ts, kind FROM messages WHERE sender = ? ORDER BY ts DESC LIMIT 64) WHERE kind != 'event' ORDER BY ts DESC LIMIT 1",
-          ),
-        )
-        .all("@dev/5") as { detail: string }[]
+      db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${OWN_SEND_QUERY}`)).all("@dev/5") as { detail: string }[]
     )
       .map((row) => row.detail)
       .join(" | ")
@@ -63,16 +60,19 @@ describe("#33867 own_send_ts names when a seat last sent, cheaply", () => {
     expect(plan).not.toContain("SCAN messages")
   })
 
-  it("stays fast for a service name whose 100,000 rows are all events", () => {
+  it("reads only the newest 64 index rows of that name, so 64 later events hide an older message", () => {
     const { db, stmts } = fresh()
-    const insert = db.prepare(
-      "INSERT INTO messages(id, type, sender, recipient, content, ts, kind) VALUES (?, 'event.x', 'approve-run', '*', 'x', ?, 'event')",
+    const event = db.prepare(
+      "INSERT INTO messages(id, type, sender, recipient, content, ts, kind) VALUES (?, 'event.x', '@dev/5', '*', 'x', ?, 'event')",
     )
+    db.prepare(
+      "INSERT INTO messages(id, type, sender, recipient, content, ts, kind) VALUES (?, 'response', '@dev/5', '@chief', 'x', ?, 'message')",
+    ).run("m1", 1_000)
     db.transaction(() => {
-      for (let index = 0; index < 100_000; index += 1) insert.run(`bulk-${index}`, index)
+      for (let index = 0; index < 63; index += 1) event.run(`e-${index}`, 2_000 + index)
     })()
-    const started = performance.now()
-    expect(stmts.getOwnSendTs.get({ $name: "approve-run" })).toBeNull()
-    expect(performance.now() - started).toBeLessThan(5)
+    expect((stmts.getOwnSendTs.get({ $name: "@dev/5" }) as { ts: number } | null)?.ts).toBe(1_000)
+    event.run("e-63", 3_000)
+    expect(stmts.getOwnSendTs.get({ $name: "@dev/5" })).toBeNull()
   })
 })
