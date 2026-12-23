@@ -1,8 +1,8 @@
 /**
  * #30649, #38555: the one rule for "this seat already handled a row it was handed inline".
  *
- * A non-ball row the socket carried WITH its body (push delivery, at or below the seat's
- * `last_delivered_seq`) is handled once the same session acted strictly after the row: a later
+ * A non-ball row pushed to the seat (at or below its `last_delivered_seq`; the adapter hands the
+ * pane its body) is handled once the same session acted strictly after the row: a later
  * non-event send, a later turn-start receipt, or a later turn-end receipt for the current launch
  * (#38555 slice 2, @cto ac37d401: a row handed inline before a turn ends was read in that turn,
  * which is how a no-reply verdict handled by text alone is retired). The health page's
@@ -10,10 +10,9 @@
  * inbox-wait, and so the Stop hook) all apply this one predicate, so they agree about a row.
  *
  * It is not a read receipt: a pull seat binds `$deliveredSeq = 0`, so nothing here fires for it. Nor does it for a
- * push seat whose client shows no text (`$showsText = 0`): a hosted agent's socket carries just a wakeup,
- * queued behind its running turn, so only the agent's own fetch reads a row. Neither a ball-opening (directive) row
- * nor a tracked row (`m.request` set, e.g. a verdict sent with request tracking) ever matches, so an open request
- * stays owed until settled.
+ * push seat whose client is not known to show text (`$showsText = 0`, every hosted agent): there only the agent's own
+ * fetch reads a row. Neither a ball-opening (directive) row nor a tracked row (`m.request` set, e.g. a verdict sent
+ * with request tracking) ever matches, so an open request stays owed until settled.
  * A verdict or response settling this recipient’s request stays eligible for its own read or reply: an unrelated send
  * never retires it (320c7e3d). #42902 (@cto 6f4b2451, 3ee51b01): a turn end does, for every row the daemon had written
  * to the seat's transport before it. `recordTurnEndReceipt` stores that point as `sessions.acted_through_seq` and
@@ -48,8 +47,8 @@ export function deliveredInlineRowSql(sequence: string): string {
  */
 export function actedSinceDeliverySql(sequence: string): string {
   const ownReply = "m.type IN ('verdict', 'response') AND m.correlated_reply_requester IS m.recipient"
-  // #43321 (@cto ca910efd item 2): a response or verdict is the answer itself, so the socket writing it with its body to
-  // this session (`delivered_at`, stamped per row, never by a focus skip or the bodyless catch-up) is its read.
+  // #43321 (@cto ca910efd item 2): a response or verdict is the answer itself, so its wakeup (`delivered_at`, stamped per
+  // row, never by a focus skip or the catch-up) is its read: the adapter reads until the pane has the row (#47902).
   const deliveredAnswer =
     "m.type IN ('verdict', 'response') AND m.delivered_at IS NOT NULL AND m.delivered_at >= $sessionStartedAt"
   return `${deliveredInlineRowSql(sequence)}
