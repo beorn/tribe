@@ -52,7 +52,7 @@ function parseToolJson(result: ReturnType<typeof handleToolCall>): ToolJson {
   return JSON.parse(text) as ToolJson
 }
 
-/** Seed a legacy `request_kind = 'incident'` ball directly for read-compat and retention-GC tests (#31086). */
+/** Seed a legacy `request_kind = 'incident'` ball directly for historical archive/journal compat tests (#31086). */
 function seedLegacyIncidentBall(
   ctx: ReturnType<typeof createTribeContext>,
   recipient: string,
@@ -63,15 +63,12 @@ function seedLegacyIncidentBall(
   const sent = sendMessage(ctx, recipient, content, "notify", undefined, undefined, "direct", classification)
   if (!sent.deduplicated) {
     ctx.db.prepare("UPDATE messages SET is_incident = 1, request = ? WHERE id = ?").run(incidentKey(incident), sent.id)
-    ctx.stmts.openIncidentRequest.run({
-      $request_id: incidentKey(incident),
-      $recipient: recipient,
-      $sender: ctx.getName(),
-      $opened_at: sent.ts,
-      $expires_at: null,
-      $message_id: sent.id,
-      $fanout: "first",
-    })
+    ctx.db
+      .prepare(
+        `INSERT INTO pending_request (request_id, recipient, sender, opened_at, expires_at, message_id, fanout, request_kind)
+         VALUES (?, ?, ?, ?, NULL, ?, 'first', 'incident')`,
+      )
+      .run(incidentKey(incident), recipient, ctx.getName(), sent.ts, sent.id)
   }
   return sent
 }
@@ -620,248 +617,27 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
     }
   })
 
-  it("refuses incident close before any batch row settles and names the emitter remedy", () => {
+  it("refuses --evidence on pending close and never advises --incident-cleared on unauthorized close (D2)", () => {
     const { db, stmts } = setup()
     try {
-      const emitter = makeContext(db, stmts, "@fleet")
       const owner = makeContext(db, stmts)
-      const incident = { emitter: "health-monitor", subject: "@dev/5", condition: "transport-wedged" }
-      const incidentId = incidentKey(incident)
-      seedLegacyIncidentBall(emitter, "@chief", "transport remains wedged", incident)
-      const listed = parseToolJson(handleToolCall(owner, "tribe.pending", {}, makeOpts())) as {
-        pending: Array<Record<string, unknown>>
-      }
-      expect(listed.pending).toEqual([
-        expect.objectContaining({
-          request_id: incidentId,
-          request_kind: "incident",
-          expires_at: null,
-          status: "active",
-        }),
-      ])
-      const listedAll = parseToolJson(handleToolCall(owner, "tribe.pending", { all: true }, makeOpts())) as {
-        pending: Array<Record<string, unknown>>
-      }
-      expect(listedAll.pending).toEqual([
-        expect.objectContaining({
-          request_id: incidentId,
-          request_kind: "incident",
-          expires_at: null,
-          status: "active",
-        }),
-      ])
+      const bystander = makeContext(db, stmts, "@agent/9")
       openBall(stmts, { id: "ordinary", recipient: "@chief", openedAt: Date.now(), sender: "@agent/2" })
 
-      const batch = parseToolJson(
-        handleToolCall(owner, "tribe.pending", { close: ["ordinary", incidentId] }, makeOpts()),
+      const withEvidence = parseToolJson(
+        handleToolCall(owner, "tribe.pending", { close: "ordinary", close_evidence: "qualified clear" }, makeOpts()),
       )
-      expect(String(batch.error)).toContain("only the incident emitter can clear it")
-      expect(String(batch.error)).toContain("--incident-cleared")
-      expect(String(batch.error)).toContain(incidentId)
-      expect(openIds(stmts, "@chief")).toEqual([incidentId, "ordinary"])
+      expect(String(withEvidence.error)).toContain("@gate/wire-incident-removed")
+      expect(String(withEvidence.error)).not.toContain("--incident-cleared")
+      expect(openIds(stmts, "@chief")).toEqual(["ordinary"])
       expect(settlementFacts(db)).toEqual([])
 
-      const single = parseToolJson(handleToolCall(owner, "tribe.pending", { close: incidentId }, makeOpts()))
-      expect(String(single.error)).toContain("--evidence")
-      expect(String(single.error)).toContain("--incident-cleared")
-      expect(openIds(stmts, "@chief")).toEqual([incidentId, "ordinary"])
-      expect(settlementFacts(db)).toEqual([])
-    } finally {
-      db.close()
-    }
-  })
-
-  /**
-   * @failure An attested incident cannot settle, loses its authenticated actor,
-   * or becomes permanently muted after manual settlement (28159).
-   * @level l2
-   * @consumer Incident owner and dispatcher using tribe.pending.
-   */
-  it.each(["@dev/owner", "@chief"])("records attested incident clear by %s and preserves recurrence", (actor) => {
-    const { db, stmts } = setup()
-    try {
-      const ownerName = "@dev/owner"
-      const owner = makeContext(db, stmts, ownerName)
-      const closer = makeContext(db, stmts, actor)
-      const emitter = makeContext(db, stmts, "health-monitor")
-      registerSession(owner, "pending-gc", () => true, null, process.pid, "push", "/repo", null, null, null, null)
-      const opts = makeOpts([
-        {
-          id: owner.sessionId,
-          name: ownerName,
-          pid: process.pid,
-          cwd: "/repo",
-          role: "member",
-          claudeSessionId: null,
-          registeredAt: Date.now(),
-          launchId: null,
-          launchParentPid: null,
-          transportPids: [process.pid],
-          pushTransportPids: [],
-        },
-      ])
-      const incident = { emitter: "health-monitor", subject: "service-a", condition: "red" }
-      const id = incidentKey(incident)
-      const evidence = "  nightly run-42 at descendant head abc123; no matching red bucket\nrecorded by closer  "
-      const raise = (messageId: string) =>
-        seedLegacyIncidentBall(emitter, ownerName, "red observed", incident, { messageId })
-      const first = raise("28159-first")
-      openBall(stmts, { id: "keep-ordinary", recipient: ownerName, openedAt: Date.now() })
-      for (const close_evidence of [undefined, " \n\t "]) {
-        const refused = parseToolJson(
-          handleToolCall(closer, "tribe.pending", { owner: ownerName, close: id, close_evidence }, opts),
-        )
-        expect(typeof refused.error).toBe("string")
-        expect(openIds(stmts, ownerName)).toEqual([id, "keep-ordinary"])
-        expect(settlementFacts(db)).toEqual([])
-      }
       const unauthorized = parseToolJson(
-        handleToolCall(emitter, "tribe.pending", { owner: ownerName, close: id, close_evidence: evidence }, opts),
+        handleToolCall(bystander, "tribe.pending", { owner: "@chief", close: "ordinary" }, makeOpts()),
       )
-      expect(typeof unauthorized.error).toBe("string")
-      expect(openIds(stmts, ownerName)).toEqual([id, "keep-ordinary"])
-      const result = parseToolJson(
-        handleToolCall(closer, "tribe.pending", { owner: ownerName, close: id, close_evidence: evidence }, opts),
-      )
-      expect(result).toMatchObject({ owner: ownerName, request_id: id, closed: 1 })
-      expect(openIds(stmts, ownerName)).toEqual(["keep-ordinary"])
-      expect(settlementFacts(db)).toEqual([
-        expect.objectContaining({
-          schema_version: 1,
-          request_id: id,
-          recipient: ownerName,
-          sender: "health-monitor",
-          message_id: first.id,
-          settlement: "manual-close",
-          settled_by: actor,
-          close_evidence: evidence,
-        }),
-      ])
-      expect(raise("28159-first").id).toBe(first.id)
-      expect(openIds(stmts, ownerName)).toEqual(["keep-ordinary"])
-      const fresh = raise("28159-fresh")
-      expect(openIds(stmts, ownerName)).toEqual(["keep-ordinary", id])
-      expect(stmts.selectPendingSettlementForRecipient.get({ $request_id: id, $recipient: ownerName })).toMatchObject({
-        message_id: fresh.id,
-      })
-      expect(settlementFacts(db)).toHaveLength(1)
-    } finally {
-      db.close()
-    }
-  })
-
-  /** @failure A journal error releases incident custody without evidence. @level l2 @consumer tribe.pending. */
-  it("rolls back attested incident clear when the settlement journal fails", () => {
-    const { db, stmts } = setup()
-    try {
-      const owner = makeContext(db, stmts)
-      const emitter = makeContext(db, stmts, "health-monitor")
-      const incident = { emitter: "health-monitor", subject: "service-b", condition: "red" }
-      const id = incidentKey(incident)
-      seedLegacyIncidentBall(emitter, "@chief", "red observed", incident)
-      db.exec(
-        "CREATE TRIGGER fail_settlement BEFORE INSERT ON messages WHEN NEW.type = 'event.ball.settled' BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END",
-      )
-      expect(() =>
-        handleToolCall(owner, "tribe.pending", { close: id, close_evidence: "qualified clear" }, makeOpts()),
-      ).toThrow("journal unavailable")
-      expect(openIds(stmts, "@chief")).toEqual([id])
-      expect(settlementFacts(db)).toEqual([])
-    } finally {
-      db.close()
-    }
-  })
-
-  it("owner response+reply on an incident-keyed ball leaves it open (27123)", () => {
-    const { db, stmts } = setup()
-    try {
-      const emitter = makeContext(db, stmts, "@fleet")
-      const owner = makeContext(db, stmts)
-      registerSession(emitter, "pending-gc", () => true, null, 2001, "push", "/repo", null, "claude", null, null)
-      registerSession(owner, "pending-gc", () => true, null, 2002, "push", "/repo", null, "claude", null, null)
-      db.prepare("UPDATE sessions SET identity_sid = ?, identity_gen = 1 WHERE id = ?").run(
-        `sid-${emitter.sessionId}`,
-        emitter.sessionId,
-      )
-      db.prepare("UPDATE sessions SET identity_sid = ?, identity_gen = 1 WHERE id = ?").run(
-        `sid-${owner.sessionId}`,
-        owner.sessionId,
-      )
-      const incident = { emitter: "quota-wall", subject: "xai bjorn@stabell.org 7d", condition: "warn" }
-      const incidentId = incidentKey(incident)
-      seedLegacyIncidentBall(emitter, "@chief", "xai weekly at 90%", incident)
-
-      const reply = sendMessage(
-        owner,
-        "@fleet",
-        "working the warn",
-        "response",
-        undefined,
-        undefined,
-        "direct",
-        { summary: "working the warn" },
-        { reply: incidentId },
-      )
-      expect(reply.tracker).toEqual({ request_id: incidentId, closed: 0 })
-      expect(openIds(stmts, "@chief")).toEqual([incidentId])
-      expect(settlementFacts(db)).toEqual([])
-
-      const opts = makeOpts([
-        {
-          id: owner.sessionId,
-          name: "@chief",
-          pid: process.pid,
-          cwd: "/repo",
-          role: "member",
-          claudeSessionId: null,
-          registeredAt: Date.now(),
-          launchId: null,
-          launchParentPid: null,
-          transportPids: [process.pid],
-          pushTransportPids: [],
-        },
-        {
-          id: emitter.sessionId,
-          name: "@fleet",
-          pid: process.pid,
-          cwd: "/repo",
-          role: "member",
-          claudeSessionId: null,
-          registeredAt: Date.now(),
-          launchId: null,
-          launchParentPid: null,
-          transportPids: [process.pid],
-          pushTransportPids: [],
-        },
-      ])
-      const jsonReply = parseToolJson(
-        handleToolCall(
-          owner,
-          "tribe.send",
-          {
-            to: "@fleet",
-            message: "still working the warn",
-            type: "response",
-            reply: incidentId,
-            summary: "still working the warn",
-          },
-          opts,
-        ),
-      )
-      expect(jsonReply.sent).toBe(true)
-      expect(jsonReply.reply_close_failed).toBeUndefined()
-      expect(jsonReply.tracker).toEqual(expect.objectContaining({ request_id: incidentId, closed: 0 }))
-      expect(String(jsonReply.warning)).toContain("--incident-cleared")
-      expect(String((jsonReply.tracker as { cause?: string }).cause)).toContain("--incident-cleared")
-      expect(openIds(stmts, "@chief")).toEqual([incidentId])
-
-      const close = parseToolJson(handleToolCall(owner, "tribe.pending", { close: incidentId }, opts))
-      expect(String(close.error)).toContain("--incident-cleared")
-      expect(openIds(stmts, "@chief")).toEqual([incidentId])
-
-      const cleared = clearLegacyIncidentBall(emitter, incident)
-      expect(cleared.tracker?.closed).toBe(1)
-      expect(openIds(stmts, "@chief")).toEqual([])
+      expect(String(unauthorized.error)).toContain("refusing --close before mutation")
+      expect(String(unauthorized.error)).not.toContain("--incident-cleared")
+      expect(openIds(stmts, "@chief")).toEqual(["ordinary"])
     } finally {
       db.close()
     }

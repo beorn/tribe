@@ -1054,7 +1054,6 @@ async function cmdPending(
   json: boolean,
   staleMs: number | undefined,
   close: string | undefined,
-  evidence?: string,
   jsonToFile?: string,
   claim?: string,
   unclaim?: string,
@@ -1066,7 +1065,6 @@ async function cmdPending(
   if (owner) args.owner = owner
   if (staleMs !== undefined) args.stale_ms = staleMs
   if (close) args.close = close
-  if (evidence !== undefined) args.close_evidence = evidence
   if (claim) args.claim = claim
   if (unclaim) args.unclaim = unclaim
   const explicitRecoveryCommand = pendingReadRecoveryCommand(expired, owed, staleMs)
@@ -3475,35 +3473,17 @@ export function registerReadCommands(
         stale?: string
         staleMs?: string
         close?: string
-        evidence?: string
-        closeEvidence?: string
         jsonToFile?: string
         claim?: string
         unclaim?: string
       }) => {
-        for (const [flag, alias, a, b] of [
-          ["--stale", "--stale-ms", raw.stale, raw.staleMs],
-          ["--evidence", "--close-evidence", raw.evidence, raw.closeEvidence],
-        ] as const) {
-          if (a !== undefined && b !== undefined) {
-            console.error(`tribe pending: ${flag} and ${alias} are one option; give one`)
-            process.exit(2)
-          }
+        if (raw.stale !== undefined && raw.staleMs !== undefined) {
+          console.error("tribe pending: --stale and --stale-ms are one option; give one")
+          process.exit(2)
         }
         const opts = {
           ...raw,
           stale: raw.stale ?? (raw.staleMs === undefined ? undefined : `${raw.staleMs}ms`),
-          evidence: raw.evidence ?? raw.closeEvidence,
-        }
-        if (
-          opts.evidence !== undefined &&
-          (!opts.close || opts.all || opts.expired || opts.owed || opts.stale !== undefined)
-        ) {
-          console.error(
-            "tribe pending: --evidence requires one incident --close; read operations do not accept evidence",
-          )
-          process.exitCode = 2
-          return
         }
         const stale = opts.stale ? parseStaleMs(opts.stale) : undefined
         if (opts.stale && stale === undefined) {
@@ -3540,7 +3520,6 @@ export function registerReadCommands(
           !!opts.json,
           stale,
           opts.close,
-          opts.evidence,
           opts.jsonToFile,
           opts.claim,
           opts.unclaim,

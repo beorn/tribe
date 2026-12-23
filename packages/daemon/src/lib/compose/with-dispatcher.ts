@@ -490,7 +490,6 @@ export function withDispatcher<
         untakenPendingBalls,
         owedPendingBalls,
         actionableCount,
-        acknowledgedIncidentCount,
       } = readAttentionProjection(daemonCtx, sessionName, Date.now(), 0, DAEMON_HANDLER_OPTS)
       // 38730: the count, the ids that explain it and their age all describe the
       // OWED set. A hand-closed row is still presented by the fetch (29327) but
@@ -499,7 +498,7 @@ export function withDispatcher<
       const latest = unreadRows.at(-1)
       const attentionMessageIds = new Set(attentionRows.map((row) => row.id))
       const oldestTrackedTs = untakenPendingBalls
-        .filter((ball) => ball.request_kind !== "incident" && attentionMessageIds.has(ball.message_id))
+        .filter((ball) => attentionMessageIds.has(ball.message_id))
         .reduce((oldestTs, ball) => Math.min(oldestTs, Date.parse(ball.opened_at)), Number.POSITIVE_INFINITY)
       const unread_count = actionableCount
       const oldestTs = Math.min(oldest?.ts ?? Number.POSITIVE_INFINITY, oldestTrackedTs)
@@ -512,10 +511,9 @@ export function withDispatcher<
           sender: ball.sender,
           age_ms: ball.age_ms,
           summary: ball.summary,
-          alarm: ball.request_kind === "incident",
+          alarm: false,
         }))
       const owed_count = all_owed_balls.length
-      const owed_alarm_count = all_owed_balls.filter((ball) => ball.alarm).length
       const oldest_owed = all_owed_balls[0] ?? null
       const owed_balls = all_owed_balls.slice(0, 10)
       const ownSend = stmts.getOwnSendTs.get({ $name: sessionName }) as { ts: number } | null
@@ -530,8 +528,8 @@ export function withDispatcher<
         latest_message_id: latest?.id ?? null,
         latest_type: latest?.type ?? null,
         owed_count,
-        owed_alarm_count,
-        acknowledged_incident_count: acknowledgedIncidentCount,
+        owed_alarm_count: 0,
+        acknowledged_incident_count: 0,
         oldest_owed,
         owed_balls,
       }
