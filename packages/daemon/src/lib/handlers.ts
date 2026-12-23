@@ -457,6 +457,7 @@ type OwnerTransportObservation = {
   owner_answer_capability: "observed" | "not-observed"
   owner_transport_reason: OwnerTransportReason
   owner_last_mailbox_read_age_ms: number | null
+  owner_last_send_age_ms: number | null
   owner_transport_observed_at: string
   owner_transport_live: boolean | null
   owner_transport_offline_since: string | null
@@ -473,6 +474,7 @@ function unmeasuredTransportObservation(observedAt: number): OwnerTransportObser
     owner_answer_capability: "not-observed",
     owner_transport_reason: "no-transport-source",
     owner_last_mailbox_read_age_ms: null,
+    owner_last_send_age_ms: null,
     owner_transport_observed_at: new Date(observedAt).toISOString(),
     owner_transport_live: null,
     owner_transport_offline_since: null,
@@ -485,6 +487,12 @@ function readLastMailboxReadAt(stmts: TribeContext["stmts"], name: string): numb
     last_attention_read_at: number | null
   } | null
   return row?.last_attention_read_at ?? null
+}
+
+/** When this seat itself last sent, by NAME: the same cheap statement `cli_inbox_status` uses (#33867). */
+function readLastSendAge(stmts: TribeContext["stmts"], name: string, now: number): number | null {
+  const row = stmts.getOwnSendTs.get({ $name: name }) as { ts: number } | null
+  return row === null ? null : Math.max(0, now - row.ts)
 }
 
 function ownerTransportObservationProjector<IncludeRecipientDirectory extends boolean>(
@@ -624,6 +632,7 @@ function ownerTransportObservationProjector<IncludeRecipientDirectory extends bo
         owner_transport_reason:
           active.length === 0 && !knownNames.has(name) ? "no-session-record" : selected.answer_reason,
         owner_last_mailbox_read_age_ms: selected.last_mailbox_read_age_ms,
+        owner_last_send_age_ms: readLastSendAge(ctx.stmts, name, observedAt),
         owner_transport_observed_at: observedAtIso,
         owner_transport_live: liveTransport,
         owner_transport_offline_since: offlineSince,
@@ -2094,6 +2103,7 @@ function deliveryReport(
       recipient: string
       reason?: OwnerTransportReason
       last_mailbox_read_age_ms?: number | null
+      last_send_age_ms?: number | null
     }
 > {
   return rows.map(({ recipient, resolution }) => {
@@ -2119,6 +2129,7 @@ function deliveryReport(
       recipient,
       reason: owner.owner_transport_reason,
       last_mailbox_read_age_ms: readAge,
+      last_send_age_ms: owner.owner_last_send_age_ms,
     }
   })
 }
@@ -2197,7 +2208,10 @@ function maybeDeliveryNote(
           age !== null &&
           age > CONNECTED_PULL_READ_CEILING_MS
         ) {
-          clauses.push(`${name}: not reading (last read ${formatNoteAge(age)} ago); read its pane`)
+          const sentAge = observation.owner_last_send_age_ms
+          clauses.push(
+            `${name}: not reading (last read ${formatNoteAge(age)} ago${sentAge === null ? "" : `, last sent ${formatNoteAge(sentAge)} ago`}); read its pane`,
+          )
         }
         continue
       }

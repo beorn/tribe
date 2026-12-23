@@ -1843,7 +1843,8 @@ describe("dispatcher bounded mailbox drain", () => {
     expect(repaired.structuredContent.repaired).toBe(true)
     expect(await status("requester")).toMatchObject(second)
     harness.archiveMessage(receipt.id)
-    expect(await status("requester")).toMatchObject(second)
+    // #33867: own_send_ts names a message the seat sent; retention took the last one, so it reads null again.
+    expect(await status("requester")).toMatchObject({ ...second, own_send_ts: null })
     expect(await status("owner")).toMatchObject({
       open_request_status_count: second.open_request_status_count,
       latest_open_request_status_seq: second.latest_open_request_status_seq,
@@ -1869,7 +1870,7 @@ describe("dispatcher bounded mailbox drain", () => {
       expect([receipt.id, progress.id]).toContain(limited[0]!.id)
     }
     expect((await log({ limit: 50 })).messages.some((message) => message.id === receipt.id)).toBe(false)
-    expect(await status("requester")).toMatchObject(second)
+    expect(await status("requester")).toMatchObject({ ...second, own_send_ts: null })
 
     await send("owner", { to: "requester", type: "response", reply: "work", message: "done" })
     expect(await status("requester")).toMatchObject({
@@ -4485,6 +4486,7 @@ describe("26523 — cli_inbox_status_by_launch_v1 attention-read receipt and del
         recipient: "@dev/pull",
         reason: "connected-no-consumer",
         last_mailbox_read_age_ms: 4 * 60_000,
+        last_send_age_ms: null,
       })
       expect("note" in sent.delivery).toBe(false)
     } finally {
