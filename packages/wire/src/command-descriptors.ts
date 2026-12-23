@@ -303,19 +303,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             },
             description: "Each list recipient the send did not reach, with the reason.",
           },
-          incident: {
-            type: "object",
-            properties: {
-              transition: {
-                type: "string",
-                enum: ["opened", "changed", "repeated", "cleared"],
-                description: "Incident edge decided in this send.",
-              },
-              wakesOwner: { type: "boolean", description: "True for opened or changed." },
-            },
-            required: ["transition", "wakesOwner"],
-            description: "Present only for an incident send.",
-          },
           tracker: {
             type: "object",
             properties: {
@@ -508,12 +495,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           },
           close: {
             type: "string",
-            description:
-              "Close one ordinary request by id after verified out-of-band completion. An incident needs close_evidence and its owner or @chief.",
-          },
-          close_evidence: {
-            type: "string",
-            description: "Verbatim attestation for one incident close; recorded with the actor, not verified.",
+            description: "Close one ordinary request by id after verified out-of-band completion.",
           },
           claim: {
             type: "string",
@@ -530,14 +512,13 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       outputSchema: OBJ(
         {
           owner: { type: "string", description: "The owner whose open requests are listed." },
-          scope: { type: "string", description: "all for the fleet view; emitter for an emitter snapshot." },
-          emitter: { type: "string", description: "Emitter whose incident holdings were read." },
+          scope: { type: "string", description: "all for the fleet view." },
           all: { type: "boolean", description: "True for a fleet-wide projection." },
           expired: { type: "boolean", description: "True when the expired view was requested." },
           pending: {
             type: "array",
             description:
-              "Open requests, or derived expired outcomes (owed view: backing live, plus journal-disclosed superseded_count). Ordinary live owner/all rows include taking_receipt_at_ms (number|null), the latest matching reciprocal status/ref timestamp; zero is valid, null is observed absence, and owed (boolean): untaken, past its deadline, or taken without an end, the same predicate as inbox-status owed_count. A ball opened by an alert page carries alarm {key, generation}. Includes incidents and overdue rows, independent of deadlines. Missing originals use sequence zero; health keeps its stricter original requirement. Emitter and expired/history shapes are unchanged. Each row carries the owner's transport snapshot; vocabulary: /tribe.",
+              "Open requests, or derived expired outcomes (owed view: backing live, plus journal-disclosed superseded_count). Ordinary live owner/all rows include taking_receipt_at_ms (number|null), the latest matching reciprocal status/ref timestamp; zero is valid, null is observed absence, and owed (boolean): untaken, past its deadline, or taken without an end, the same predicate as inbox-status owed_count. A ball opened by an alert page carries alarm {key, generation}. Missing originals use sequence zero; health keeps its stricter original requirement. Expired/history shapes are unchanged. Each row carries the owner's transport snapshot; vocabulary: /tribe.",
             items: { type: "object", additionalProperties: true },
           },
           owners: {
@@ -597,15 +578,8 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
         {
           name: "close",
           flags: "--close <request_id>",
-          description:
-            "Requires --owner. Close one ordinary request; an incident requires --evidence and its owner or dispatcher @chief",
+          description: "Requires --owner. Close one ordinary request",
           requires: ["owner"],
-        },
-        {
-          name: "evidence",
-          flags: "--evidence <text>",
-          description: "Record verbatim attestation for one incident manual clear; requires --close",
-          requires: ["close"],
         },
         {
           name: "claim",
@@ -624,12 +598,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           description: "MCP spelling of --stale, in milliseconds",
           hidden: true,
         },
-        {
-          name: "close-evidence",
-          flags: "--close-evidence <text>",
-          description: "MCP spelling of --evidence",
-          hidden: true,
-        },
       ],
       mcpOnly: {
         prune: "Bulk gc-expiry stays MCP-only, so no typed command settles a pile of balls; --close settles one",
@@ -640,12 +608,12 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     id: "tribe.inbox.wait",
     title: "Inbox Wait",
     description:
-      "Long-poll the actionable inbox for a session until a direct request/query/assign/verdict, an incident opened or changed (its summary), or an owned tracked actionable broadcast arrives, or the timeout elapses. MCP requests at or above the measured host ceiling return host_cut immediately with advice=cli_wait; use the CLI for longer waits. Direct notify/status/response rows are inbox-visible but do not wake by default; callers may opt into a validated reply settlement to one of their own tracked requests, or a direct status or response whose ref names an open ball they requested. Defaults to the caller's session.",
+      "Long-poll the actionable inbox for a session until a direct request/query/assign/verdict or an owned tracked actionable broadcast arrives, or the timeout elapses. MCP requests at or above the measured host ceiling return host_cut immediately with advice=cli_wait; use the CLI for longer waits. Direct notify/status/response rows are inbox-visible but do not wake by default; callers may opt into a validated reply settlement to one of their own tracked requests, or a direct status or response whose ref names an open ball they requested. Defaults to the caller's session.",
     mcpList: "listed",
     effect: "read",
     mcp: {
       name: "inbox.wait",
-      description: `Short diagnostic wait for actionable inbox activity (default ${DEFAULT_MCP_INBOX_WAIT_TIMEOUT_MS}ms); a timeout at or above the ${MCP_INBOX_WAIT_HOST_CEILING_MS}ms host ceiling returns host_cut with advice=cli_wait, so use \`tribe inbox-wait\` for longer waits. Wakes on direct or owned tracked-broadcast request/query/assign/verdict rows and on an incident opened or changed; notify/status/response never wake by default.`,
+      description: `Short diagnostic wait for actionable inbox activity (default ${DEFAULT_MCP_INBOX_WAIT_TIMEOUT_MS}ms); a timeout at or above the ${MCP_INBOX_WAIT_HOST_CEILING_MS}ms host ceiling returns host_cut with advice=cli_wait, so use \`tribe inbox-wait\` for longer waits. Wakes on direct or owned tracked-broadcast request/query/assign/verdict rows; notify/status/response never wake by default.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -743,7 +711,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     cli: available({
       name: "inbox-wait",
       description:
-        "Long-poll until unanswered actionable attention exists or the timeout elapses. This is the steady-state bounded-wait rail. Direct request/query/verdict/assign rows, an incident opened or changed (its summary), and owned tracked actionable broadcasts wake it; notify/status/response rows do not wake by default. Callers may opt into a direct non-incident response to this session, a validated reply settlement to one of their own tracked requests, or a direct status whose ref names an open ball they requested. Defaults to the daemon-resolved launch identity.",
+        "Long-poll until unanswered actionable attention exists or the timeout elapses. This is the steady-state bounded-wait rail. Direct request/query/verdict/assign rows and owned tracked actionable broadcasts wake it; notify/status/response rows do not wake by default. Callers may opt into a direct non-incident response to this session, a validated reply settlement to one of their own tracked requests, or a direct status whose ref names an open ball they requested. Defaults to the daemon-resolved launch identity.",
       options: [
         {
           name: "session",

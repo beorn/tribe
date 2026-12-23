@@ -2282,7 +2282,7 @@ function refNamesOwnOpenBallRefusal(
   let open = ctx.stmts.selectPendingForReplyRecipient.get({
     $reply_id: ref,
     $recipient: owner,
-  }) as { request_id: string; request_kind: "request" | "incident" | "solicitation" } | null
+  }) as { request_id: string; request_kind: "request" | "solicitation" } | null
   if (open === null && ref.length >= 8) {
     const prefixMatches = ctx.stmts.selectOpenBallIdsByPrefix.all({
       $name: owner,
@@ -2293,10 +2293,10 @@ function refNamesOwnOpenBallRefusal(
       open = ctx.stmts.selectPendingForReplyRecipient.get({
         $reply_id: only.request_id,
         $recipient: owner,
-      }) as { request_id: string; request_kind: "request" | "incident" | "solicitation" } | null
+      }) as { request_id: string; request_kind: "request" | "solicitation" } | null
     }
   }
-  if (open === null || open.request_kind === "incident") return null
+  if (open === null) return null
   const requester = pendingBallsForOwner(ctx, owner, Date.now()).find(
     (ball) => ball.request_id === open.request_id,
   )?.sender
@@ -2354,7 +2354,7 @@ type PendingBallRow = {
   expires_at: number | null
   message_id: string
   fanout: "first" | "all"
-  request_kind: "request" | "incident" | "solicitation"
+  request_kind: "request" | "solicitation"
   summary: string | null
   content?: string | null
   /** #41313: the sending page's alarm identity as stored (JSON), on the pending-with-content reads only. */
@@ -2372,7 +2372,7 @@ type PendingBall = {
   fanout: "first" | "all"
   /** Persisted ownership class. Missing only on historical journal outcomes
    *  written before the discriminator existed. */
-  request_kind?: "request" | "incident" | "solicitation"
+  request_kind?: "request" | "solicitation"
   summary: string | null
   status: "active" | "expired" | "unanswered"
   /** Full question body, joined from the messages table on the pending
@@ -2465,8 +2465,6 @@ type PendingBallSummary = {
 }
 
 const ATTENTION_PENDING_BALL_LIMIT = 10
-/** Preview slots incidents may not take while non-incident balls wait (23188, F22 @cto 48c36541). */
-const ATTENTION_PENDING_BALL_RESERVED_FOR_REQUESTS = 5
 
 /** Examples named in a bounded diagnostic (a pending close-miss, or 27425's abbreviated fetch ids); the count carries the rest. */
 const MISS_WARNING_EXAMPLES = 5
@@ -2939,7 +2937,7 @@ function declaredUnrunRows(
     expires_at: number | null
     message_id: string
     fanout: "first" | "all"
-    request_kind: "request" | "incident" | "solicitation"
+    request_kind: "request" | "solicitation"
     summary: string | null
   }>
   const defaultTtl = defaultBallTtlMs("request", true)
@@ -2948,7 +2946,6 @@ function declaredUnrunRows(
   }
   const rows: PendingSettlementRow[] = []
   for (const row of open) {
-    if (row.request_kind === "incident") continue
     if (!bothDeclaredUnrun(roster, row.sender, row.recipient)) continue
     // 24588 row 4: Condition 1 — live seats can answer, so do not settle if either end has a live launch.
     if (hasLiveLaunch(opts, row.sender) || hasLiveLaunch(opts, row.recipient)) continue
@@ -2985,7 +2982,6 @@ function closeOneBall(
   attemptedId: string,
   now: number,
   transport: OwnerTransportProjector,
-  closeEvidence?: string,
 ): {
   request_id: string
   closed: number
@@ -3010,8 +3006,8 @@ function closeOneBall(
     return { request_id: requestId, closed: 0, reason: wake.refused, refused: true }
   }
   const note = wake?.unowned
-  // An unowned wake's close records why as its evidence, beside any the caller gave.
-  const evidence = note === undefined ? closeEvidence : closeEvidence === undefined ? note : `${note}; ${closeEvidence}`
+  // An unowned wake's close records why as its evidence.
+  const evidence = note
   const offlineOwner =
     evidence === undefined && ctx.getName() !== owner && ctx.getName() !== row.sender
       ? offlineOwnerCloseFact(ctx, row, now, transport)
@@ -3209,17 +3205,9 @@ function pendingCloseAuthorityRefusalResult(
     attemptedIds.length > 1
       ? `the entire ${attemptedIds.length}-id close batch remains open`
       : `ball ${JSON.stringify(refusal.requestId)} remains open`
-  const kind = ctx.stmts.selectPendingKindForRecipient.get({
-    $request_id: refusal.requestId,
-    $recipient: owner,
-  }) as { request_kind: "request" | "incident" | "solicitation" } | null
   const allowedClosers =
-    kind?.request_kind === "incident"
-      ? `For this incident, its owner or ${CHIEF_SUPERVISOR} may record a manual-close with ` +
-        `\`tribe pending --owner ${JSON.stringify(owner)} --close ${JSON.stringify(refusal.requestId)} --evidence '<attestation>'\`; ` +
-        `the emitter may send its --incident-cleared edge`
-      : `Allowed closers are the owner (manual-close) or original sender (sender-withdrawn), or ${CHIEF_SUPERVISOR} ` +
-        `after its structured deadline with an observed offline owner (offline-owner-close)`
+    `Allowed closers are the owner (manual-close) or original sender (sender-withdrawn), or ${CHIEF_SUPERVISOR} ` +
+    `after its structured deadline with an observed offline owner (offline-owner-close)`
   const error =
     `tribe.pending: refusing --close before mutation: authenticated caller ${JSON.stringify(refusal.caller)} ` +
     `is neither owner ${JSON.stringify(refusal.owner)} nor original sender ${JSON.stringify(refusal.originalSender)} ` +
@@ -3257,45 +3245,6 @@ function pendingPruneAuthorityRefusalResult(ctx: TribeContext, owner: string, no
   })
 }
 
-function incidentCloseRefusal(
-  ctx: TribeContext,
-  owner: string,
-  attemptedIds: readonly string[],
-  closeEvidence?: string,
-): string | undefined {
-  const incidentId = attemptedIds
-    .map((id) => pendingRequestIdForOwner(ctx, owner, id))
-    .find((requestId) => {
-      const row = ctx.stmts.selectPendingKindForRecipient.get({
-        $request_id: requestId,
-        $recipient: owner,
-      }) as { request_kind: "request" | "incident" | "solicitation" } | null
-      return row?.request_kind === "incident"
-    })
-  if (incidentId === undefined) return undefined
-  if (
-    attemptedIds.length === 1 &&
-    closeEvidence !== undefined &&
-    (ctx.getName() === owner || ctx.getName() === CHIEF_SUPERVISOR)
-  ) {
-    return undefined
-  }
-  const manualRemedy =
-    attemptedIds.length === 1
-      ? `The authenticated owner ${JSON.stringify(owner)} or ${CHIEF_SUPERVISOR} may manually clear this incident with nonblank ` +
-        `--evidence: \`tribe pending --owner ${JSON.stringify(owner)} --close ${JSON.stringify(incidentId)} --evidence '<attestation>'\`. `
-      : ""
-  return (
-    `tribe.pending: refusing --close for incident ${JSON.stringify(incidentId)}; ` +
-    manualRemedy +
-    (attemptedIds.length > 1
-      ? "only the incident emitter can clear it when the condition ends. "
-      : "The incident emitter can also clear it when the condition ends. ") +
-    `From the emitter, run \`tribe send ${owner} 'incident cleared' --type notify --summary 'incident cleared' ` +
-    `--incident ${JSON.stringify(incidentId)} --incident-cleared\`.`
-  )
-}
-
 function trackerMissWarning(
   ctx: TribeContext,
   owner: string,
@@ -3316,13 +3265,6 @@ function replyCloseFailure(tracker: Tracker | undefined): { reply_close_failed: 
   return tracker?.closed === 0 ? { reply_close_failed: true } : undefined
 }
 
-/**
- * 27123: an owner `response + reply` on an incident-keyed ball delivers and
- * reports closed 0. That is a kind refusal, not a wrong id, so
- * `reply_close_failed` stays unset and the warning reuses the `--close`
- * `--incident-cleared` breadcrumb. True misses still get the journal cause
- * and `reply_close_failed`.
- */
 function committedReplyReport(
   ctx: TribeContext,
   owner: string,
@@ -3334,10 +3276,6 @@ function committedReplyReport(
   replyCloseFailed?: { reply_close_failed: true }
 } {
   if (tracker === undefined || tracker.closed !== 0) return { tracker }
-  const incidentWarning = incidentCloseRefusal(ctx, owner, [tracker.request_id])
-  if (incidentWarning !== undefined) {
-    return { tracker: { ...tracker, cause: incidentWarning }, warning: incidentWarning }
-  }
   const withCause = withCloseCause(ctx, owner, tracker)
   const nothingOwed = nothingOwedCause(ctx, owner, peers, withCause)
   if (nothingOwed !== undefined && withCause !== undefined) {
@@ -3393,11 +3331,10 @@ function allPendingBallsWithContent(ctx: TribeContext, now: number): PendingBall
 
 /**
  * F22 (#32907, @cto c14bce06): the one order of owed balls, shared by `tribe pending` and the default
- * fetch's pending_balls. Class first, as /do takes them: incidents first, then requests, queries and assigns,
- * then solicitations; then status (expired, unanswered, active); then oldest first.
+ * fetch's pending_balls. Class first (requests/queries/assigns before solicitations), then status
+ * (expired, unanswered, active), then oldest first.
  */
 function pendingBallClass(ball: PendingBall): number {
-  if (ball.request_kind === "incident") return 0
   return ball.request_kind === "solicitation" ? 2 : 1
 }
 
@@ -3412,22 +3349,8 @@ function sortPendingBalls<T extends PendingBall>(rows: readonly T[]): T[] {
   )
 }
 
-/**
- * 23188 + F22 (@cto 48c36541): the bounded fetch preview keeps the shared order, but incidents fill at most
- * LIMIT - RESERVED slots while non-incident balls wait, so ten alarms never hide a peer's request. A reserved slot
- * the other kind cannot use goes to incidents: 10 incidents plus 2 requests previews 8 plus 2.
- */
 function attentionPendingPreview<T extends PendingBall>(sorted: readonly T[]): T[] {
-  const others = sorted.filter((ball) => ball.request_kind !== "incident").length
-  const incidentSlots = ATTENTION_PENDING_BALL_LIMIT - Math.min(others, ATTENTION_PENDING_BALL_RESERVED_FOR_REQUESTS)
-  let incidents = 0
-  return sorted
-    .filter((ball) => {
-      if (ball.request_kind !== "incident") return true
-      incidents += 1
-      return incidents <= incidentSlots
-    })
-    .slice(0, ATTENTION_PENDING_BALL_LIMIT)
+  return sorted.slice(0, ATTENTION_PENDING_BALL_LIMIT)
 }
 
 function pendingOwnerGroups<T extends PendingBall>(
@@ -3629,22 +3552,10 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
         : unclaimSolicitation(ctx, caller, a.unclaim as string),
     )
   }
-  if (
-    a.close_evidence !== undefined &&
-    (typeof a.close_evidence !== "string" ||
-      a.close_evidence.trim().length === 0 ||
-      typeof a.close !== "string" ||
-      a.close.length === 0 ||
-      a.prune === true ||
-      a.all === true ||
-      a.expired === true ||
-      a.owed === true ||
-      a.stale_ms !== undefined ||
-      a.emitter !== undefined)
-  ) {
+  if (a.close_evidence !== undefined) {
     return jsonResult({
       error:
-        "tribe.pending: --evidence requires nonblank attestation text for one incident --close; read, prune and batch operations do not accept evidence.",
+        "tribe.pending: @gate/wire-incident-removed — --evidence was removed with incident balls (#31086); ordinary request closes do not accept evidence.",
     })
   }
   if (a.emitter !== undefined) {
@@ -3679,20 +3590,6 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
   }
 
   const now = Date.now()
-  const closeEvidence = typeof a.close_evidence === "string" ? a.close_evidence : undefined
-  const evidenceKind =
-    closeEvidence === undefined
-      ? null
-      : (ctx.stmts.selectPendingKindForRecipient.get({
-          $request_id: pendingRequestIdForOwner(ctx, owner, a.close as string),
-          $recipient: owner,
-        }) as { request_kind: "request" | "incident" | "solicitation" } | null)
-  if (closeEvidence !== undefined && evidenceKind !== null && evidenceKind.request_kind !== "incident") {
-    return jsonResult({
-      error:
-        "tribe.pending: --evidence is only accepted for an incident --close; ordinary request closes do not accept evidence.",
-    })
-  }
   const withOwnerTransport = ownerTransportProjection(ctx, opts, now)
 
   if (all && typeof a.owner === "string") {
@@ -3820,8 +3717,6 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
     const transport = ownerTransportObservationProjector(ctx, opts, now, false)
     const authorityRefusal = pendingCloseAuthorityRefusalResult(ctx, owner, ids, now, transport)
     if (authorityRefusal !== undefined) return authorityRefusal
-    const refusal = incidentCloseRefusal(ctx, owner, ids)
-    if (refusal !== undefined) return jsonResult({ error: refusal })
     // One transaction for the whole batch, but NOT all-or-nothing about
     // MISSES: an id that matches nothing is a reported result row, not a
     // rollback of its peers. A genuine ERROR mid-batch is different — it
@@ -3852,17 +3747,10 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
 
   const closeId = typeof a.close === "string" && a.close.length > 0 ? a.close : null
   if (closeId) {
-    // The evidence-bearing incident exception is independent of offline
-    // deadline custody. All ordinary and batch authority stays on its path.
     const transport = ownerTransportObservationProjector(ctx, opts, now, false)
-    const authorityRefusal =
-      closeEvidence !== undefined && evidenceKind?.request_kind === "incident" && ctx.getName() === CHIEF_SUPERVISOR
-        ? undefined
-        : pendingCloseAuthorityRefusalResult(ctx, owner, [closeId], now, transport)
+    const authorityRefusal = pendingCloseAuthorityRefusalResult(ctx, owner, [closeId], now, transport)
     if (authorityRefusal !== undefined) return authorityRefusal
-    const refusal = incidentCloseRefusal(ctx, owner, [closeId], closeEvidence)
-    if (refusal !== undefined) return jsonResult({ error: refusal })
-    const outcome = ctx.db.transaction(() => closeOneBall(ctx, owner, closeId, now, transport, closeEvidence))()
+    const outcome = ctx.db.transaction(() => closeOneBall(ctx, owner, closeId, now, transport))()
     if (outcome.refused === true) return jsonResult({ error: `tribe.pending: close refused - ${outcome.reason}` })
     deliverOfflineOwnerCloseNotices(ctx, [outcome])
     const warning = outcome.closed === 0 ? pendingCloseMissWarning(ctx, owner, undefined, closeId) : undefined
@@ -6488,15 +6376,7 @@ export function readAttentionProjection(
   const sentPreview = sentOfflineBalls.slice(0, ATTENTION_PENDING_BALL_LIMIT)
   const untakenRequestIds = untakenPendingRequestIds(ctx, owner)
   const untakenPendingBalls = pendingBalls.filter((ball) => untakenRequestIds.has(ball.request_id))
-  const owedPendingBalls: PendingBall[] = []
-  let acknowledgedIncidentCount = 0
-  for (const ball of pendingBalls) {
-    if (ballOwed(ball, !untakenRequestIds.has(ball.request_id))) {
-      owedPendingBalls.push(ball)
-    } else if (ball.request_kind === "incident") {
-      acknowledgedIncidentCount++
-    }
-  }
+  const owedPendingBalls = pendingBalls.filter((ball) => ballOwed(ball, !untakenRequestIds.has(ball.request_id)))
   // 38730: the count is "what is owed". Applied here, after the one settlement
   // decision above, so count and presentation cannot disagree about `settled`.
   const unreadRows = attentionRows.filter((row) => settlement.labels.get(row.id)?.settled !== true)
@@ -6505,8 +6385,6 @@ export function readAttentionProjection(
   const pendingPreview = attentionPendingPreview(pendingBalls)
   const shown = new Set(pendingPreview)
   const withheld = pendingBalls.filter((ball) => !shown.has(ball))
-  const withheldRequests = withheld.filter((ball) => ball.request_kind !== "incident").length
-  const withheldIncidents = withheld.length - withheldRequests
   // wake removal 1 (@cto 8daafaf6 item 1, then 4d3f3a83 REVISE) — the bounded
   // preview cannot carry a due transition for a ball outside it: with 10 older
   // overdue balls filling the 10-row preview, an 11th ball that newly passes
@@ -6547,7 +6425,7 @@ export function readAttentionProjection(
     untakenPendingBalls,
     owedPendingBalls,
     actionableCount,
-    acknowledgedIncidentCount,
+    acknowledgedIncidentCount: 0,
     attention: {
       ...pruned,
       actionable_unread: attentionRows.map((row) =>
@@ -6564,7 +6442,7 @@ export function readAttentionProjection(
       pending_balls_summary: {
         total: pendingBalls.length,
         owed_count: owedPendingBalls.length,
-        acknowledged_incident_count: acknowledgedIncidentCount,
+        acknowledged_incident_count: 0,
         oldest_age_ms: pendingBalls.reduce((oldest, ball) => Math.max(oldest, ball.age_ms), 0),
         truncated: withheld.length > 0,
         newest_overdue_due_at: newestOverdueDueAt,
@@ -6573,7 +6451,7 @@ export function readAttentionProjection(
           : {
               withheld: {
                 total: withheld.length,
-                by_kind: { request: withheldRequests, incident: withheldIncidents },
+                by_kind: { request: withheld.length, incident: 0 },
               },
             }),
       },

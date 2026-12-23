@@ -225,9 +225,7 @@ export type PendingSettlementRow = {
   expires_at: number | null
   message_id: string
   fanout: "first" | "all"
-  /** 29289 - the settled ball's kind. The identity-wake retire below runs only for an incident
-   *  settlement, so an ordinary answered request pays nothing for it. */
-  request_kind: "request" | "incident" | "solicitation"
+  request_kind: "request" | "solicitation"
   summary: string | null
 }
 
@@ -244,17 +242,6 @@ export function settlePendingRows(
   offlineOwner?: Readonly<Record<string, unknown>>,
 ): number {
   for (const row of rows) {
-    if (row.request_kind === "incident") {
-      // 29289 - EVERY way an incident ball closes retires the wake eligibility of the edges already
-      // written for that identity: the emitter's clearing send, an owner's evidenced manual close
-      // when the emitter has died, and gc-expired retention. An edge left at `wakes_owner = 1` cannot
-      // be passed by the mailbox cursor (advance-only over acknowledged ATTENTION) because an incident
-      // row is never attention, so a FRESH inbox-wait re-woke on the spent edge forever - the sticky
-      // wake busy loop. It lives here, in the one function every closure goes through, rather than on
-      // the clear alone. `messages` carries no index on `request`, so this unindexed UPDATE is paid
-      // once per incident closure, which is rare.
-      ctx.stmts.retireIncidentWakeFlags.run({ $request_id: row.request_id })
-    }
     logEvent(
       ctx,
       "ball.settled",
@@ -515,7 +502,7 @@ type PendingReplyRow = {
   fanout: string
   expires_at: number | null
   sender: string
-  request_kind: "request" | "incident" | "solicitation"
+  request_kind: "request" | "solicitation"
 }
 
 function resolveReplyState(
@@ -923,7 +910,7 @@ export function sendMessage(
       }
       // A daemon boundary settles expired rows before this send path runs.
       // An ordinary still-open request is closed by a final-type reply here.
-      if (canonicalReplyId && pendingReply?.request_kind !== "incident") {
+      if (canonicalReplyId) {
         tracker = settleDirectReply(ctx, canonicalReplyId, pendingReply, sender, ts)
       }
     }

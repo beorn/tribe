@@ -112,7 +112,7 @@ describe("closing a ball backlog in one call", () => {
    * @consumer tribe.pending callers attaching close_evidence (28159).
    */
   it.each([{}, { prune: true, stale_ms: 0 }, { close: ["req-a"] }, { close: "req-a" }])(
-    "refuses evidence outside a single incident close: %j",
+    "refuses close_evidence on every pending operation (removed with incident balls): %j",
     (operation) => {
       openBall("req-a")
       const result = handleToolCall(
