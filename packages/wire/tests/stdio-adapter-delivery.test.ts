@@ -3763,6 +3763,8 @@ process.exit(6);\n`,
     await waitForCondition(() => stderr().includes("nothing announced; reading again"), "a bell without an id repeated")
     ring({ message_id: missed.id, type: "response", to: "@agent/test" })
     await waitForCondition(() => stderr().includes("not shown yet: missed-response"), "the failed read said aloud")
+    const failure = loadDeliveryLedger(ledgerPath).state?.wakeFailures?.[0]
+    expect(failure).toMatchObject({ rowId: missed.id, cause: expect.stringContaining("too late") })
     replies.toolError = undefined
     await waitForStdout(child, stdout, () => channelText().some((line) => line.includes("MISSED")))
     // A member from outside may not read by id, so it is told at the first refusal.

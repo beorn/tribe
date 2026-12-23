@@ -1937,17 +1937,20 @@ async function handOverRow(event: TribeFetchResultRow): Promise<void> {
   }
 }
 
-/** A failed read goes to stderr, which production keeps, and is repeated unless the daemon refuses it. */
+/** A failed read is repeated unless the daemon refuses it; `tribe health` shows it, because Claude Code drops a running server's stderr. */
 function reportFailedRead(error: unknown): void {
   const refused = (error as { data?: { reason?: unknown } } | null)?.data?.reason === "participant-right-refused"
   failedReads = refused ? READ_TRIES : failedReads + 1
   const missing = [...announced].join(", ")
   const again = failedReads < READ_TRIES
+  for (const id of announced) {
+    recordHostedWakeFailure(id, `reading it failed: ${errorMessage(error)}${again ? "; read again after 5 s" : ""}`)
+  }
   process.stderr.write(
     `tribe drain: reading the inbox failed: ${errorMessage(error)}; not shown yet: ${missing || "nothing announced"}${again ? "; reading again" : ""}\n`,
   )
   if (again) timers.setTimeout(drainDaemonInbox, READ_RETRY_MS)
-  if (missing !== "" && failedReads === READ_TRIES) {
+  if (missing !== "" && !again) {
     sendChannelDetached(
       `Tribe could not fetch these messages for you: ${missing}. ${refused ? "Ask the sender to send them again" : "Read them with tribe.fetch ids"}.`,
       { from: "tribe-startup", type: "system" },
