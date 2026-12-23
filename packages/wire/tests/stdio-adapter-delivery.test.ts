@@ -3707,7 +3707,9 @@ process.exit(6);\n`,
     const fetchEvents: Array<Record<string, unknown>> = [
       { id: "ambient-notify-a", type: "notify", from: "@chief", content: "AMBIENT-COUNTED", ts: recentTs },
     ]
-    daemon = await spawnFakeDaemon(socketPath, { fetchAttention, fetchEvents })
+    const missed = { id: "missed-response", type: "response", from: "@chief", content: "MISSED", ts: recentTs }
+    const replies: Parameters<typeof spawnFakeDaemon>[1] = { fetchAttention, fetchEvents, idsRows: [missed] }
+    daemon = await spawnFakeDaemon(socketPath, replies)
     child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
       cwd: tmpDir,
       env: {
@@ -3720,6 +3722,7 @@ process.exit(6);\n`,
       stdio: ["pipe", "pipe", "pipe"],
     })
     const stdout = collectStdoutJson(child)
+    const stderr = collectStderrText(child)
     const channelText = () =>
       stdout
         .filter((line) => line.method === "notifications/claude/channel")
@@ -3752,7 +3755,14 @@ process.exit(6);\n`,
     await waitForCondition(() => existsSync(ledgerPath), "ambient delivery ledger written")
     const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { ids: string[] }
     expect([...ledger.ids].sort()).toEqual(["ambient-notify-a", "ambient-notify-b"])
-  })
+
+    // #47902: the read after the bell fails and the next one no longer brings the row, so it has to come by its id.
+    replies.toolError = { code: -32000, message: "too late", method: "tribe.fetch" }
+    daemon.clients[0]?.write(makeNotification("wakeup", { message_id: missed.id, type: "response", to: "@agent/test" }))
+    await waitForCondition(() => stderr().includes("not shown yet: missed-response"), "the failed read said aloud")
+    replies.toolError = undefined
+    await waitForStdout(child, stdout, () => channelText().some((line) => line.includes("MISSED")))
+  }, 20_000)
 
   // #27459 - restart behavior is explicit against the durable ledger: the
   // forwarded-id record is seeded from the per-pane ledger, so an already-handed
