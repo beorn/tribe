@@ -3247,6 +3247,13 @@ export function createStatements(db: Database) {
     `),
     ),
 
+    /** #33867: the newest message this seat sent, for the watch's sign-of-life
+     * read. Index-only over idx_messages_sender_ts, live journal only: an absent
+     * row means no send there, never that the seat never sent. */
+    getOwnSendTs: db.prepare(
+      assertSingleStatement(`SELECT ts FROM messages WHERE sender = $name ORDER BY ts DESC LIMIT 1`),
+    ),
+
     /** Ref-filtered recovery for the receipts counted above. Materializing
      * matching requests before probing either retention tier keeps the archive
      * lookup indexed instead of scanning all retained statuses. */
