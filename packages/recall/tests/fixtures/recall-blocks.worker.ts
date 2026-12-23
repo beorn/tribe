@@ -31,3 +31,4 @@ self.onmessage = (event: MessageEvent<{ id: number } & ({ query: string } | { pr
     postMessage({ id, ok: true, result: { query, provenance: "unknown", synthesis: null, results: [], durationMs: 0 } })
   }
 }
+postMessage({ listening: true })

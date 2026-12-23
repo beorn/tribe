@@ -21,6 +21,7 @@ const { RECALL_WALL_MS } = await import("../src/history/recall-budget.ts")
 
 const BLOCKS = new URL("./fixtures/recall-blocks.worker.ts", import.meta.url)
 const IN_MEMORY = new URL("./fixtures/recall-memory.worker.ts", import.meta.url)
+const LATE = new URL("./fixtures/recall-late.worker.ts", import.meta.url)
 const SALIENT = "what did we decide about km-storage-sync layering?"
 
 // @failure The vault binding was module state on the hook's thread; the deadline Worker never had it, so from tribe
@@ -130,6 +131,17 @@ describe("25071 stopgap: recall that outlives its deadline is skipped, loudly", 
       recall.close()
     }
   })
+
+  // @failure A few fresh Workers in a hundred lost the question sent while they were loading: the hook waited out its
+  // wall and the prompt got no recall (47934).
+  test("a question asked while the Worker is still loading is answered", async () => {
+    const recall = createDeadlineRecall({ deadlineMs: 5000, workerUrl: LATE })
+    try {
+      await expect(recall("10", {})).resolves.toMatchObject({ query: "10" })
+    } finally {
+      recall.close()
+    }
+  }, 15_000)
 
   // Needs bun >= 1.4: 1.3.14 does not end a process whose Worker sits in a native SQLite call, even on process.exit
   // (review2, tribe CI run 35910142616). .bun-version pins the fleet's 1.4.2, so CI runs it.

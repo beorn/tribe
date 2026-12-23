@@ -39,3 +39,5 @@ self.onmessage = async (
     })
   }
 }
+// The caller sends its first request only after this line (47934).
+postMessage({ listening: true })
