@@ -2767,15 +2767,11 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
             summary: issue,
           },
         )
-        ctx.stmts.openIncidentRequest.run({
-          $request_id: "wire:identity-verifier:fault",
-          $recipient: "@chief",
-          $sender: ctx.getName(),
-          $opened_at: sent.ts,
-          $expires_at: null,
-          $message_id: sent.id,
-          $fanout: "first",
-        })
+        ctx.db
+          .prepare(
+            "INSERT INTO pending_request (request_id, recipient, sender, opened_at, expires_at, message_id, fanout, request_kind) VALUES (?, ?, ?, ?, NULL, ?, 'first', 'incident')",
+          )
+          .run("wire:identity-verifier:fault", "@chief", ctx.getName(), sent.ts, sent.id)
       },
     )
     cleanup = harness.dispose

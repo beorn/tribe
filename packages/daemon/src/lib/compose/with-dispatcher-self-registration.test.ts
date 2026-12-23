@@ -1946,56 +1946,6 @@ describe("dispatcher bounded mailbox drain", () => {
     // A ball with no due (an assign) is never taken by a receipt that names no end.
     harness.db.prepare("UPDATE pending_request SET expires_at = NULL WHERE request_id = 'taken-request'").run()
     expect((await readOwed("taken-no-end")).owed_count).toBe(2)
-
-    // An incident's message repoints on every assertion, so its taking is the quiet-until a receipt set.
-    harness.db
-      .prepare(
-        "UPDATE pending_request SET request_kind = 'incident', expires_at = NULL WHERE request_id = 'untaken-request'",
-      )
-      .run()
-    expect(await readOwed("incident-untaken")).toMatchObject({ owed_count: 2, owed_alarm_count: 1 })
-    harness.db
-      .prepare("UPDATE pending_request SET expires_at = ? WHERE request_id = 'untaken-request'")
-      .run(Date.now() + 600_000)
-    expect(await readOwed("incident-quiet")).toMatchObject({ owed_count: 1, owed_alarm_count: 0 })
-    harness.db
-      .prepare("UPDATE pending_request SET expires_at = ? WHERE request_id = 'untaken-request'")
-      .run(Date.now() - 1)
-    expect(await readOwed("incident-quiet-passed")).toMatchObject({ owed_count: 2, owed_alarm_count: 1 })
-  })
-
-  it("33312: inbox-status names quiet incident balls instead of dropping them", async () => {
-    const harness = createDispatcherHarness({ operatorCapability: "operator-test-secret" })
-    cleanup = harness.dispose
-    const readNamed = async (id: string) =>
-      parseResult<{
-        owed_count: number
-        owed_alarm_count: number
-        acknowledged_incident_count: number
-      }>(
-        await harness.dispatcher.handleRequest(
-          { jsonrpc: "2.0", id, method: "cli_inbox_status", params: { session: "@chief" } },
-          "conn-33312",
-        ),
-      )
-    harness.sendActionable("@chief", "project watch alarm", "quiet-incident")
-    harness.db
-      .prepare("UPDATE pending_request SET request_kind = 'incident', expires_at = ? WHERE request_id = ?")
-      .run(Date.now() + 600_000, "quiet-incident")
-    // Quiet until the next re-alert: still owned, not owed -- and now NAMED, so a
-    // /do mid-work rescan can see the open incident instead of reading a clean inbox.
-    expect(await readNamed("quiet")).toMatchObject({
-      owed_count: 0,
-      owed_alarm_count: 0,
-      acknowledged_incident_count: 1,
-    })
-    harness.db.prepare("UPDATE pending_request SET expires_at = NULL WHERE request_id = ?").run("quiet-incident")
-    // Owed incidents are counted as owed, never again as acknowledged.
-    expect(await readNamed("open")).toMatchObject({
-      owed_count: 1,
-      owed_alarm_count: 1,
-      acknowledged_incident_count: 0,
-    })
   })
 
   it("keeps taken obligations open without counting them as idle attention", async () => {
@@ -2107,7 +2057,6 @@ describe("dispatcher bounded mailbox drain", () => {
     harness.setMessageTimestamp(clockRollbackReceipt.id, 1)
     harness.sendTakingStatus("@chief", "third-request")
     harness.sendTakingStatus("@chief", fourthRequest.id)
-    harness.db.prepare("UPDATE pending_request SET request_kind = 'incident' WHERE request_id = 'fourth-request'").run()
     // 31092: a taken ball is owed again once its due passes; these four are past due, so all four are owed.
     harness.db.prepare("UPDATE pending_request SET expires_at = 1 WHERE recipient = '@chief'").run()
     const statusAfterDrain = await readStatus("status-after-drain")
@@ -2116,7 +2065,7 @@ describe("dispatcher bounded mailbox drain", () => {
       oldest_unread_age_min: 0,
       oldest_unread_ts: 0,
       owed_count: 4,
-      owed_alarm_count: 1,
+      owed_alarm_count: 0,
       oldest_owed: {
         id: "first-request",
         sender: "daemon",
@@ -2129,7 +2078,7 @@ describe("dispatcher bounded mailbox drain", () => {
       expect.objectContaining({ id: "first-request", sender: "daemon", alarm: false }),
       expect.objectContaining({ id: secondRequest.id, sender: "daemon", alarm: false }),
       expect.objectContaining({ id: "third-request", sender: "daemon", alarm: false }),
-      expect.objectContaining({ id: "fourth-request", sender: "daemon", alarm: true }),
+      expect.objectContaining({ id: "fourth-request", sender: "daemon", alarm: false }),
     ])
 
     const wait = parseResult<InboxWaitResult>(
@@ -2150,78 +2099,36 @@ describe("dispatcher bounded mailbox drain", () => {
     expect(harness.sessionCount("@chief")).toBe(0)
     expect(harness.sessionAnnouncements("@chief")).toEqual([])
 
-    // @dev/11 REVISE (f3dc612e) + @cto REVISE (a479fd77):
-    // `owed_count`, `owed_alarm_count`, and `oldest_owed` come from the complete owned set
-    // (`pendingBalls` sorted oldest-first), while `owed_balls` is bounded to an oldest-first
-    // preview of at most 10 rows.
-    harness.db
-      .prepare(
-        "UPDATE pending_request SET request_kind = 'incident', opened_at = 1000 WHERE request_id = 'first-request'",
-      )
-      .run()
-    harness.db
-      .prepare("UPDATE pending_request SET request_kind = 'request', opened_at = 2000 WHERE request_id = ?")
-      .run(secondRequest.id)
-    harness.db
-      .prepare(
-        "UPDATE pending_request SET request_kind = 'request', opened_at = 3000 WHERE request_id = 'third-request'",
-      )
-      .run()
-    harness.db
-      .prepare(
-        "UPDATE pending_request SET request_kind = 'request', opened_at = 4000 WHERE request_id = 'fourth-request'",
-      )
-      .run()
+    // `owed_count` and `oldest_owed` come from the complete owned set (`pendingBalls` sorted
+    // oldest-first), while `owed_balls` is bounded to an oldest-first preview of at most 10 rows.
+    harness.db.prepare("UPDATE pending_request SET opened_at = 1000 WHERE request_id = 'first-request'").run()
+    harness.db.prepare("UPDATE pending_request SET opened_at = 2000 WHERE request_id = ?").run(secondRequest.id)
+    harness.db.prepare("UPDATE pending_request SET opened_at = 3000 WHERE request_id = 'third-request'").run()
+    harness.db.prepare("UPDATE pending_request SET opened_at = 4000 WHERE request_id = 'fourth-request'").run()
     for (let index = 5; index <= 12; index += 1) {
       const reqId = `bulk-request-${index}`
       harness.sendActionable("@chief", `bulk request ${index}`, reqId)
       harness.sendTakingStatus("@chief", reqId)
       harness.db
-        .prepare(
-          "UPDATE pending_request SET request_kind = 'request', opened_at = ?, expires_at = 1 WHERE request_id = ?",
-        )
+        .prepare("UPDATE pending_request SET opened_at = ?, expires_at = 1 WHERE request_id = ?")
         .run(index * 1000, reqId)
     }
-    const statusWith12 = await readStatus("status-12-with-older-alarm")
+    const statusWith12 = await readStatus("status-12-bounded-preview")
     expect(statusWith12.owed_count).toBe(12)
-    expect(statusWith12.owed_alarm_count).toBe(1)
+    expect(statusWith12.owed_alarm_count).toBe(0)
     expect(statusWith12.owed_balls).toHaveLength(10)
     expect(statusWith12.oldest_owed).toMatchObject({
       id: "first-request",
       sender: "daemon",
-      alarm: true,
+      alarm: false,
     })
     expect(statusWith12.owed_balls[0]).toMatchObject({
       id: "first-request",
       sender: "daemon",
-      alarm: true,
+      alarm: false,
     })
     expect(statusWith12.owed_balls.at(-1)).toMatchObject({
       id: "bulk-request-10",
-      sender: "daemon",
-      alarm: false,
-    })
-
-    // Youngest-alarm-beyond-preview case (@cto a479fd77 item 1):
-    // When the only alarm is the 12th (youngest) ball, it sits beyond the 10-row `owed_balls`
-    // preview, yet `owed_alarm_count` and `owed_count` still report 1 and 12 from the full set.
-    harness.db
-      .prepare(
-        "UPDATE pending_request SET request_kind = 'request', opened_at = 1000 WHERE request_id = 'first-request'",
-      )
-      .run()
-    harness.db
-      .prepare(
-        "UPDATE pending_request SET request_kind = 'incident', opened_at = 12000 WHERE request_id = 'bulk-request-12'",
-      )
-      .run()
-    const statusWithYoungestAlarm = await readStatus("status-12-with-youngest-alarm-beyond-preview")
-    expect(statusWithYoungestAlarm.owed_count).toBe(12)
-    expect(statusWithYoungestAlarm.owed_alarm_count).toBe(1)
-    expect(statusWithYoungestAlarm.owed_balls).toHaveLength(10)
-    expect(statusWithYoungestAlarm.owed_balls.every((ball) => !ball.alarm)).toBe(true)
-    expect(statusWithYoungestAlarm.oldest_owed).toMatchObject({
-      id: "first-request",
       sender: "daemon",
       alarm: false,
     })

@@ -303,19 +303,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
             },
             description: "Each list recipient the send did not reach, with the reason.",
           },
-          incident: {
-            type: "object",
-            properties: {
-              transition: {
-                type: "string",
-                enum: ["opened", "changed", "repeated", "cleared"],
-                description: "Incident edge decided in this send.",
-              },
-              wakesOwner: { type: "boolean", description: "True for opened or changed." },
-            },
-            required: ["transition", "wakesOwner"],
-            description: "Present only for an incident send.",
-          },
           tracker: {
             type: "object",
             properties: {
@@ -508,12 +495,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           },
           close: {
             type: "string",
-            description:
-              "Close one ordinary request by id after verified out-of-band completion. An incident needs close_evidence and its owner or @chief.",
-          },
-          close_evidence: {
-            type: "string",
-            description: "Verbatim attestation for one incident close; recorded with the actor, not verified.",
+            description: "Close one ordinary request by id after verified out-of-band completion.",
           },
           claim: {
             type: "string",
@@ -530,14 +512,13 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
       outputSchema: OBJ(
         {
           owner: { type: "string", description: "The owner whose open requests are listed." },
-          scope: { type: "string", description: "all for the fleet view; emitter for an emitter snapshot." },
-          emitter: { type: "string", description: "Emitter whose incident holdings were read." },
+          scope: { type: "string", description: "all for the fleet view." },
           all: { type: "boolean", description: "True for a fleet-wide projection." },
           expired: { type: "boolean", description: "True when the expired view was requested." },
           pending: {
             type: "array",
             description:
-              "Open requests, or derived expired outcomes (owed view: backing live, plus journal-disclosed superseded_count). Ordinary live owner/all rows include taking_receipt_at_ms (number|null), the latest matching reciprocal status/ref timestamp; zero is valid, null is observed absence, and owed (boolean): untaken, past its deadline, or taken without an end, the same predicate as inbox-status owed_count. A ball opened by an alert page carries alarm {key, generation}. Includes incidents and overdue rows, independent of deadlines. Missing originals use sequence zero; health keeps its stricter original requirement. Emitter and expired/history shapes are unchanged. Each row carries the owner's transport snapshot; vocabulary: /tribe.",
+              "Open requests, or derived expired outcomes (owed view: backing live, plus journal-disclosed superseded_count). Ordinary live owner/all rows include taking_receipt_at_ms (number|null), the latest matching reciprocal status/ref timestamp; zero is valid, null is observed absence, and owed (boolean): untaken, past its deadline, or taken without an end, the same predicate as inbox-status owed_count. A ball opened by an alert page carries alarm {key, generation}. Missing originals use sequence zero; health keeps its stricter original requirement. Expired/history shapes are unchanged. Each row carries the owner's transport snapshot; vocabulary: /tribe.",
             items: { type: "object", additionalProperties: true },
           },
           owners: {

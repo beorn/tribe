@@ -2881,49 +2881,6 @@ export function createStatements(db: Database) {
      *  frozen at first-open — one incident named a specific ball as still
      *  waiting five minutes after that exact ball had been closed, with its
      *  age frozen at the ball's original two-day-old open time. */
-    /** 25662 P3 3 — the incident's standing condition for one owner, read inside sendMessage's transaction before
-     *  the upsert: no row means this send OPENS the incident; a row whose message summary differs means the condition
-     *  CHANGED. Both are edges that wake the owner. The summary is the condition and the body the observation, so a
-     *  repeat carrying a new count or timestamp compares equal (@cto 66284cb6). */
-    selectIncidentCondition: db.prepare(`
-		SELECT COALESCE(m.summary, a.summary) AS summary,
-			COALESCE(m.content, a.content) AS content,
-			p.sender AS sender,
-			p.opened_at AS opened_at
-		FROM pending_request AS p
-		LEFT JOIN messages AS m ON m.id = p.message_id
-		LEFT JOIN messages_archive AS a ON a.id = p.message_id
-		WHERE p.request_id = $request_id AND p.recipient = $recipient AND p.request_kind = 'incident'
-	`),
-
-    openIncidentRequest: db.prepare(`
-		INSERT INTO pending_request (
-			request_id, recipient, sender, opened_at, expires_at, message_id, fanout, request_kind
-		)
-		VALUES ($request_id, $recipient, $sender, $opened_at, NULL, $message_id, $fanout, 'incident')
-		ON CONFLICT(request_id, recipient) DO UPDATE SET
-			expires_at = CASE WHEN pending_request.request_kind = 'incident' THEN pending_request.expires_at END,
-			request_kind = 'incident',
-			message_id = excluded.message_id
-	`),
-
-    /** 29289 - settling an incident ball retires the wake eligibility of every edge already written for
-     *  its identity, whoever settled it: the emitter's clear, an owner's evidenced manual close, or
-     *  gc-expired retention (the call sits in `settlePendingRows`, the one function every closure goes
-     *  through). The closing send writes its own row with `wakes_owner = 0`, but the OPEN edge that woke
-     *  the owner keeps its flag, and the mailbox cursor can never advance past a row that is not attention
-     *  (`noOpenIncidentAttentionPredicateSql`), so a FRESH inbox-wait re-woke on the spent edge forever -
-     *  the sticky-wake busy loop (tribe inbox-wait returning woken in ~18 ms with empty attention).
-     *  One ball, one live edge: settling retires them all. A clearing send stores `request = NULL`
-     *  (`requestId` is nulled when `!incidentActive`), so this selects the open/repeat edges only.
-     *  `wakes_owner` is NOT fixed at insert (the version-37 comment below): a settled-ball edge reads 0.
-     *  An edge archived before its settlement keeps 1 in `messages_archive`, which is harmless because
-     *  nothing that wakes reads the archive - the open edge's own row is what re-woke. */
-    retireIncidentWakeFlags: db.prepare(`
-		UPDATE messages SET wakes_owner = 0
-		WHERE request = $request_id AND is_incident = 1 AND wakes_owner = 1
-	`),
-
     /** Ball-tracker close: deletes pending_request rows for a given (request_id, recipient).
      *  In single-recipient and multi-target cases this matches one row; in broadcast cases
      *  with fanout='first' it deletes all rows for the request when ANY recipient replies. */
@@ -3119,14 +3076,6 @@ export function createStatements(db: Database) {
 			WHERE request_id = $request_id AND recipient = $recipient AND expires_at IS $previous_expires_at
 		`),
 
-    /** Exact persisted discriminator for recipient-side close authority. */
-    selectPendingKindForRecipient: db.prepare(`
-		SELECT request_kind
-		FROM pending_request
-		WHERE recipient = $recipient AND request_id = $request_id
-		LIMIT 1
-	`),
-
     /** Full evidence for one exact owner row before a non-reply settlement. */
     selectPendingSettlementForRecipient: db.prepare(`
 		SELECT p.request_id, p.recipient, p.sender, p.opened_at, p.expires_at, p.message_id, p.fanout,
@@ -3178,12 +3127,6 @@ export function createStatements(db: Database) {
 
     /** Ball-tracker query: open requests addressed to a particular recipient (the "owner"
      *  of the open ball). Sorted oldest-first so callers can act on the longest-pending. */
-    // 25662: a watcher's open incidents by emitter, from the durable tracker, so a restart cannot lose a clear.
-    selectOpenIncidentsByEmitter: db.prepare(`
-		SELECT request_id, recipient FROM pending_request
-		WHERE request_kind = 'incident' AND substr(request_id, 1, length($prefix)) = $prefix
-		ORDER BY request_id, recipient
-	`),
     selectPendingForRecipient: db.prepare(`
 		SELECT p.request_id, p.recipient, p.sender, p.opened_at, p.expires_at, p.message_id, p.fanout,
 			p.request_kind,
