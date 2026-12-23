@@ -1940,20 +1940,28 @@ async function handOverRow(event: TribeFetchResultRow): Promise<void> {
   }
 }
 
-/** A failed read goes to stderr, which production keeps. While an announced row is missing, the read is repeated. */
-function reportFailedRead(cause: string): void {
-  failedReads++
+/**
+ * A failed read goes to stderr, which production keeps, and is repeated: the bell after a lost connection names no row.
+ * A member from outside may not read by id (#30968), so every repeat would be refused too.
+ */
+function reportFailedRead(error: unknown): void {
+  const refused = (error as { data?: { reason?: unknown } } | null)?.data?.reason === "participant-right-refused"
+  failedReads = refused ? READ_TRIES : failedReads + 1
   const missing = [...announced].join(", ")
-  const again = missing !== "" && failedReads < READ_TRIES
+  const again = failedReads < READ_TRIES
   process.stderr.write(
-    `tribe drain: reading the inbox failed: ${cause}; not shown yet: ${missing || "nothing announced"}${again ? "; reading again" : ""}\n`,
+    `tribe drain: reading the inbox failed: ${errorMessage(error)}; not shown yet: ${missing || "nothing announced"}${again ? "; reading again" : ""}\n`,
   )
   if (again) timers.setTimeout(drainDaemonInbox, READ_RETRY_MS)
   if (missing !== "" && failedReads === READ_TRIES) {
     sendChannelDetached(
-      `Tribe could not fetch these messages for you after ${READ_TRIES} tries: ${missing}. Read them with tribe.fetch ids.`,
+      `Tribe could not fetch these messages for you: ${missing}. ${refused ? "Ask the sender to send them again" : "Read them with tribe.fetch ids"}.`,
       { from: "tribe-startup", type: "system" },
     )
+  }
+  if (refused) {
+    announced.clear()
+    failedReads = 0
   }
 }
 
@@ -2084,7 +2092,7 @@ function drainDaemonInbox(): void {
       } while (drainAgain)
       persistDeliveryLedger(Date.now())
     } catch (err) {
-      reportFailedRead(errorMessage(err))
+      reportFailedRead(err)
     } finally {
       drainInFlight = false
       if (drainAgain) drainDaemonInbox()
