@@ -1950,7 +1950,7 @@ function reportFailedRead(error: unknown): void {
     `tribe drain: reading the inbox failed: ${errorMessage(error)}; not shown yet: ${missing || "nothing announced"}${again ? "; reading again" : ""}\n`,
   )
   if (again) timers.setTimeout(drainDaemonInbox, READ_RETRY_MS)
-  if (missing !== "" && failedReads === READ_TRIES) {
+  if (missing !== "" && !again) {
     sendChannelDetached(
       `Tribe could not fetch these messages for you: ${missing}. ${refused ? "Ask the sender to send them again" : "Read them with tribe.fetch ids"}.`,
       { from: "tribe-startup", type: "system" },
