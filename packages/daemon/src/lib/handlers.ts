@@ -1154,6 +1154,18 @@ function misaddressedReplyRefusal(
   )
 }
 
+const RULING_LINE_PRESENT = /(^|\n)[ \t]*(?:[-*+][ \t]+)?Checked:/u
+
+function ctoRulingLineRefusal(sender: string, msgType: string, body: string): string | null {
+  if (sender !== "@cto" || (msgType !== "response" && msgType !== "verdict")) return null
+  if (RULING_LINE_PRESENT.test(body)) return null
+  return (
+    "tribe.send: delivery refused - a @cto response or verdict must carry its ruling line; " +
+    'add "Checked: … · Assumed: …" to the body (a ruling without that line carries no authority). ' +
+    "Nothing was stored."
+  )
+}
+
 function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResult {
   // The tribe-wire daemon is role-agnostic (F12 of
   // @km/tribe/15496-coordination-drift): every message type is delivered to
@@ -1197,6 +1209,8 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   }
   const truncation = sanitizeMessageWithReport(a.message)
   const sanitized = truncation.content
+  const rulingRefusal = ctoRulingLineRefusal(ctx.getName(), msgType, sanitized)
+  if (rulingRefusal !== null) return jsonResult({ error: rulingRefusal })
   const deliveryArg = a.delivery
   let delivery: Delivery | undefined
   if (deliveryArg === "push" || deliveryArg === "pull") delivery = deliveryArg
