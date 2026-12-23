@@ -1828,6 +1828,14 @@ function forwardPendingBallSummary(
 
 let drainInFlight = false
 let drainAgain = false
+/**
+ * Rows a wakeup named that no read has brought yet (#47902). The daemon moves the reading mark as it answers, so a
+ * reply that comes after the call's deadline takes its rows along; their ids still find them.
+ */
+const announced = new Set<string>()
+const READ_RETRY_MS = 5_000
+const READ_TRIES = 10
+let failedReads = 0
 // 27346 — in-memory only; the adapter process lifetime is the throttle scope.
 let pendingBallSummaryState: PendingBallSummaryState | null = null
 // wake removal 1 (@cto 4d3f3a83, @dev/review2 REVISE) — a daemon that does not
@@ -1920,6 +1928,43 @@ function recordHostedWakeFailure(rowId: string, cause: string, atMs = Date.now()
   persistDeliveryLedger(atMs)
 }
 
+/** Hand one row to the pane; it is remembered only AFTER the handoff, so a rejected one is offered again next drain. */
+async function handOverRow(event: TribeFetchResultRow): Promise<void> {
+  const eventId = event.id ? String(event.id) : undefined
+  try {
+    if (await forwardFetchedEvent(event)) forwardedAttention.remember(eventId)
+  } catch (error) {
+    log.warn?.(
+      `tribe drain: channel notification for ${eventId ?? "a row"} was rejected and is not recorded as delivered; it can be forwarded again next drain: ${errorMessage(error)}`,
+    )
+  }
+}
+
+/**
+ * A failed read goes to stderr, which production keeps, and is repeated: the bell after a lost connection names no row.
+ * A member from outside may not read by id (#30968), so every repeat would be refused too.
+ */
+function reportFailedRead(error: unknown): void {
+  const refused = (error as { data?: { reason?: unknown } } | null)?.data?.reason === "participant-right-refused"
+  failedReads = refused ? READ_TRIES : failedReads + 1
+  const missing = [...announced].join(", ")
+  const again = failedReads < READ_TRIES
+  process.stderr.write(
+    `tribe drain: reading the inbox failed: ${errorMessage(error)}; not shown yet: ${missing || "nothing announced"}${again ? "; reading again" : ""}\n`,
+  )
+  if (again) timers.setTimeout(drainDaemonInbox, READ_RETRY_MS)
+  if (missing !== "" && failedReads === READ_TRIES) {
+    sendChannelDetached(
+      `Tribe could not fetch these messages for you: ${missing}. ${refused ? "Ask the sender to send them again" : "Read them with tribe.fetch ids"}.`,
+      { from: "tribe-startup", type: "system" },
+    )
+  }
+  if (refused) {
+    announced.clear()
+    failedReads = 0
+  }
+}
+
 function drainDaemonInbox(): void {
   if (drainInFlight) {
     drainAgain = true
@@ -1957,6 +2002,7 @@ function drainDaemonInbox(): void {
         // read (MCP fetch or `tribe inbox`) returns them — that read is the
         // receipt. On 2026-09-02 eight officer rows were drained, acked here,
         // and never seen; this is the line that lost them.
+        const awaited = [...announced]
         const result = parseToolText<TribeFetchResult>(await d.call("tribe.fetch", { limit: 500, receipt: false }))
         // 27346 — forward an attention row only on its FIRST delivery to this
         // pane. The daemon's `replay` flag is NOT that fact (registration
@@ -1976,17 +2022,7 @@ function drainDaemonInbox(): void {
         for (const event of attentionEvents) {
           // Only this recipient's authenticated attention can initiate a hosted turn.
           wakeHostedSeat(event)
-          const eventId = event.id ? String(event.id) : undefined
-          try {
-            if (!(await forwardFetchedEvent(event))) continue
-          } catch (error) {
-            log.warn?.(
-              `tribe drain: channel notification for ${eventId ?? "a row"} was rejected and is not recorded as delivered; it can be forwarded again next drain: ${errorMessage(error)}`,
-            )
-            continue
-          }
-          // Marked only AFTER the handoff, so a throw re-delivers next drain.
-          forwardedAttention.remember(eventId)
+          await handOverRow(event)
         }
         const currentPendingBalls = result?.attention?.pending_balls ?? []
         const currentPendingBallSummary = result?.attention?.pending_balls_summary
@@ -2030,25 +2066,24 @@ function drainDaemonInbox(): void {
         const freshEvents = events.filter((event) => !forwardedAttention.has(event.id ? String(event.id) : undefined))
         const { forward, skippedOld, capped } = selectReplayEvents(freshEvents, { now: Date.now() })
         for (const event of forward) {
-          const eventId = event.id ? String(event.id) : undefined
           // #44722: a delivered answer (verdict/response) is retired from attention by `deliveredAnswer`
-          // (acted-after.ts) before this drain sees it, so the ambient window is its only surviving rail.
-          // A hosted seat's model is reached by the wake argv alone (its Claude channel is not rendered), so
-          // without this the row is acknowledged to the transport and never surfacing is silent. Only this
+          // (acted-after.ts) before this drain sees it, so the ambient window has to wake a hosted seat for it. Only this
           // recipient's authenticated mail may start a turn; `hostedWakeRowId` keeps the type/id/settled guards.
           if (event.to === myName) {
             wakeHostedSeat(event)
           }
-          try {
-            if (!(await forwardFetchedEvent(event))) continue
-          } catch (error) {
-            log.warn?.(
-              `tribe drain: channel notification for ${eventId ?? "a row"} was rejected and is not recorded as delivered; it can be forwarded again next drain: ${errorMessage(error)}`,
-            )
-            continue
-          }
-          forwardedAttention.remember(eventId)
+          await handOverRow(event)
         }
+        const missed = awaited.filter((id) => !forwardedAttention.has(id))
+        if (missed.length > 0) {
+          const found = parseToolText<TribeFetchResult>(
+            await d.call("tribe.fetch", { ids: missed, limit: 500, receipt: false }),
+          )
+          if (found?.events === undefined) throw new Error("the read by id returned no rows")
+          for (const event of found.events.filter(isForwardableRow)) await handOverRow(event)
+        }
+        for (const id of awaited) announced.delete(id)
+        failedReads = 0
         if (skippedOld > 0 || capped > 0) {
           log.warn?.(
             `tribe drain: surfaced ${attentionEvents.length} actionable + ${currentPendingBalls.length}/${currentPendingBallTotal} pending + ${forward.length}/${events.length} event(s) (skipped ${skippedOld} older than 1d, ${capped} over cap ${MAX_REPLAY_EVENTS}); rest drained but not replayed`,
@@ -2057,7 +2092,7 @@ function drainDaemonInbox(): void {
       } while (drainAgain)
       persistDeliveryLedger(Date.now())
     } catch (err) {
-      log.warn?.(`Failed to drain tribe inbox after wakeup: ${err instanceof Error ? err.message : String(err)}`)
+      reportFailedRead(err)
     } finally {
       drainInFlight = false
       if (drainAgain) drainDaemonInbox()
@@ -2076,6 +2111,11 @@ const loggedUnknownDaemonMethods = new Set<string>()
 
 function handleDaemonNotification(method: string, params?: Record<string, unknown>): void {
   if (method === "wakeup") {
+    // A hosted wake goes by the row's id itself (below); without one the row reaches the agent only through a read.
+    const id = params?.message_id
+    if (hostedWakeArgv === undefined && typeof id === "string" && (params?.to === myName || params?.to === "*")) {
+      announced.add(id)
+    }
     drainDaemonInbox()
     // #44722: the wakeup names the row the daemon wrote (`singleEventNotification`/`batchedNotification`).
     // Waking on that id is what keeps an answer that `deliveredAnswer` already retired, and a mailbox cursor
@@ -2087,12 +2127,8 @@ function handleDaemonNotification(method: string, params?: Record<string, unknow
     )
     return
   }
-  // 29327 row 5 (@cto 1eb4c66c requirement 4): the body-pushing `channel`
-  // branch is gone. Producer census at this pin: the daemon emits only
-  // `wakeup` and `successor_yield` (with-broadcast.ts:42,52;
-  // with-dispatcher.ts:1200,2333), so nothing reaches this handler with
-  // method=channel. A future body producer must reopen the settled-at-drain
-  // question with its own facts rather than resurrect a push that cannot
+  // 29327 row 5 (@cto 1eb4c66c requirement 4): no push carries a body; the daemon emits only `wakeup` and
+  // `successor_yield`. A future body producer must reopen the settled-at-drain question, since a push cannot
   // re-mark a row after it was composed.
   if (method === "session.joined" || method === "session.left") {
     const action = method === "session.joined" ? "joined" : "left"
