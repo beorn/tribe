@@ -11,9 +11,7 @@ const VAULT_LINE =
   "(openIndex({ follow: false }): schema version (none) is not 9). " +
   "Verify the vault index path, or drop the binding to disable vault search."
 
-self.onmessage = (
-  event: MessageEvent<{ id: number; query: string; options?: { phases?: readonly string[] } }>,
-) => {
+self.onmessage = (event: MessageEvent<{ id: number; query: string; options?: { phases?: readonly string[] } }>) => {
   const { id, query, options } = event.data
   if (query === "plain") {
     self.postMessage({ id, ok: false, busy: false, message: "boom" })
@@ -25,5 +23,6 @@ self.onmessage = (
   }
   self.postMessage({ id, ok: true, result: { results: [] } })
 }
+self.postMessage({ listening: true })
 
 export {}

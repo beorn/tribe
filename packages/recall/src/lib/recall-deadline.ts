@@ -37,9 +37,8 @@ export type DeadlineRecall = typeof recall & {
 
 type WorkerRequest = { query: string; options: RecallOptions } | { prompt: string; vaultDb: string }
 type WorkerSuccess = { id: number; ok: true } & ({ result: RecallResult } | { anchor: VaultAnchor | null })
-type WorkerAnswer =
-  | WorkerSuccess
-  | { id: number; ok: false; busy: boolean; message: string; errorName?: string }
+type WorkerAnswer = WorkerSuccess | { id: number; ok: false; busy: boolean; message: string; errorName?: string }
+type WorkerMessage = WorkerAnswer | { listening: true }
 
 /**
  * The anchor and both searches share one deadline. The prompt hook supplies its monotonic start time
@@ -51,8 +50,14 @@ export function createDeadlineRecall(
   const deadlineMs = opts.deadlineMs ?? RECALL_WALL_MS
   const workMs = deadlineMs - (opts.outputReserveMs ?? 0)
   const workerUrl = opts.workerUrl ?? new URL("./recall-worker.ts", import.meta.url)
-  const pending = new Map<number, { resolve: (answer: WorkerSuccess) => void; reject: (error: Error) => void }>()
+  const pending = new Map<
+    number,
+    { request: WorkerRequest; resolve: (answer: WorkerSuccess) => void; reject: (error: Error) => void }
+  >()
   let worker: Worker | undefined
+  // Bun can lose a message sent to a Worker that is still loading its modules (47934, measured on 1.4.5: 9 of 224 fresh
+  // Workers never answered; none of 353 once the Worker spoke first). So a request waits in `pending` until then.
+  let listening = false
   let deadlineAt = opts.startedAt === undefined ? undefined : opts.startedAt + workMs
   let expired = false
   let nextId = 0
@@ -68,8 +73,13 @@ export function createDeadlineRecall(
 
   const start = (): Worker => {
     const started = new Worker(workerUrl)
-    started.onmessage = (event: MessageEvent<WorkerAnswer>) => {
+    started.onmessage = (event: MessageEvent<WorkerMessage>) => {
       const answer = event.data
+      if ("listening" in answer) {
+        listening = true
+        for (const [id, { request }] of pending) started.postMessage({ id, ...request })
+        return
+      }
       const waiter = pending.get(answer.id)
       if (!waiter) return
       if (deadlineAt !== undefined && performance.now() >= deadlineAt) {
@@ -107,6 +117,7 @@ export function createDeadlineRecall(
     return new Promise<WorkerSuccess>((resolve, reject) => {
       const timer = setTimeout(close, Math.ceil(remaining))
       pending.set(id, {
+        request,
         resolve: (answer) => {
           clearTimeout(timer)
           resolve(answer)
@@ -116,7 +127,7 @@ export function createDeadlineRecall(
           reject(error)
         },
       })
-      running.postMessage({ id, ...request })
+      if (listening) running.postMessage({ id, ...request })
     })
   }
 
