@@ -269,7 +269,7 @@ describe("journal retention sweep", () => {
           publishActivePluginNames: () => {},
           publishStopPlugins: () => {},
           publishShutdown: () => {},
-        })({ ...socketShape, db, stmts, daemonCtx: ctx, recall: null } as never)
+        })({ ...socketShape, db, stmts, daemonCtx: ctx } as never)
         runSettled = subject.run().then(
           () => "resolved" as const,
           () => "rejected" as const,
@@ -448,7 +448,7 @@ describe("journal retention sweep", () => {
         publishActivePluginNames: () => {},
         publishStopPlugins: () => {},
         publishShutdown: () => {},
-      })({ ...socketShape, db, stmts, daemonCtx: ctx, recall: null } as never)
+      })({ ...socketShape, db, stmts, daemonCtx: ctx } as never)
       runSettled = subject.run().then(
         () => "resolved" as const,
         () => "rejected" as const,
@@ -527,7 +527,6 @@ describe("journal retention sweep", () => {
         db,
         stmts,
         daemonCtx: ctx,
-        recall: null,
         idleQuit: { stop: () => {} },
         dispatcher: { shutdown: () => {}, beginShutdown: () => {} },
       } as never)
@@ -605,7 +604,6 @@ describe("journal retention sweep", () => {
         db,
         stmts,
         daemonCtx: ctx,
-        recall: null,
         idleQuit: { stop: () => {} },
         dispatcher: { shutdown: () => {}, beginShutdown: () => {} },
       } as never)

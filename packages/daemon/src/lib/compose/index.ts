@@ -7,8 +7,8 @@
  * — the runtime topology":
  *
  *   createBaseTribe → withConfig → withProjectRoot → withDatabase
- *     → withDaemonContext → withRecall → withTools → withTool(messagingTools())
- *     → withTool(recallTools(lore)) → withClientRegistry → withBroadcast
+ *     → withDaemonContext → withTools → withTool(messagingTools())
+ *     → withClientRegistry → withBroadcast
  *
  * Each `withX` accepts a value extending its prerequisites (the type system
  * enforces order) and registers cleanup on the daemon's root `Scope`.
@@ -32,14 +32,8 @@ export type { WithDatabase } from "./with-database.ts"
 export { withDaemonContext } from "./with-daemon-context.ts"
 export type { WithDaemonContext } from "./with-daemon-context.ts"
 
-export { withRecall } from "./with-recall.ts"
-export type { WithRecall } from "./with-recall.ts"
-
 export { messagingTools, MESSAGING_TOOL_NAMES } from "./messaging-tools.ts"
 export type { MessagingToolExtra } from "./messaging-tools.ts"
-
-export { recallTools } from "./recall-tools.ts"
-export type { RecallToolExtra } from "./recall-tools.ts"
 
 export { withClientRegistry } from "./with-client-registry.ts"
 export type { ClientRegistry, ClientSession, WithClientRegistry } from "./with-client-registry.ts"

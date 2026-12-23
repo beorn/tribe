@@ -63,20 +63,13 @@ function createHarness() {
     config: {
       socketPath,
       dbPath: join(dir, "tribe.sqlite"),
-      recallDbPath: join(dir, "recall.sqlite"),
-      vaultDbPath: null,
       idleQuitAfterSec: -1,
       idleQuitSource: "flag" as const,
       inheritFd: null,
-      focusPollMs: 60_000,
-      summaryPollMs: 120_000,
-      summarizerMode: "off" as const,
-      recallEnabled: false,
     },
     db,
     stmts,
     daemonCtx,
-    recall: null,
     socket: {
       server: createServer(),
       socketPath,
@@ -138,7 +131,6 @@ function createHarness() {
         ctx: context(connId, `pending-${connId}`, "pending"),
         registeredAt: Date.now(),
         lastActivityAt: Date.now(),
-        recall: { sessionId: null, claudePid: null },
       })
       const launchId = `launch-${name.replace(/\W/g, "")}`
       await request(connId, "register", {

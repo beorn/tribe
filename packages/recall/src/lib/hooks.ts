@@ -31,10 +31,6 @@ import { hookRecall, type HookResult } from "../history/recall"
 import { summarizeUnprocessedDays } from "./summarize-daily"
 import { roundSteps, timeStepAsync } from "./inject-core"
 import { createDeadlineRecall } from "./recall-deadline.ts"
-import { withDaemonCall } from "../../../../plugins/claude/recall/lib/socket.ts"
-import { resolveSocketPath } from "../../../wire/src/paths.ts"
-import { describeDaemonOutcome } from "../../../wire/src/service-send.ts"
-import { TRIBE_METHODS, RECALL_PROTOCOL_VERSION } from "../../../../plugins/claude/recall/lib/rpc.ts"
 // Route every UserPromptSubmit emission through the envelope so the unified
 // activity log catches it (km-tribe.activity-log phase 2).
 import { emitHookJson as envelopeEmitHookJson } from "../../../injection-envelope/src/emit.ts"
@@ -167,16 +163,8 @@ export async function cmdSessionStart(): Promise<void> {
     const transcriptPath = input.transcript_path
     const cwd = input.cwd
 
-    // Always write the sentinel — it's the fallback path when the daemon is
-    // down (session-context.ts still reads it). Fast and never blocks.
+    // Write the sentinel for `bun recall` subprocesses (session-context.ts reads it).
     writeSessionSentinel({ claudePid, sessionId, transcriptPath, cwd })
-
-    // Best-effort register with lore daemon. Non-blocking: if we can't reach
-    // the daemon in 1s we give up and rely on the sentinel.
-    let daemonStatus = "skipped"
-    if (process.env.TRIBE_NO_DAEMON !== "1") {
-      daemonStatus = await registerWithRecallDaemon({ claudePid, sessionId, transcriptPath, cwd })
-    }
 
     // No index refresh here (@ag/tribe/25071 row 4): indexing runs outside the hooks, never from a seat's session
     // lifecycle. A hook-spawned indexer was a second writer into the live index from every seat.
@@ -185,7 +173,6 @@ export async function cmdSessionStart(): Promise<void> {
       claude_pid: claudePid,
       session: sessionId.slice(0, 8),
       sentinel: "ok",
-      daemon: daemonStatus,
       elapsed_ms: Date.now() - startTime,
     })
   } catch (e) {
@@ -227,40 +214,6 @@ export async function cmdSessionEnd(): Promise<void> {
     })
   } catch (e) {
     sessionEndLog.error?.(e instanceof Error ? e : new Error(String(e)), "session-end handler error")
-  }
-}
-
-/**
- * Register the current session with the tribe daemon. Returns a short status
- * string for the log line. Never throws — daemon registration is best-effort
- * and the sentinel file is the ground-truth fallback.
- */
-async function registerWithRecallDaemon(input: {
-  claudePid: number
-  sessionId: string
-  transcriptPath?: string
-  cwd: string
-}): Promise<string> {
-  const outcome = await withDaemonCall(
-    { socketPath: resolveSocketPath(), deadlineMs: 1500, callTimeoutMs: 1000, reading: TRIBE_METHODS.sessionRegister },
-    async (client) => {
-      await client.call(TRIBE_METHODS.hello, {
-        clientName: "recall-hook",
-        clientVersion: "0.1.0",
-        protocolVersion: RECALL_PROTOCOL_VERSION,
-      })
-      await client.call(TRIBE_METHODS.sessionRegister, input)
-    },
-  )
-  switch (outcome.kind) {
-    case "ok":
-      return "ok"
-    case "no-daemon":
-      return "no-daemon"
-    case "timeout":
-      return `err(${describeDaemonOutcome(outcome)})`
-    case "error":
-      return `err(${outcome.message})`
   }
 }
 

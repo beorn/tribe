@@ -106,7 +106,6 @@ function harness(): Harness {
     ctx: worker,
     registeredAt: Date.now(),
     lastActivityAt: Date.now(),
-    recall: { sessionId: null, claudePid: null },
     protocolVersion: 11,
   }
   const h: Harness = {

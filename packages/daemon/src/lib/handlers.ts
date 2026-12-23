@@ -385,8 +385,6 @@ export type HandlerOpts = {
    * (@ag/tribe/tribe-membership-projection-counts-permanent-history-as-degraded).
    */
   getExpectedMembers?: () => DeclaredRoster | undefined
-  /** Set when the daemon booted with `--vault-db` naming no file; `tribe health` carries it (25149). */
-  recallVaultRefusal?: { readonly path: string; readonly reason: string } | null
   /** The identity-verifier module the daemon booted with (25074 3b); `tribe health` names it, null when none. */
   identityVerifierPath?: string | null
   /** 25074 3c-2a — whether the loaded verifier declares `gen` on its verified verdicts; null with no verifier. */
@@ -5606,7 +5604,6 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
     // alarms. One known producer is @ag/tribe/no-tribe-flag-does-not-gate-the-join.
     anonymous_disconnected: disconnected.anonymousDurable.length,
     ...(membershipDiscrepancy === undefined ? {} : { membership_discrepancy: membershipDiscrepancy }),
-    ...(opts.recallVaultRefusal ? { recall_vault: { state: "refused", ...opts.recallVaultRefusal } } : {}),
     // 25074 3b — the verifier the daemon booted with and how many live sessions each authority serves; tokenless
     // (claimed) sessions stay visible, never an exit code. The bearer count went with the bearer (3d-3).
     identity: {
@@ -5624,7 +5621,6 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
       ),
     },
     issues: [
-      ...(opts.recallVaultRefusal ? [`recall vault REFUSED: --vault-db ${opts.recallVaultRefusal.reason}`] : []),
       ...liveTransportWedges.map(
         (wedge) =>
           `transport wedge ${wedge.name}: transport_state=${wedge.transport_state} owner_state=${wedge.owner_state} reason=${wedge.wedge_reason} owner_process=${wedge.owner_process}`,

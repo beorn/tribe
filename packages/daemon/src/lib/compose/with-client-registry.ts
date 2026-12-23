@@ -19,7 +19,6 @@
  */
 
 import type { Socket as NetSocket } from "node:net"
-import type { RecallConnState } from "../recall-handlers.ts"
 import type { TribeContext } from "../context.ts"
 import type { RegisterRefusal } from "../session-transport-state.ts"
 import type { TribeRole } from "tribe-wire/lib/config"
@@ -77,11 +76,6 @@ export type ClientSession = {
    *  on connection so a brand-new session reads as 0ms idle. Spec:
    *  `@km/tribe/15588-tribe-list-sessions`. */
   lastActivityAt: number
-  /** Per-connection recall state — tracks sessionId/claudePid for recall handlers
-   *  (set on tribe.hello / tribe.session_register). Kept separate from the
-   *  tribe-side sessionId because a single proxy connection may carry both
-   *  coordination + memory traffic interleaved. */
-  recall: RecallConnState
   /** Wire version negotiated for this transport; null before registration. */
   protocolVersion?: number | null
   /** Accepted declaration for this transport; pending sockets have none. */

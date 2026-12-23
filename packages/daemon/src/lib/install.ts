@@ -2,8 +2,7 @@
  * Tribe install / uninstall / doctor — Claude Code setup automation.
  *
  * Goal: one command to wire up the hooks in `~/.claude/settings.json` and the
- * `tribe` MCP server in the project's `.mcp.json`, so users don't have to
- * hand-edit JSON to get the tribe running.
+ * autostart mode file, so users don't have to hand-edit JSON.
  *
  * Shape:
  *  - `planInstall(env)` produces an `InstallPlan` — pure, no writes.
@@ -18,7 +17,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, relative, resolve } from "node:path"
+import { dirname, resolve } from "node:path"
 import {
   DEFAULT_AUTOSTART,
   VALID_AUTOSTART_MODES,
@@ -68,12 +67,6 @@ export interface InstallEnv {
   tribeCliPath: string
   /** `bun` executable path. Used to prefix hook commands. */
   bunPath: string
-  /** Current working directory — where to look for `.mcp.json`. */
-  cwd: string
-  /** Absolute path to the tribe recall MCP server script. */
-  recallServerPath: string
-  /** Key under `mcpServers` to use (default `tribe`). */
-  mcpName: string
   /** Path to the autostart config file (default `~/.claude/tribe/config.json`). */
   autostartConfigPath: string
 }
@@ -83,14 +76,10 @@ export function defaultInstallEnv(overrides: Partial<InstallEnv> = {}): InstallE
   const cliDir = dirname(fileURLToPath(import.meta.url))
   // packages/daemon/src/lib → packages/daemon/src
   const daemonSrcDir = resolve(cliDir, "..")
-  const repoRoot = resolve(cliDir, "..", "..", "..", "..")
   return {
     claudeSettingsPath: resolve(claudeDir, "settings.json"),
     tribeCliPath: resolve(daemonSrcDir, "daemon.ts"),
     bunPath: process.execPath,
-    cwd: process.cwd(),
-    recallServerPath: resolve(repoRoot, "plugins/claude/recall/server.ts"),
-    mcpName: "tribe",
     autostartConfigPath: resolveConfigPath(),
     ...overrides,
   }
@@ -133,14 +122,6 @@ export interface HookChange {
   previousCommand?: string
 }
 
-export interface McpChange {
-  action: "add" | "update" | "unchanged" | "skip"
-  reason?: string
-  name: string
-  command?: string
-  args?: string[]
-}
-
 export interface AutostartChange {
   action: "add" | "update" | "unchanged"
   requested: TribeAutostart
@@ -150,13 +131,9 @@ export interface AutostartChange {
 export interface InstallPlan {
   env: InstallEnv
   settingsExists: boolean
-  mcpPath: string | null
   hooks: HookChange[]
   /** The merged settings object that applyInstall will write. */
   nextSettings: Record<string, unknown>
-  /** The merged .mcp.json object (null if we're skipping). */
-  nextMcp: Record<string, unknown> | null
-  mcp: McpChange
   /** Autostart config change. */
   autostart: AutostartChange
 }
@@ -235,38 +212,6 @@ export function planInstall(env: InstallEnv, opts: { autostart?: TribeAutostart 
 
   const nextSettings: Record<string, unknown> = { ...settings, hooks: nextHooks }
 
-  // MCP
-  const mcpPath = resolve(env.cwd, ".mcp.json")
-  let mcp: McpChange
-  let nextMcp: Record<string, unknown> | null = null
-  if (!existsSync(mcpPath)) {
-    mcp = { action: "skip", name: env.mcpName, reason: "no .mcp.json in cwd" }
-  } else {
-    const mcpJson = readJsonOrEmpty(mcpPath)
-    const servers = (
-      mcpJson.mcpServers && typeof mcpJson.mcpServers === "object"
-        ? { ...(mcpJson.mcpServers as Record<string, unknown>) }
-        : {}
-    ) as Record<string, { command?: string; args?: string[] }>
-    // Emit a project-relative path if the server lives under cwd (portable
-    // when the project is cloned with bearly as a submodule). Otherwise
-    // absolute (e.g. bearly installed via npm in node_modules).
-    const rel = relative(env.cwd, env.recallServerPath)
-    const serverArg = rel.startsWith("..") ? env.recallServerPath : rel
-    const desired = { command: "bun", args: [serverArg] }
-    const existing = servers[env.mcpName]
-    if (existing && existing.command === desired.command && sameArgs(existing.args, desired.args)) {
-      mcp = { action: "unchanged", name: env.mcpName, command: desired.command, args: desired.args }
-    } else if (existing) {
-      mcp = { action: "update", name: env.mcpName, command: desired.command, args: desired.args }
-      servers[env.mcpName] = desired
-    } else {
-      mcp = { action: "add", name: env.mcpName, command: desired.command, args: desired.args }
-      servers[env.mcpName] = desired
-    }
-    nextMcp = { ...mcpJson, mcpServers: servers }
-  }
-
   // Autostart config change
   const configFileExists = existsSync(env.autostartConfigPath)
   const currentAutostart: TribeAutostart | null = configFileExists
@@ -284,27 +229,14 @@ export function planInstall(env: InstallEnv, opts: { autostart?: TribeAutostart 
   return {
     env,
     settingsExists,
-    mcpPath: existsSync(mcpPath) ? mcpPath : null,
     hooks: hookChanges,
     nextSettings,
-    nextMcp,
-    mcp,
     autostart: autostartChange,
   }
 }
 
-function sameArgs(a?: string[], b?: string[]): boolean {
-  if (!a || !b) return false
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
-  return true
-}
-
 export function applyInstall(plan: InstallPlan): void {
   writeJson(plan.env.claudeSettingsPath, plan.nextSettings)
-  if (plan.mcpPath && plan.nextMcp) {
-    writeJson(plan.mcpPath, plan.nextMcp)
-  }
   if (plan.autostart.action !== "unchanged") {
     writeTribeConfig(plan.env.autostartConfigPath, { autostart: plan.autostart.requested })
   }
@@ -320,13 +252,6 @@ export function formatInstallPlan(plan: InstallPlan, dryRun: boolean): string {
     if (h.action === "update" && h.previousCommand) {
       lines.push(`          was: ${h.previousCommand}`)
     }
-  }
-  if (plan.mcp.action === "skip") {
-    lines.push(`  mcp: skipped (${plan.mcp.reason ?? "no .mcp.json"})`)
-  } else {
-    lines.push(`  mcp: ${plan.mcpPath}`)
-    const tag = plan.mcp.action === "unchanged" ? "  ok" : plan.mcp.action === "add" ? " add" : " upd"
-    lines.push(`    [${tag}] mcpServers.${plan.mcp.name}: bun ${(plan.mcp.args ?? []).join(" ")}`)
   }
   lines.push(`  autostart: ${plan.env.autostartConfigPath}`)
   const a = plan.autostart
@@ -347,10 +272,7 @@ export function formatInstallPlan(plan: InstallPlan, dryRun: boolean): string {
 export interface UninstallPlan {
   env: InstallEnv
   hooks: Array<{ event: string; action: "remove" | "none"; command?: string }>
-  mcp: { action: "remove" | "none"; name?: string }
-  mcpPath: string | null
   nextSettings: Record<string, unknown>
-  nextMcp: Record<string, unknown> | null
 }
 
 export function planUninstall(env: InstallEnv): UninstallPlan {
@@ -388,60 +310,11 @@ export function planUninstall(env: InstallEnv): UninstallPlan {
 
   const nextSettings: Record<string, unknown> = { ...settings, hooks: nextHooks }
 
-  const mcpPath = resolve(env.cwd, ".mcp.json")
-  let nextMcp: Record<string, unknown> | null = null
-  let mcp: UninstallPlan["mcp"] = { action: "none" }
-  if (existsSync(mcpPath)) {
-    const mcpJson = readJsonOrEmpty(mcpPath)
-    const servers = (
-      mcpJson.mcpServers && typeof mcpJson.mcpServers === "object"
-        ? { ...(mcpJson.mcpServers as Record<string, { command?: string; args?: string[] }>) }
-        : {}
-    ) as Record<string, { command?: string; args?: string[] }>
-    // Match both the legacy `tribe/lore/server.ts` path and the post-rename
-    // `tribe/recall/server.ts` path so the uninstaller cleans up stale
-    // `lore`-keyed entries from either era.
-    const recallServerBasenames = [
-      "tribe/recall/server.ts",
-      "tribe/lore/server.ts",
-      "plugins/claude/recall/server.ts",
-      "plugins/tribe/recall/server.ts",
-    ]
-    const removeKey = (key: string): boolean => {
-      const e = servers[key]
-      if (!e) return false
-      // Only remove if it looks like our tribe recall server (guards against
-      // users who happen to have an unrelated `lore` server configured).
-      if (key === env.mcpName) {
-        delete servers[key]
-        return true
-      }
-      if (
-        key === "lore" &&
-        Array.isArray(e.args) &&
-        e.args.some((a) => typeof a === "string" && recallServerBasenames.some((b) => a.includes(b)))
-      ) {
-        delete servers[key]
-        return true
-      }
-      return false
-    }
-    const removedTribe = removeKey(env.mcpName)
-    const removedLore = env.mcpName !== "lore" ? removeKey("lore") : false
-    if (removedTribe || removedLore) {
-      mcp = { action: "remove", name: removedTribe ? env.mcpName : "lore" }
-    }
-    nextMcp = { ...mcpJson, mcpServers: servers }
-  }
-
-  return { env, hooks: hookChanges, mcp, mcpPath: existsSync(mcpPath) ? mcpPath : null, nextSettings, nextMcp }
+  return { env, hooks: hookChanges, nextSettings }
 }
 
 export function applyUninstall(plan: UninstallPlan): void {
   writeJson(plan.env.claudeSettingsPath, plan.nextSettings)
-  if (plan.mcpPath && plan.nextMcp) {
-    writeJson(plan.mcpPath, plan.nextMcp)
-  }
 }
 
 export function formatUninstallPlan(plan: UninstallPlan, dryRun: boolean): string {
@@ -450,13 +323,6 @@ export function formatUninstallPlan(plan: UninstallPlan, dryRun: boolean): strin
   for (const h of plan.hooks) {
     const tag = h.action === "remove" ? " rm " : "  ok"
     lines.push(`    [${tag}] ${h.event}${h.command ? `: ${h.command}` : ""}`)
-  }
-  if (plan.mcpPath) {
-    lines.push(`  mcp: ${plan.mcpPath}`)
-    if (plan.mcp.action === "remove") lines.push(`    [ rm ] mcpServers.${plan.mcp.name}`)
-    else lines.push(`    [  ok] no tribe entry`)
-  } else {
-    lines.push(`  mcp: (no .mcp.json in cwd)`)
   }
   return lines.join("\n")
 }
@@ -536,58 +402,6 @@ export async function doctorReport(env: InstallEnv): Promise<DoctorReport> {
           })
         } else {
           checks.push({ name: `hook-${claudeName}`, level: "pass", message: `installed` })
-        }
-      }
-    }
-  }
-
-  // 2. Project MCP
-  const mcpPath = resolve(env.cwd, ".mcp.json")
-  if (!existsSync(mcpPath)) {
-    checks.push({
-      name: "mcp-json",
-      level: "warn",
-      message: `no .mcp.json in ${env.cwd}`,
-      hint: "not every project hosts MCP servers — this is only a problem if you expect tribe tools in Claude Code here",
-    })
-  } else {
-    const mcpJson = readJsonOrEmpty(mcpPath)
-    const servers = (
-      mcpJson.mcpServers && typeof mcpJson.mcpServers === "object"
-        ? (mcpJson.mcpServers as Record<string, { command?: string; args?: string[] }>)
-        : {}
-    ) as Record<string, { command?: string; args?: string[] }>
-    const entry = servers[env.mcpName] ?? servers["lore"]
-    const name = servers[env.mcpName] ? env.mcpName : "lore"
-    if (!entry) {
-      checks.push({
-        name: "mcp-tribe",
-        level: "fail",
-        message: `mcpServers.${env.mcpName} missing from ${mcpPath}`,
-        hint: "run `tribe install` to add it",
-      })
-    } else {
-      const serverPath = Array.isArray(entry.args)
-        ? entry.args.find((a) => typeof a === "string" && a.endsWith(".ts"))
-        : undefined
-      if (!serverPath) {
-        checks.push({
-          name: "mcp-tribe",
-          level: "warn",
-          message: `mcpServers.${name} has no .ts arg — unexpected`,
-        })
-      } else {
-        // Resolve relative to project root (where .mcp.json lives).
-        const absServer = resolve(dirname(mcpPath), serverPath)
-        if (!existsSync(absServer)) {
-          checks.push({
-            name: "mcp-tribe",
-            level: "fail",
-            message: `mcpServers.${name} points at missing file: ${absServer}`,
-            hint: "run `tribe install` to refresh the path",
-          })
-        } else {
-          checks.push({ name: `mcp-${name}`, level: "pass", message: `points at ${absServer}` })
         }
       }
     }

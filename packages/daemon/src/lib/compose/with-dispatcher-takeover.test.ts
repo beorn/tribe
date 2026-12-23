@@ -734,21 +734,14 @@ function createDispatcherHarness(
     config: {
       socketPath: join(tempDir, "tribe.sock"),
       dbPath: join(tempDir, "tribe.sqlite"),
-      recallDbPath: join(tempDir, "recall.sqlite"),
-      vaultDbPath: null,
       idleQuitAfterSec: -1,
       idleQuitSource: "flag" as const,
       inheritFd: null,
-      focusPollMs: 60_000,
-      summaryPollMs: 120_000,
-      summarizerMode: "off" as const,
-      recallEnabled: false,
       ...configOverrides,
     },
     db,
     stmts,
     daemonCtx,
-    recall: null,
     registry,
     broadcast: {
       notify() {},
@@ -905,7 +898,6 @@ function createDispatcherHarness(
         ctx: pendingCtx,
         registeredAt: Date.now(),
         lastActivityAt: Date.now(),
-        recall: { sessionId: null, claudePid: null },
       })
       socketToClient.set(socket, connId)
       return socket
