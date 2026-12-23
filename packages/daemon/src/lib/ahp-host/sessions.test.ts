@@ -228,6 +228,8 @@ function harness(
     /** #45361: enrolled keys and the workspace the signed gate checks against. */
     trustedKeys?: readonly { keyId: string; publicKey: string }[]
     workspaceId?: string
+    /** #48023: the member who owns this host in its team. */
+    ownerMember?: () => Promise<string | undefined>
   } = {},
 ): Harness {
   const sent: Harness["sent"] = []
@@ -293,6 +295,7 @@ function harness(
     waker: tribeSeatWaker(api),
     ...(opts.trustedKeys === undefined ? {} : { trustedKeys: () => opts.trustedKeys! }),
     ...(opts.workspaceId === undefined ? {} : { workspaceId: opts.workspaceId }),
+    ...(opts.ownerMember === undefined ? {} : { ownerMember: opts.ownerMember }),
     ...(poster === undefined ? {} : { poster }),
     ...(reader === undefined ? {} : { reader }),
     toolsResource: DOOR,
@@ -1463,33 +1466,61 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     replyTo: "msg-1",
   }
   const valid = signedTrigger("msg-1", "first ask", "c-one")
-  const expectRefusal = (h: Harness) => {
+  const expectRefusal = (h: Harness): string => {
     expect(h.tribe).toHaveLength(0)
     expect(h.host.stats().turns).toBe(0)
     expect(h.sent.at(-1)).toMatchObject({
       params: { action: { type: "chat/error", part: { error: { errorType: "ASK_UNSIGNED" } } } },
     })
+    return (h.sent.at(-1) as { params: { action: { part: { error: { message: string } } } } }).params.action.part.error
+      .message
   }
 
   it.each([
     { name: "missing IDs", ids: undefined },
+    { name: "missing IDs in a thread nobody signed", ids: undefined, messages: [unsigned] },
     { name: "duplicate IDs", ids: ["msg-1", "msg-1"] },
     { name: "incomplete IDs", ids: ["msg-1", ""] },
     { name: "absent message", ids: ["missing"] },
-  ])("refuses $name before dispatch", async ({ ids }) => {
-    const h = harness({ ...enrolled, reader: reader([unsigned, valid]) })
+  ])("refuses $name before dispatch", async ({ ids, messages = [unsigned, valid] }) => {
+    const h = harness({ ...enrolled, ownerMember: async () => "mem_ana", reader: reader(messages) })
     await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ids } })
     expectRefusal(h)
   })
 
-  it.each([{ trustedKeys: [] }, { trustedKeys: keys }])(
-    "delivers listed unsigned chat independently of enrolled browsers",
-    async ({ trustedKeys }) => {
-      const h = harness({ trustedKeys, workspaceId: WORKSPACE, reader: reader([unsigned, valid]) })
-      await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-2"] } })
-      expect(h.tribe).toHaveLength(1)
-    },
-  )
+  // #48023: without a signature only this host's owner, the owner's agents and the seat itself may ask.
+  const botOf = (owner: string) => ({ ...unsigned, authorMemberId: "mem_bot", authorOwnerId: owner })
+  const wakeBy = async (message: ReadMessages[number], opts: Parameters<typeof harness>[0]) => {
+    const h = harness({ ...enrolled, ...opts, reader: reader([message, valid]) })
+    await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-2"] } })
+    return h
+  }
+
+  it.each([
+    { name: "the host's owner", message: { ...unsigned, authorMemberId: "mem_owner" } },
+    { name: "an agent of the host's owner", message: botOf("mem_owner") },
+  ])("wakes the seat for an unsigned message of $name, whatever browsers are enrolled", async ({ message }) => {
+    for (const trustedKeys of [[], keys]) {
+      expect((await wakeBy(message, { trustedKeys, ownerMember: async () => "mem_owner" })).tribe).toHaveLength(1)
+    }
+  })
+
+  it.each([
+    { name: "another member", message: unsigned },
+    { name: "another member's agent", message: botOf("mem_ana") },
+  ])("refuses an unsigned message of $name and names its author", async ({ message }) => {
+    expect(expectRefusal(await wakeBy(message, { ownerMember: async () => "mem_owner" }))).toBe(
+      `message msg-2 has no signature, and its author ${message.authorMemberId} is neither this host's owner nor one of the owner's agents`,
+    )
+  })
+
+  it.each([
+    { name: "can't be read", ownerMember: () => Promise.reject(new Error("host state unavailable")) },
+    { name: "is no active member", ownerMember: async () => undefined },
+    { name: "was never wired", ownerMember: undefined },
+  ])("refuses an unsigned message while the host's owner $name", async ({ ownerMember }) => {
+    expect(expectRefusal(await wakeBy(unsigned, { ownerMember }))).toContain("this host's owner is unknown: ")
+  })
 
   it("checks an unknown signed browser even before the first key or after the last revoke", async () => {
     const h = harness({ trustedKeys: [], workspaceId: WORKSPACE, reader: reader([valid]) })
@@ -1513,11 +1544,9 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
   it("refuses an unreadable trigger instead of sending a wake without the room, and tells the sender in one plain sentence", async () => {
     const h = harness({ ...enrolled, reader: null })
     await h.openTurn()
-    expectRefusal(h)
+    const said = expectRefusal(h)
     expect(h.logs.join(" ")).not.toContain("wake goes on")
     // #45796 (@fixer/hightea fb9e2cf5): the sender reads that the read failed, never that the chat was empty.
-    const said = (h.sent.at(-1) as { params: { action: { part: { error: { message: string } } } } }).params.action.part
-      .error.message
     expect(said).toContain(`${SEAT.seat} couldn't read this chat to check your message, because the read failed (`)
     expect(said.endsWith("), not because the chat is empty; please send it again"), said).toBe(true)
   })
@@ -1608,9 +1637,11 @@ describe("ahp-host sessions: the signed-ask gate binds to the wake's triggers (#
     },
   )
 
-  it("refuses the entire batch without recording an admission for its first trigger", async () => {
-    const bad = { ...signedTrigger("msg-2", "second ask", "c-two"), signedText: "changed" }
-    const h = harness({ ...enrolled, reader: reader([valid, bad]) })
+  it.each([
+    { name: "a changed message", bad: { ...signedTrigger("msg-2", "second ask", "c-two"), signedText: "changed" } },
+    { name: "another member's unsigned message", bad: unsigned },
+  ])("refuses the entire batch for $name, without recording an admission for its first trigger", async ({ bad }) => {
+    const h = harness({ ...enrolled, ownerMember: async () => "mem_owner", reader: reader([valid, bad]) })
     const { chat } = await h.openTurn({ meta: { ...ROUTING, triggeringMessageIds: ["msg-1", "msg-2"] } })
     expectRefusal(h)
     await h.request(authenticateFrame(TOKEN))
