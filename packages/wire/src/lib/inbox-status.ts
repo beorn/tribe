@@ -23,6 +23,9 @@ export interface TribeInboxStatus {
   readonly owedCount?: number
   /** Absent when the answer carries no valid `owed_alarm_count`; a reader that needs it refuses on undefined. */
   readonly owedAlarmCount?: number
+  /** #33867: when the seat last sent a message, from the daemon's live journal.
+   *  `null` when it sent none there; absent on an older daemon, which is UNKNOWN. */
+  readonly ownSendTs?: number | null
   /** `null` when the answer says explicitly none; absent when the answer carries no usable value. */
   readonly oldestOwed?: TribeInboxOwedBall | null
   /** Absent when the answer carries no `owed_balls` array; malformed entries are a refusal. */
@@ -73,6 +76,15 @@ export function parseTribeInboxStatusJson(rawStdout: string): TribeInboxStatusPa
   const owedAlarmCount =
     record.owed_alarm_count === undefined ? undefined : readNonNegativeSafeInt(record.owed_alarm_count)
   if (owedAlarmCount === null) return { ok: false, reason: "source read returned no valid owed_alarm_count" }
+  let ownSendTs: number | null | undefined
+  if (record.own_send_ts === undefined) {
+    ownSendTs = undefined
+  } else if (record.own_send_ts === null) {
+    ownSendTs = null
+  } else {
+    ownSendTs = readNonNegativeSafeInt(record.own_send_ts)
+    if (ownSendTs === null) return { ok: false, reason: "source read returned no valid own_send_ts" }
+  }
   let owedBalls: TribeInboxOwedBall[] | undefined
   if (record.owed_balls !== undefined) {
     if (!Array.isArray(record.owed_balls)) return { ok: false, reason: "source read returned no valid owed_balls" }
@@ -104,6 +116,7 @@ export function parseTribeInboxStatusJson(rawStdout: string): TribeInboxStatusPa
       ...(unreadIds === undefined ? {} : { unreadIds }),
       ...(owedCount === undefined ? {} : { owedCount }),
       ...(owedAlarmCount === undefined ? {} : { owedAlarmCount }),
+      ...(ownSendTs === undefined ? {} : { ownSendTs }),
       ...(oldestOwed === undefined ? {} : { oldestOwed }),
       ...(owedBalls === undefined ? {} : { owedBalls }),
       ...(typeof record.inbox_wait_active === "boolean" ? { inboxWaitActive: record.inbox_wait_active } : {}),

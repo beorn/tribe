@@ -3247,6 +3247,10 @@ export function createStatements(db: Database) {
     `),
     ),
 
+    getOwnSendTs: db.prepare(
+      assertSingleStatement(`SELECT ts FROM messages WHERE sender = $name ORDER BY ts DESC LIMIT 1`),
+    ),
+
     /** Ref-filtered recovery for the receipts counted above. Materializing
      * matching requests before probing either retention tier keeps the archive
      * lookup indexed instead of scanning all retained statuses. */
