@@ -79,7 +79,7 @@ function spawnFakeDaemon(
     registerAckOnReconnect?: Record<string, unknown>
     joinAck?: Record<string, unknown>
     wakeupDuringRegister?: boolean
-    toolError?: { code: number; message: string; method?: string }
+    toolError?: { code: number; message: string; method?: string; data?: unknown }
     /** 29162 — the `tribe.members` reply body, so a test can drive the startup banner headline. */
     membersReply?: Record<string, unknown>
     /** 30082 diagnostic: cut the first actual send RPC, then acknowledge its retry. */
@@ -147,7 +147,7 @@ function spawnFakeDaemon(
           msg.method !== "register" &&
           (opts.toolError.method === undefined || msg.method === opts.toolError.method)
         ) {
-          socket.write(makeError(msg.id, opts.toolError.code, opts.toolError.message))
+          socket.write(makeError(msg.id, opts.toolError.code, opts.toolError.message, opts.toolError.data))
           return
         }
         if (msg.method === "tribe.members") {
@@ -3707,7 +3707,9 @@ process.exit(6);\n`,
     const fetchEvents: Array<Record<string, unknown>> = [
       { id: "ambient-notify-a", type: "notify", from: "@chief", content: "AMBIENT-COUNTED", ts: recentTs },
     ]
-    daemon = await spawnFakeDaemon(socketPath, { fetchAttention, fetchEvents })
+    const missed = { id: "missed-response", type: "response", from: "@chief", content: "MISSED", ts: recentTs }
+    const replies: Parameters<typeof spawnFakeDaemon>[1] = { fetchAttention, fetchEvents, idsRows: [missed] }
+    daemon = await spawnFakeDaemon(socketPath, replies)
     child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
       cwd: tmpDir,
       env: {
@@ -3720,6 +3722,7 @@ process.exit(6);\n`,
       stdio: ["pipe", "pipe", "pipe"],
     })
     const stdout = collectStdoutJson(child)
+    const stderr = collectStderrText(child)
     const channelText = () =>
       stdout
         .filter((line) => line.method === "notifications/claude/channel")
@@ -3752,7 +3755,22 @@ process.exit(6);\n`,
     await waitForCondition(() => existsSync(ledgerPath), "ambient delivery ledger written")
     const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { ids: string[] }
     expect([...ledger.ids].sort()).toEqual(["ambient-notify-a", "ambient-notify-b"])
-  })
+
+    // #47902: the read after the bell fails and the next one no longer brings the row, so it has to come by its id.
+    const ring = (params: Record<string, unknown>) => daemon?.clients[0]?.write(makeNotification("wakeup", params))
+    replies.toolError = { code: -32000, message: "too late", method: "tribe.fetch" }
+    ring({ reason: "actionable-recovery" })
+    await waitForCondition(() => stderr().includes("nothing announced; reading again"), "a bell without an id repeated")
+    ring({ message_id: missed.id, type: "response", to: "@agent/test" })
+    await waitForCondition(() => stderr().includes("not shown yet: missed-response"), "the failed read said aloud")
+    replies.toolError = undefined
+    await waitForStdout(child, stdout, () => channelText().some((line) => line.includes("MISSED")))
+    // A member from outside may not read by id, so it is told at the first refusal.
+    const data = { reason: "participant-right-refused" }
+    replies.toolError = { code: -32003, message: "no", method: "tribe.fetch", data }
+    ring({ message_id: "refused-response", type: "response", to: "@agent/test" })
+    await waitForStdout(child, stdout, () => channelText().some((line) => line.includes("Ask the sender")))
+  }, 20_000)
 
   // #27459 - restart behavior is explicit against the durable ledger: the
   // forwarded-id record is seeded from the per-pane ledger, so an already-handed

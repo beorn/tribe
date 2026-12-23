@@ -21,9 +21,9 @@ export interface TribeLaunchDelivery {
   /** Push delivery rides Claude Code's channel capability. */
   readonly channelEnabled: boolean
   /**
-   * The channel is rendered, so a pushed message's text reaches the agent. Only a terminal Claude client renders it: a
-   * hosted agent is reached by TRIBE_HOSTED_WAKE_ARGV alone, which names a row and carries no text, and not every
-   * hosted launch hands its adapter that variable, so the provider label decides too. No label means it shows nothing.
+   * The daemon may count an answer as read once it was pushed (acted-after.ts). True only for a Claude client in a
+   * terminal. A hosted agent carries no provider label, whether TRIBE_HOSTED_WAKE_ARGV or its own channel wakes it
+   * (#47902), so there an answer stays unread until the agent's own read.
    */
   readonly showsText: boolean
   readonly pullTransport: string | undefined
