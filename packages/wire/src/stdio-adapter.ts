@@ -1828,10 +1828,7 @@ function forwardPendingBallSummary(
 
 let drainInFlight = false
 let drainAgain = false
-/**
- * Rows a wakeup named that no read has brought yet (#47902). The daemon moves the reading mark as it answers, so a
- * reply that comes after the call's deadline takes its rows along; their ids still find them.
- */
+// The daemon moves its reading mark as it answers, so after a reply past the deadline only a row's id still finds it.
 const announced = new Set<string>()
 const READ_RETRY_MS = 5_000
 const READ_TRIES = 10
@@ -1940,10 +1937,7 @@ async function handOverRow(event: TribeFetchResultRow): Promise<void> {
   }
 }
 
-/**
- * A failed read goes to stderr, which production keeps, and is repeated: the bell after a lost connection names no row.
- * A member from outside may not read by id (#30968), so every repeat would be refused too.
- */
+/** A failed read goes to stderr, which production keeps, and is repeated unless the daemon refuses it. */
 function reportFailedRead(error: unknown): void {
   const refused = (error as { data?: { reason?: unknown } } | null)?.data?.reason === "participant-right-refused"
   failedReads = refused ? READ_TRIES : failedReads + 1

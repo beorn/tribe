@@ -3756,7 +3756,7 @@ process.exit(6);\n`,
     const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as { ids: string[] }
     expect([...ledger.ids].sort()).toEqual(["ambient-notify-a", "ambient-notify-b"])
 
-    // #47902: the read after the bell fails and the next one no longer brings the row, so it has to come by its id.
+    // The read after the bell fails and the next one no longer brings the row, so it has to come by its id.
     const ring = (params: Record<string, unknown>) => daemon?.clients[0]?.write(makeNotification("wakeup", params))
     replies.toolError = { code: -32000, message: "too late", method: "tribe.fetch" }
     ring({ reason: "actionable-recovery" })
