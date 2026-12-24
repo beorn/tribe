@@ -282,10 +282,9 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
     // archive-then-prune mechanism, its config surface (env-var only, no
     // TribeConfig changes), and why the delete half ships default-off.
     const retentionConfig = resolveRetentionConfig()
-    const startupRetentionConfig = {
-      ...retentionConfig,
-      batchSize: Math.min(retentionConfig.batchSize, resolveRetentionConfig({}).batchSize),
-    }
+    // One step of the seven-day move holds the event loop, so it never takes the size the delete phase is declared
+    // with: at 12,000 rows a step the six-hour tick answered nobody for up to 16 s (Dec 2026).
+    const moveBatchSize = Math.min(retentionConfig.batchSize, resolveRetentionConfig({}).batchSize)
     // 27889 — the sweep's cold export is a safety gate, not a detail: when it
     // fails the batch is kept, and the tick says so at error level here rather
     // than letting a silently-not-deleted backlog look like a no-op.
@@ -311,11 +310,11 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
     // post-yield gate — reads this latch as well as the signal.
     let exited = false
     const stopped = (): boolean => exited || t.scope.signal.aborted
-    const runCleanup = (config: RetentionConfig, batchSize: number): void => {
+    const runCleanup = (config: RetentionConfig): void => {
       if (cleanupDrain !== null || stopped()) return
       const first = cleanupOldData(t.daemonCtx, {
         liveWindowMs: config.liveWindowMs,
-        batchSize,
+        batchSize: moveBatchSize,
         shouldStop: stopped,
       })
       reapStaleTransports()
@@ -341,7 +340,7 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
       })()
     }
     const cleanupInterval = setInterval(() => {
-      runCleanup(retentionConfig, retentionConfig.batchSize)
+      runCleanup(retentionConfig)
     }, cleanupIntervalMs) as unknown as {
       unref?: () => void
     }
@@ -358,7 +357,7 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
     const runStartupRetentionOnce = (): void => {
       if (startupRetentionRan || !socketListening || !startupGraceElapsed || t.scope.signal.aborted) return
       startupRetentionRan = true
-      runCleanup(startupRetentionConfig, startupRetentionConfig.batchSize)
+      runCleanup({ ...retentionConfig, batchSize: moveBatchSize })
     }
     const startupReapDelayMs = t.registry.startupReconnectGraceRemainingMs(Date.now())
     const startupReapTimer = setTimeout(() => {

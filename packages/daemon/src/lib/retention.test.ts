@@ -340,14 +340,22 @@ describe("journal retention sweep", () => {
         expect(countRetentionOnlyLive()).toBe(retentionOnlyTotal - expectedStartupBatch)
 
         const later = seed()
+        const eightDays = db.prepare(
+          `INSERT INTO messages (id, type, sender, recipient, kind, content, ts, delivery)
+           VALUES (?, 'notify', '@fable/1', '@chief', 'direct', 'seven-day-row', ?, 'push')`,
+        )
+        for (let i = 0; i < 600; i += 1) eightDays.run(`eight-days-${i}`, Date.now() - 8 * DAY + i)
         // The six-hour cadence counts from composition; the grace already advanced is part of it.
         vi.advanceTimersByTime(6 * 60 * 60 * 1000 - DEFAULT_RECONNECT_GRACE_MS - 1)
         expect(liveIds(db)).toContain(later)
         vi.advanceTimersByTime(1)
         expect(liveIds(db)).not.toContain(later)
         expect(archivedIds(db)).toContain(later)
+        // The tick's seven-day move takes the capped step too: `later` is the oldest of its rows.
+        expect(archivedIds(db).filter((id) => id.startsWith("eight-days-"))).toHaveLength(expectedStartupBatch - 1)
+        db.run("DELETE FROM messages WHERE id LIKE 'eight-days-%'")
         await flushYield()
-        // The periodic tick uses the full declared configuredBatchSize.
+        // The periodic sweep uses the full declared configuredBatchSize.
         const expectedAfterTick = expectedStartupBatch + configuredBatchSize
         expect(countRetentionOnlyArchived()).toBe(expectedAfterTick)
         expect(countRetentionOnlyLive()).toBe(retentionOnlyTotal - expectedAfterTick)
@@ -2060,6 +2068,15 @@ describe("21757 — retention live window, unread protection, prune notice", () 
     } finally {
       db.close()
     }
+  })
+
+  it("48317: a step's loss count looks its rows up by id, never walking every direct message", () => {
+    const { db, stmts } = setup()
+    const ids = Array.from({ length: 500 }, (_, i) => `id-${i}`)
+    const sql = stmts.selectArchiveMoveAttentionLossSql(ids.map(() => "?").join(","))
+    const plan = db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all(...ids) as Array<{ detail: string }>
+    expect(plan[0]?.detail).toMatch(/^SEARCH m USING INDEX \S+ \(id=\?\)$/)
+    db.close()
   })
 
   it("a second batch accumulates the notice instead of replacing it", () => {
