@@ -3437,7 +3437,8 @@ export function registerReadCommands(
   })
     .addHelpText(
       "after",
-      "\nHistory pages:\n" +
+      "\nAny member can read every message, including messages between two others. Do not put secrets in messages.\n" +
+        "\nHistory pages:\n" +
         "  Start small: fetch --from @alice --limit 10 --json\n" +
         "  has_more reports another eligible row; next supplies --before or --since.\n" +
         "  Retain original selectors and the opposite bound. cursor is not a page key.\n" +
