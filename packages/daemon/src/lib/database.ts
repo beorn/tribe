@@ -3334,7 +3334,7 @@ export function createStatements(db: Database) {
      *  Built per batch because the id list varies; see retention.ts. */
     selectArchiveMoveAttentionLossSql: (placeholders: string): string => `
 		SELECT m.recipient AS recipient, COUNT(*) AS lost, MAX(m.ts) AS before_ts
-		FROM messages AS m
+		FROM messages AS m INDEXED BY sqlite_autoindex_messages_1
 		WHERE m.id IN (${placeholders})
 			AND ${unreadDirectActionablePredicateSql("m")}
 		GROUP BY m.recipient
