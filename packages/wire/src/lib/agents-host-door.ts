@@ -366,7 +366,7 @@ export function readAnswer(
         messageRowOf(
           row,
           maxBytes,
-          wholeMessageNote("room", address, ids[index + 1] ?? (index === 0 ? address?.before : undefined)),
+          wholeMessageNote("room", address, ids[index + 1] ?? (index === ids.length - 1 ? address?.before : undefined)),
         ),
       ),
       ...paging,
@@ -394,7 +394,11 @@ export function readAnswer(
       messageRowOf(
         row,
         maxBytes,
-        wholeMessageNote("thread", address, replyIds[index + 1] ?? (index === 0 ? address?.before : undefined)),
+        wholeMessageNote(
+          "thread",
+          address,
+          replyIds[index + 1] ?? (index === replyIds.length - 1 ? address?.before : undefined),
+        ),
       ),
     ),
     ...paging,

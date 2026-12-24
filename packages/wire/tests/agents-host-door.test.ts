@@ -306,6 +306,22 @@ describe("readAnswer (#40198)", () => {
       `[cut: read it whole with op "thread", roomId "r_1", messageId "m_1", limit 1]`,
     )
     expect((thread.replies as Array<{ text: string }>)[0]!.text).toContain(`, before "m_3", limit 1]`)
+
+    // A page read with a cursor: its newest row is the one the cursor finds, not the row before it in the page.
+    const paged = readAnswer(
+      "room",
+      {
+        messages: [
+          { id: "m_1", text: long },
+          { id: "m_2", text: long },
+        ],
+      },
+      false,
+      { roomId: "r_1", before: "m_3" },
+    )
+    const pagedRows = paged.messages as Array<{ text: string }>
+    expect(pagedRows[0]!.text).toContain(`, before "m_2", limit 1]`)
+    expect(pagedRows[1]!.text).toContain(`, before "m_3", limit 1]`)
   })
 
   test("a message cannot close its fence or smuggle terminal control characters", () => {
