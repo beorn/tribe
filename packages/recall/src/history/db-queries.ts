@@ -867,19 +867,41 @@ function hookMessageSearch(
 }
 
 /**
- * Hook mode's snippet: a window of the row's own text around the first query word it contains, marked like FTS5's.
- * FTS5's snippet() re-reads the term's whole doclist for each row, about 50 ms a row for a common term
- * (snippet-in-list-cost.txt), and the recall pipeline replaces the top message snippets with session context anyway.
+ * The passage of a text that holds the most different words of the query, marked like FTS5's snippet(). That one
+ * re-reads a common term's whole doclist for each row, about 50 ms (snippet-in-list-cost.txt), and its time grows with
+ * the square of the hits: 11.7 s for one document of 1.4 million characters and a question of 67 words (#45128).
  */
 export function contentSnippet(content: string, query: string, tokens: number): string {
   const terms = (query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).filter((t) => !/^(and|or|not|near)$/.test(t))
   const words = content.split(/\s+/).filter(Boolean)
-  const at = words.findIndex((w) => {
-    const lower = w.toLowerCase()
-    return terms.some((t) => lower.includes(t))
+  const whole = "(?![\\p{L}\\p{N}_])"
+  const anyTerm = new RegExp(
+    `(?<![\\p{L}\\p{N}_])(?:${terms.map((t) => (t.length > 3 ? t : t + whole)).join("|")})`,
+    "u",
+  )
+  const hits = words.flatMap((word, at) => {
+    const term = anyTerm.exec(word.toLowerCase())?.[0]
+    return term ? [{ at, term }] : []
   })
-  const start = Math.max(0, (at < 0 ? 0 : at) - Math.floor(tokens / 2))
-  const window = words.slice(start, start + tokens).map((w, i) => (start + i === at ? `>>>${w}<<<` : w))
+  const held = new Map<string, number>()
+  let passage = { from: 0, to: 0, distinct: 0 }
+  let first = 0
+  for (const { at, term } of hits) {
+    held.set(term, (held.get(term) ?? 0) + 1)
+    for (; hits[first]!.at <= at - tokens; first++) {
+      const left = hits[first]!.term
+      const others = held.get(left)! - 1
+      if (others === 0) held.delete(left)
+      else held.set(left, others)
+    }
+    if (held.size > passage.distinct) passage = { from: hits[first]!.at, to: at, distinct: held.size }
+  }
+  const start = Math.max(0, passage.from - Math.floor((tokens - (passage.to - passage.from + 1)) / 2))
+  const marked = new Set(hits.map(({ at }) => at))
+  const window = words.slice(start, start + tokens).map((word, i) => {
+    const w = word.length > 80 ? `${word.slice(0, 80)}...` : word
+    return marked.has(start + i) ? `>>>${w}<<<` : w
+  })
   return `${start > 0 ? "..." : ""}${window.join(" ")}${start + tokens < words.length ? "..." : ""}`
 }
 
@@ -1263,6 +1285,83 @@ export function searchAll(
       ],
     }
   }
+}
+
+export interface DocumentHit {
+  /** Absent for a Telegram line: it is no file, and its title names its number and day. */
+  path?: string
+  title: string
+  /** The date the document names itself. Its time on disk only says when somebody last wrote the folder. */
+  changed?: string
+  snippet: string
+  rank: number
+}
+
+const CHECKOUTS_HOLDING_ONE_DOCUMENT = 120
+
+/** Where each named kind of document lies below its project. The index keys them all `docs/<file>` (#45128). */
+export const DOCUMENT_FOLDERS = { hub: "hub", "arch-decisions": ".claude/arch-decisions", standing: "." } as const
+export const OPERATOR_ANSWER_FOLDERS = {
+  "telegram-decisions.jsonl": "main.hab/channels/telegram",
+  "agreed-with-operator.md": "var/@chief",
+} as const
+
+/**
+ * The best documents for an FTS5 expression, a word in the title counting ten times one in the text (#45128). A
+ * document that several checkouts hold is named once, by the shortest project path.
+ */
+export function documentSearch(db: Database, match: string, limit: number): DocumentHit[] {
+  type Row = { id: number; rank: number; project: string; source: string; title: string | null }
+  const rows = db
+    .prepare(`
+      SELECT c.id, ranked.rank, COALESCE(c.project_path, '') AS project, c.source_id AS source, c.title
+      FROM (
+        SELECT f.rowid AS id, bm25(content_fts, 10.0, 1.0) AS rank
+        FROM content_fts f
+        WHERE content_fts MATCH ?
+          AND EXISTS (SELECT 1 FROM content c WHERE c.id >= f.rowid AND c.id <= f.rowid AND c.content_type = 'doc')
+        ORDER BY rank LIMIT ?
+      ) ranked JOIN content c ON c.id = ranked.id
+      ORDER BY ranked.rank
+    `)
+    .all(match, limit * CHECKOUTS_HOLDING_ONE_DOCUMENT) as Row[]
+  const byFile = new Map<string, Row & ReturnType<typeof documentPlace>>()
+  for (const row of rows) {
+    const place = documentPlace(row.source)
+    const name = `${place.file ?? place.key}\n${row.title}`
+    const held = byFile.get(name)
+    if (held === undefined) byFile.set(name, { ...row, ...place })
+    else if (row.project.length < held.project.length) byFile.set(name, { ...row, ...place, rank: held.rank })
+  }
+  const text = db.prepare("SELECT content FROM content WHERE id = ?")
+  return [...byFile.values()].slice(0, limit).map(({ id, rank, project, key, file, title }) => {
+    const { content } = text.get(id) as { content: string }
+    const top = content.slice(0, 2000)
+    const described = title?.endsWith(key) ? /^description:\s*"?(.+?)"?\s*$/m.exec(top)?.[1] : undefined
+    return {
+      path: file === undefined ? undefined : path.join(project, file),
+      title: described?.replaceAll('\\"', '"') ?? title ?? key,
+      changed: dateNamedBy(key, top),
+      snippet: contentSnippet(content, match, 24),
+      rank,
+    }
+  })
+}
+
+function documentPlace(source: string): { key: string; file?: string } {
+  const [, kind, key = source] = /^doc:(?:([a-z-]+):)?[^:]+:(.+)$/.exec(source) ?? []
+  if (kind === "operator-telegram") return { key }
+  const name = key.replace(/^docs\//, "")
+  const folders: Record<string, string | undefined> = DOCUMENT_FOLDERS
+  const answers: Record<string, string | undefined> = OPERATOR_ANSWER_FOLDERS
+  const folder = kind === "operator-answers" ? answers[name] : folders[kind ?? ""]
+  return { key, file: folder === undefined ? key : path.join(folder, name) }
+}
+
+function dateNamedBy(file: string, top: string): string | undefined {
+  const fields = top.matchAll(/^\s*(?:modified|updated|verified|checked|date)::?\s*"?(\d{4}-\d{2}-\d{2})/gm)
+  const newest = [...fields].map((field) => field[1]!).sort()
+  return newest.at(-1) ?? file.match(/\d{4}-\d{2}-\d{2}/)?.[0]
 }
 
 function contentSearch(

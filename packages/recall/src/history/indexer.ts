@@ -47,6 +47,7 @@ import {
   getIndexMeta,
   containerRootKey,
 } from "./db"
+import { DOCUMENT_FOLDERS, OPERATOR_ANSWER_FOLDERS } from "./db-queries"
 import type { BeadRecord, JsonlRecord, ToolUse, ClaudeFailureRecord } from "./types"
 import { formatBead, extractMarkdownTitle } from "./formatters"
 
@@ -1927,8 +1928,8 @@ function containerProseRoots(containerRoot: string): readonly ProjectDocumentati
       roots.push({ root, sourcePrefix, displayPrefix: `${relative}:`, scopeRoot: containerRoot })
     }
   }
-  tree("hub", "doc:hub:")
-  tree(".claude/arch-decisions", "doc:arch-decisions:")
+  tree(DOCUMENT_FOLDERS.hub, "doc:hub:")
+  tree(DOCUMENT_FOLDERS["arch-decisions"], "doc:arch-decisions:")
   const files = ["GLOSSARY.md", "laser/principles.md"].filter((file) => fs.existsSync(path.join(containerRoot, file)))
   if (files.length > 0) {
     roots.push({
@@ -1939,10 +1940,7 @@ function containerProseRoots(containerRoot: string): readonly ProjectDocumentati
       scopeRoot: containerRoot,
     })
   }
-  for (const [dir, file] of [
-    ["main.hab/channels/telegram", "telegram-decisions.jsonl"],
-    ["var/@chief", "agreed-with-operator.md"],
-  ] as const) {
+  for (const [file, dir] of Object.entries(OPERATOR_ANSWER_FOLDERS)) {
     const root = path.join(containerRoot, dir)
     if (fs.existsSync(path.join(root, file))) {
       roots.push({

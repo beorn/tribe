@@ -8,9 +8,9 @@
  * discovers a vault from the cwd (25149, @cto ruling Q1). With nothing bound, search and injection say so.
  */
 
-import { openIndex, type Filter, type ItemIndex } from "@ds/core"
+import { openIndex, type Filter, type ItemId, type ItemIndex } from "@ds/core"
 import { statSync } from "node:fs"
-import { posix } from "node:path"
+import { basename, dirname, join, posix } from "node:path"
 import { resolveVaultDbFlag } from "../lib/vault-db.ts"
 import { isStopword } from "./recall-shared.ts"
 
@@ -63,6 +63,26 @@ export async function openVaultIndex(path: string): Promise<ItemIndex> {
   }
 }
 
+/**
+ * Resolve the vault root directory from a bound vault index path:
+ * - km2 sub-vault: `<repo>/.git/km2/sub-<name>/index.db` -> `<repo>/<name>`
+ * - km2 repo-root: `<root>/.git/km2/index.db` -> `<root>`
+ * - standalone: `<root>/.km2/index.db` -> `<root>`
+ */
+export function vaultRootOf(vaultDbPath: string): string {
+  const dir = dirname(vaultDbPath)
+  const dirName = basename(dir)
+  if (dirName === ".km" || dirName === ".km2") return dirname(dir)
+  const parent = dirname(dir)
+  if (dirName === "km2" && basename(parent) === ".git") return dirname(parent)
+  if (dirName.startsWith("sub-") && basename(parent) === "km2" && basename(dirname(parent)) === ".git") {
+    return join(dirname(dirname(parent)), dirName.slice("sub-".length))
+  }
+  throw new Error(
+    `--vault-db ${vaultDbPath} is not a recognized vault index path (<repo>/.git/km2[/sub-<name>]/index.db or <root>/.km2/index.db), so the vault's file paths have no root to resolve against`,
+  )
+}
+
 /** The bound vault index, for the pre-compact hook outside recall(). */
 export async function getVaultIndex(): Promise<ItemIndex | null> {
   return boundVaultDb === null ? null : openVaultIndex(boundVaultDb)
@@ -95,16 +115,20 @@ export interface VaultMatch {
   title: string | null
   snippet: string
   rank: number
+  /** What the file says about itself: its status, the day it last changed, what it names as its successor. */
+  state?: string
+  changed?: string
+  replacedBy?: string
 }
 
 /** How searchVault built its query: the receipt the CLI's --json and the hook's log row carry (@ag/recall/29487). */
 export interface VaultQuery {
   /**
-   * `all`: the rows hold every term. `any`: the terms together matched nothing, so these rows hold some of them,
-   * ranked by bm25. `as-written`: the query was FTS syntax (a quoted phrase or a `-term`) and ran as the caller wrote
-   * it. `none`: the query has no term once the vault's stopwords go, so nothing was searched: not "found nothing".
+   * `any`: the rows hold at least one of the terms, ranked by bm25, so more and rarer terms come first (#45128).
+   * `as-written`: the query was FTS syntax (a quoted phrase or a `-term`) and ran as the caller wrote it. `none`: the
+   * query has no term once the vault's stopwords go, so nothing was searched: not "found nothing".
    */
-  form: "all" | "any" | "as-written" | "none"
+  form: "any" | "as-written" | "none"
   /** The query's words less the vault's stopwords, in order, each searched as an exact token: no prefix, no stem. */
   terms: string[]
   /** Terms no vault item holds. */
@@ -236,7 +260,7 @@ function parseAsWrittenFilter(query: string): Filter | null {
 export async function searchVault(query: string, limit: number, vaultDb: string | null): Promise<VaultSearch> {
   const asWritten = FTS_SYNTAX.test(query)
   const terms = asWritten ? [] : vaultTerms(query)
-  const form = asWritten ? "as-written" : terms.length === 0 ? "none" : "all"
+  const form = asWritten ? "as-written" : terms.length === 0 ? "none" : "any"
   const none: VaultSearch = { form, terms, unmatched: [], matched: 0, matches: [] }
   if (limit <= 0 || vaultDb === null) return none
   const idx = await openVaultIndex(vaultDb)
@@ -247,12 +271,8 @@ export async function searchVault(query: string, limit: number, vaultDb: string 
       return filter ? { ...none, ...matchVault(idx, filter, limit) } : none
     }
     if (terms.length === 0) return none
-    const allFilter: Filter = terms.length === 1 ? { text: terms[0]! } : { and: terms.map((t) => ({ text: t })) }
-    const all = matchVault(idx, allFilter, limit)
-    if (all.matched > 0) return { ...none, ...all }
-    const unmatched = terms.filter((t) => idx.read({ text: t }, { limit: 1 }).ids.length === 0)
-    if (terms.length === 1) return { ...none, unmatched }
-    return { form: "any", terms, unmatched, ...matchVault(idx, { or: terms.map((t) => ({ text: t })) }, limit) }
+    const unmatched = terms.filter((text) => idx.count({ text }).count === 0)
+    return { ...none, unmatched, ...matchVault(idx, { or: terms.map((text) => ({ text })) }, limit) }
   } catch (error) {
     throw vaultDbError(vaultDb, `FTS query failed (${errorMessage(error)})`)
   }
@@ -278,7 +298,8 @@ function matchVault(idx: ItemIndex, filter: Filter, limit: number): { matches: V
   })
   if (page.ids.length === 0) return { matches: [], matched: 0 }
 
-  const rowsById = new Map(idx.rows(page.ids).map((r) => [r.id, r]))
+  const ids = new Set(page.ids.flatMap((id) => [id, docOf(id) as ItemId]))
+  const rowsById = new Map(idx.rows([...ids]).map((r) => [r.id, r]))
   const bestBySource = new Map<string, VaultMatch>()
   for (const id of page.ids) {
     const row = rowsById.get(id)
@@ -289,6 +310,7 @@ function matchVault(idx: ItemIndex, filter: Filter, limit: number): { matches: V
     const rawRank = page.ranks?.[id] ?? 0
     const titleBoost = title ? 1.4 : 1.0
     const pathBoost = fsPath ? 1.2 : 1.0
+    const about = rowsById.get(fsPath as ItemId)?.fields
     const match: VaultMatch = {
       id,
       fsPath,
@@ -296,6 +318,9 @@ function matchVault(idx: ItemIndex, filter: Filter, limit: number): { matches: V
       title,
       snippet: page.snippets?.[id] || title || fsPath || "",
       rank: rawRank * titleBoost * pathBoost,
+      state: about?.status?.[0],
+      changed: about?.updated?.[0]?.slice(0, 10),
+      replacedBy: about?.["superseded-by"]?.[0],
     }
     const current = bestBySource.get(fsPath)
     if (!current || match.rank < current.rank) bestBySource.set(fsPath, match)

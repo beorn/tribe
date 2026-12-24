@@ -613,7 +613,7 @@ describe("recall search output", () => {
       // hand is a distinct, reportable outcome, not a crash. Throwing here
       // is exactly the defect this test used to encode: it discards the
       // results recall() already found.
-      await expect(cmdSearch("synthesisneedle", { refresh: false, project: "*" })).resolves.toBeUndefined()
+      await expect(cmdSearch("synthesisneedle", { refresh: false })).resolves.toBeUndefined()
     } finally {
       if (previousLlmDir === undefined) delete process.env.TRIBE_LLM_DIR
       else process.env.TRIBE_LLM_DIR = previousLlmDir
@@ -735,7 +735,7 @@ describe("recall search output", () => {
       bindVaultDb(dbPath)
       setIndexMeta(getDb(), "last_rebuild", new Date().toISOString())
 
-      await cmdSearch("vaultsemanticneedle", { refresh: false, project: "*" })
+      await cmdSearch("vaultsemanticneedle", { refresh: false, timeout: "40000" })
 
       const output = callsText(logSpy)
       expect(output).toContain("vault semantic leg degraded, lexical vault hits kept")
@@ -777,24 +777,143 @@ describe("recall search output", () => {
     }
   })
 
-  test('raw mode JSON includes vault matches with contentType "vault"', async () => {
-    const dir = mkdtempSync(join(tmpdir(), "tribe-raw-vault-json-"))
-    const dbPath = join(dir, "index.db")
-    try {
-      await seedVaultDb(dbPath, "vaultrawjsonneedle only lives in the km vault")
-      bindVaultDb(dbPath)
+  test.each([{}, { include: "b" }])(
+    'raw mode JSON includes vault matches with contentType "vault", %o',
+    async (filter) => {
+      const dir = mkdtempSync(join(tmpdir(), "tribe-raw-vault-json-"))
+      const dbPath = join(dir, "index.db")
+      try {
+        await seedVaultDb(dbPath, "vaultrawjsonneedle only lives in the km vault")
+        bindVaultDb(dbPath)
 
-      await cmdSearch("vaultrawjsonneedle", { raw: true, json: true, project: "*" })
+        await cmdSearch("vaultrawjsonneedle", { raw: true, json: true, project: "*", ...filter })
 
-      const payload = jsonStdout<{ results: Array<{ contentType: string; snippet: string }> | null }>(logSpy)
-      expect(callsText(errSpy)).toContain('Searching: "vaultrawjsonneedle"')
-      expect(payload.results).not.toBeNull()
-      const vaultRow = payload.results!.find((r) => r.contentType === "vault")
-      expect(vaultRow).toBeDefined()
-      expect(vaultRow!.snippet).toContain("vaultrawjsonneedle")
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
+        const payload = jsonStdout<{ results: Array<{ contentType: string; snippet: string }> | null }>(logSpy)
+        expect(callsText(errSpy)).toContain('Searching: "vaultrawjsonneedle"')
+        expect(payload.results).not.toBeNull()
+        const vaultRow = payload.results!.find((r) => r.contentType === "vault")
+        expect(vaultRow).toBeDefined()
+        expect(vaultRow!.snippet).toContain("vaultrawjsonneedle")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  describe("a bare question (#45128)", () => {
+    const seedDocument = (project: string, file: string, title: string, content: string) =>
+      getDb()
+        .prepare(
+          "INSERT INTO content (content_type, source_id, project_path, title, content, timestamp) VALUES ('doc', ?, ?, ?, ?, ?)",
+        )
+        .run(`doc:${project}:${file}`, project, title, content, Date.parse("2026-12-20T12:00:00Z"))
+
+    test("names each file that holds any of its words, with what the file says of itself, and reads no conversation", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "tribe-bare-question-"))
+      const dbPath = join(dir, ".km2", "index.db")
+      mkdirSync(join(dir, ".km2"))
+      try {
+        const fields = "status:: done\nupdated:: 2026-12-18T09:51:22.998Z\nsuperseded-by:: hub/new-keys\n"
+        await seedVaultDb(dbPath, `${fields}alphaneedle only here`)
+        bindVaultDb(dbPath)
+        seedDocument("/repo", "docs/keys.md", "Where keys live", "modified: 2026-10-13\nbetaneedle only here")
+        seedMessage("alphaneedle and betaneedle in a conversation")
+
+        await cmdSearch('where is the "alphaneedle key" - and -the betaneedle?', {})
+
+        const output = callsText(logSpy)
+        expect(output).toContain(`${dir}/hub/vault-raw-fixture.md · done · 2026-12-18 · REPLACED BY hub/new-keys`)
+        expect(output).toContain("/repo/docs/keys.md · 2026-10-13")
+        expect(output).toContain("Conversations weren't searched")
+        expect(output).not.toContain("in a conversation")
+        expect(callsText(stderrWriteSpy)).not.toContain("claude roots")
+      } finally {
+        safeRemoveSync(dir, { within: tmpdir() })
+      }
+    })
+
+    test("a word in the title counts more than many in the text, and copies of a document are named once", async () => {
+      seedDocument("/repo", "docs/long.md", "Something else", "gammaneedle ".repeat(40))
+      for (let n = 10; n < 40; n++) seedDocument(`/work/tree-${n}`, "docs/short.md", "Gammaneedle rules", "short")
+      seedDocument("/repo", "docs/short.md", "Gammaneedle rules", "short")
+
+      await cmdSearch("gammaneedle", { json: true, limit: "2" })
+
+      const { results } = jsonStdout<{ results: { path: string }[] }>(logSpy)
+      expect(results.map((hit) => hit.path)).toEqual(["/repo/docs/short.md", "/repo/docs/long.md"])
+    })
+
+    test("a path opens whatever kind of document it is, and a Telegram line has none", async () => {
+      const seed = getDb().prepare(
+        "INSERT INTO content (content_type, source_id, project_path, title, content, timestamp) VALUES ('doc', ?, '/hh', 'Same', 'zetaneedle', 0)",
+      )
+      for (const source of [
+        "doc:hub:0a1b:docs/km/rules.md",
+        "doc:arch-decisions:0a1b:docs/2026-08-08-one.md",
+        "doc:standing:0a1b:docs/GLOSSARY.md",
+        "doc:standing:0a1b:docs/laser/principles.md",
+        "doc:operator-answers:0a1b:docs/agreed-with-operator.md",
+        "doc:operator-telegram:0a1b:telegram/1/38071",
+      ])
+        seed.run(source)
+
+      await cmdSearch("zetaneedle", { json: true })
+
+      const { results } = jsonStdout<{ results: { path?: string }[] }>(logSpy)
+      expect(results.map((hit) => hit.path).sort()).toEqual([
+        "/hh/.claude/arch-decisions/2026-08-08-one.md",
+        "/hh/GLOSSARY.md",
+        "/hh/hub/km/rules.md",
+        "/hh/laser/principles.md",
+        "/hh/var/@chief/agreed-with-operator.md",
+        undefined,
+      ])
+    })
+
+    test("a note without a heading is named by its description, and a word as long as a page is cut", async () => {
+      const note = `---\ndescription: "Say \\"live\\" only of what is live"\n---\n${"x".repeat(500)}\netaneedle`
+      seedDocument("/repo", "docs/lessons/say-live.md", "docs/lessons/say-live.md", note)
+
+      await cmdSearch("etaneedle", { json: true })
+
+      const { results } = jsonStdout<{ results: { title: string; snippet: string }[] }>(logSpy)
+      expect(results[0]?.title).toBe('Say "live" only of what is live')
+      expect(results[0]?.snippet).toContain(`${"x".repeat(80)}... >>>etaneedle<<<`)
+    })
+
+    test("with a time it searches conversations, no issue takes their place, and it says so", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "tribe-time-window-"))
+      const dbPath = join(dir, "index.db")
+      try {
+        const issues = Array.from({ length: 12 }, (_, n) => `@i/${n}-theta`)
+        await makeKmVault(
+          dbPath,
+          issues.map((id) => ({ id, fsPath: `${id}.md`, title: "thetaneedle", content: "an issue" })),
+          true,
+        )
+        bindVaultDb(dbPath)
+        seedMessage("thetaneedle iotaneedle said in a conversation")
+
+        await cmdSearch("thetaneedle iotaneedle", { since: "30d", json: true, refresh: false })
+
+        const { results } = jsonStdout<{ results: { type: string }[] }>(logSpy)
+        expect(results.map((hit) => hit.type)).toEqual(["message"])
+        expect(callsText(errSpy)).toContain("issues: left out with -s or -p; ask without them for issues")
+      } finally {
+        safeRemoveSync(dir, { within: tmpdir() })
+      }
+    })
+
+    test("the excerpt is the passage with the most different words, and a short word isn't found inside a longer one", async () => {
+      const filler = "filler ".repeat(60)
+      const passage = "deltaneedle agent ag epsilonneedle"
+      seedDocument("/repo", "docs/long.md", "Passages", `deltaneedle alone ${filler}${passage} ${filler}`)
+
+      await cmdSearch("deltaneedle ag epsilonneedle", { json: true })
+
+      const { results } = jsonStdout<{ results: { snippet: string }[] }>(logSpy)
+      expect(results[0]?.snippet).toContain(">>>deltaneedle<<< agent >>>ag<<< >>>epsilonneedle<<<")
+    })
   })
 
   test("raw mode applies limit to vault results", async () => {
