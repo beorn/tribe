@@ -504,7 +504,10 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
             result: {
               structuredContent: {
                 root: { id: "m1", at: "2026-12-13T00:00:00Z", from: { name: "Alice" }, text: "root text" },
-                replies: [{ id: "m2", at: "2026-12-13T00:01:00Z", from: { name: "Bob" }, text: "reply text" }],
+                replies: [
+                  { id: "m2", at: "2026-12-13T00:01:00Z", from: { name: "Bob" }, text: "reply text" },
+                  { id: "m3", at: "2026-12-13T00:02:00Z", from: { name: "Bob" }, text: longBody },
+                ],
                 more: false,
                 older: null,
               },
@@ -526,7 +529,9 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       }
       // First message truncated from the end, saying how to read it whole
       expect(roomRes.messages[0]!.truncated).toBe(true)
-      expect(roomRes.messages[0]!.text).toContain(" [cut: read it with limit 1 for the whole message]\n")
+      expect(roomRes.messages[0]!.text).toContain(
+        ' [cut: read it whole with op "room", roomId "r-xpilot", before "m2", limit 1]\n',
+      )
       const inner0 = roomRes.messages[0]!.text.slice(
         UNTRUSTED_MESSAGE_OPEN.length + 1,
         -(UNTRUSTED_MESSAGE_CLOSE.length + 1),
@@ -552,6 +557,9 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       expect(threadRes.root.text).toContain(UNTRUSTED_MESSAGE_OPEN)
       expect(threadRes.replies[0]!.untrusted).toBe(true)
       expect(threadRes.replies[0]!.text).toContain(UNTRUSTED_MESSAGE_OPEN)
+      expect(threadRes.replies[1]!.text).toContain(
+        ' [cut: read it whole with op "thread", roomId "r-xpilot", messageId "m1", limit 1]\n',
+      )
     }
 
     // Secret-custody check: bearer token never appears in results or logs
