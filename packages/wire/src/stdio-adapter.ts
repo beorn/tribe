@@ -96,6 +96,7 @@ import {
   DELIVERY_LEDGER_WINDOW_MS,
   openDeliveryLedgerWindow,
   recordDeliveryWakeFailure,
+  recordDeliveryWakeHeld,
   recordDeliveryWakeQueued,
   resumeDeliveryLedger,
   saveDeliveryLedger,
@@ -151,6 +152,36 @@ const HOSTED_WAKE_TIMEOUT_MS = 30_000
  * never counted among failed wakes.
  */
 const HOSTED_WAKE_QUEUED_EXIT = 6
+/**
+ * #22687 - `hab run` exits 2 with WAKE_BUSY when the seat refused the wake
+ * because a turn is running (or ended seconds ago). Nothing is held at the
+ * host, so this adapter - the sender - repeats the same row: a busy seat is a
+ * wait, never a failed delivery. The discriminator is the FIELD in the run's
+ * JSON (`error.kind: "delivery-refused"` with `error.busy`), never the reason
+ * sentence; the wake argv asks for --json for exactly this.
+ */
+const HOSTED_WAKE_REFUSAL_EXIT = 2
+/**
+ * How long a busy-refused wake waits before the same row is offered again. TRIBE_HOSTED_WAKE_BUSY_RETRY_MS tunes it
+ * the way TRIBE_RECONNECT_WATCHDOG_MS tunes its timer: a test or a seating probe needs the repeat inside a second,
+ * and an unreadable value falls back to the shipped interval with a line, never silently.
+ */
+const HOSTED_WAKE_BUSY_RETRY_MS = (() => {
+  const raw = process.env.TRIBE_HOSTED_WAKE_BUSY_RETRY_MS
+  if (raw === undefined) return 30_000
+  const value = Number(raw)
+  if (Number.isFinite(value) && value > 0) return Math.floor(value)
+  log.warn?.(`TRIBE_HOSTED_WAKE_BUSY_RETRY_MS=${raw} is not a positive number; using the shipped 30000ms`)
+  return 30_000
+})()
+/**
+ * 20 x 30 s = 10 minutes, and the number is not free: it must stay past ag's OWN bound on a refused nudge. At
+ * HOSTED_WAKE_QUEUE_ALARM_AFTER_MS (8 minutes, ag ahp-session-driver.ts) the delivery function stops refusing the
+ * same message id and steers it into the running turn, so a re-offer at 8:00-8:30 succeeds. Reaching this budget
+ * therefore means that steer did not land (the provider cannot steer, it was refused, or the host restarted and lost
+ * the clock) and the give-up says so. Whoever changes either number re-checks the other (cto 8ba8c93b, 02:22Z).
+ */
+const HOSTED_WAKE_BUSY_RETRIES = 20
 const hostedWakeArgv = (() => {
   const raw = process.env.TRIBE_HOSTED_WAKE_ARGV
   if (raw === undefined) return undefined
@@ -185,6 +216,8 @@ let hostedWakeInFlight: string | undefined
 // projection and the daemon's announced message id); a second turn on traffic already carried is the
 // duplicate this record exists to stop (`hostedWakePending` only holds CONCURRENT repeats).
 const hostedWoken = new Set<string>()
+/** #22687 - how many times this adapter has re-offered each busy-refused row. */
+const hostedWakeBusyRetries = new Map<string, number>()
 
 // #45661 - the hosted webhook wake is gone; Hab's route is the only way to wake
 // a hosted agent. A leftover TRIBE_HOSTED_WEBHOOK_* setting throws here, at
@@ -298,7 +331,7 @@ function deliverHostedWake(): void {
       [...hostedWakeArgv.slice(1), "--input", id, myName, "--", wakeReadDirective(id)],
       {
         env,
-        stdio: ["ignore", "ignore", "pipe"],
+        stdio: ["ignore", "pipe", "pipe"],
         timeout: HOSTED_WAKE_TIMEOUT_MS,
         killSignal: "SIGKILL",
         signal: proxyAc.signal,
@@ -308,18 +341,33 @@ function deliverHostedWake(): void {
     wake.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-1_024)
     })
+    // #22687 - the run's own JSON is the only place the busy object appears as a field; stdout is otherwise
+    // ignored here, and the wake argv carries --json so this parse has something to read.
+    let stdout = ""
+    wake.stdout?.on("data", (chunk: Buffer) => {
+      stdout = (stdout + chunk.toString()).slice(-65_536)
+    })
     wake.once("error", (error) => {
       fail(error.message)
       done()
     })
     wake.once("close", (code, signal) => {
-      if (code === HOSTED_WAKE_QUEUED_EXIT) {
+      if (code === HOSTED_WAKE_REFUSAL_EXIT && hostedWakeBusyInRunJson(stdout)) {
+        // #22687 (@cto 8ba8c93b item 1) - a busy refusal is the seat saying "a turn is running, nothing is
+        // queued"; the sender repeats the row, and only the last give-up is a failure.
+        holdBusyHostedWake(id, stderr)
+      } else if (code === HOSTED_WAKE_QUEUED_EXIT) {
+        hostedWakeBusyRetries.delete(id)
         process.stderr.write(`tribe hosted wake: ${myName} message ${id} queued behind a running turn (WAKE_QUEUED)\n`)
         recordHostedWakeQueued(id, `exit 6, WAKE_QUEUED${stderr ? `: ${stderr.trim()}` : ""}`)
       } else if (code !== 0) {
+        hostedWakeBusyRetries.delete(id)
         fail(
           `exit ${String(code)}, signal ${String(signal)}, timeout ${HOSTED_WAKE_TIMEOUT_MS}ms${stderr ? `: ${stderr.trim()}` : ""}`,
         )
+      } else {
+        // A run that delivered its row ends the hold; a later busy refusal for the same row starts its count again.
+        hostedWakeBusyRetries.delete(id)
       }
       done()
     })
@@ -327,6 +375,76 @@ function deliverHostedWake(): void {
     fail(error instanceof Error ? error.message : String(error))
     done()
   }
+}
+
+/** #22687 - the run's JSON, or undefined when stdout carried none (an older wake argv without --json). */
+function hostedWakeRunJson(stdout: string): Record<string, unknown> | undefined {
+  const text = stdout.trim()
+  if (text === "") return undefined
+  const candidates = text.startsWith("{") ? [text] : [text.slice(text.indexOf("{")), text]
+  for (const candidate of candidates) {
+    if (candidate === "" || !candidate.startsWith("{")) continue
+    try {
+      const value: unknown = JSON.parse(candidate)
+      if (typeof value === "object" && value !== null) return value as Record<string, unknown>
+    } catch {
+      // Not the run's JSON; the next candidate (or none) decides, never a guess.
+    }
+  }
+  return undefined
+}
+
+/** #22687 - does this run's JSON say the seat refused it as busy, with the busy object as a FIELD? */
+function hostedWakeBusyInRunJson(stdout: string): boolean {
+  const run = hostedWakeRunJson(stdout)
+  if (run === undefined || run["ok"] !== false) return false
+  const error = run["error"]
+  if (typeof error !== "object" || error === null) return false
+  const refused = error as Record<string, unknown>
+  if (refused["kind"] !== "delivery-refused") return false
+  return refused["busy"] !== undefined && refused["busy"] !== null
+}
+
+/**
+ * #22687 - hold a busy-refused wake and repeat it: the seat is in a turn (or ended one seconds ago), so nothing
+ * was queued and no turn will drain this row by itself. The repeats stop after HOSTED_WAKE_BUSY_RETRIES, and the
+ * give-up is recorded as a FAILURE with its count, so a wake that never landed still pages (NO SILENT ERRORS).
+ */
+function holdBusyHostedWake(id: string, stderr: string): void {
+  const tries = (hostedWakeBusyRetries.get(id) ?? 0) + 1
+  const seconds = String(HOSTED_WAKE_BUSY_RETRY_MS / 1_000)
+  if (tries > HOSTED_WAKE_BUSY_RETRIES) {
+    hostedWakeBusyRetries.delete(id)
+    process.stderr.write(
+      `tribe hosted wake: ${myName} message ${id} failed: refused busy ${String(HOSTED_WAKE_BUSY_RETRIES)} times in ${String((HOSTED_WAKE_BUSY_RETRIES * HOSTED_WAKE_BUSY_RETRY_MS) / 60_000)} min; the 8-minute steer did not land; row still unread\n`,
+    )
+    recordHostedWakeFailure(
+      id,
+      `exit 2, WAKE_BUSY: refused busy ${String(HOSTED_WAKE_BUSY_RETRIES)} times in ${String((HOSTED_WAKE_BUSY_RETRIES * HOSTED_WAKE_BUSY_RETRY_MS) / 60_000)} min; the 8-minute steer did not land; row still unread${stderr ? `: ${stderr.trim()}` : ""}`,
+    )
+    return
+  }
+  hostedWakeBusyRetries.set(id, tries)
+  process.stderr.write(
+    `tribe hosted wake: ${myName} message ${id} held by a running turn (WAKE_BUSY); repeated in ${seconds} s (try ${String(tries)})\n`,
+  )
+  recordHostedWakeHeld(
+    id,
+    `exit 2, WAKE_BUSY${stderr ? `: ${stderr.trim()}` : ""}; repeated in ${seconds} s (try ${String(tries)})`,
+  )
+  timers.setTimeout(() => repeatHostedWake(id), HOSTED_WAKE_BUSY_RETRY_MS)
+}
+
+/**
+ * #22687 - offer a held row again. `hostedWoken` is the duplicate-rail guard (the same row reached by attention and
+ * by an announced id); this is a deliberate repeat of a row the seat refused, so it queues directly and keeps the
+ * one-wake-in-flight rule.
+ */
+function repeatHostedWake(id: string): void {
+  if (proxyAc.signal.aborted) return
+  if (hostedWakeInFlight === id || hostedWakePending.includes(id)) return
+  hostedWakePending.push(id)
+  deliverHostedWake()
 }
 
 // ---------------------------------------------------------------------------
@@ -1915,6 +2033,14 @@ function recordHostedWakeQueued(rowId: string, cause: string): void {
   ensureDeliveryLedger(now)
   if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
   deliveryLedgerState = recordDeliveryWakeQueued(deliveryLedgerState, { rowId, cause, atMs: now })
+  persistDeliveryLedger(now)
+}
+
+function recordHostedWakeHeld(rowId: string, cause: string): void {
+  const now = Date.now()
+  ensureDeliveryLedger(now)
+  if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
+  deliveryLedgerState = recordDeliveryWakeHeld(deliveryLedgerState, { rowId, cause, atMs: now })
   persistDeliveryLedger(now)
 }
 
