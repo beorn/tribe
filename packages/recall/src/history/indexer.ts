@@ -956,7 +956,7 @@ function assertFtsDeleteMaintenance(db: Database): void {
   const triggerSql = trigger?.sql ?? ""
   if (!trigger || !/messages_fts/.test(triggerSql) || !/'delete'/.test(triggerSql)) {
     throw new Error(
-      "recall prune refused: the messages_ad trigger does not maintain messages_fts; run a full repair index before pruning",
+      "recall prune refused: the messages_ad trigger does not maintain messages_fts; drop that trigger, the next recall command puts the right one back",
     )
   }
   if (!fts || !/USING fts5/i.test(fts.sql ?? "")) {
@@ -983,8 +983,10 @@ function deleteSessions(
     db.run("RELEASE recall_delete_sessions")
     return { sessions: sessionIds.length, messages, writes }
   } catch (err) {
-    db.run("ROLLBACK TO recall_delete_sessions")
-    db.run("RELEASE recall_delete_sessions")
+    if (db.inTransaction) {
+      db.run("ROLLBACK TO recall_delete_sessions")
+      db.run("RELEASE recall_delete_sessions")
+    }
     throw err
   }
 }

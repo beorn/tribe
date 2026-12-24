@@ -93,6 +93,13 @@ describe.each([
     expect(() => ftsIntegrity()).not.toThrow()
   })
 
+  test("a failure that ends the whole transaction keeps its own reason", () => {
+    db.run("CREATE TRIGGER end_all BEFORE DELETE ON sessions BEGIN SELECT RAISE(ROLLBACK, 'the real reason'); END")
+
+    expect(() => prune()).toThrow(/the real reason/)
+    expect(rows("messages")).toBe(10)
+  })
+
   test("refuses before any delete when the schema cannot maintain FTS", () => {
     db.run("DROP TRIGGER messages_ad")
 
