@@ -1,6 +1,6 @@
 # tribe-recall
 
-Session history search for Claude Code. FTS5-indexed search across past sessions with LLM synthesis and file recovery.
+Search over issues, documents and past Claude Code sessions: FTS5-indexed, with LLM synthesis for conversations, and file recovery.
 
 Ships with the tribe repository (`packages/recall`); the daemon lazy-loads it
 for the memory verbs (`tribe.ask`, `tribe.brief`, delta injection) and the
@@ -58,15 +58,20 @@ unchanged. UUID representatives remain global: their selection subquery does
 not apply the caller's time window. An upper bound does not guarantee a full
 distinct page under eligible-copy pressure.
 
-By default, `recall` returns a **synthesized narrative** — the LLM digests raw FTS5 hits into a coherent summary that points to the original sessions. This is the "pointer mode" surface area: users see _what_ was found and _where_ to read more, not raw conversation snippets that could carry decoded prompt-injection or stuck-loop noise.
+A plain question, `recall <question>`, prints the issues and documents that hold any of its words, best first: path, state, date, what replaced them, and the passage with the most of its words. No model takes part and no conversation is shown, so decoded prompt-injection or stuck-loop noise from a transcript can't reach the reader.
+
+Conversations are searched when the call names a time (`-s 30d`), a project (`-p`) or a kind (`-i m`). With a time or a project, `recall` returns a **synthesized narrative** — the LLM digests raw FTS5 hits into a coherent summary that points to the original sessions. Issues carry no moment and no project, so such a search leaves them out. A plain question without a single hit goes on to conversations the same way.
 
 The legacy snippet mode (raw FTS5 hits with surrounding text) is opt-in via `--raw` (alias `--snippets`). Power-user flags (`--question`, `--response`, `--tool`, `--session`, `--include`, `--grep`) also imply raw mode.
 
 ## Commands
 
 ```bash
-# Search with LLM synthesis (default — pointer mode)
-bun tools/recall.ts "query terms"
+# Search issues and documents (default)
+bun tools/recall.ts "the question as it was asked"
+
+# Search conversations of the last 30 days, summarized by an LLM
+bun tools/recall.ts "query terms" -s 30d
 
 # Raw FTS5 results (legacy snippet mode)
 bun tools/recall.ts "query" --raw

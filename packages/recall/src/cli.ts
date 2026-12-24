@@ -2,11 +2,12 @@
 /**
  * recall.ts - Unified CLI for Claude Code session history
  *
- * Searches indexed sessions using FTS5 with optional LLM synthesis.
+ * Searches issues, documents and indexed sessions using FTS5, sessions with optional LLM synthesis.
  * Replaces both the old `recall.ts` and `history.ts` CLIs.
  *
  * Usage:
- *   recall <query>                    # Search + LLM synthesis (default)
+ *   recall <query>                    # Issues and documents (default)
+ *   recall <query> -s 30d             # Conversations + LLM synthesis
  *   recall <query> --raw              # Raw search results
  *   recall index [--incremental]      # Build/rebuild FTS5 index
  *   recall status                     # Dashboard: activity + stats + index health
@@ -101,7 +102,7 @@ program
 // ── Default: search ─────────────────────────────────────────────────────
 program
   .command("search", { hidden: true })
-  .description("Search and synthesize session history")
+  .description("Search issues and documents; with a time or a filter, old conversations too")
   .argument("[query]", "Search query")
   .option("--raw", "Skip LLM synthesis, show raw FTS5 snippets")
   .option("--json", "JSON output")
