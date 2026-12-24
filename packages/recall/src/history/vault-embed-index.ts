@@ -10,7 +10,6 @@
  */
 import type { Database } from "bun:sqlite"
 import { existsSync, realpathSync } from "node:fs"
-import { basename, dirname, join } from "node:path"
 import { createStore } from "@tobilu/qmd/store"
 import {
   modelIdentity,
@@ -31,27 +30,7 @@ import {
   vaultEmbedGenerationMismatch,
   type VaultEmbedContract,
 } from "./vault-embed-store.ts"
-import { openVaultIndex } from "./vault-fts.ts"
-
-/**
- * Resolve the vault root directory from a bound vault index path:
- * - km2 sub-vault: `<repo>/.git/km2/sub-<name>/index.db` -> `<repo>/<name>`
- * - km2 repo-root: `<root>/.git/km2/index.db` -> `<root>`
- * - standalone: `<root>/.km2/index.db` -> `<root>`
- */
-export function vaultRootOf(vaultDbPath: string): string {
-  const dir = dirname(vaultDbPath)
-  const dirName = basename(dir)
-  if (dirName === ".km" || dirName === ".km2") return dirname(dir)
-  const parent = dirname(dir)
-  if (dirName === "km2" && basename(parent) === ".git") return dirname(parent)
-  if (dirName.startsWith("sub-") && basename(parent) === "km2" && basename(dirname(parent)) === ".git") {
-    return join(dirname(dirname(parent)), dirName.slice("sub-".length))
-  }
-  throw new Error(
-    `--vault-db ${vaultDbPath} is not a recognized vault index path (<repo>/.git/km2[/sub-<name>]/index.db or <root>/.km2/index.db), so the vault's file paths have no root to resolve against`,
-  )
-}
+import { openVaultIndex, vaultRootOf } from "./vault-fts.ts"
 
 export interface VaultEmbedPassReport extends VaultEmbedRefreshReport {
   readonly generation: number

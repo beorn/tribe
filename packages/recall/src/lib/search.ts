@@ -25,7 +25,8 @@ import type { AgentRecallOptions, AgentRecallResult } from "./agent.ts"
 import type { QueryPlan } from "./plan.ts"
 import { refreshIndexBeforeRead, retrieveCandidates, searchLiveSession, resolveSearchWindow } from "../history/search"
 import { refreshScope } from "../history/query-refresh"
-import { bindVaultDb, getVaultDbPath, type VaultMatch } from "../history/vault-fts.ts"
+import { bindVaultDb, getVaultDbPath, searchVault, vaultRootOf, type VaultMatch } from "../history/vault-fts.ts"
+import { documentSearch, ftsPhrase, type DocumentHit } from "../history/db-queries.ts"
 import type { VaultSemanticSpans } from "../history/vault-semantic.ts"
 import { findSessionFiles, extractTextContent, parseSessionPath } from "../history/indexer"
 import type { ContentType, ContentRecord, MessageRecord, JsonlRecord } from "../history/types"
@@ -336,6 +337,11 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     process.exit(1)
   }
 
+  if (query !== undefined && !indexedRaw && isBareQuestion(options)) {
+    const limit = limitStr ? parseInt(limitStr, 10) : 10
+    if (await printedAnswerFromFiles(query, { limit, json, vaultDb, provenance, provenanceDetail: freshness })) return
+  }
+
   // If raw/implied-raw with query → direct FTS5 search (old `bun history` behavior)
   if (indexedRaw) {
     await rawSearch(query, {
@@ -354,6 +360,8 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
   }
 
   // Default: LLM synthesis mode via recall()
+  const issuesIn = since === undefined && project === undefined ? vaultDb : null
+  if (issuesIn !== vaultDb) console.error("issues: left out with -s or -p; ask without them for issues")
   const recallOpts: RecallOptions = {
     allowMetered: options.allowMetered,
     raw: false,
@@ -366,7 +374,7 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     projectFilter: project,
     provenance,
     provenanceDetail: freshness,
-    vaultDb,
+    vaultDb: issuesIn,
   }
 
   const agentEnabled = !!options.agent || !!options.debugPlan || process.env.RECALL_AGENT === "1"
@@ -376,7 +384,7 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
   }
 
   // Normal search adds the vault semantic leg only with an explicit vault (rev23 P:70); raw, regex and agent stay FTS.
-  const result = await recall(query, { ...recallOpts, vaultSemantic: vaultDb !== null })
+  const result = await recall(query, { ...recallOpts, vaultSemantic: issuesIn !== null })
   reportVaultSemantic(result, json)
   // The CLI's own verdict names its root and window on the result it prints, so a
   // stale answer says what it judged without the caller running a second tool.
@@ -402,6 +410,67 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     })
     process.exit()
   }
+}
+
+function isBareQuestion(options: SearchOptions): boolean {
+  const named = [options.since, options.until, options.project, options.timeout, options.agent, options.debugPlan]
+  return named.every((option) => !option) && process.env.RECALL_AGENT !== "1"
+}
+
+async function printedAnswerFromFiles(
+  query: string,
+  options: {
+    limit: number
+    json?: boolean
+    vaultDb: string | null
+    provenance: IndexProvenance
+    provenanceDetail: IndexProvenanceDetail
+  },
+): Promise<boolean> {
+  const { limit, json, vaultDb, provenance, provenanceDetail } = options
+  const began = Date.now()
+  const asked = query.replaceAll(/"|(?<=^|\s)-+/g, " ")
+  const { terms, matches } = await searchVault(asked, limit, vaultDb)
+  const documents = terms.length === 0 ? [] : documentSearch(getDb(), terms.map(ftsPhrase).join(" OR "), limit)
+  const durationMs = Date.now() - began
+  const issues = matches.map(({ id, fsPath, title, ...match }) => ({
+    ...match,
+    path: vaultDb === null || fsPath === null ? id : path.join(vaultRootOf(vaultDb), fsPath),
+    title: title ?? id,
+  }))
+  const results = [
+    ...issues.map((hit) => ({ kind: "issue", ...hit })),
+    ...documents.map((hit) => ({ kind: "document", ...hit })),
+  ]
+  if (results.length === 0) return false
+  if (json) {
+    console.log(JSON.stringify({ query, provenance, provenanceDetail, synthesis: null, results, durationMs }, null, 2))
+  } else {
+    printFiles("Issues, as of now", issues)
+    printFiles(`Documents, as of ${provenanceDetail.lastRebuild ?? "an unknown time"}`, documents)
+    console.log(`Conversations weren't searched: -s 30d or -i m searches them. (${durationMs}ms)`)
+  }
+  closeDb()
+  return true
+}
+
+type PrintedFile = Pick<DocumentHit, "path" | "title" | "snippet"> &
+  Pick<VaultMatch, "state" | "changed" | "replacedBy">
+
+function printFiles(heading: string, files: readonly PrintedFile[]): void {
+  if (files.length === 0) return
+  console.log(`${BOLD}${heading}${RESET}`)
+  files.forEach((file, i) => {
+    const successor = file.replacedBy === undefined ? undefined : `REPLACED BY ${file.replacedBy}`
+    const about = [file.path, file.state, file.changed, successor].filter(Boolean).join(" · ")
+    const excerpt = file.snippet
+      .replaceAll(/>>>|<<<|[«»]/g, "")
+      .replaceAll(/\s+/g, " ")
+      .trim()
+    const lines = [`${i + 1}. ${file.title}`, about, excerpt === file.title ? "" : `${DIM}${excerpt}${RESET}`]
+    console.log(lines.filter(Boolean).join("\n   "))
+  })
+  console.log()
 }
 
 async function runAgentSearch(query: string, options: SearchOptions, base: RecallOptions): Promise<void> {
@@ -1039,7 +1108,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
   const contentSinceTime = contentTypes?.every((t) => projectSourceTypes.has(t)) ? undefined : sinceTime
   // A vault row cannot honor message role/tool/session or Recall content-type filters.
   const vaultFilterActive =
-    question || response || tool !== undefined || resolvedSession !== undefined || include !== undefined
+    question || response || tool !== undefined || resolvedSession !== undefined || types?.includes("bead") === false
 
   // Build search options
   const messageOpts: MessageSearchOptions & { mode?: "exact" } = {

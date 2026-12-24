@@ -6,7 +6,7 @@ allowed-tools: Bash, Read
 
 # Recall Skill
 
-Search past Claude Code session history with FTS5 indexing and optional LLM synthesis.
+Search issues, documents and past Claude Code sessions with FTS5 indexing and optional LLM synthesis.
 
 ## When to Use
 
@@ -18,8 +18,11 @@ Search past Claude Code session history with FTS5 indexing and optional LLM synt
 ## Commands
 
 ```bash
-# Search with LLM synthesis (default)
-bun tools/recall.ts "query terms"
+# Search issues and documents (default)
+bun tools/recall.ts "the question as it was asked"
+
+# Search conversations of the last 30 days, summarized by an LLM
+bun tools/recall.ts "query terms" -s 30d
 
 # Raw search results (no LLM)
 bun tools/recall.ts "query terms" --raw
@@ -51,7 +54,7 @@ bun tools/recall.ts show <id>
 
 ## Output
 
-Search results include session metadata, matching excerpts, and relevance scores. With LLM synthesis (default), results are summarized into a coherent narrative with key findings.
+A plain question prints issues and documents with path, state, date, what replaced them and the matching passage. With a time or a project, conversations are summarized into a coherent narrative with key findings; `--raw` and `-i m` print the hits with session metadata, excerpts and relevance scores.
 
 ## Workflow
 
