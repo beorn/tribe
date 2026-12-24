@@ -212,6 +212,7 @@ describe("journal retention sweep", () => {
       const prevBatchSize = process.env.TRIBE_RETENTION_BATCH_SIZE
       process.env.TRIBE_RETENTION_ARCHIVE_WINDOW_MS = String(3 * DAY)
       process.env.TRIBE_RETENTION_BATCH_SIZE = String(configuredBatchSize)
+      vi.stubEnv("TRIBE_RETENTION_DELETE_ENABLED", "1")
       const { db, stmts } = setup()
       const scope = createScope("retention-after-listen")
       const ctx = makeContext(db, stmts)
@@ -351,15 +352,31 @@ describe("journal retention sweep", () => {
         vi.advanceTimersByTime(1)
         expect(liveIds(db)).not.toContain(later)
         expect(archivedIds(db)).toContain(later)
-        // The tick's seven-day move takes the capped step too: `later` is the oldest of its rows.
-        expect(archivedIds(db).filter((id) => id.startsWith("eight-days-"))).toHaveLength(expectedStartupBatch - 1)
+        expect(
+          archivedIds(db).filter((id) => id === later || id.startsWith("eight-days-")),
+          "the tick's seven-day move takes the capped step",
+        ).toHaveLength(expectedStartupBatch)
         db.run("DELETE FROM messages WHERE id LIKE 'eight-days-%'")
         await flushYield()
-        // The periodic sweep uses the full declared configuredBatchSize.
+        expect(countRetentionOnlyArchived(), "the sweep yields after one capped step").toBe(expectedStartupBatch * 2)
+        await flushYield()
+        // The periodic tick uses the full declared configuredBatchSize.
         const expectedAfterTick = expectedStartupBatch + configuredBatchSize
         expect(countRetentionOnlyArchived()).toBe(expectedAfterTick)
         expect(countRetentionOnlyLive()).toBe(retentionOnlyTotal - expectedAfterTick)
+
+        for (let i = 0; i < 700; i += 1)
+          insertArchived(db, { id: `old-${i}`, seq: 9_000 + i, ts: Date.now() - 100 * DAY })
+        await flushYield()
+        vi.advanceTimersByTime(6 * 60 * 60 * 1000)
+        await flushYield()
+        await flushYield()
+        expect(
+          archivedIds(db).filter((id) => id.startsWith("old-")),
+          "a full delete step alone keeps the sweep going",
+        ).toHaveLength(700 - configuredBatchSize)
       } finally {
+        vi.unstubAllEnvs()
         if (prevArchiveWindow === undefined) delete process.env.TRIBE_RETENTION_ARCHIVE_WINDOW_MS
         else process.env.TRIBE_RETENTION_ARCHIVE_WINDOW_MS = prevArchiveWindow
         if (prevBatchSize === undefined) delete process.env.TRIBE_RETENTION_BATCH_SIZE

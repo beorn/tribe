@@ -282,18 +282,20 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
     // archive-then-prune mechanism, its config surface (env-var only, no
     // TribeConfig changes), and why the delete half ships default-off.
     const retentionConfig = resolveRetentionConfig()
-    // One step of the seven-day move holds the event loop, so it never takes the size the delete phase is declared
-    // with: at 12,000 rows a step the six-hour tick answered nobody for up to 16 s (Dec 2026).
-    const moveBatchSize = Math.min(retentionConfig.batchSize, resolveRetentionConfig({}).batchSize)
+    const stepSize = Math.min(retentionConfig.batchSize, resolveRetentionConfig({}).batchSize)
     // 27889 — the sweep's cold export is a safety gate, not a detail: when it
     // fails the batch is kept, and the tick says so at error level here rather
     // than letting a silently-not-deleted backlog look like a no-op.
-    const runRetention = (config = retentionConfig): void => {
+    const runRetention = (config: RetentionConfig): { filledItsStep: boolean } => {
       const sweep = runRetentionSweep(t.db, t.stmts, config)
       if (sweep.export.status === "failed") {
         log.error?.(
           `journal retention: cold export FAILED; this tick deleted ${sweep.archiveDelete.deleted} row(s) and kept the refused batch — every row stays readable in messages_archive. reason: ${sweep.export.error ?? "unnamed"}`,
         )
+      }
+      return {
+        filledItsStep:
+          sweep.archiveMove.candidates === config.batchSize || sweep.archiveDelete.deleted === config.batchSize,
       }
     }
     // 33937 — one cooperative drain in flight. cleanupOldData commits ONE
@@ -314,7 +316,7 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
       if (cleanupDrain !== null || stopped()) return
       const first = cleanupOldData(t.daemonCtx, {
         liveWindowMs: config.liveWindowMs,
-        batchSize: moveBatchSize,
+        batchSize: stepSize,
         shouldStop: stopped,
       })
       reapStaleTransports()
@@ -326,9 +328,11 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
       // again before its own first batch).
       cleanupDrain = (async () => {
         try {
-          await yieldToLoop()
-          if (stopped()) return
-          runRetention(config)
+          for (let left = config.batchSize; left > 0; left -= stepSize) {
+            await yieldToLoop()
+            if (stopped()) return
+            if (!runRetention({ ...config, batchSize: Math.min(left, stepSize) }).filledItsStep) break
+          }
           if (first.more) {
             await continueCleanupDrain(t.daemonCtx, first, { shouldStop: stopped })
           }
@@ -357,7 +361,7 @@ export function withRuntime<T extends RuntimeShape>(opts: RuntimeOpts<T>): (t: T
     const runStartupRetentionOnce = (): void => {
       if (startupRetentionRan || !socketListening || !startupGraceElapsed || t.scope.signal.aborted) return
       startupRetentionRan = true
-      runCleanup({ ...retentionConfig, batchSize: moveBatchSize })
+      runCleanup({ ...retentionConfig, batchSize: stepSize })
     }
     const startupReapDelayMs = t.registry.startupReconnectGraceRemainingMs(Date.now())
     const startupReapTimer = setTimeout(() => {
