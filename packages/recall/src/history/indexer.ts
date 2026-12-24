@@ -937,29 +937,7 @@ export function pruneOldSessions(
   const sessionIds = oldSessions.map((s) => s.id).filter((id) => !protectedSessionIds.has(id))
   if (sessionIds.length === 0) return { sessions: 0, messages: 0, writes: 0 }
 
-  // Batch delete for efficiency
-  const placeholders = sessionIds.map(() => "?").join(",")
-
-  const messagesResult = db
-    .prepare(assertSingleStatement(`DELETE FROM messages WHERE session_id IN (${placeholders})`))
-    .run(...sessionIds)
-  const messagesDeleted = messagesResult.changes
-
-  const writesResult = db
-    .prepare(assertSingleStatement(`DELETE FROM writes WHERE session_id IN (${placeholders})`))
-    .run(...sessionIds)
-  const writesDeleted = writesResult.changes
-
-  db.prepare(assertSingleStatement(`DELETE FROM sessions WHERE id IN (${placeholders})`)).run(...sessionIds)
-
-  // Rebuild FTS index to remove deleted data
-  db.prepare("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')").run()
-
-  return {
-    sessions: sessionIds.length,
-    messages: messagesDeleted,
-    writes: writesDeleted,
-  }
+  return deleteSessions(db, sessionIds)
 }
 
 /**
@@ -978,11 +956,38 @@ function assertFtsDeleteMaintenance(db: Database): void {
   const triggerSql = trigger?.sql ?? ""
   if (!trigger || !/messages_fts/.test(triggerSql) || !/'delete'/.test(triggerSql)) {
     throw new Error(
-      "recall prune refused: the messages_ad trigger does not maintain messages_fts; run a full repair index before pruning",
+      "recall prune refused: the messages_ad trigger does not maintain messages_fts; drop that trigger, the next recall command puts the right one back",
     )
   }
   if (!fts || !/USING fts5/i.test(fts.sql ?? "")) {
     throw new Error("recall prune refused: messages_fts is not an FTS5 table")
+  }
+}
+
+function deleteSessions(
+  db: Database,
+  sessionIds: readonly string[],
+): { sessions: number; messages: number; writes: number } {
+  assertFtsDeleteMaintenance(db)
+
+  const placeholders = sessionIds.map(() => "?").join(",")
+  db.run("SAVEPOINT recall_delete_sessions")
+  try {
+    const messages = db
+      .prepare(assertSingleStatement(`DELETE FROM messages WHERE session_id IN (${placeholders})`))
+      .run(...sessionIds).changes
+    const writes = db
+      .prepare(assertSingleStatement(`DELETE FROM writes WHERE session_id IN (${placeholders})`))
+      .run(...sessionIds).changes
+    db.prepare(assertSingleStatement(`DELETE FROM sessions WHERE id IN (${placeholders})`)).run(...sessionIds)
+    db.run("RELEASE recall_delete_sessions")
+    return { sessions: sessionIds.length, messages, writes }
+  } catch (err) {
+    if (db.inTransaction) {
+      db.run("ROLLBACK TO recall_delete_sessions")
+      db.run("RELEASE recall_delete_sessions")
+    }
+    throw err
   }
 }
 
@@ -1012,32 +1017,7 @@ export function pruneIgnoredSessions(
 
   if (ignoredIds.length === 0) return { sessions: 0, messages: 0, writes: 0 }
 
-  assertFtsDeleteMaintenance(db)
-
-  const placeholders = ignoredIds.map(() => "?").join(",")
-  let messagesResult
-  let writesResult
-  db.run("SAVEPOINT recall_prune_ignored")
-  try {
-    messagesResult = db
-      .prepare(assertSingleStatement(`DELETE FROM messages WHERE session_id IN (${placeholders})`))
-      .run(...ignoredIds)
-    writesResult = db
-      .prepare(assertSingleStatement(`DELETE FROM writes WHERE session_id IN (${placeholders})`))
-      .run(...ignoredIds)
-    db.prepare(assertSingleStatement(`DELETE FROM sessions WHERE id IN (${placeholders})`)).run(...ignoredIds)
-    db.run("RELEASE recall_prune_ignored")
-  } catch (err) {
-    db.run("ROLLBACK TO recall_prune_ignored")
-    db.run("RELEASE recall_prune_ignored")
-    throw err
-  }
-
-  return {
-    sessions: ignoredIds.length,
-    messages: messagesResult.changes,
-    writes: writesResult.changes,
-  }
+  return deleteSessions(db, ignoredIds)
 }
 
 /**
@@ -1584,17 +1564,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
       const allDbSessions = db.prepare("SELECT id FROM sessions").all() as { id: string }[]
       let unreferencedIds = allDbSessions.map((s) => s.id).filter((id) => !seenSessionIds.has(id))
       unreferencedIds = unreferencedIds.filter((id) => !excludedProviders.has(id.split(":")[0] ?? ""))
-      if (unreferencedIds.length > 0) {
-        const placeholders = unreferencedIds.map(() => "?").join(",")
-        db.prepare(assertSingleStatement(`DELETE FROM messages WHERE session_id IN (${placeholders})`)).run(
-          ...unreferencedIds,
-        )
-        db.prepare(assertSingleStatement(`DELETE FROM writes WHERE session_id IN (${placeholders})`)).run(
-          ...unreferencedIds,
-        )
-        db.prepare(assertSingleStatement(`DELETE FROM sessions WHERE id IN (${placeholders})`)).run(...unreferencedIds)
-        db.prepare("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')").run()
-      }
+      if (unreferencedIds.length > 0) deleteSessions(db, unreferencedIds)
       pruneIgnoredSessions(db, protectedProviderSessionIds)
     } else if (!options.path) {
       if (cutoffTime !== undefined) {

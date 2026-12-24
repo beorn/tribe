@@ -1,4 +1,4 @@
-/** @failure A targeted recall-ignore prune must leave the FTS index exact, atomically (40965). */
+/** @failure A prune must leave the FTS index exact, atomically, without rebuilding all of it (40965, 40973). */
 import { assertSingleStatement } from "@bearly/sqlite"
 import { Database } from "bun:sqlite"
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
@@ -7,7 +7,9 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { SCHEMA } from "../../src/history/db-schema"
 
-const { pruneIgnoredSessions } = await import("../../src/history/indexer")
+const { pruneIgnoredSessions, pruneOldSessions } = await import("../../src/history/indexer")
+
+const CUTOFF = 5
 
 const TARGET = "target-session"
 const NEIGHBOR = "neighbor-session"
@@ -17,12 +19,12 @@ const NEIGHBOR_TOKEN = "neighborneedle"
 let root: string
 let db: Database
 
-function seed(sessionId: string, token: string, count: number, dir: string): string {
+function seed(sessionId: string, token: string, count: number, dir: string, updatedAt = 1): string {
   const jsonl = join(dir, `${sessionId}.jsonl`)
   writeFileSync(jsonl, "")
   db.prepare(
     "INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at, message_count) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(sessionId, dir, jsonl, 1, 1, count)
+  ).run(sessionId, dir, jsonl, 1, updatedAt, count)
   for (let i = 0; i < count; i++) {
     db.prepare("INSERT INTO messages (uuid, session_id, type, content, timestamp) VALUES (?, ?, ?, ?, ?)").run(
       `${sessionId}-${i}`,
@@ -50,7 +52,7 @@ beforeEach(() => {
   db = new Database(":memory:")
   for (const sql of SCHEMA) db.run(assertSingleStatement(sql))
   seed(TARGET, TARGET_TOKEN, 7, root)
-  seed(NEIGHBOR, NEIGHBOR_TOKEN, 3, root)
+  seed(NEIGHBOR, NEIGHBOR_TOKEN, 3, root, CUTOFF)
   writeFileSync(join(root, ".recall-ignore"), `${join(root, `${TARGET}.jsonl`)}\n`)
 })
 
@@ -59,10 +61,13 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-describe("pruneIgnoredSessions", () => {
-  test("deletes exactly the ignored session, keeps the neighbor, and leaves FTS exact", () => {
+describe.each([
+  ["an ignored session", (kept?: Set<string>) => pruneIgnoredSessions(db, kept)],
+  ["an aged session", (kept?: Set<string>) => pruneOldSessions(db, CUTOFF, kept)],
+])("pruning %s", (_what, prune) => {
+  test("deletes exactly that session, keeps the neighbor, and leaves FTS exact", () => {
     expect(matches(TARGET_TOKEN)).toBe(7)
-    const result = pruneIgnoredSessions(db)
+    const result = prune()
 
     expect(result).toEqual({ sessions: 1, messages: 7, writes: 1 })
     expect(matches(TARGET_TOKEN)).toBe(0)
@@ -80,7 +85,7 @@ describe("pruneIgnoredSessions", () => {
             BEGIN SELECT RAISE(ABORT, 'boom'); END`),
     )
 
-    expect(() => pruneIgnoredSessions(db)).toThrow(/boom/)
+    expect(() => prune()).toThrow(/boom/)
     expect(matches(TARGET_TOKEN)).toBe(7)
     expect(matches(NEIGHBOR_TOKEN)).toBe(3)
     expect(rows("messages")).toBe(10)
@@ -88,21 +93,53 @@ describe("pruneIgnoredSessions", () => {
     expect(() => ftsIntegrity()).not.toThrow()
   })
 
+  test("a failure that ends the whole transaction keeps its own reason", () => {
+    db.run("CREATE TRIGGER end_all BEFORE DELETE ON sessions BEGIN SELECT RAISE(ROLLBACK, 'the real reason'); END")
+
+    expect(() => prune()).toThrow(/the real reason/)
+    expect(rows("messages")).toBe(10)
+  })
+
   test("refuses before any delete when the schema cannot maintain FTS", () => {
     db.run("DROP TRIGGER messages_ad")
 
-    expect(() => pruneIgnoredSessions(db)).toThrow(/messages_ad trigger does not maintain messages_fts/)
+    expect(() => prune()).toThrow(/messages_ad trigger does not maintain messages_fts/)
     expect(matches(TARGET_TOKEN)).toBe(7)
     expect(rows("messages")).toBe(10)
     expect(rows("sessions")).toBe(2)
   })
 
-  test("a protected session is kept even when its path is ignored", () => {
-    const result = pruneIgnoredSessions(db, new Set([TARGET]))
+  test("does not rebuild the whole word table", () => {
+    const ONLY_A_REBUILD_REMOVES = "strayneedle"
+    db.prepare("INSERT INTO messages_fts(rowid, content) VALUES (?, ?)").run(999, ONLY_A_REBUILD_REMOVES)
+
+    expect(prune().sessions).toBe(1)
+    expect(matches(ONLY_A_REBUILD_REMOVES)).toBe(1)
+  })
+
+  test("a protected session is kept", () => {
+    const result = prune(new Set([TARGET]))
 
     expect(result).toEqual({ sessions: 0, messages: 0, writes: 0 })
     expect(matches(TARGET_TOKEN)).toBe(7)
     expect(rows("sessions")).toBe(2)
+  })
+})
+
+describe("the ordinary index run", () => {
+  test("drops a session older than the window from the search and keeps a recent one", async () => {
+    const { INDEX_WINDOW_MS, rebuildIndex } = await import("../../src/history/indexer")
+    vi.stubEnv("RECALL_SKIP_PROVIDER_TRANSCRIPTS", "1")
+    vi.stubEnv("RECALL_PROFILE_ROOTS", "off")
+    mkdirSync(join(root, "projects"), { recursive: true })
+    seed("just-aged", "agedneedle", 4, root, Date.now() - INDEX_WINDOW_MS - 60_000)
+    seed("recent", "recentneedle", 2, root, Date.now() - INDEX_WINDOW_MS + 60_000)
+
+    await rebuildIndex(db, { incremental: true })
+
+    expect(matches("agedneedle")).toBe(0)
+    expect(matches("recentneedle")).toBe(2)
+    expect(() => ftsIntegrity()).not.toThrow()
   })
 })
 
