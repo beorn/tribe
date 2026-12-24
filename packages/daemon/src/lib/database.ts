@@ -3331,10 +3331,12 @@ export function createStatements(db: Database) {
      *  recipients inside the live window never reach this query (the batch
      *  excludes them); rows for dormant recipients do, and retention records
      *  the loss in mailbox_prunes so the recipient is told on its next read.
-     *  Built per batch because the id list varies; see retention.ts. */
+     *  Built per batch because the id list varies; see retention.ts.
+     *  INDEXED BY the id: left to the planner it walked every direct row through idx_messages_kind_ts, 575 MB and
+     *  6 s on cold pages for 100 ids or 12,000 alike (#48317). */
     selectArchiveMoveAttentionLossSql: (placeholders: string): string => `
 		SELECT m.recipient AS recipient, COUNT(*) AS lost, MAX(m.ts) AS before_ts
-		FROM messages AS m
+		FROM messages AS m INDEXED BY sqlite_autoindex_messages_1
 		WHERE m.id IN (${placeholders})
 			AND ${unreadDirectActionablePredicateSql("m")}
 		GROUP BY m.recipient

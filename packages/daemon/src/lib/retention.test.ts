@@ -2070,6 +2070,15 @@ describe("21757 — retention live window, unread protection, prune notice", () 
     }
   })
 
+  it("48317: a step's loss count looks its rows up by id, never walking every direct message", () => {
+    const { db, stmts } = setup()
+    const ids = Array.from({ length: 500 }, (_, i) => `id-${i}`)
+    const sql = stmts.selectArchiveMoveAttentionLossSql(ids.map(() => "?").join(","))
+    const plan = db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all(...ids) as Array<{ detail: string }>
+    expect(plan[0]?.detail).toMatch(/^SEARCH m USING INDEX \S+ \(id=\?\)$/)
+    db.close()
+  })
+
   it("a second batch accumulates the notice instead of replacing it", () => {
     const { db, stmts } = setup()
     try {
