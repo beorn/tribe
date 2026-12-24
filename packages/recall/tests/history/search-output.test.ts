@@ -813,8 +813,10 @@ describe("recall search output", () => {
       const dbPath = join(dir, ".km2", "index.db")
       mkdirSync(join(dir, ".km2"))
       try {
-        const fields = "status:: done\nupdated:: 2026-12-18T09:51:22.998Z\nsuperseded-by:: hub/new-keys\n"
-        await seedVaultDb(dbPath, `${fields}alphaneedle only here`)
+        const filed = new Date("2026-12-05T03:00:00.000Z")
+        const fields = `status:: done\ncreated:: ${filed.toISOString()}\nupdated:: 2026-12-18T19:51:22.998Z\nsuperseded-by:: hub/new-keys\n`
+        const wordsForADate = "created:: in round 5\nupdated:: 2026-11-02\nalphaneedle once more"
+        await seedVaultDb(dbPath, `${fields}alphaneedle only here`, wordsForADate)
         bindVaultDb(dbPath)
         seedDocument("/repo", "docs/keys.md", "Where keys live", "modified: 2026-10-13\nbetaneedle only here")
         seedMessage("alphaneedle and betaneedle in a conversation")
@@ -822,7 +824,11 @@ describe("recall search output", () => {
         await cmdSearch('where is the "alphaneedle key" - and -the betaneedle?', {})
 
         const output = callsText(logSpy)
-        expect(output).toContain(`${dir}/hub/vault-raw-fixture.md · done · 2026-12-18 · REPLACED BY hub/new-keys`)
+        const day = `2026-12-${String(filed.getDate()).padStart(2, "0")}`
+        expect(output).toContain(
+          `${dir}/hub/vault-raw-fixture.md · done · filed ${day}, changed 2026-12-18 · REPLACED BY hub/new-keys`,
+        )
+        expect(output).toContain(`${dir}/hub/vault-raw-fixture-2.md · 2026-11-02`)
         expect(output).toContain("/repo/docs/keys.md · 2026-10-13")
         expect(output).toContain("Conversations weren't searched")
         expect(output).not.toContain("in a conversation")

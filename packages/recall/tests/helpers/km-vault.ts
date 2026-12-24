@@ -41,7 +41,7 @@ const testFacts = {
       const fields: Record<string, { kind: "text"; text: string }[]> = {}
       const body: string[] = []
       for (const line of rest) {
-        const m = /^(status|updated|owner|superseded-by)::\s*(.+)$/u.exec(line)
+        const m = /^(status|created|updated|owner|superseded-by)::\s*(.+)$/u.exec(line)
         if (m) (fields[m[1]!] ??= []).push({ kind: "text", text: m[2]! })
         else body.push(line)
       }
