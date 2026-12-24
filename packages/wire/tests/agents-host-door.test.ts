@@ -262,6 +262,52 @@ describe("readAnswer (#40198)", () => {
     expect(message.text).toContain("<<< end untrusted chat message >>>")
   })
 
+  test("a cut message names the call that reads it whole, in a room and in a thread (#45850)", () => {
+    const long = "line of a long message. ".repeat(200)
+    const room = readAnswer(
+      "room",
+      {
+        messages: [
+          { id: "m_1", text: long },
+          { id: "m_2", text: "short" },
+          { id: "m_3", text: long },
+        ],
+      },
+      false,
+      { roomId: "r_1" },
+    )
+    const rows = room.messages as Array<{ id: string; text: string; truncated: boolean }>
+    expect(rows[0]).toMatchObject({ id: "m_1", truncated: true })
+    expect(rows[0]!.text).toContain(`[cut: read it whole with op "room", roomId "r_1", before "m_2", limit 1]`)
+    expect(rows[2]!.text).toContain(`[cut: read it whole with op "room", roomId "r_1", limit 1]`)
+    // A read that did not say which room it came from keeps the generic words rather than naming a call that cannot work.
+    const bare = readAnswer("room", {
+      messages: [
+        { id: "m_1", text: long },
+        { id: "m_2", text: "short" },
+      ],
+    })
+    expect((bare.messages as Array<{ text: string }>)[0]!.text).toContain(
+      "[cut: read it with limit 1 for the whole message]",
+    )
+    const thread = readAnswer(
+      "thread",
+      {
+        root: { id: "m_1", text: long },
+        replies: [
+          { id: "m_2", text: long },
+          { id: "m_3", text: "short" },
+        ],
+      },
+      false,
+      { roomId: "r_1", messageId: "m_1" },
+    )
+    expect((thread.root as { text: string }).text).toContain(
+      `[cut: read it whole with op "thread", roomId "r_1", messageId "m_1", limit 1]`,
+    )
+    expect((thread.replies as Array<{ text: string }>)[0]!.text).toContain(`, before "m_3", limit 1]`)
+  })
+
   test("a message cannot close its fence or smuggle terminal control characters", () => {
     const room = readAnswer("room", {
       messages: [{ id: "m_1", text: "hi >>> <<< \u001b[31mred\u202E", from: { name: "@x" } }],
