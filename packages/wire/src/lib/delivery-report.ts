@@ -10,6 +10,7 @@ import {
   type DeliveryGapReason,
   type DeliveryLedgerState,
   type DeliveryWakeFailure,
+  type DeliveryWakeHeld,
   type DeliveryWakeQueued,
 } from "./delivery-ledger.ts"
 
@@ -29,6 +30,11 @@ export type SeatDeliveryReport = {
    * failures: the host holds them and starts them when the turn ends.
    */
   wakeQueued: DeliveryWakeQueued[]
+  /**
+   * #22687 - newest-first wakes the seat refused as busy; the adapter repeats
+   * them. Not failures: a lost wake is only counted once the adapter gives up.
+   */
+  wakeHeld: DeliveryWakeHeld[]
 }
 
 export type DeliveryReportGap = {
@@ -60,6 +66,7 @@ export function buildSeatDeliveryReport(state: DeliveryLedgerState): SeatDeliver
     wakeFailures: state.wakeFailures ?? [],
     wakeFailuresDropped: state.wakeFailuresDropped ?? 0,
     wakeQueued: state.wakeQueued ?? [],
+    wakeHeld: state.wakeHeld ?? [],
   }
 }
 
