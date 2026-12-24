@@ -1620,7 +1620,8 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           older: { type: ["string", "null"], description: "Cursor to fetch older messages, or null." },
           truncatedByTotalBudget: {
             type: "boolean",
-            description: "True when messages were capped at the 32 KiB payload limit.",
+            description:
+              "True when older messages were left off the page at the 16 KB limit; more and older carry them.",
           },
           summary: { type: "string", description: "Explicit count naming the room and team read." },
           code: { type: "string", description: "Refusal code when the read was refused." },

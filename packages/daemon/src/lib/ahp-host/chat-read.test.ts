@@ -19,6 +19,7 @@ import { createOwnTurnClient, OWN_TURN_IDLE_MS, OWN_TURN_METHOD } from "./own-tu
 import {
   CHAT_READ_MAX_LIMIT,
   CHAT_READ_MAX_MESSAGE_BYTES,
+  CHAT_READ_LIST_BYTES,
   publishChatReader,
   postHighteaChat, readHighteaChat,
   UNTRUSTED_MESSAGE_CLOSE,
@@ -576,6 +577,109 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     expect(JSON.stringify(roomRes)).not.toContain(mock.token)
     expect(JSON.stringify(threadRes)).not.toContain(mock.token)
     expect(mock.logs.join("\n")).not.toContain(mock.token)
+  })
+
+  it("cuts a page at the byte budget, keeping the newest messages whole and handing back the older cursor (#45850)", async () => {
+    const rows = Array.from({ length: 40 }, (_, i) => ({
+      id: `m${String(i + 1)}`,
+      at: "2026-12-13T00:00:00Z",
+      from: { name: "Alice", kind: "person" },
+      text: `row ${String(i + 1)} ${"x".repeat(1000)}`,
+    }))
+    const mock = makeMockReader({
+      doorHandler: (toolName, args) => {
+        if (toolName === "room_read") {
+          const before = typeof args.before === "string" ? args.before : undefined
+          const end = before === undefined ? rows.length : rows.findIndex((row) => row.id === before)
+          const start = Math.max(0, end - 20)
+          const page = rows.slice(start, end)
+          return {
+            status: 200,
+            body: {
+              jsonrpc: "2.0",
+              id: 1,
+              result: { structuredContent: { messages: page, more: start > 0, older: page[0]?.id ?? null } },
+            },
+          }
+        }
+        const page = rows.slice(20, 40)
+        return {
+          status: 200,
+          body: {
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              structuredContent: {
+                root: { id: "m0", at: "2026-12-13T00:00:00Z", from: { name: "Alice" }, text: "root text" },
+                replies: page,
+                more: false,
+                older: page[0]?.id ?? null,
+              },
+            },
+          },
+        }
+      },
+    })
+    const budgetUsed = (items: readonly { readonly text: string }[]) =>
+      items.reduce((sum, msg) => sum + Buffer.byteLength(msg.text, "utf8") + 128, 0)
+
+    const first = await readHighteaChat("@xpilot/pm", { op: "room", roomId: "r-big" }, [mock.reader])
+    if (!first.ok || first.op !== "room") throw new Error(JSON.stringify(first))
+    expect(budgetUsed(first.messages)).toBeLessThanOrEqual(CHAT_READ_LIST_BYTES)
+    expect(first.messages.length).toBeLessThan(20)
+    expect(first.messages.at(-1)!.id).toBe("m40")
+    expect(first.more).toBe(true)
+    expect(first.truncatedByTotalBudget).toBe(true)
+    expect(first.older).toBe(first.messages[0]!.id)
+    expect(first.summary).toContain(`${String(first.messages.length)} message(s) in room r-big`)
+
+    const older = await readHighteaChat("@xpilot/pm", { op: "room", roomId: "r-big", before: first.older! }, [
+      mock.reader,
+    ])
+    if (!older.ok || older.op !== "room") throw new Error(JSON.stringify(older))
+    expect(Number(older.messages.at(-1)!.id.slice(1))).toBe(Number(first.older!.slice(1)) - 1)
+    expect(older.messages.every((msg) => Number(msg.id.slice(1)) < Number(first.older!.slice(1)))).toBe(true)
+
+    const thread = await readHighteaChat("@xpilot/pm", { op: "thread", roomId: "r-big", messageId: "m0" }, [
+      mock.reader,
+    ])
+    if (!thread.ok || thread.op !== "thread") throw new Error(JSON.stringify(thread))
+    expect(budgetUsed([thread.root, ...thread.replies])).toBeLessThanOrEqual(CHAT_READ_LIST_BYTES)
+    expect(thread.replies.at(-1)!.id).toBe("m40")
+    expect(thread.more).toBe(true)
+    expect(thread.older).toBe(thread.replies[0]!.id)
+
+    const huge = makeMockReader({
+      doorHandler: () => ({
+        status: 200,
+        body: {
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            structuredContent: {
+              messages: [
+                {
+                  id: "m7",
+                  at: "2026-12-13T00:00:00Z",
+                  from: { name: "Alice" },
+                  text: "y".repeat(CHAT_READ_LIST_BYTES * 2),
+                },
+              ],
+              more: false,
+              older: null,
+            },
+          },
+        },
+      }),
+    })
+    const single = await readHighteaChat("@xpilot/pm", { op: "room", roomId: "r-big" }, [huge.reader])
+    if (!single.ok || single.op !== "room") throw new Error(JSON.stringify(single))
+    expect(single.messages).toHaveLength(1)
+    expect(single.messages[0]!.truncated).toBe(true)
+    expect(single.messages[0]!.text).toContain(' [cut: read it whole with op "room", roomId "r-big", limit 1]\n')
+    expect(single.more).toBe(false)
+    expect(single.older).toBeNull()
+    expect(single.truncatedByTotalBudget).toBe(false)
   })
 
   // #45196 (@cto cbc433af): a post beside the read, as the seat through its own turn; Hightea decides, and says why by its code.
