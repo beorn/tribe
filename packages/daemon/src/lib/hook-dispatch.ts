@@ -11,7 +11,7 @@
  *   session-start — SessionStart hook (reads stdin JSON: session_id, cwd, ...)
  *   prompt        — UserPromptSubmit hook (reads stdin JSON: prompt, ...)
  *   session-end   — SessionEnd hook
- *   pre-compact   — PreCompact hook (its own handler, cmdPreCompact: prints the checkpoint context; @cto 22967)
+ *   pre-compact   — PreCompact hook (its own handler, cmdPreCompact: prints what a summary must carry over the cut; @cto 22967)
  *
  * Options, after the event:
  *   --vault-db <path> — the km vault the in-process recall searches, bound through recall's bindVaultDb
