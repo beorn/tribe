@@ -1434,6 +1434,7 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
   }
   const failed: string[] = []
   const queued: string[] = []
+  const held: string[] = []
   for (const seat of fleet.seats) {
     // @cto 7897d42a - the cap evicts older records; say how many ("+N earlier"), never a silent cut.
     const earlier = seat.wakeFailuresDropped > 0 ? ` (+${seat.wakeFailuresDropped} earlier)` : ""
@@ -1452,10 +1453,19 @@ export function formatDeliveryWakeHealth(env: NodeJS.ProcessEnv, now: number): s
         `    ${seat.pane}: ${seat.wakeQueued.length} queued hosted wake(s); newest ${newestQueued.rowId} at ${new Date(newestQueued.atMs).toISOString()}: ${newestQueued.cause}`,
       )
     }
+    const newestHeld = seat.wakeHeld[0]
+    if (newestHeld !== undefined) {
+      held.push(
+        `    ${seat.pane}: ${seat.wakeHeld.length} busy-refused hosted wake(s) being repeated; newest ${newestHeld.rowId} at ${new Date(newestHeld.atMs).toISOString()}: ${newestHeld.cause}`,
+      )
+    }
   }
   if (failed.length > 0) lines.push("  Failed deliveries (no turn started, or the window's read failed):", ...failed)
   if (queued.length > 0) {
     lines.push("  Queued hosted wakes (held by the host until the running turn ends; not failures):", ...queued)
+  }
+  if (held.length > 0) {
+    lines.push("  Busy-refused hosted wakes (the seat was in a turn; the adapter repeats them; not failures):", ...held)
   }
   return lines
 }
