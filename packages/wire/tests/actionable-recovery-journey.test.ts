@@ -1109,8 +1109,8 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
     const sender = await connectToDaemon(socketPath)
     try {
       await sender.call("register", {
-        name: "@cto",
-        idToken: launchToken("tailed-verdict-sender", "@cto"),
+        name: "@dev/6",
+        idToken: launchToken("tailed-verdict-sender", "@dev/6"),
         launchId: "tailed-verdict-sender",
         launchParentPid: process.pid,
         role: "member",
@@ -1158,7 +1158,7 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
       expect(tailed).not.toContain("GO variant-neutral half")
       expect(tailed).not.toContain("REVISE placement seam")
       expect(tailed).toContain("2 actionable unread")
-      for (const id of acknowledgedIds) expect(tailed).toContain(`${id} verdict from @cto`)
+      for (const id of acknowledgedIds) expect(tailed).toContain(`${id} verdict from @dev/6`)
       const after = (await callLaunchTool(reader, 601, "fetch", {})) as { attention: { actionable_unread: unknown[] } }
       expect(after.attention.actionable_unread).toEqual([])
     } finally {
@@ -1922,7 +1922,7 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
     try {
       for (const [index, persona] of personas.entries()) {
         const requestId = `shared-persona-request-${index}`
-        const replyText = `reply from ${persona}`
+        const replyText = `reply from ${persona}. Checked: the request · Assumed: nothing`
         await requester.call("tribe.send", {
           to: persona,
           message: `request for ${persona}`,
