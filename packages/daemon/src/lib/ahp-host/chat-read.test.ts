@@ -526,7 +526,9 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       }
       // First message truncated from the end, saying how to read it whole
       expect(roomRes.messages[0]!.truncated).toBe(true)
-      expect(roomRes.messages[0]!.text).toContain(" [cut: read it with limit 1 for the whole message]\n")
+      expect(roomRes.messages[0]!.text).toContain(
+        ' [cut: read it whole with op "room", roomId "r-xpilot", before "m2", limit 1]\n',
+      )
       const inner0 = roomRes.messages[0]!.text.slice(
         UNTRUSTED_MESSAGE_OPEN.length + 1,
         -(UNTRUSTED_MESSAGE_CLOSE.length + 1),
@@ -558,6 +560,68 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
     expect(JSON.stringify(roomRes)).not.toContain(mock.token)
     expect(JSON.stringify(threadRes)).not.toContain(mock.token)
     expect(mock.logs.join("\n")).not.toContain(mock.token)
+  })
+
+  // #45850: a cut message names the exact call that returns it whole, and that call is one this read supports.
+  it("names the call that reads a cut message whole, in a room and in a thread", async () => {
+    const longBody = "B".repeat(CHAT_READ_MAX_MESSAGE_BYTES + 200)
+    const at = "2026-12-13T00:00:00Z"
+    const door = (value: unknown) => ({
+      status: 200,
+      body: { jsonrpc: "2.0", id: 1, result: { structuredContent: value } },
+    })
+    const mock = makeMockReader({
+      doorHandler: (toolName, args) => {
+        if (toolName === "room_read") {
+          if (typeof args.before === "string") {
+            return door({
+              messages: [{ id: "m0", at, from: { name: "Alice" }, text: longBody }],
+              more: true,
+              older: "m0",
+            })
+          }
+          return door({
+            messages: [
+              { id: "m1", at, from: { name: "Alice" }, text: longBody },
+              { id: "m2", at, from: { name: "Bob" }, text: "short" },
+            ],
+            more: true,
+            older: "m2",
+          })
+        }
+        return door({
+          root: { id: "t1", at, from: { name: "Alice" }, text: "root" },
+          replies: [
+            { id: "r1", at, from: { name: "Bob" }, text: "short reply" },
+            { id: "r2", at, from: { name: "Bob" }, text: longBody },
+          ],
+          more: false,
+          older: null,
+        })
+      },
+    })
+
+    const newest = await readHighteaChat("@xpilot/pm", { op: "room", roomId: "r-1" }, [mock.reader])
+    expect(newest.ok && newest.op === "room").toBe(true)
+    if (newest.ok && newest.op === "room") {
+      expect(newest.messages[0]!.truncated).toBe(true)
+      expect(newest.messages[0]!.text).toContain('op "room", roomId "r-1", before "m2", limit 1')
+      expect(newest.messages[1]!.text).not.toContain("[cut")
+    }
+
+    // The oldest message of a paged read is named by the cursor the caller paged with, not by a neighbour it cannot see.
+    const paged = await readHighteaChat("@xpilot/pm", { op: "room", roomId: "r-1", before: "m9" }, [mock.reader])
+    expect(paged.ok && paged.op === "room" && paged.messages[0]!.text).toContain('before "m9", limit 1')
+
+    const thread = await readHighteaChat("@xpilot/pm", { op: "thread", roomId: "r-1", messageId: "t1" }, [
+      mock.reader,
+    ])
+    expect(thread.ok && thread.op === "thread").toBe(true)
+    if (thread.ok && thread.op === "thread") {
+      expect(thread.replies[1]!.truncated).toBe(true)
+      expect(thread.replies[1]!.text).toContain('op "thread", roomId "r-1", messageId "t1", limit 1')
+      expect(thread.root.text).not.toContain("[cut")
+    }
   })
 
   // #45196 (@cto cbc433af): a post beside the read, as the seat through its own turn; Hightea decides, and says why by its code.
