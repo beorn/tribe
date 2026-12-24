@@ -190,12 +190,12 @@ afterEach(async () => {
 /** The worker asks the peer, and the peer's answer is written to the worker's socket. */
 async function answered(type: "response" | "verdict"): Promise<string> {
   const ask = await h.tool<{ id: string }>("conn-@dev/5", "tribe.send", {
-    to: "@cto",
+    to: "@dev/6",
     message: "may I build this?",
     summary: "question",
     type: "request",
   })
-  const answer = await h.tool<{ id: string }>("conn-@cto", "tribe.send", {
+  const answer = await h.tool<{ id: string }>("conn-@dev/6", "tribe.send", {
     to: "@dev/5",
     message: "yes, build it",
     summary: "answer",
@@ -210,11 +210,11 @@ describe("an answer is read on write only where the connection shows its text (#
   for (const type of ["response", "verdict"] as const) {
     it(`a ${type} to a push connection that declares nothing stays unread until the agent fetches it`, async () => {
       await h.register("@dev/5")
-      await h.register("@cto")
+      await h.register("@dev/6")
       const id = await answered(type)
       expect(await h.unread("@dev/5")).toContain(id)
 
-      await h.tool("conn-@dev/5", "tribe.send", { to: "@cto", message: "working", summary: "working", type: "notify" })
+      await h.tool("conn-@dev/5", "tribe.send", { to: "@dev/6", message: "working", summary: "working", type: "notify" })
       h.endTurn("@dev/5")
       expect(await h.unread("@dev/5")).toContain(id)
 
@@ -229,14 +229,14 @@ describe("an answer is read on write only where the connection shows its text (#
 
     it(`a ${type} to a connection that declares it shows text is read by the write`, async () => {
       await h.register("@dev/5", { showsText: true })
-      await h.register("@cto")
+      await h.register("@dev/6")
       expect(await h.unread("@dev/5")).not.toContain(await answered(type))
     })
   }
 
   it("health holds it for the inline grace, then counts it as written and not fetched", async () => {
     await h.register("@dev/5")
-    await h.register("@cto")
+    await h.register("@dev/6")
     await answered("response")
     const running = h.inboxLag("@dev/5", Date.now())
     expect([running.actionable_rows, running.actionable_held_rows]).toEqual([0, 1])
@@ -247,7 +247,7 @@ describe("an answer is read on write only where the connection shows its text (#
 
   it("health still names an answer that was never written to the connection", async () => {
     await h.register("@dev/5")
-    await h.register("@cto")
+    await h.register("@dev/6")
     await answered("response")
     h.db.run("UPDATE sessions SET last_delivered_seq = 0 WHERE name = '@dev/5'")
     const lag = h.inboxLag("@dev/5", Date.now() + 3_600_000)
