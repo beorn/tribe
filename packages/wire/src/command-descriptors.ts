@@ -1017,7 +1017,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           fresh: {
             type: "boolean",
             description:
-              "#43526: recompute cadence's journal-only half (response latency, open balls, 7d growth, optional SLA) and the fleet-wide unread count instead of serving the in-process memo, which is at most 60 s old. inbox_lag is always live.",
+              "Also compute cadence's response latency, open balls, 7d growth and optional SLA, which reads about 115 MB and holds up every other caller for seconds, and recount fleet-wide unread instead of serving the in-process memo (at most 60 s old). inbox_lag is always live.",
           },
         },
       },
@@ -1076,7 +1076,7 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           cadence: {
             type: "object",
             description:
-              "24h response latency, open balls, cursor lag and database growth, each with as_of_ms. cadence_computed_at/cadence_age_ms name the age of the journal-only half (memoized in-process for at most 60 s; fresh:true bypasses); inbox_lag_live says inbox_lag is projected at as_of_ms on every read. inbox_lag rows include last_non_event_send_at_ms (latest current messages-table send by exact name excluding events; null for absence, zero observed; archive excluded). Optional inbox_lag_excluded names known service principals with reason service-never-read; these are excluded from lag and warnings until a canonical READ is observed.",
+              "Cursor lag. 24h response latency, open balls and database growth, each with as_of_ms, only with fresh:true; without it not_computed names them. inbox_lag_live says inbox_lag is projected at as_of_ms on every read. inbox_lag rows include last_non_event_send_at_ms (latest current messages-table send by exact name excluding events; null for absence, zero observed; archive excluded). Optional inbox_lag_excluded names known service principals with reason service-never-read; these are excluded from lag and warnings until a canonical READ is observed.",
             additionalProperties: true,
           },
           identity: {

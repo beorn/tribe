@@ -3573,7 +3573,7 @@ export function registerReadCommands(
     .option("--full", "Capture full diagnostics (the default human view); combine with --json for machine output")
     .option(
       "--fresh",
-      "Recompute cadence's journal-only half and the fleet-wide unread count instead of serving the in-process memo (at most 60 s old)",
+      "Also compute answer times, open balls and store growth (reads about 115 MB; every other caller waits), and recount unread",
     )
     .action((opts: { json?: boolean; full?: boolean; fresh?: boolean }) => cmdHealth(opts))
 

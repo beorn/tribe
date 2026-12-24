@@ -4,7 +4,7 @@
  * from a pull seat that is working.
  * @level l1
  * @consumer inboxLagProjection (cli_health / tribe.health cadence.inbox_lag)
- * @testonly none: real SQLite, real session rows, real createHealthCadenceMemo().project()
+ * @testonly none: real SQLite, real session rows, real projectLiveHealthCadence()
  */
 import type { Database } from "bun:sqlite"
 import { mkdtempSync, realpathSync } from "node:fs"
@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import { createTribeContext, type TribeContext } from "./context.ts"
 import { createStatements, openDatabase } from "./database.ts"
-import { createHealthCadenceMemo } from "./health-cadence.ts"
+import { projectLiveHealthCadence } from "./health-cadence.ts"
 import { registerSession } from "./session.ts"
 
 describe("cadence.inbox_lag publishes the seat's delivery class (#45037)", () => {
@@ -47,7 +47,7 @@ describe("cadence.inbox_lag publishes the seat's delivery class (#45037)", () =>
     return ctx
   }
 
-  function lagRow(projected: ReturnType<ReturnType<typeof createHealthCadenceMemo>["project"]>, seat: string) {
+  function lagRow(projected: ReturnType<typeof projectLiveHealthCadence>, seat: string) {
     const row = projected.inbox_lag.find((entry) => entry.session === seat)
     if (row === undefined) throw new Error(`no inbox_lag row for ${seat}`)
     return row
@@ -56,11 +56,10 @@ describe("cadence.inbox_lag publishes the seat's delivery class (#45037)", () =>
   it("reads push and pull from the durable session rows", () => {
     makeSeat("sess-push", "@push-seat", "push")
     makeSeat("sess-pull", "@pull-seat", "pull")
-    const projected = createHealthCadenceMemo().project(
-      db,
-      { now: Date.now(), connectedSessionNames: ["@push-seat", "@pull-seat"] },
-      true,
-    )
+    const projected = projectLiveHealthCadence(db, {
+      now: Date.now(),
+      connectedSessionNames: ["@push-seat", "@pull-seat"],
+    })
     expect(lagRow(projected, "@push-seat").delivery).toBe("push")
     expect(lagRow(projected, "@pull-seat").delivery).toBe("pull")
   })
@@ -68,11 +67,7 @@ describe("cadence.inbox_lag publishes the seat's delivery class (#45037)", () =>
   it("never invents pull for a value outside the class", () => {
     makeSeat("sess-legacy", "@legacy-seat", "push")
     db.prepare("UPDATE sessions SET delivery = 'legacy' WHERE name = ?").run("@legacy-seat")
-    const projected = createHealthCadenceMemo().project(
-      db,
-      { now: Date.now(), connectedSessionNames: ["@legacy-seat"] },
-      true,
-    )
+    const projected = projectLiveHealthCadence(db, { now: Date.now(), connectedSessionNames: ["@legacy-seat"] })
     expect(lagRow(projected, "@legacy-seat").delivery).toBe("push")
   })
 })
