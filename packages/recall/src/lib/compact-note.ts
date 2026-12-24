@@ -4,6 +4,7 @@ export const COMPACT_NOTE_MAX = 3_000
 /** One message of the agent, as the journal returns it; only these fields count here. */
 export interface SentMessage {
   readonly id: string
+  readonly type?: string
   readonly to?: string | null
   readonly ts: string
   readonly ref?: string | null
@@ -23,7 +24,7 @@ const CARRY = `Carry these over word for word. Everything else can be read again
 - What you tried that failed, and why.
 Leave out what a command prints again (commits, file lists, finished work) and the way you got here.`
 
-const TAKING = /^\s*TAKING\b[:\s]*(?:[0-9a-f][0-9a-f-]{5,35}\s*·\s*)?(?:owner\s+\S+\s*·\s*)?/u
+const TAKING = /^\s*TAKING\b[:\s]*(?:[\w-]{6,40}\s*·\s*)?(?:owner\s+\S+\s*·\s*)?/u
 
 /** The longest row of each list: enough to know what is meant, short enough that all of them fit. */
 const PROMISE_ROW = 100
@@ -34,28 +35,42 @@ const clip = (text: string, max: number): string => {
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`
 }
 
-const DUE = /\b(?:ETA|by)\s+(?:[A-Z][a-z]{2}\s+)?(?:([A-Z][a-z]{2}\s+\d{1,2})(?:,?\s+\d{4})?,?\s+)?(\d{1,2}:\d{2})/u
-const HALF_A_YEAR = 182 * 24 * 60 * 60 * 1000
+const DUE = /\b(?:ETA|by)\b([^·\n]{0,30}?)\b(\d{1,2}:\d{2})/u
+const HOUR = 60 * 60 * 1000
 
-/** When a promise is due by its own words: the day it was sent, unless it names one; NaN when it names no time. */
+/** When a promise is due by its own words, NaN when it names no time. Without a date it is the next such time. */
 function dueOf(said: string, sent: Date): number {
-  const [, day, time] = DUE.exec(said) ?? []
+  const [, words = "", time] = DUE.exec(said) ?? []
   if (time === undefined) return Number.NaN
-  const inYear = (year: number): number => Date.parse(`${day ? `${day} ${year}` : sent.toDateString()} ${time}`)
-  const due = inYear(sent.getFullYear())
-  return due < sent.getTime() - HALF_A_YEAR ? inYear(sent.getFullYear() + 1) : due
+  const date = /\b[A-Z][a-z]{2}\s+\d{1,2}\b/u.exec(words)?.[0]
+  if (date !== undefined) {
+    const inYear = (year: number): number => Date.parse(`${date} ${year} ${time}`)
+    const due = inYear(sent.getFullYear())
+    return due < sent.getTime() - 182 * 24 * HOUR ? inYear(sent.getFullYear() + 1) : due
+  }
+  const weekday = /\b(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)\b/u.exec(words)?.[0] ?? ""
+  for (let days = 0; days < 8; days += 1) {
+    const on = new Date(sent.getTime() + days * 24 * HOUR).toDateString()
+    const due = Date.parse(`${on} ${time}`)
+    if (on.startsWith(weekday) && due > sent.getTime() - HOUR) return due
+  }
+  return Number.NaN
 }
 
 /**
- * Each TAKING that no later message of the agent answers; a second TAKING replaces the first. What is due next comes
- * first; what is past comes last, newest first, because most of that was delivered without naming its request.
+ * Each TAKING that no later message of the agent answers. A second one replaces the first, and so does a status that
+ * names a new time; any other status only tells how it goes. What is due next comes first; what is past comes last,
+ * newest first, because most of that was delivered without naming its request.
  */
 export function openPromises(sent: readonly SentMessage[], now: number): string[] {
   const open = new Map<string, { readonly due: number; readonly line: string }>()
   for (const message of sent.toSorted((a, b) => a.ts.localeCompare(b.ts))) {
     const about = [message.reply, message.ref].filter((id) => typeof id === "string")
+    const texts = [message.content, message.summary].filter((text) => typeof text === "string")
+    const update = message.type === "status" && about.some((id) => open.has(id))
+    const said = texts.find((text) => TAKING.test(text)) ?? (update ? texts.find((text) => DUE.test(text)) : undefined)
+    if (update && !said) continue
     for (const id of about) open.delete(id)
-    const said = [message.content, message.summary].find((text) => TAKING.test(text ?? ""))
     if (!said) continue
     const due = dueOf(said, new Date(message.ts)),
       past = due < now ? "past: " : ""

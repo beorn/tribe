@@ -28,6 +28,22 @@ const messages = [
   sent("m4", "Dec 23", { reply: "d2a1", summary: "TAKING: both scripts by 15:25 PST", content: "Yes, please adapt." }),
   sent("m5", "Dec 24", { ref: "a439", content: "PASS" }),
 ]
+/** Sent at 23:50, so "ETA 02:22" is the next day; a status changes a promise only when it names a time. */
+const lateAt = { to: "@ops", ts: new Date("Dec 23 2026 23:50").toISOString() }
+const late = [
+  sent("n1", "Dec 23", {
+    ...lateAt,
+    reply: "f00d",
+    content: "TAKING hab-page-f00d · owner @dev/7 · ETA 02:22 PST · disk",
+  }),
+  sent("n2", "Dec 23", {
+    ...lateAt,
+    reply: "beef",
+    content: "TAKING beef0123 · owner @dev/7 · ETA Tue 01:00 PST · todo page",
+  }),
+  sent("n3", "Dec 24", { type: "status", ref: "f00d", content: "Halfway, no new files since." }),
+  sent("n4", "Dec 24", { type: "status", ref: "beef", content: "Not before the test: ETA now Wed Dec 30, 09:00 PST" }),
+]
 
 let dir: string
 let daemon: Server
@@ -71,6 +87,11 @@ it("keeps a promise until a later message of the agent names its request; the on
     "to @chief, ETA Mon Jan 4, 12:00 PST · pages",
     "past: to @chief, both scripts by 15:25 PST",
   ])
+  expect(openPromises(late.slice(0, 3), NOW)).toEqual([
+    "to @ops, ETA 02:22 PST · disk",
+    "to @ops, ETA Tue 01:00 PST · page",
+  ])
+  expect(openPromises(late, NOW)[1]).toBe("to @chief, Not before the test: ETA now Wed Dec 30, 09:00 PST")
 })
 
 it("stays short however much there is, and says how much it left out", () => {
