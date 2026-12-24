@@ -904,6 +904,46 @@ describe("recall search output", () => {
       }
     })
 
+    test("a document that says it is superseded shows its own words for that, and one that only mentions it doesn't", async () => {
+      const field = "---\nstatus: superseded\nsuperseded-by: ADR-0003\n---\nkappaneedle"
+      const quote = "# Older\n\n> **Superseded by [the plan](plan.md).** Kept.\n\nkappaneedle"
+      seedDocument("/repo", "docs/old.md", "Old", field)
+      seedDocument("/repo", "docs/older.md", "Older", quote)
+      seedDocument("/repo", "docs/plan.md", "The plan", "kappaneedle: the old table is\nsuperseded by this one.")
+
+      await cmdSearch("kappaneedle", {})
+
+      const output = callsText(logSpy)
+      expect(output).toContain("/repo/docs/old.md · superseded · superseded-by: ADR-0003")
+      expect(output).toContain("/repo/docs/older.md · Superseded by the plan (plan.md). Kept.")
+      expect(output).toMatch(/\/repo\/docs\/plan\.md$/m)
+    })
+
+    test.each([
+      [{ since: "1w" }, "Searched: documents, conversations (-s 1w); every folder. Left out: issues."],
+      [
+        { include: "m", project: "*hightea*" },
+        'Searched: conversations (last 30d); folders with "hightea" in their path. Left out: issues, documents.',
+      ],
+      [{ include: "d" }, "Searched: documents; every folder. Left out: issues, conversations."],
+      [{ raw: true }, "Searched: issues, documents, conversations (last 30d); every folder."],
+    ])("an answer without hits says where it looked and what it left out, %o", async (options, searched) => {
+      const dir = mkdtempSync(join(tmpdir(), "tribe-searched-where-"))
+      try {
+        await seedVaultDb(join(dir, "index.db"), "something else")
+        bindVaultDb(join(dir, "index.db"))
+
+        await cmdSearch("lambdaneedle", { ...options, refresh: false })
+        expect(callsText(logSpy)).toContain(searched)
+
+        logSpy.mockClear()
+        await cmdSearch("lambdaneedle", { ...options, refresh: false, json: true })
+        expect(jsonStdout<{ searched: string }>(logSpy).searched).toBe(searched)
+      } finally {
+        safeRemoveSync(dir, { within: tmpdir() })
+      }
+    })
+
     test("the excerpt is the passage with the most different words, and a short word isn't found inside a longer one", async () => {
       const filler = "filler ".repeat(60)
       const passage = "deltaneedle agent ag epsilonneedle"
