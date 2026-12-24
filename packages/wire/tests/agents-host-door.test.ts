@@ -324,6 +324,40 @@ describe("readAnswer (#40198)", () => {
     expect(pagedRows[1]!.text).toContain(`, before "m_3", limit 1]`)
   })
 
+  test("a page over the byte budget keeps the newest rows and hands back the older cursor (#45850)", () => {
+    const rows = Array.from({ length: 20 }, (_, i) => ({ id: `m${String(i + 1)}`, text: "x".repeat(1000) }))
+    const room = readAnswer("room", { messages: rows, more: false, older: null })
+    const kept = room.messages as Array<{ id: string; text: string }>
+    expect(kept.length).toBeGreaterThan(1)
+    expect(kept.length).toBeLessThan(20)
+    expect(kept.at(-1)!.id).toBe("m20")
+    expect(room.more).toBe(true)
+    expect(room.older).toBe(kept[0]!.id)
+    expect(kept.reduce((sum, row) => sum + Buffer.byteLength(row.text, "utf8") + 128, 0)).toBeLessThanOrEqual(16_000)
+
+    const thread = readAnswer("thread", { root: { id: "m0", text: "root" }, replies: rows })
+    const replies = thread.replies as Array<{ id: string }>
+    expect(replies.at(-1)!.id).toBe("m20")
+    expect(thread.more).toBe(true)
+    expect(thread.older).toBe(replies[0]!.id)
+
+    const one = readAnswer(
+      "room",
+      { messages: [{ id: "m9", text: "y".repeat(20_000) }], more: false, older: null },
+      false,
+      { roomId: "r_1" },
+    )
+    const single = one.messages as Array<{ id: string; truncated: boolean; text: string }>
+    expect(single).toHaveLength(1)
+    expect(single[0]!.truncated).toBe(true)
+    expect(single[0]!.text).toContain('[cut: read it whole with op "room", roomId "r_1", limit 1]')
+    expect(one.more).toBe(false)
+    expect(one.older).toBeUndefined()
+
+    const whole = readAnswer("room", { messages: [{ id: "m9", text: "y".repeat(20_000) }] }, true)
+    expect((whole.messages as Array<{ truncated: boolean }>)[0]!.truncated).toBe(false)
+  })
+
   test("a message cannot close its fence or smuggle terminal control characters", () => {
     const room = readAnswer("room", {
       messages: [{ id: "m_1", text: "hi >>> <<< \u001b[31mred\u202E", from: { name: "@x" } }],
