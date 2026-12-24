@@ -202,13 +202,32 @@ export function unprovenSuffix(provenance: IndexProvenance, freshness?: IndexPro
   return ` — UNPROVEN (${provenance} index${judged})`
 }
 
-function recallJsonEnvelope(result: RecallResult): Omit<RecallResult, "results"> & {
-  results: RecallSearchResult[] | null
-} {
-  if (result.provenance !== "complete" && result.provenance !== "snapshot" && result.results.length === 0) {
-    return { ...result, results: null }
-  }
-  return result
+function recallJsonEnvelope(
+  result: RecallResult,
+  searched: string,
+): Omit<RecallResult, "results"> & { results: RecallSearchResult[] | null; searched?: string } {
+  if (result.results.length > 0) return result
+  const proven = result.provenance === "complete" || result.provenance === "snapshot"
+  return { ...result, results: proven ? [] : null, searched }
+}
+
+function searchedWhere(
+  types: readonly ContentType[],
+  { since, project }: { since: string | undefined; project: string | undefined },
+): string {
+  const names: Partial<Record<ContentType, string>> = { bead: "issues", doc: "documents", message: "conversations" }
+  const window = since === undefined ? "last 30d" : `-s ${since}`
+  const looked = types.map((type) => (type === "message" ? `conversations (${window})` : (names[type] ?? type)))
+  const leftOut = Object.entries(names).flatMap(([type, name]) => (types.includes(type as ContentType) ? [] : [name]))
+  const folders = project === undefined ? "every folder" : `folders with "${project}" in their path`
+  return `Searched: ${looked.join(", ")}; ${folders}.${leftOut.length === 0 ? "" : ` Left out: ${leftOut.join(", ")}.`}`
+}
+
+function searchedByRecall({ vaultDb, since, projectFilter }: RecallOptions): string {
+  return searchedWhere([...(vaultDb == null ? [] : (["bead"] as const)), "doc", "message"], {
+    since,
+    project: projectFilter,
+  })
 }
 
 /** Search coverage and index freshness are separate: a cut remains useful but partial. */
@@ -398,7 +417,7 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     process.exitCode = 0
   }
   reportSearchSkips(result, json)
-  await formatRecallOutput(result, { json })
+  await formatRecallOutput(result, { json, searched: searchedByRecall(recallOpts) })
   // A timed-out query model may still be loading natively, and agents wait for the process, not the output: once the
   // output is flushed, a degraded leg ends the process (CTO 0edff0e3 fix 2).
   if (result.vaultSemantic?.state === "degraded") {
@@ -485,6 +504,7 @@ async function runAgentSearch(query: string, options: SearchOptions, base: Recal
   }
 
   const result = await recallAgent(query, agentOpts)
+  const searched = searchedByRecall(base)
   reportSearchSkips(result, options.json)
 
   // The CLI's own verdict names its root and window on the result it prints, so a
@@ -504,14 +524,14 @@ async function runAgentSearch(query: string, options: SearchOptions, base: Recal
   // of the documented 3 (degraded-but-useful).
   // @i/20-search-and-memory/agent-mode-skips-exit-3
   if (result.synthesisFailure) {
-    await formatRecallOutput(result, { json: options.json })
+    await formatRecallOutput(result, { json: options.json, searched })
     return
   }
 
   requireSynthesizedAnswer(result)
 
   if (options.json) {
-    console.log(JSON.stringify(recallJsonEnvelope(result), null, 2))
+    console.log(JSON.stringify(recallJsonEnvelope(result, searched), null, 2))
     return
   }
 
@@ -532,7 +552,7 @@ async function runAgentSearch(query: string, options: SearchOptions, base: Recal
   }
 
   // Reuse the standard output formatter for the final answer.
-  await formatRecallOutput(result, { json: false })
+  await formatRecallOutput(result, { json: false, searched })
 
   // Surface the synth path explicitly after the answer — users should know
   // whether the answer was short-circuited after round 1 or cost 2 synth
@@ -720,7 +740,7 @@ async function formatRecallCost(result: RecallResult): Promise<string | undefine
   }
 }
 
-async function formatRecallOutput(result: RecallResult, options: { json?: boolean }): Promise<void> {
+async function formatRecallOutput(result: RecallResult, options: { json?: boolean; searched: string }): Promise<void> {
   const costText = options.json ? undefined : await formatRecallCost(result)
   // Check FIRST, before requireSynthesizedAnswer would throw a generic
   // "no synthesized answer" error that discards the rich diagnostic report
@@ -735,7 +755,7 @@ async function formatRecallOutput(result: RecallResult, options: { json?: boolea
   requireSynthesizedAnswer(result)
 
   if (options.json) {
-    console.log(JSON.stringify(recallJsonEnvelope(result), null, 2))
+    console.log(JSON.stringify(recallJsonEnvelope(result, options.searched), null, 2))
     return
   }
 
@@ -753,6 +773,7 @@ async function formatRecallOutput(result: RecallResult, options: { json?: boolea
     } else {
       console.log(`0 results${unprovenSuffix(result.provenance, result.provenanceDetail)} for "${result.query}"`)
     }
+    console.log(options.searched)
     if (result.query.trim().length > 0) {
       const probeToken = literalRawProbeTokens(result.query)[0] ?? result.query.split(/\s+/)[0]
       console.log(
@@ -846,11 +867,15 @@ function formatRawRecallResults(result: RecallResult): void {
  * silent-failure variant: real, unsummarized results sitting behind a
  * green exit code nobody double-checks.
  */
-function renderSynthesisFailure(result: RecallResult, diag: SynthesisDiagnostics, options: { json?: boolean }): void {
+function renderSynthesisFailure(
+  result: RecallResult,
+  diag: SynthesisDiagnostics,
+  options: { json?: boolean; searched: string },
+): void {
   process.exitCode = 3
 
   if (options.json) {
-    console.log(JSON.stringify(recallJsonEnvelope(result), null, 2))
+    console.log(JSON.stringify(recallJsonEnvelope(result, options.searched), null, 2))
     return
   }
 
@@ -1225,6 +1250,12 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
   const vaultMatches: VaultMatch[] = vault?.matches ?? []
 
   const total = messageResults.total + contentResults.total + vaultMatches.length
+  const looked: ContentType[] = [
+    ...(vault === null || vaultDb === null ? [] : (["bead"] as const)),
+    ...(searchContent ? (contentTypes ?? (["doc"] as const)).filter((type) => type !== "bead") : []),
+    ...(searchMessages ? (["message"] as const) : []),
+  ]
+  const searched = searchedWhere(looked, { since, project })
   const duration = Date.now() - startTime
   const sessionTitles = candidates.titles
 
@@ -1303,6 +1334,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
           total: unprovenEmpty ? null : total,
           durationMs: duration,
           results: unprovenEmpty ? null : allResults,
+          ...(total === 0 ? { searched } : {}),
           ...(messageResults.capped ? { skipped: [messageResults.capped] } : {}),
           ...(vault !== null && vaultDb !== null
             ? {
@@ -1338,6 +1370,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
     } else {
       console.log(`0 matches${unprovenSuffix(provenance, provenanceDetail)}${queryPart} (searched in ${duration}ms)`)
     }
+    console.log(searched)
     if (provenance === "partial") process.exitCode = 3
     closeDb()
     return

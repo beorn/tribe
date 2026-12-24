@@ -1291,6 +1291,8 @@ export interface DocumentHit {
   /** Absent for a Telegram line: it is no file, and its title names its number and day. */
   path?: string
   title: string
+  /** Set when the document says it no longer holds, in its own words: "superseded by ADR-012". */
+  state?: string
   /** The date the document names itself. Its time on disk only says when somebody last wrote the folder. */
   changed?: string
   snippet: string
@@ -1341,6 +1343,7 @@ export function documentSearch(db: Database, match: string, limit: number): Docu
     return {
       path: file === undefined ? undefined : path.join(project, file),
       title: described?.replaceAll('\\"', '"') ?? title ?? key,
+      state: supersededInItsOwnWords(top),
       changed: dateNamedBy(key, top),
       snippet: contentSnippet(content, match, 24),
       rank,
@@ -1356,6 +1359,16 @@ function documentPlace(source: string): { key: string; file?: string } {
   const answers: Record<string, string | undefined> = OPERATOR_ANSWER_FOLDERS
   const folder = kind === "operator-answers" ? answers[name] : folders[kind ?? ""]
   return { key, file: folder === undefined ? key : path.join(folder, name) }
+}
+
+function supersededInItsOwnWords(top: string): string | undefined {
+  const lines = top.split("\n").map((line) => line.replace(/^[\s>*_-]+/, ""))
+  const said = lines.filter((line, i) => {
+    const opensParagraph = !lines[i - 1]
+    return /^(?:status\W+superseded|superseded[-_]by)\b/i.test(line) || (opensParagraph && /^superseded\b/i.test(line))
+  })
+  const words = said.map((line) => line.replace(/^status\W+/i, "").replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, "$1 ($2)"))
+  return words.join(" · ").replace(/[*`"]+/g, "").slice(0, 160).trim() || undefined
 }
 
 function dateNamedBy(file: string, top: string): string | undefined {
