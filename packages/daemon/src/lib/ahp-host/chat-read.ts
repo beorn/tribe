@@ -21,7 +21,8 @@ import { doorCode, readAnswer, type ReplyFetch } from "./reply-poster.ts"
 export const CHAT_READ_DEFAULT_LIMIT = 20
 export const CHAT_READ_MAX_LIMIT = 50
 export const CHAT_READ_MAX_MESSAGE_BYTES = 2 * 1024
-export const CHAT_READ_MAX_TOTAL_BYTES = 32 * 1024
+/** #45850 (@cto 41234922): one page holds what fits in LIST_READ_BYTES; older messages come with the cursor. */
+export const CHAT_READ_LIST_BYTES = 16_000
 export const CHAT_READ_TIMEOUT_MS = 10_000
 
 /** Per-message untrusted-content fence (@cto ec92988d condition 3: on EVERY message, not once per answer). */
@@ -210,24 +211,28 @@ function extractToolPayload(
   return { ok: false, detail: "the Hightea MCP tool result held neither structuredContent nor JSON text" }
 }
 
-/** Bound total serialized message bytes from the end of the page, keeping newest messages intact or capped. */
-function capMessagesByTotalBudget(
+type CappedPage = Readonly<{
+  kept: readonly ChatReadMessageItem[]
+  cut: boolean
+  olderId: string | null
+}>
+
+function capPageByBytes(
   messages: readonly ChatReadMessageItem[],
-  maxTotalBytes: number = CHAT_READ_MAX_TOTAL_BYTES,
-): { readonly kept: readonly ChatReadMessageItem[]; readonly truncatedByTotalBudget: boolean } {
-  const kept: ChatReadMessageItem[] = []
-  let used = 0
-  let truncatedByTotalBudget = false
-  for (const msg of messages) {
-    const size = Buffer.byteLength(msg.text, "utf8") + 128
-    if (used + size > maxTotalBytes && kept.length > 0) {
-      truncatedByTotalBudget = true
-      break
-    }
-    kept.push(msg)
+  startBytes = 0,
+  maxTotalBytes: number = CHAT_READ_LIST_BYTES,
+): CappedPage {
+  let used = startBytes
+  let first = messages.length
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const size = Buffer.byteLength(messages[index]!.text, "utf8") + 128
+    if (index < messages.length - 1 && used + size > maxTotalBytes) break
     used += size
+    first = index
   }
-  return { kept, truncatedByTotalBudget }
+  const kept = messages.slice(first)
+  const cut = first > 0
+  return { kept, cut, olderId: cut ? (kept[0]?.id ?? null) : null }
 }
 
 type DoorCallOutcome =
@@ -526,7 +531,7 @@ export async function readHighteaChat(
       if (typeof msg === "string") return refused("AHP_CHAT_READ_UNREADABLE", msg)
       formatted.push(msg)
     }
-    const { kept, truncatedByTotalBudget } = capMessagesByTotalBudget(formatted)
+    const page = capPageByBytes(formatted)
     return {
       ok: true,
       op: "room",
@@ -535,11 +540,11 @@ export async function readHighteaChat(
       seat: caller,
       memberId,
       roomId,
-      messages: kept,
-      more: payload.more === true,
-      older: typeof payload.older === "string" ? payload.older : null,
-      truncatedByTotalBudget,
-      summary: `${String(kept.length)} message(s) in room ${roomId} of team ${reader.label} (${reader.workspaceId})`,
+      messages: page.kept,
+      more: payload.more === true || page.cut,
+      older: page.cut ? page.olderId : typeof payload.older === "string" ? payload.older : null,
+      truncatedByTotalBudget: page.cut,
+      summary: `${String(page.kept.length)} message(s) in room ${roomId} of team ${reader.label} (${reader.workspaceId})`,
     }
   }
 
@@ -575,7 +580,7 @@ export async function readHighteaChat(
     if (typeof reply === "string") return refused("AHP_CHAT_READ_UNREADABLE", reply)
     replies.push(reply)
   }
-  const { kept, truncatedByTotalBudget } = capMessagesByTotalBudget(replies)
+  const page = capPageByBytes(replies, Buffer.byteLength(root.text, "utf8") + 128)
   return {
     ok: true,
     op: "thread",
@@ -586,11 +591,11 @@ export async function readHighteaChat(
     roomId,
     messageId,
     root,
-    replies: kept,
-    more: payload.more === true,
-    older: typeof payload.older === "string" ? payload.older : null,
-    truncatedByTotalBudget,
-    summary: `root + ${String(kept.length)} reply/replies in thread ${messageId} of room ${roomId} in team ${reader.label} (${reader.workspaceId})`,
+    replies: page.kept,
+    more: payload.more === true || page.cut,
+    older: page.cut ? page.olderId : typeof payload.older === "string" ? payload.older : null,
+    truncatedByTotalBudget: page.cut,
+    summary: `root + ${String(page.kept.length)} reply/replies in thread ${messageId} of room ${roomId} in team ${reader.label} (${reader.workspaceId})`,
   }
 }
 
