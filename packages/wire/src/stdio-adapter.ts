@@ -96,6 +96,7 @@ import {
   DELIVERY_LEDGER_WINDOW_MS,
   openDeliveryLedgerWindow,
   recordDeliveryWakeFailure,
+  recordDeliveryWakeHeld,
   recordDeliveryWakeQueued,
   resumeDeliveryLedger,
   saveDeliveryLedger,
@@ -151,6 +152,18 @@ const HOSTED_WAKE_TIMEOUT_MS = 30_000
  * never counted among failed wakes.
  */
 const HOSTED_WAKE_QUEUED_EXIT = 6
+// Exit 2 with WAKE_BUSY in the run's JSON says the seat refused a wake during a turn; nothing is queued there.
+const HOSTED_WAKE_REFUSAL_EXIT = 2
+const HOSTED_WAKE_BUSY_RETRY_MS = (() => {
+  const raw = process.env.TRIBE_HOSTED_WAKE_BUSY_RETRY_MS
+  if (raw === undefined) return 30_000
+  const value = Number(raw)
+  if (Number.isFinite(value) && value > 0) return Math.floor(value)
+  log.warn?.(`TRIBE_HOSTED_WAKE_BUSY_RETRY_MS=${raw} is not a positive number; using the shipped 30000ms`)
+  return 30_000
+})()
+// 20 x 30 s must outlast ag's 8-minute steer (HOSTED_WAKE_QUEUE_ALARM_AFTER_MS); change one, re-check the other.
+const HOSTED_WAKE_BUSY_RETRIES = 20
 const hostedWakeArgv = (() => {
   const raw = process.env.TRIBE_HOSTED_WAKE_ARGV
   if (raw === undefined) return undefined
@@ -185,6 +198,7 @@ let hostedWakeInFlight: string | undefined
 // projection and the daemon's announced message id); a second turn on traffic already carried is the
 // duplicate this record exists to stop (`hostedWakePending` only holds CONCURRENT repeats).
 const hostedWoken = new Set<string>()
+const hostedWakeBusyRetries = new Map<string, number>()
 
 // #45661 - the hosted webhook wake is gone; Hab's route is the only way to wake
 // a hosted agent. A leftover TRIBE_HOSTED_WEBHOOK_* setting throws here, at
@@ -298,7 +312,7 @@ function deliverHostedWake(): void {
       [...hostedWakeArgv.slice(1), "--input", id, myName, "--", wakeReadDirective(id)],
       {
         env,
-        stdio: ["ignore", "ignore", "pipe"],
+        stdio: ["ignore", "pipe", "pipe"],
         timeout: HOSTED_WAKE_TIMEOUT_MS,
         killSignal: "SIGKILL",
         signal: proxyAc.signal,
@@ -308,18 +322,28 @@ function deliverHostedWake(): void {
     wake.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-1_024)
     })
+    let stdout = ""
+    wake.stdout?.on("data", (chunk: Buffer) => {
+      stdout = (stdout + chunk.toString()).slice(-65_536)
+    })
     wake.once("error", (error) => {
       fail(error.message)
       done()
     })
     wake.once("close", (code, signal) => {
-      if (code === HOSTED_WAKE_QUEUED_EXIT) {
+      if (code === HOSTED_WAKE_REFUSAL_EXIT && hostedWakeBusyInRunJson(stdout)) {
+        holdBusyHostedWake(id, stderr)
+      } else if (code === HOSTED_WAKE_QUEUED_EXIT) {
+        hostedWakeBusyRetries.delete(id)
         process.stderr.write(`tribe hosted wake: ${myName} message ${id} queued behind a running turn (WAKE_QUEUED)\n`)
         recordHostedWakeQueued(id, `exit 6, WAKE_QUEUED${stderr ? `: ${stderr.trim()}` : ""}`)
       } else if (code !== 0) {
+        hostedWakeBusyRetries.delete(id)
         fail(
           `exit ${String(code)}, signal ${String(signal)}, timeout ${HOSTED_WAKE_TIMEOUT_MS}ms${stderr ? `: ${stderr.trim()}` : ""}`,
         )
+      } else {
+        hostedWakeBusyRetries.delete(id)
       }
       done()
     })
@@ -327,6 +351,64 @@ function deliverHostedWake(): void {
     fail(error instanceof Error ? error.message : String(error))
     done()
   }
+}
+
+function hostedWakeRunJson(stdout: string): Record<string, unknown> | undefined {
+  const text = stdout.trim()
+  if (text === "") return undefined
+  const candidates = text.startsWith("{") ? [text] : [text.slice(text.indexOf("{")), text]
+  for (const candidate of candidates) {
+    if (candidate === "" || !candidate.startsWith("{")) continue
+    try {
+      const value: unknown = JSON.parse(candidate)
+      if (typeof value === "object" && value !== null) return value as Record<string, unknown>
+    } catch {
+      // Not the run's JSON; the next candidate (or none) decides, never a guess.
+    }
+  }
+  return undefined
+}
+
+function hostedWakeBusyInRunJson(stdout: string): boolean {
+  const run = hostedWakeRunJson(stdout)
+  if (run === undefined || run["ok"] !== false) return false
+  const error = run["error"]
+  if (typeof error !== "object" || error === null) return false
+  const refused = error as Record<string, unknown>
+  if (refused["kind"] !== "delivery-refused") return false
+  return refused["busy"] !== undefined && refused["busy"] !== null
+}
+
+function holdBusyHostedWake(id: string, stderr: string): void {
+  const tries = (hostedWakeBusyRetries.get(id) ?? 0) + 1
+  const seconds = String(HOSTED_WAKE_BUSY_RETRY_MS / 1_000)
+  if (tries > HOSTED_WAKE_BUSY_RETRIES) {
+    hostedWakeBusyRetries.delete(id)
+    process.stderr.write(
+      `tribe hosted wake: ${myName} message ${id} failed: refused busy ${String(HOSTED_WAKE_BUSY_RETRIES)} times in ${String((HOSTED_WAKE_BUSY_RETRIES * HOSTED_WAKE_BUSY_RETRY_MS) / 60_000)} min; the 8-minute steer did not land; row still unread\n`,
+    )
+    recordHostedWakeFailure(
+      id,
+      `exit 2, WAKE_BUSY: refused busy ${String(HOSTED_WAKE_BUSY_RETRIES)} times in ${String((HOSTED_WAKE_BUSY_RETRIES * HOSTED_WAKE_BUSY_RETRY_MS) / 60_000)} min; the 8-minute steer did not land; row still unread${stderr ? `: ${stderr.trim()}` : ""}`,
+    )
+    return
+  }
+  hostedWakeBusyRetries.set(id, tries)
+  process.stderr.write(
+    `tribe hosted wake: ${myName} message ${id} held by a running turn (WAKE_BUSY); repeated in ${seconds} s (try ${String(tries)})\n`,
+  )
+  recordHostedWakeHeld(
+    id,
+    `exit 2, WAKE_BUSY${stderr ? `: ${stderr.trim()}` : ""}; repeated in ${seconds} s (try ${String(tries)})`,
+  )
+  timers.setTimeout(() => repeatHostedWake(id), HOSTED_WAKE_BUSY_RETRY_MS)
+}
+
+function repeatHostedWake(id: string): void {
+  if (proxyAc.signal.aborted) return
+  if (hostedWakeInFlight === id || hostedWakePending.includes(id)) return
+  hostedWakePending.push(id)
+  deliverHostedWake()
 }
 
 // ---------------------------------------------------------------------------
@@ -1915,6 +1997,14 @@ function recordHostedWakeQueued(rowId: string, cause: string): void {
   ensureDeliveryLedger(now)
   if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
   deliveryLedgerState = recordDeliveryWakeQueued(deliveryLedgerState, { rowId, cause, atMs: now })
+  persistDeliveryLedger(now)
+}
+
+function recordHostedWakeHeld(rowId: string, cause: string): void {
+  const now = Date.now()
+  ensureDeliveryLedger(now)
+  if (deliveryLedgerFilePath === null || deliveryLedgerState === null) return
+  deliveryLedgerState = recordDeliveryWakeHeld(deliveryLedgerState, { rowId, cause, atMs: now })
   persistDeliveryLedger(now)
 }
 

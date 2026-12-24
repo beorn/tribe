@@ -72,6 +72,15 @@ export const DELIVERY_WAKE_FAILURE_CAP = 5
  */
 export type DeliveryWakeQueued = DeliveryWakeFailure
 
+/**
+ * #22687 - a hosted wake the seat REFUSED as busy: `hab run` exited 2 with
+ * WAKE_BUSY, and nothing is held at the host (unlike a queued wake, which it
+ * starts when the turn ends). The adapter repeats the same row every 30 s, so
+ * this list is the count of holds, kept apart from both queued rows and
+ * failures: a busy seat is never a broken one, and a refusal is never delivery.
+ */
+export type DeliveryWakeHeld = DeliveryWakeFailure
+
 export type DeliveryLedgerState = {
   version: typeof DELIVERY_LEDGER_VERSION
   pane: string
@@ -104,6 +113,11 @@ export type DeliveryLedgerState = {
    * apart from failures so a busy seat is not counted as a broken one.
    */
   wakeQueued?: DeliveryWakeQueued[]
+  /**
+   * #22687 - newest-first wakes the seat refused as busy and the adapter is
+   * repeating. The final give-up is a failure, so a lost wake still pages.
+   */
+  wakeHeld?: DeliveryWakeHeld[]
   coverage: DeliveryLedgerCoverage
 }
 
@@ -224,6 +238,10 @@ function parseWakeQueued(value: unknown): DeliveryWakeQueued[] {
   return parseWakeFailures(value)
 }
 
+function parseWakeHeld(value: unknown): DeliveryWakeHeld[] {
+  return parseWakeFailures(value)
+}
+
 export function recordDeliveryWakeFailure(
   state: DeliveryLedgerState,
   failure: DeliveryWakeFailure,
@@ -273,6 +291,19 @@ export function recordDeliveryWakeQueued(state: DeliveryLedgerState, queued: Del
     ...(state.wakeQueued ?? []),
   ]
   return { ...state, wakeQueued: next.slice(0, DELIVERY_WAKE_FAILURE_CAP) }
+}
+
+/**
+ * #22687 - append one wake the seat refused as busy. Same write and cap as a
+ * queued row, a different meaning: the host holds nothing, so the adapter is
+ * the one that will try again.
+ */
+export function recordDeliveryWakeHeld(state: DeliveryLedgerState, held: DeliveryWakeHeld): DeliveryLedgerState {
+  const next: DeliveryWakeHeld[] = [
+    { rowId: held.rowId, cause: held.cause, atMs: held.atMs },
+    ...(state.wakeHeld ?? []),
+  ]
+  return { ...state, wakeHeld: next.slice(0, DELIVERY_WAKE_FAILURE_CAP) }
 }
 
 /**
@@ -345,6 +376,7 @@ export function loadDeliveryLedger(path: string): DeliveryLedgerLoad {
           },
         ),
         wakeQueued: parseWakeQueued((parsed as { wakeQueued?: unknown }).wakeQueued),
+        wakeHeld: parseWakeHeld((parsed as { wakeHeld?: unknown }).wakeHeld),
         coverage: { gap, gapReason },
       },
       coverage: { gap, gapReason },
@@ -417,6 +449,7 @@ export function openDeliveryLedgerWindow(input: {
       wakeFailures: existing.wakeFailures ?? [],
       ...droppedFields(existing),
       wakeQueued: existing.wakeQueued ?? [],
+      wakeHeld: existing.wakeHeld ?? [],
       coverage: { gap: false, gapReason: "none" },
     }
   }
@@ -429,6 +462,7 @@ export function openDeliveryLedgerWindow(input: {
     pendingBallSummary: null,
     wakeFailures: [],
     wakeQueued: [],
+    wakeHeld: [],
     coverage: { gap: coverage.gap, gapReason: coverage.gapReason },
   }
 }

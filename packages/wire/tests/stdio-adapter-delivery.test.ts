@@ -1088,6 +1088,70 @@ process.exit(6);\n`,
     expect(stderr()).not.toContain(`message ${id} failed:`)
   })
 
+  // @failure 22687: a busy refusal (exit 2, WAKE_BUSY) is a hold the adapter repeats, never a failed wake.
+  it("22687: a busy refusal is held and offered again, never recorded as a failed wake", async () => {
+    const socketPath = join(tmpDir, "tribe.sock")
+    const capture = join(tmpDir, "wake-calls.jsonl")
+    const wakeScript = join(tmpDir, "wake-busy.mjs")
+    writeFileSync(
+      wakeScript,
+      `import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+const calls = process.argv[2];
+const before = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split(String.fromCharCode(10)).filter(Boolean).length : 0;
+appendFileSync(calls, JSON.stringify({ id: process.argv[4], n: before + 1 }) + String.fromCharCode(10));
+if (before === 0) {
+  console.log(JSON.stringify({ schema: 'hab-unit-run/2', ok: false, error: { kind: 'delivery-refused', message: 'busy: turn turn-1 is active; nothing was queued', busy: { turnId: 'turn-1' } } }, null, 2));
+  console.error('hab run: WAKE_BUSY: busy: turn turn-1 is active; nothing was queued');
+  process.exit(2);
+}
+console.log(JSON.stringify({ schema: 'hab-unit-run/2', ok: true, member: '@agent/test', action: 'delivered' }));
+process.exit(0);\n`,
+    )
+    const id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    const ledgerDir = join(tmpDir, "kpi")
+    daemon = await spawnFakeDaemon(socketPath, {
+      fetchAttention: {
+        actionable_unread: [{ id, type: "request", from: "@chief", to: "@agent/test", content: "private" }],
+      },
+    })
+    child = spawn(BUN_BIN, [ADAPTER, "--socket", socketPath, "--name", "@agent/test"], {
+      cwd: tmpDir,
+      env: {
+        ...fixtureEnv(),
+        ...launchEnvironment(""),
+        TRIBE_DELIVERY: "push",
+        TRIBE_NO_AUTOSTART: "1",
+        TRIBE_DELIVERY_LEDGER_DIR: ledgerDir,
+        TRIBE_HOSTED_WAKE_BUSY_RETRY_MS: "50",
+        TRIBE_HOSTED_WAKE_ARGV: JSON.stringify([BUN_BIN, wakeScript, capture]),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    const stderr = collectStderrText(child)
+    await writeJsonAndWaitForLine(child, initializePayload(1), (line) => line.id === 1)
+    writeJson(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })
+    await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
+    daemon.clients[0]?.write(makeNotification("wakeup", {}))
+    await waitForCondition(
+      () => (existsSync(capture) ? readFileSync(capture, "utf8").trim().split("\n").length >= 2 : false),
+      "the busy-refused wake offered again after its repeat interval",
+      { timeoutMs: 10_000 },
+    )
+    const calls = readFileSync(capture, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { id: string })
+    expect(calls.map((call) => call.id)).toEqual([id, id])
+    await waitForCondition(() => stderr().includes("held by a running turn (WAKE_BUSY)"), "held line on stderr")
+    const ledgerPath = deliveryLedgerPath({ pane: "@agent/test", env: { TRIBE_DELIVERY_LEDGER_DIR: ledgerDir } })
+    expect(ledgerPath).not.toBeNull()
+    const state = ledgerPath === null ? undefined : loadDeliveryLedger(ledgerPath).state
+    expect(state?.wakeHeld?.[0]).toMatchObject({ rowId: id })
+    expect(state?.wakeHeld?.[0]?.cause).toContain("WAKE_BUSY")
+    expect(state?.wakeFailures ?? []).toHaveLength(0)
+    expect(stderr()).not.toContain(`message ${id} failed:`)
+  })
+
   // @failure 45661: the hosted webhook wake is gone, but a leftover TRIBE_HOSTED_WEBHOOK_URL could be ignored at
   // launch, leaving a seat that looks configured for a route that no longer exists.
   // @level l2 @consumer real stdio adapter launch with a removed webhook setting.
