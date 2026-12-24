@@ -146,7 +146,23 @@ const refused = (code: string, message: string): Extract<ChatReadAnswer, { ok: f
   error: code === "AHP_SEAT_NOT_MAPPED" ? `${code}: ${message}. ${SEAT_NOT_MAPPED_NEXT}` : `${code}: ${message}`,
 })
 
-function formatUntrustedMessage(raw: unknown, where: string, maxBytes: number): ChatReadMessageItem | string {
+/**
+ * #45850: a cut message names the call that returns it whole. `limit 1` lifts the per-message cap for the one message
+ * returned, and `before` names the message just after the wanted one, which is how a room or thread read points at one
+ * message of its own. The note is budgeted like any other text, so the cut still fits `maxBytes`.
+ */
+function wholeMessageNote(op: "room" | "thread", roomId: string, newerId: string | undefined, rootId?: string): string {
+  const thread = op === "thread" ? `, messageId ${JSON.stringify(rootId ?? "")}` : ""
+  const before = newerId === undefined ? "" : `, before ${JSON.stringify(newerId)}`
+  return ` [cut: read it whole with op "${op}", roomId ${JSON.stringify(roomId)}${thread}${before}, limit 1]`
+}
+
+function formatUntrustedMessage(
+  raw: unknown,
+  where: string,
+  maxBytes: number,
+  cutNote?: string,
+): ChatReadMessageItem | string {
   if (!isRecord(raw)) return `${where} is not an object`
   const from = raw.from
   if (
@@ -164,7 +180,7 @@ function formatUntrustedMessage(raw: unknown, where: string, maxBytes: number): 
     body = `${body} [+${String(raw.attachments.length)} file${raw.attachments.length === 1 ? "" : "s"}]`
   }
   const cleaned = cleanUntrustedText(body)
-  const cut = truncateUtf8FromEnd(cleaned, maxBytes)
+  const cut = truncateUtf8FromEnd(cleaned, maxBytes, cutNote)
   const author = cleanUntrustedText(from.name).replace(/\n+/gu, " ").trim()
   return {
     id: raw.id,
@@ -502,8 +518,16 @@ export async function readHighteaChat(
       )
     }
     const formatted: ChatReadMessageItem[] = []
-    for (const [index, rawMsg] of (payload.messages as unknown[]).entries()) {
-      const msg = formatUntrustedMessage(rawMsg, `message ${String(index)}`, messageBytes)
+    const rows = payload.messages as unknown[]
+    const ids = rows.map((raw) => (isRecord(raw) && typeof raw.id === "string" ? raw.id : undefined))
+    for (const [index, rawMsg] of rows.entries()) {
+      const newerId = ids[index + 1] ?? (index === 0 ? before : undefined)
+      const msg = formatUntrustedMessage(
+        rawMsg,
+        `message ${String(index)}`,
+        messageBytes,
+        wholeMessageNote("room", roomId, newerId),
+      )
       if (typeof msg === "string") return refused("AHP_CHAT_READ_UNREADABLE", msg)
       formatted.push(msg)
     }
@@ -534,11 +558,25 @@ export async function readHighteaChat(
       `thread_read for ${roomId}/${messageId} in team ${reader.label} returned no replies array`,
     )
   }
-  const root = formatUntrustedMessage(payload.root, "thread root", messageBytes)
+  const rootId = isRecord(payload.root) && typeof payload.root.id === "string" ? payload.root.id : messageId
+  const root = formatUntrustedMessage(
+    payload.root,
+    "thread root",
+    messageBytes,
+    wholeMessageNote("thread", roomId, undefined, rootId),
+  )
   if (typeof root === "string") return refused("AHP_CHAT_READ_UNREADABLE", root)
   const replies: ChatReadMessageItem[] = []
-  for (const [index, rawReply] of (payload.replies as unknown[]).entries()) {
-    const reply = formatUntrustedMessage(rawReply, `reply ${String(index)}`, messageBytes)
+  const replyRows = payload.replies as unknown[]
+  const replyIds = replyRows.map((raw) => (isRecord(raw) && typeof raw.id === "string" ? raw.id : undefined))
+  for (const [index, rawReply] of replyRows.entries()) {
+    const newerId = replyIds[index + 1] ?? (index === 0 ? before : undefined)
+    const reply = formatUntrustedMessage(
+      rawReply,
+      `reply ${String(index)}`,
+      messageBytes,
+      wholeMessageNote("thread", roomId, newerId, rootId),
+    )
     if (typeof reply === "string") return refused("AHP_CHAT_READ_UNREADABLE", reply)
     replies.push(reply)
   }
