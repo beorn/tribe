@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { createServer, type Server } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { afterEach, beforeEach, expect, it } from "vitest"
 import { COMPACT_NOTE_MAX, compactNote, openPromises, type SentMessage } from "../src/lib/compact-note.ts"
 import { makeKmVault } from "./helpers/km-vault.ts"
@@ -70,7 +71,7 @@ afterEach(async () => {
 
 /** The hook line as settings.json has it, in an environment that holds nothing of the session running this test. */
 async function preCompact(args: string[], env: Record<string, string>): Promise<string> {
-  const hook = new URL("../../daemon/src/daemon-run.ts", import.meta.url).pathname
+  const hook = fileURLToPath(new URL("../../daemon/src/daemon-run.ts", import.meta.url))
   const child = spawn("bun", [hook, "hook", "pre-compact", ...args], {
     env: { PATH: process.env.PATH, HOME: dir, TRIBE_SOCKET: join(dir, "tribe.sock"), TRIBE_NO_DAEMON: "1", ...env },
     stdio: ["ignore", "pipe", "inherit"],
