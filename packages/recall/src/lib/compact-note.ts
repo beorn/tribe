@@ -35,13 +35,20 @@ const clip = (text: string, max: number): string => {
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`
 }
 
-const DUE = /\b(?:ETA|by)\b([^·\n]{0,30}?)\b(\d{1,2}:\d{2})/u
+const timeAfter = (word: string): RegExp =>
+  new RegExp(
+    String.raw`\b(?:${word})\b([^·\n.;]{0,30}?)\b(\d{1,2}:\d{2})((?:\s*P[SD]T)?(?:,?\s+(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat|[A-Z][a-z]{2}\s+\d{1,2})\b)*)`,
+    "u",
+  )
+const DUE = timeAfter("ETA|by")
+const NEW_ETA = timeAfter("ETA")
 const HOUR = 60 * 60 * 1000
 
 /** When a promise is due by its own words, NaN when it names no time. Without a date it is the next such time. */
 function dueOf(said: string, sent: Date): number {
-  const [, words = "", time] = DUE.exec(said) ?? []
+  const [, before = "", time, after = ""] = DUE.exec(said) ?? []
   if (time === undefined) return Number.NaN
+  const words = `${before} ${after}`
   const date = /\b[A-Z][a-z]{2}\s+\d{1,2}\b/u.exec(words)?.[0]
   if (date !== undefined) {
     const inYear = (year: number): number => Date.parse(`${date} ${year} ${time}`)
@@ -58,30 +65,37 @@ function dueOf(said: string, sent: Date): number {
 }
 
 /**
- * Each TAKING that no later message of the agent answers. A second one replaces the first, and so does a status that
- * names a new time; any other status only tells how it goes. What is due next comes first; what is past comes last,
+ * Each TAKING that no later message of the agent answers. A second one replaces the first. A status only tells how it
+ * goes; one with a new ETA moves the time and keeps the words. What is due next comes first; what is past comes last,
  * newest first, because most of that was delivered without naming its request.
  */
 export function openPromises(sent: readonly SentMessage[], now: number): string[] {
-  const open = new Map<string, { readonly due: number; readonly line: string }>()
+  const open = new Map<string, { readonly to: string | null | undefined; readonly said: string; readonly at: string }>()
   for (const message of sent.toSorted((a, b) => a.ts.localeCompare(b.ts))) {
     const about = [message.reply, message.ref].filter((id) => typeof id === "string")
     const texts = [message.content, message.summary].filter((text) => typeof text === "string")
-    const update = message.type === "status" && about.some((id) => open.has(id))
-    const said = texts.find((text) => TAKING.test(text)) ?? (update ? texts.find((text) => DUE.test(text)) : undefined)
-    if (update && !said) continue
+    const taking = texts.find((text) => TAKING.test(text))
+    if (message.type === "status" && !taking) {
+      const [eta] = texts.flatMap((text) => NEW_ETA.exec(text)?.[0] ?? [])
+      if (eta === undefined) continue
+      for (const id of about) {
+        const held = open.get(id)
+        if (!held) continue
+        const said = DUE.test(held.said) ? held.said.replace(DUE, () => eta) : `${eta} · ${held.said}`
+        open.set(id, { ...held, said, at: message.ts })
+      }
+      continue
+    }
     for (const id of about) open.delete(id)
-    if (!said) continue
-    const due = dueOf(said, new Date(message.ts)),
-      past = due < now ? "past: " : ""
-    open.set(about[0] ?? message.id, {
-      due,
-      line: clip(`${past}to ${message.to}, ${said.replace(TAKING, "").replace(/·\s*todo:?\s*/u, "· ")}`, PROMISE_ROW),
-    })
+    if (!taking) continue
+    const said = taking.replace(TAKING, "").replace(/·\s*todo:?\s*/u, "· ")
+    open.set(about[0] ?? message.id, { to: message.to, said, at: message.ts })
   }
-  const rank = ({ due }: { readonly due: number }): number =>
-    due < now ? now - due + 1e15 : Number.isNaN(due) ? 1e14 : due - now
-  return [...open.values()].toSorted((a, b) => rank(a) - rank(b)).map((promise) => promise.line)
+  const rank = (due: number): number => (due < now ? now - due + 1e15 : Number.isNaN(due) ? 1e14 : due - now)
+  return [...open.values()]
+    .map((promise) => ({ ...promise, due: dueOf(promise.said, new Date(promise.at)) }))
+    .toSorted((a, b) => rank(a.due) - rank(b.due))
+    .map(({ due, to, said }) => clip(`${due < now ? "past: " : ""}to ${to}, ${said}`, PROMISE_ROW))
 }
 
 function list(head: string, listed: Listed, room: number, width: number, all: string): string {

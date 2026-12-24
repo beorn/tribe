@@ -21,6 +21,7 @@ mkdirSync(join(emptyTranscriptRoot, "projects"), { recursive: true })
 process.env.CLAUDE_DIR = emptyTranscriptRoot
 process.env.RECALL_PROFILE_ROOTS = "off"
 process.env.RECALL_SKIP_PROVIDER_TRANSCRIPTS = "1"
+delete process.env.TRIBE_LLM_DIR
 afterAll(() => {
   safeRemoveSync(emptyTranscriptRoot, { within: realpathSync(tmpdir()), allowMissing: true })
 })
@@ -603,21 +604,14 @@ describe("recall search output", () => {
   )
 
   test("reports a loud tool-broken failure — with the lexical hits, clearly labeled, never silently dropped — when default synthesis is unavailable", async () => {
-    const previousLlmDir = process.env.TRIBE_LLM_DIR
     const previousExitCode = process.exitCode
-    delete process.env.TRIBE_LLM_DIR
     seedMessage("synthesisneedle fixture must show up labeled as a lexical hit, never as a synthesized answer")
 
-    try {
-      // Must NOT throw — a synthesis failure with real lexical results in
-      // hand is a distinct, reportable outcome, not a crash. Throwing here
-      // is exactly the defect this test used to encode: it discards the
-      // results recall() already found.
-      await expect(cmdSearch("synthesisneedle", { refresh: false })).resolves.toBeUndefined()
-    } finally {
-      if (previousLlmDir === undefined) delete process.env.TRIBE_LLM_DIR
-      else process.env.TRIBE_LLM_DIR = previousLlmDir
-    }
+    // Must NOT throw — a synthesis failure with real lexical results in
+    // hand is a distinct, reportable outcome, not a crash. Throwing here
+    // is exactly the defect this test used to encode: it discards the
+    // results recall() already found.
+    await expect(cmdSearch("synthesisneedle", { refresh: false })).resolves.toBeUndefined()
 
     const output = callsText(logSpy)
     // Unmistakable banner — must not read as "no prior work exists".
@@ -721,7 +715,6 @@ describe("recall search output", () => {
     const dbPath = join(dir, "index.db")
     const savedModel = process.env.RECALL_EMBED_MODEL
     const previousExitCode = process.exitCode
-    const previousLlmDir = process.env.TRIBE_LLM_DIR
     const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never)
     // The process ends only after both streams flush, so the stubbed stderr acknowledges its writes.
     stderrWriteSpy.mockImplementation(((_chunk: unknown, done?: unknown) => {
@@ -729,7 +722,6 @@ describe("recall search output", () => {
       return true
     }) as never)
     delete process.env.RECALL_EMBED_MODEL
-    delete process.env.TRIBE_LLM_DIR
     try {
       await seedVaultDb(dbPath, "vaultsemanticneedle only lives in the km vault")
       bindVaultDb(dbPath)
@@ -749,8 +741,6 @@ describe("recall search output", () => {
       process.exitCode = previousExitCode
       if (savedModel === undefined) delete process.env.RECALL_EMBED_MODEL
       else process.env.RECALL_EMBED_MODEL = savedModel
-      if (previousLlmDir === undefined) delete process.env.TRIBE_LLM_DIR
-      else process.env.TRIBE_LLM_DIR = previousLlmDir
       safeRemoveSync(dir, { within: tmpdir() })
     }
   })
