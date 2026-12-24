@@ -269,7 +269,8 @@ export function cleanUntrustedText(raw: string): string {
 /**
  * Cut UTF-8 text strictly from the end so a message never exceeds `maxBytes`; the cut says how to read it whole.
  * Infinity keeps it whole. A caller whose read offers a different way to the whole text passes its own `cutNote`
- * (#45850: the chat bridge names the exact room/thread call, because `limit 1` alone cannot find one message there).
+ * (#45850: the chat bridge and this door's read name the exact room/thread call, because `limit 1` alone answers with
+ * the newest message, not with the one that was cut).
  */
 export function truncateUtf8FromEnd(
   text: string,
@@ -296,9 +297,46 @@ export function truncateUtf8FromEnd(
   return { text: `${text.slice(0, end)}${suffix}`, truncated: true }
 }
 
+/**
+ * Where a read came from (#45850): a cut row names the exact call that reads it whole, and that call needs the room
+ * — and, for a thread, its root — which a door answer does not always carry.
+ */
+export type DoorReadAddress = {
+  readonly roomId?: string
+  readonly messageId?: string
+  readonly before?: string
+}
+
+/**
+ * The cut's words on a door read (#45850): `limit 1` alone answers with the newest message, so this names the room,
+ * a thread's root and the id of the message just after this one. Without a room there is no call to name, so the
+ * generic words stand rather than advice that cannot find the message.
+ */
+function wholeMessageNote(
+  op: "room" | "thread",
+  address: DoorReadAddress | undefined,
+  newerId: string | undefined,
+): string | undefined {
+  if (address?.roomId === undefined) return undefined
+  const thread =
+    op === "thread" && address.messageId !== undefined ? `, messageId ${JSON.stringify(address.messageId)}` : ""
+  const before = newerId === undefined ? "" : `, before ${JSON.stringify(newerId)}`
+  return ` [cut: read it whole with op "${op}", roomId ${JSON.stringify(address.roomId)}${thread}${before}, limit 1]`
+}
+
+/** A row's own id, so the row after it can name this one whole. */
+function messageIdOf(row: unknown): string | undefined {
+  return isRecord(row) && typeof row.id === "string" ? row.id : undefined
+}
+
 /** The door's Hightea rows in the shape the read command prints; a shape it does not know is refused by name. */
-export function readAnswer(op: string, value: unknown, whole = false): Record<string, unknown> {
-  const messageRow = (row: unknown) => messageRowOf(row, whole ? Infinity : MESSAGE_MAX_BYTES)
+export function readAnswer(
+  op: string,
+  value: unknown,
+  whole = false,
+  address?: DoorReadAddress,
+): Record<string, unknown> {
+  const maxBytes = whole ? Infinity : MESSAGE_MAX_BYTES
   if (!isRecord(value)) {
     return {
       error: "AHP_DOOR_UNREADABLE: this computer's Hightea door answered with no JSON document",
@@ -326,41 +364,55 @@ export function readAnswer(op: string, value: unknown, whole = false): Record<st
         code: "AHP_DOOR_UNREADABLE",
       }
     }
+    const ids = value.messages.map(messageIdOf)
     return {
       op: "room",
-      messages: value.messages.map(messageRow),
+      messages: value.messages.map((row, index) =>
+        messageRowOf(
+          row,
+          maxBytes,
+          wholeMessageNote("room", address, ids[index + 1] ?? (index === 0 ? address?.before : undefined)),
+        ),
+      ),
       ...paging,
       summary: `${String(value.messages.length)} message(s) read through this computer's Hightea host`,
     }
   }
   const root = isRecord(value.root)
-    ? messageRow(value.root)
+    ? value.root
     : Array.isArray(value.messages) && isRecord(value.messages[0])
-      ? messageRow(value.messages[0])
+      ? value.messages[0]
       : undefined
   const replies = Array.isArray(value.replies)
-    ? value.replies.map(messageRow)
+    ? value.replies
     : Array.isArray(value.messages)
-      ? value.messages.slice(1).map(messageRow)
+      ? value.messages.slice(1)
       : []
   if (root === undefined) {
     return { error: "AHP_DOOR_UNREADABLE: the door's thread_read carried no root message", code: "AHP_DOOR_UNREADABLE" }
   }
+  const replyIds = replies.map(messageIdOf)
   return {
     op: "thread",
-    root,
-    replies,
+    root: messageRowOf(root, maxBytes, wholeMessageNote("thread", address, undefined)),
+    replies: replies.map((row, index) =>
+      messageRowOf(
+        row,
+        maxBytes,
+        wholeMessageNote("thread", address, replyIds[index + 1] ?? (index === 0 ? address?.before : undefined)),
+      ),
+    ),
     ...paging,
     summary: `thread of 1 + ${String(replies.length)} read through this computer's Hightea host`,
   }
 }
 
 /** One Hightea row said the way the printer reads it: author as a plain name, every other field passed through. */
-function messageRowOf(row: unknown, maxBytes: number): Record<string, unknown> {
+function messageRowOf(row: unknown, maxBytes: number, cutNote?: string): Record<string, unknown> {
   if (!isRecord(row)) return {}
   const from = isRecord(row.from) ? row.from : undefined
   const raw = typeof row.text === "string" ? row.text : ""
-  const cut = truncateUtf8FromEnd(cleanUntrustedText(raw), maxBytes)
+  const cut = truncateUtf8FromEnd(cleanUntrustedText(raw), maxBytes, cutNote)
   const author =
     typeof row.author === "string"
       ? cleanUntrustedText(row.author).replace(/\n+/gu, " ").trim()
