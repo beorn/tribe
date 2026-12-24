@@ -562,6 +562,16 @@ describe("readHighteaChat & handleToolCall(tribe.hightea.chat.read) (#44921)", (
       )
     }
 
+    // A page read with a cursor: the page's newest row is read whole with that cursor, not the newest reply.
+    const paged = await readHighteaChat(
+      "@xpilot/pm",
+      { op: "thread", roomId: "r-xpilot", messageId: "m1", before: "m4" },
+      [mock.reader],
+    )
+    expect(paged.ok && paged.op === "thread" && paged.replies[1]!.text).toContain(
+      ' [cut: read it whole with op "thread", roomId "r-xpilot", messageId "m1", before "m4", limit 1]\n',
+    )
+
     // Secret-custody check: bearer token never appears in results or logs
     expect(JSON.stringify(roomRes)).not.toContain(mock.token)
     expect(JSON.stringify(threadRes)).not.toContain(mock.token)

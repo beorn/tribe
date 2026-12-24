@@ -516,7 +516,7 @@ export async function readHighteaChat(
     const rows = payload.messages as unknown[]
     const ids = rows.map((raw) => (isRecord(raw) && typeof raw.id === "string" ? raw.id : undefined))
     for (const [index, rawMsg] of rows.entries()) {
-      const newerId = ids[index + 1] ?? (index === 0 ? before : undefined)
+      const newerId = ids[index + 1] ?? (index === ids.length - 1 ? before : undefined)
       const msg = formatUntrustedMessage(
         rawMsg,
         `message ${String(index)}`,
@@ -565,7 +565,7 @@ export async function readHighteaChat(
   const replyRows = payload.replies as unknown[]
   const replyIds = replyRows.map((raw) => (isRecord(raw) && typeof raw.id === "string" ? raw.id : undefined))
   for (const [index, rawReply] of replyRows.entries()) {
-    const newerId = replyIds[index + 1] ?? (index === 0 ? before : undefined)
+    const newerId = replyIds[index + 1] ?? (index === replyIds.length - 1 ? before : undefined)
     const reply = formatUntrustedMessage(
       rawReply,
       `reply ${String(index)}`,
