@@ -995,8 +995,7 @@ describe("generic direct-message delivery resolution", () => {
   it("33867 — a tracked request to a silent pull seat names its last read and its last send", () => {
     const now = 1_000_000_000
     db.prepare(
-      "INSERT INTO mailbox_cursors(recipient, updated_at, last_attention_read_at) VALUES (?, ?, ?) " +
-        "ON CONFLICT(recipient) DO UPDATE SET last_attention_read_at = excluded.last_attention_read_at",
+      "INSERT INTO mailbox_cursors(recipient, updated_at, last_attention_read_at) VALUES (?, ?, ?) ON CONFLICT(recipient) DO UPDATE SET last_attention_read_at = excluded.last_attention_read_at",
     ).run("@dev", now - 45 * 60_000, now - 45 * 60_000)
     db.prepare(
       "INSERT INTO messages(id, type, sender, recipient, content, ts) VALUES (?, 'notify', ?, '@sender', 'x', ?)",
