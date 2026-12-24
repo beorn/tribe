@@ -35,8 +35,13 @@ import { createDeadlineRecall } from "./recall-deadline.ts"
 // activity log catches it (km-tribe.activity-log phase 2).
 import { emitHookJson as envelopeEmitHookJson } from "../../../injection-envelope/src/emit.ts"
 import { flushInjectionFileWriters } from "../../../injection-envelope/src/debug.ts"
-import { getVaultDbPath, getVaultIndex, searchVault } from "../history/vault-fts.ts"
-import { runBoundedProcessCommand, type BoundedProcessBounds } from "./bounded-process.ts"
+import { withDaemonCall, resolveSocketPath } from "tribe-wire/client"
+import { mcpJsonContent } from "tribe-wire/cli/mcp-json-content"
+import { readIdentityTokenFromEnvironment } from "tribe-wire/lib/identity-token"
+import { TRIBE_NAME_ENV, TRIBE_SESSION_NAME_ENV } from "tribe-wire/lib/session-identity-env"
+import { describeDaemonOutcome } from "tribe-wire/service-send"
+import { getVaultIndex } from "../history/vault-fts.ts"
+import { compactNote, openPromises, type Listed, type SentMessage } from "./compact-note.ts"
 
 /** The call-line vault binding (`tribe hook <event> --vault-db`), for the dispatcher that loads this by path (25149 a3). */
 export { bindVaultDb } from "../history/vault-fts.ts"
@@ -419,164 +424,64 @@ export async function cmdHook(): Promise<void> {
 // Hook command — PreCompact
 // ============================================================================
 
-/**
- * Bounds for the two read-only git reads the pre-compact context carries. The whole hook has a small budget, so each
- * read gets a fraction of it; a read that overruns is named in the context rather than dropped silently.
- */
-const PRECOMPACT_GIT_BOUNDS: BoundedProcessBounds = {
-  timeoutMs: 1500,
-  killGraceMs: 200,
-  reapGraceMs: 200,
-  drainGraceMs: 200,
-  maxOutputBytes: 256 * 1024,
+/** The agent's own open issues in the bound vault: in work first, then last changed first. */
+async function ownOpenIssues(agent: string): Promise<string[]> {
+  const idx = await getVaultIndex()
+  if (idx === null) throw new Error("this hook line has no --vault-db")
+  const open = ["wip", "todo", "blocked", "draft"].map((value) => ({ field: "status", op: "=" as const, value }))
+  const mine = { and: [{ field: "owner", op: "=" as const, value: agent }, { or: open }] }
+  return idx
+    .rows(idx.read(mine, { limit: 10_000 }).ids)
+    .filter((row) => !row.id.includes("#"))
+    .map(({ id, title, fields: { status, updated } }) => ({
+      line: `${/(\d+)-[^/]*$/u.exec(id)?.[1] ?? id} ${title.replace(/(?:\s+#[\w-]+)+$/u, "")}`,
+      order: `${status?.[0] === "wip" ? 1 : 0} ${updated?.[0] ?? ""}`,
+    }))
+    .toSorted((x, y) => y.order.localeCompare(x.order))
+    .map((issue) => issue.line)
 }
 
-/** One bounded read-only git read in `subjectRoot`; a failure is named in the returned text, never swallowed. */
-async function preCompactGit(subjectRoot: string, args: readonly string[]): Promise<string> {
-  const label = `git ${args.join(" ")}`
+/** What the agent promised and hasn't answered since, from its own last 500 messages. */
+async function ownPromises(agent: string): Promise<string[]> {
+  const idToken = readIdentityTokenFromEnvironment(process.env)
+  if (idToken === null) throw new Error("this process has no launch identity")
+  const outcome = await withDaemonCall(
+    { socketPath: resolveSocketPath(), deadlineMs: 3_000, reading: "tribe.fetch" },
+    (client) => client.call("cli_session_fetch_read_v1", { from: agent, limit: 500, idToken }),
+  )
+  if (outcome.kind !== "ok") throw new Error(describeDaemonOutcome(outcome))
+  const answer = mcpJsonContent(outcome.value) as { events?: readonly SentMessage[]; error?: string } | null
+  if (answer?.events === undefined) throw new Error(answer?.error ?? "the daemon's answer has no messages")
+  return openPromises(answer.events, Date.now())
+}
+
+/** A list that can't be read is named in the note; it never costs the rest of it. */
+async function listed(rows: Promise<string[]>): Promise<Listed> {
   try {
-    const result = await runBoundedProcessCommand(
-      ["git", "--no-optional-locks", "-C", subjectRoot, ...args],
-      PRECOMPACT_GIT_BOUNDS,
-    )
-    const text = `${result.stdout}${result.stderr}`.trimEnd()
-    return text.length > 0 ? text : `(${label} produced no output)`
+    return { rows: await rows }
   } catch (err) {
-    return `(${label} failed for ${subjectRoot}: ${err instanceof Error ? err.message : String(err)})`
+    return { unread: err instanceof Error ? err.message : String(err) }
   }
 }
 
-/** The in-progress beads from the bound vault, or the reason they could not be read — never a silent empty list. */
-async function preCompactInProgressBeads(): Promise<string[]> {
-  try {
-    const idx = await getVaultIndex()
-    if (!idx) return ["(beads unavailable — no --vault-db bound to this hook line)"]
-    const page = idx.read({ field: "status", op: "=", value: "wip" }, { limit: 40 })
-    const rows = idx.rows(page.ids)
-    if (rows.length === 0) return ["(none)"]
-    return rows.map((row) => (row.title.length === 0 ? row.id : `${row.id} — ${row.title}`))
-  } catch (err) {
-    return [`(beads unavailable — ${err instanceof Error ? err.message : String(err)})`]
-  }
-}
-
 /**
- * PreCompact hook (`tribe hook pre-compact`).
- *
- * Ported from `tools/agent-rig/hooks/pre-compact.sh` (deleted in the same landing, 22967; its content was the
- * specification): it prints a RESUME directive for this session's tracking bead, the in-progress beads, the recent
- * commits, and the uncommitted changes, so the compact summary carries the session's state.
- *
- * The event routes here by the CLI argument (`dispatchHook("pre-compact")`), never by sniffing `hook_event_name` from
- * stdin as the pre-2026-10-13 dispatch did — that sent a PreCompact payload to the UserPromptSubmit handler, which
- * needs `prompt`, so it emitted nothing (@cto, 22967).
- *
- * stdout is the context channel (the shell's contract, and this handler's whole product); diagnostics go through
- * loggily. Exit is always 0: a compaction must not be blocked over the hook's own input shape.
+ * PreCompact hook (`tribe hook pre-compact`): prints what the summary must carry over the cut. stdout is the context
+ * channel. A session without a seat name gets the general part alone. Exit is always 0: a cut is never blocked.
  */
-/**
- * The tree the checkpoint reads as data: the seat's CODE checkout, never the STATE container.
- *
- * Ported from `tools/agent-rig/hooks/hook-roots.sh`'s `HOOK_SUBJECT_ROOT`, which the retired shell sourced:
- * `CLAUDE_PROJECT_DIR`, and when that root is the STATE container (a seat rooted at `/hh`), its `dev/` CODE
- * child. Without the child rule a PreCompact payload with `cwd: /hh` runs `git` inside STATE: the wrong
- * checkpoint context, and a tree our git rules forbid reading (@dev/review2 22967; @cto 6ee4df24,
- * @hh/tooling/26948). `CLAUDE_PROJECT_DIR` is the live registered-hook path, where parity is exact.
- *
- * When it is unset the shell fell back to its own hook-file CODE root (`HOOK_CODE_ROOT`), which this
- * daemon-side handler has no path to; it falls back to the payload's cwd, then this process's cwd. That
- * fallback is a hand-run path only, never the registered hook.
- */
-function preCompactSubjectRoot(payloadCwd?: string): string {
-  const configured = process.env.CLAUDE_PROJECT_DIR
-  const base = configured !== undefined && configured.length > 0 ? configured : (payloadCwd ?? process.cwd())
-  return fs.existsSync(path.join(base, "dev", "tools", "agent-rig", "hooks")) ? path.join(base, "dev") : base
-}
-
 export async function cmdPreCompact(): Promise<void> {
   const startTime = Date.now()
-  let sessionId: string | undefined
-  let shortId = ""
-  let subjectRoot = preCompactSubjectRoot()
-  const out: string[] = []
-  try {
-    const stdin = await readStdin()
-    let input: { session_id?: string; cwd?: string } = {}
-    if (stdin.trim().length > 0) {
-      try {
-        input = JSON.parse(stdin) as { session_id?: string; cwd?: string }
-      } catch (err) {
-        preCompactLog.warn?.("pre-compact stdin was not JSON", {
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-    }
-    sessionId = input.session_id
-    shortId = sessionId === undefined ? "" : sessionId.slice(0, 8)
-    subjectRoot = preCompactSubjectRoot(input.cwd)
-
-    let trackingBead: string | null = null
-    if (shortId.length > 0) {
-      try {
-        // Reads the bound path at this boundary: one of the two non-recall readers left on the binding (@cto 456e6e77).
-        const match = (await searchVault(shortId, 5, getVaultDbPath())).matches.find(
-          (m) => m.fsPath !== null && m.fsPath.endsWith(".md"),
-        )
-        trackingBead = match?.fsPath ?? null
-      } catch (err) {
-        preCompactLog.warn?.("pre-compact vault search failed", {
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-    }
-
-    if (trackingBead !== null) {
-      out.push(`# RESUME: km bd show ${trackingBead}`)
-      out.push(
-        `This session was working on ${trackingBead}. After compact, run 'km bd show ${trackingBead}' FIRST to recover context.`,
-      )
-      out.push("Do NOT list all beads or start new work — resume this bead.")
-      out.push("")
-    }
-
-    out.push(`# Session State at Compact Time (session: ${shortId.length > 0 ? shortId : "unknown"})`)
-    out.push("")
-    out.push("## In-Progress Beads")
-    out.push(...(await preCompactInProgressBeads()))
-    out.push("")
-    out.push("## Recent Commits")
-    out.push(await preCompactGit(subjectRoot, ["log", "--oneline", "-10"]))
-    out.push("")
-    out.push("## Uncommitted Changes")
-    out.push(await preCompactGit(subjectRoot, ["status", "--short"]))
-    out.push("")
-
-    if (trackingBead === null) {
-      out.push("")
-      out.push(
-        shortId.length === 0
-          ? "WARNING: no session id on the PreCompact payload, so no tracking bead could be looked up. Context may be lost after compact."
-          : `WARNING: No tracking bead found for session ${shortId}. Context may be lost after compact.`,
-      )
-    }
-
-    console.log(out.join("\n"))
-    preCompactLog.info?.("pre-compact context emitted", {
-      session: sessionId,
-      lines: out.length,
-      elapsed_ms: Date.now() - startTime,
-    })
-  } catch (err) {
-    // The context is this hook's whole product, so a failure is visible on the same stdout channel as a
-    // plainly-labelled warning rather than an empty exit 0 (@cto, 22967).
-    preCompactLog.error?.(err instanceof Error ? err : new Error(String(err)), "pre-compact FATAL", {
-      session: sessionId,
-    })
-    console.log(
-      `# Session State at Compact Time (session: ${shortId.length > 0 ? shortId : "unknown"})\n` +
-        `(pre-compact context unavailable: ${err instanceof Error ? err.message : String(err)})`,
-    )
-  }
+  const name = process.env[TRIBE_SESSION_NAME_ENV]?.trim() || process.env[TRIBE_NAME_ENV]?.trim() || null
+  const agent =
+    name === null
+      ? null
+      : { name, promises: await listed(ownPromises(name)), issues: await listed(ownOpenIssues(name)) }
+  const note = compactNote(agent)
+  console.log(note)
+  preCompactLog.info?.("pre-compact note printed", {
+    agent: name,
+    chars: note.length,
+    elapsed_ms: Date.now() - startTime,
+  })
   // oxlint-disable-next-line typescript/return-await -- a failing drain must stay visible
   return drainOutput().then(() => process.exit(0))
 }
