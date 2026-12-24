@@ -474,14 +474,17 @@ async function printedAnswerFromFiles(
 }
 
 type PrintedFile = Pick<DocumentHit, "path" | "title" | "snippet"> &
-  Pick<VaultMatch, "state" | "changed" | "replacedBy">
+  Pick<VaultMatch, "state" | "filed" | "changed" | "replacedBy">
 
 function printFiles(heading: string, files: readonly PrintedFile[]): void {
   if (files.length === 0) return
   console.log(`${BOLD}${heading}${RESET}`)
   files.forEach((file, i) => {
     const successor = file.replacedBy === undefined ? undefined : `REPLACED BY ${file.replacedBy}`
-    const about = [file.path, file.state, file.changed, successor].filter(Boolean).join(" · ")
+    const filed = file.filed && `filed ${file.filed}`
+    const changed = filed && file.changed ? `changed ${file.changed}` : file.changed
+    const dates = file.filed === file.changed ? filed : [filed, changed].filter(Boolean).join(", ")
+    const about = [file.path, file.state, dates, successor].filter(Boolean).join(" · ")
     const excerpt = file.snippet
       .replaceAll(/>>>|<<<|[«»]/g, "")
       .replaceAll(/\s+/g, " ")

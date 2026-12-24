@@ -115,8 +115,9 @@ export interface VaultMatch {
   title: string | null
   snippet: string
   rank: number
-  /** What the file says about itself: its status, the day it last changed, what it names as its successor. */
+  /** What the file says about itself: its status, the days it was filed and last changed, its successor. */
   state?: string
+  filed?: string
   changed?: string
   replacedBy?: string
 }
@@ -319,7 +320,8 @@ function matchVault(idx: ItemIndex, filter: Filter, limit: number): { matches: V
       snippet: page.snippets?.[id] || title || fsPath || "",
       rank: rawRank * titleBoost * pathBoost,
       state: about?.status?.[0],
-      changed: about?.updated?.[0]?.slice(0, 10),
+      filed: localDay(about?.created?.[0]),
+      changed: localDay(about?.updated?.[0]),
       replacedBy: about?.["superseded-by"]?.[0],
     }
     const current = bestBySource.get(fsPath)
@@ -328,6 +330,12 @@ function matchVault(idx: ItemIndex, filter: Filter, limit: number): { matches: V
   const matches = [...bestBySource.values()].sort((a, b) => a.rank - b.rank).slice(0, limit)
   const matched = idx.count(filter).count
   return { matches, matched }
+}
+
+function localDay(stored = ""): string | undefined {
+  const day = /^\d{4}-\d\d-\d\d/u.exec(stored)?.[0]
+  const at = new Date(stored)
+  return day === undefined || day === stored || Number.isNaN(at.getTime()) ? day : at.toLocaleDateString("sv-SE")
 }
 
 function errorMessage(error: unknown): string {
