@@ -268,15 +268,17 @@ export function cleanUntrustedText(raw: string): string {
 
 /**
  * Cut UTF-8 text strictly from the end so a message never exceeds `maxBytes`; the cut says how to read it whole.
- * Infinity keeps it whole.
+ * Infinity keeps it whole. A caller whose read offers a different way to the whole text passes its own `cutNote`
+ * (#45850: the chat bridge names the exact room/thread call, because `limit 1` alone cannot find one message there).
  */
 export function truncateUtf8FromEnd(
   text: string,
   maxBytes: number,
+  cutNote = " [cut: read it with limit 1 for the whole message]",
 ): { readonly text: string; readonly truncated: boolean } {
   const bytes = Buffer.byteLength(text, "utf8")
   if (bytes <= maxBytes) return { text, truncated: false }
-  const suffix = " [cut: read it with limit 1 for the whole message]"
+  const suffix = cutNote
   const target = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"))
   let lo = 0
   let hi = text.length
