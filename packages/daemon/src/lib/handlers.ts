@@ -72,9 +72,10 @@ import {
 import { gatherCodePin } from "./code-pin.ts"
 import {
   CONNECTED_PULL_READ_CEILING_MS,
-  createHealthCadenceMemo,
   createJournalMemo,
   parseDbGrowthWarningBytes,
+  projectHealthCadence,
+  projectLiveHealthCadence,
 } from "./health-cadence.ts"
 import { registeredTrustTierForTopic, senderMayUseRegisteredTrustTopic, type SessionRoster } from "./trust.ts"
 import type { LifecycleStore, LifecycleSnapshotRecord } from "./lifecycle-store.ts"
@@ -136,12 +137,10 @@ export const TRIBE_COORD_METHODS = {
  * visibility, so chief/deck SEE an agent's force-settle / restart / rotation
  * instead of it rendering only in the agent's own pane.
  */
-/** #43526: the daemon's one in-process memo of cadence's journal-only half. */
-const healthCadenceMemo = createHealthCadenceMemo()
 /**
  * #43526: the fleet-wide unread count (getAllUnreadDms) enumerates every direct
  * recipient in the journal and measured about 59 MB of page reads per health
- * call. It reads the stored journal only, so it shares the same in-process
+ * call. It reads the stored journal only, so it is kept in an in-process
  * memo; the document carries unread_computed_at/unread_age_ms beside `unread`.
  * A caller naming unread_sessions gets its live per-name counts instead.
  */
@@ -5453,16 +5452,13 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
   const retiredMemberIssues = [...new Set(liveSessions.map((session) => session.name))]
     .filter((name) => retiredNames.has(name))
     .map((name) => `retired member connected ${name}`)
-  const cadence = healthCadenceMemo.project(
-    ctx.db,
-    {
-      now,
-      connectedSessionNames: liveSessions.map((session) => session.name),
-      ...(a.sessions === undefined ? {} : { requestedSessionNames: a.sessions as string[] }),
-      dbGrowthWarning: parseDbGrowthWarningBytes(process.env.TRIBE_HEALTH_DB_GROWTH_WARN_BYTES),
-    },
-    fresh,
-  )
+  // #44810: the journal half only for a caller who asks with fresh: true; probes get the live half.
+  const cadence = (fresh ? projectHealthCadence : projectLiveHealthCadence)(ctx.db, {
+    now,
+    connectedSessionNames: liveSessions.map((session) => session.name),
+    ...(a.sessions === undefined ? {} : { requestedSessionNames: a.sessions as string[] }),
+    dbGrowthWarning: parseDbGrowthWarningBytes(process.env.TRIBE_HEALTH_DB_GROWTH_WARN_BYTES),
+  })
   const mailboxReadIssues = projectMailboxReadIssues(liveSessions)
   const identityVerifierFault = opts.getIdentityVerifierFault?.()
 

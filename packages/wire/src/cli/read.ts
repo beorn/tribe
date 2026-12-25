@@ -1579,6 +1579,11 @@ async function cmdHealth(opts?: { json?: boolean; full?: boolean; fresh?: boolea
           console.log("  No issues detected.")
         }
       }
+      if (key === "cadence" && (value as { not_computed?: unknown } | null)?.not_computed !== undefined) {
+        console.log(
+          "  Not computed: answer times, open balls, store growth (tribe health --full --fresh; every other caller waits)",
+        )
+      }
       if (key === "stale_transport_rows" && value !== null && typeof value === "object") {
         // 21669 — litter is not an issue, but it must never be invisible: the
         // final rule for wedges, litter and grace is the repair pass's own
@@ -3570,10 +3575,13 @@ export function registerReadCommands(
     .command("health")
     .description("Run health diagnostics")
     .option("--json", "Emit the service probe JSON, or diagnostic body JSON with --full")
-    .option("--full", "Capture full diagnostics (the default human view); combine with --json for machine output")
+    .option(
+      "--full",
+      "Capture diagnostics (the default human view), without the figures only --fresh computes; combine with --json for machine output",
+    )
     .option(
       "--fresh",
-      "Recompute cadence's journal-only half and the fleet-wide unread count instead of serving the in-process memo (at most 60 s old)",
+      "Also compute answer times, open balls and store growth (reads about 115 MB; every other caller waits), and recount unread",
     )
     .action((opts: { json?: boolean; full?: boolean; fresh?: boolean }) => cmdHealth(opts))
 

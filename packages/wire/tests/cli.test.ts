@@ -3071,7 +3071,12 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
                 ? { sessions: [holder], daemon }
                 : request.method === "cli_health"
                   ? {
-                      content: [{ type: "text", text: JSON.stringify({ issues: [] }) }],
+                      content: [
+                        {
+                          type: "text",
+                          text: JSON.stringify({ issues: [], cadence: { inbox_lag: [], not_computed: {} } }),
+                        },
+                      ],
                       sessions: [holder],
                       daemon,
                       bridge_lost: ARMED_BRIDGE_LOST,
@@ -3121,6 +3126,9 @@ describe("tribe-wire CLI — Commander dispatcher", () => {
       for (const args of [["doctor"], ["health"], ["status"], ["log", "--limit", "1"]]) {
         const result = await runCliAsync(args, env)
         expect(result, `${args[0]} failed: ${result.stderr}`).toMatchObject({ code: 0 })
+        if (args[0] === "health") {
+          expect(result.stdout).toContain("No issues detected.\n  Not computed: answer times, open balls, store growth")
+        }
       }
 
       expect(methods).toEqual([
