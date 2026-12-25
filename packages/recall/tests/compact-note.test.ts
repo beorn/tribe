@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, beforeEach, expect, it } from "vitest"
-import { COMPACT_NOTE_MAX, compactNote, openPromises, type SentMessage } from "../src/lib/compact-note.ts"
+import { compactNote, openPromises, type SentMessage } from "../src/lib/compact-note.ts"
 import { makeKmVault } from "./helpers/km-vault.ts"
 
 const NOW = Date.parse("Dec 24 2026 02:00")
@@ -104,7 +104,7 @@ it("keeps a promise until a later message of the agent names its request; the on
 it("stays short however much there is, and says how much it left out", () => {
   const rows = Array.from({ length: 60 }, (_, i) => `${i} ${"word ".repeat(60)}`)
   const note = compactNote({ name: "@dev/7", promises: { rows }, issues: { rows } })
-  expect(note.length).toBeLessThanOrEqual(COMPACT_NOTE_MAX)
+  expect(note.length).toBeLessThanOrEqual(3_000)
   expect(note).toMatch(/- and \d+ more: tribe fetch --from @dev\/7/u)
   expect(note).toMatch(/- and \d+ more: km bd query 'owner:@dev\/7' 'status:open'/u)
 })
