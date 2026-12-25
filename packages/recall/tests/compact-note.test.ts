@@ -126,7 +126,8 @@ it("prints this agent's own promises and open issues through the real hook line"
   ])
   answer = { events: messages, cursor: 5 }
   const out = await preCompact(["--vault-db", vault], { TRIBE_NAME: "@dev/7", HAB_ID_TOKEN: "a.b.c" })
-  expect(out).toContain(":\n- to @chief, ETA Thu Dec 24, 10:30 PST · a line\n")
+  // The hook is a process of its own and reads the real clock, so this promise is "past" from Dec 24, 10:30 on.
+  expect(out).toMatch(/\n- (?:past: )?to @chief, ETA Thu Dec 24, 10:30 PST · a line\n/u)
   expect(out).not.toContain("review")
   expect(out).toMatch(/in work first:\n- 102 Issue 102\n- 105 Issue 105\n- 101 Issue 101\n$/u)
   expect(asked).toEqual([{ method: "cli_session_fetch_read_v1", from: "@dev/7", limit: 500, idToken: "a.b.c" }])
