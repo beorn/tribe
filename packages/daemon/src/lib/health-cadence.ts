@@ -124,17 +124,7 @@ export type RoleActionableResponseProjection = ProjectionStamp & {
 }
 
 export type HealthCadenceProjection = ProjectionStamp & {
-  /**
-   * #43526 (@cto 195e588a guard 2): when the journal-only half below (response
-   * latency, open balls, 7d growth, optional SLA) was computed. Equal to
-   * as_of_ms on an uncached read; behind it by at most
-   * HEALTH_CADENCE_MEMO_TTL_MS on a warm memo hit. A reader that needs the
-   * journal now asks for a fresh read instead of trusting this age.
-   */
-  cadence_computed_at: string
-  /** Age of cadence_computed_at at this read, clamped at zero. */
-  cadence_age_ms: number
-  /** inbox_lag is projected live at as_of_ms on every read, never from the memo. */
+  /** inbox_lag is projected live at as_of_ms on every read. */
   inbox_lag_live: true
   /** Present only when an actionable-response SLA role is configured (opt-in). */
   role_actionable_response?: RoleActionableResponseProjection
@@ -1235,51 +1225,42 @@ function projectHealthCadenceJournalHalf(db: Database, options: JournalHalfOptio
   }
 }
 
-function composeHealthCadence(input: {
-  now: number
-  computedAtMs: number
-  half: HealthCadenceJournalHalf
-  inboxLag: ReturnType<typeof inboxLagProjection>
-  requestedSessionNames?: string[]
-}): HealthCadenceProjection {
-  const { now, half, inboxLag } = input
-  return {
-    as_of_ms: now,
-    cadence_computed_at: new Date(input.computedAtMs).toISOString(),
-    cadence_age_ms: Math.max(0, now - input.computedAtMs),
-    inbox_lag_live: true,
-    ...(half.role_actionable_response === undefined ? {} : { role_actionable_response: half.role_actionable_response }),
-    response_latency: half.response_latency,
-    open_balls: half.open_balls,
-    inbox_lag: inboxLag.rows,
-    ...(inboxLag.excluded.length === 0 ? {} : { inbox_lag_excluded: inboxLag.excluded }),
-    ...(input.requestedSessionNames === undefined ? {} : { unknown_sessions: inboxLag.unknownSessions }),
-    database: half.database,
-    warnings: [...half.warnings, ...inboxLag.warnings],
-  }
-}
+/** What only a `fresh: true` health read computes (#44810). */
+const ON_REQUEST_FIELDS = ["response_latency", "open_balls", "database", "role_actionable_response"] as const
 
-export function projectHealthCadence(db: Database, options: HealthCadenceOptions): HealthCadenceProjection {
-  const { now } = options
-  return composeHealthCadence({
-    now,
-    computedAtMs: now,
-    half: projectHealthCadenceJournalHalf(db, options),
-    inboxLag: inboxLagProjection(db, now, options.connectedSessionNames, options.requestedSessionNames),
-    ...(options.requestedSessionNames === undefined ? {} : { requestedSessionNames: options.requestedSessionNames }),
-  })
+/** The default health reply: the live half, and the names of what it did not compute. */
+export type LiveHealthCadenceProjection = Omit<HealthCadenceProjection, (typeof ON_REQUEST_FIELDS)[number]> & {
+  not_computed: { fields: typeof ON_REQUEST_FIELDS; ask: string }
 }
 
 /**
- * #43526 (@cto 195e588a guard 4): one named TTL for the in-process memo of the
- * journal-only half. A daemon restart starts cold.
+ * #44810 (@cto f90cd4fa): the health read every probe makes, about twice a minute. It leaves out the journal half
+ * (24 h of answer times, open balls, 7 days of growth, the optional SLA): that half reads about 115 MB of a 4.3 GB
+ * journal, no program reads its result, and while it waited for the disk the daemon answered nobody for 2 to 7 s.
  */
-export const HEALTH_CADENCE_MEMO_TTL_MS = 60_000
-
-export type HealthCadenceMemo = {
-  /** One health document; the journal half comes from the memo unless `fresh`. */
-  project(db: Database, options: HealthCadenceOptions, fresh?: boolean): HealthCadenceProjection
+export function projectLiveHealthCadence(db: Database, options: HealthCadenceOptions): LiveHealthCadenceProjection {
+  const { now } = options
+  const inboxLag = inboxLagProjection(db, now, options.connectedSessionNames, options.requestedSessionNames)
+  return {
+    as_of_ms: now,
+    inbox_lag_live: true,
+    not_computed: { fields: ON_REQUEST_FIELDS, ask: "fresh: true, or `tribe health --full --fresh`" },
+    inbox_lag: inboxLag.rows,
+    ...(inboxLag.excluded.length === 0 ? {} : { inbox_lag_excluded: inboxLag.excluded }),
+    ...(options.requestedSessionNames === undefined ? {} : { unknown_sessions: inboxLag.unknownSessions }),
+    warnings: inboxLag.warnings,
+  }
 }
+
+/** The whole document, journal half included: for a person who asks with `fresh: true`. */
+export function projectHealthCadence(db: Database, options: HealthCadenceOptions): HealthCadenceProjection {
+  const half = projectHealthCadenceJournalHalf(db, options)
+  const { not_computed: _, ...live } = projectLiveHealthCadence(db, options)
+  return { ...live, ...half, warnings: [...half.warnings, ...live.warnings] }
+}
+
+/** #43526 (@cto 195e588a guard 4): one named TTL for the in-process journal memo. A daemon restart starts cold. */
+export const HEALTH_CADENCE_MEMO_TTL_MS = 60_000
 
 export type JournalMemoRead<T> = { value: T; computedAtMs: number; hit: boolean }
 
@@ -1328,40 +1309,6 @@ export function createJournalMemo<T>(): {
       } finally {
         computing.delete(db)
       }
-    },
-  }
-}
-
-export function createHealthCadenceMemo(): HealthCadenceMemo {
-  const memo = createJournalMemo<HealthCadenceJournalHalf>()
-  return {
-    project(db, options, fresh = false) {
-      const { now } = options
-      const dbGrowthWarning = options.dbGrowthWarning ?? { kind: "unset" }
-      // The journal half changes with the growth threshold (the estimated_bytes
-      // arm) and the opt-in SLA, so those join the cache key.
-      const key = JSON.stringify([
-        dbGrowthWarning,
-        resolveSlaRole(options.slaRole),
-        resolveSlaTargetMs(options.slaTargetMs),
-      ])
-      const read = memo.read(db, { now, key, fresh }, (target) =>
-        projectHealthCadenceJournalHalf(target, {
-          now,
-          dbGrowthWarning,
-          slaRole: options.slaRole,
-          slaTargetMs: options.slaTargetMs,
-        }),
-      )
-      return composeHealthCadence({
-        now,
-        computedAtMs: read.computedAtMs,
-        half: read.value,
-        inboxLag: inboxLagProjection(db, now, options.connectedSessionNames, options.requestedSessionNames),
-        ...(options.requestedSessionNames === undefined
-          ? {}
-          : { requestedSessionNames: options.requestedSessionNames }),
-      })
     },
   }
 }

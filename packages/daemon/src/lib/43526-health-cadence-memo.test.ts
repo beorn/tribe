@@ -1,10 +1,10 @@
 /**
- * @failure #43526: tribe.health recomputed cadence's journal-only half (24h response latency, open balls, 7d growth,
- *          the optional SLA) on every call: 101.3 MB of page reads per call on a 2.83 GB copy of the live journal,
- *          about 2.2 calls a minute from health probes that change nothing. @cto 195e588a ruled option A: memoize that
- *          half in-process for 60 s, keep inbox_lag live, name the age in the document, and let fresh:true bypass.
+ * @failure #44810: every health probe (about two a minute) recomputed cadence's journal half (24 h of answer times, open
+ *          balls, 7 d of growth, the optional SLA) once its 60 s memo (#43526) had run out: about 115 MB of a 4.3 GB
+ *          journal, which nobody reads, while the daemon answered nobody for 2 to 7 s. @cto f90cd4fa: only fresh:true
+ *          computes it. inbox_lag stays live; the fleet-wide unread count keeps its 60 s memo.
  * @level l1
- * @consumer handleHealth -> createHealthCadenceMemo (tribe.health cadence, tribe health --full --fresh)
+ * @consumer handleHealth -> projectLiveHealthCadence, and projectHealthCadence for fresh:true (tribe health --full --fresh)
  * @testonly none: real SQLite, real sendMessage rows, the real projections; plans pinned with EXPLAIN QUERY PLAN.
  */
 import { assertSingleStatement } from "@bearly/sqlite"
@@ -24,10 +24,10 @@ import {
 } from "./database.ts"
 import { handleToolCall, type HandlerOpts } from "./handlers.ts"
 import {
-  createHealthCadenceMemo,
   createJournalMemo,
   HEALTH_CADENCE_MEMO_TTL_MS,
   projectHealthCadence,
+  projectLiveHealthCadence,
 } from "./health-cadence.ts"
 import { sendMessage } from "./messaging.ts"
 import { registerSession } from "./session.ts"
@@ -39,7 +39,7 @@ function parseToolJson(result: ReturnType<typeof handleToolCall>): Record<string
   return JSON.parse(text) as Record<string, unknown>
 }
 
-describe("cadence's journal-only half is memoized and says its age (#43526, @cto 195e588a)", () => {
+describe("a health read computes cadence's journal half only when asked (#44810), and memoizes unread (#43526)", () => {
   let tmpDir: string
   let db: Database
   let stmts: TribeStatements
@@ -81,48 +81,41 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
 
   const options = (now: number) => ({ now, connectedSessionNames: ["@worker", "@chief"] })
 
-  it("a cold memo read is the uncached document, with age zero", () => {
+  const handlerOpts = {
+    cleanup: () => {},
+    userRenamed: false,
+    setUserRenamed: () => {},
+    getActiveSessionIds: () => new Set<string>(),
+    hasActiveTransport: () => false,
+    isReconnectGraceProtected: () => false,
+    getActiveSessionInfo: () => [],
+  } as HandlerOpts
+
+  it("tribe.health leaves the journal half out and names it; fresh:true computes it (#44810)", () => {
     const { worker, chief } = seats()
-    const request = sendMessage(chief, "@worker", "do the thing", "request")
-    answer(worker, chief, request, "done")
+    answer(worker, chief, sendMessage(chief, "@worker", "do the thing", "request"), "done")
+    const cadence = (args: Record<string, unknown>) =>
+      parseToolJson(handleToolCall(worker, "tribe.health", { sessions: ["@worker"], ...args }, handlerOpts))
+        .cadence as Record<string, unknown>
+    const half = ["response_latency", "open_balls", "database"]
 
-    const now = Date.now() + MINUTE
-    const uncached = projectHealthCadence(db, options(now))
-    const memoized = createHealthCadenceMemo().project(db, options(now))
+    const probe = cadence({})
+    expect(Object.keys(probe).filter((key) => half.includes(key))).toEqual([])
+    expect(probe.not_computed).toEqual({
+      fields: [...half, "role_actionable_response"],
+      ask: "fresh: true, or `tribe health --full --fresh`",
+    })
+    expect(probe.inbox_lag).toEqual([expect.objectContaining({ session: "@worker", rows: 1 })])
 
-    expect(memoized).toEqual(uncached)
-    expect(memoized.response_latency.count).toBe(1)
-    expect(memoized.cadence_age_ms).toBe(0)
-    expect(memoized.cadence_computed_at).toBe(new Date(now).toISOString())
-    expect(memoized.inbox_lag_live).toBe(true)
-  })
-
-  it("a warm read serves the cached journal half without touching the journal, and fresh:true bypasses it", () => {
-    const { worker, chief } = seats()
-    const t0 = Date.now()
-    const memo = createHealthCadenceMemo()
-    const first = memo.project(db, options(t0))
-    const firstLatencies = first.response_latency.count
-    const firstLag = first.inbox_lag.find((row) => row.session === "@worker")
-    if (firstLag === undefined) throw new Error("no inbox_lag row for @worker")
-
-    const request = sendMessage(chief, "@worker", "late request", "request")
-    answer(worker, chief, request, "late answer")
-
-    const warm = memo.project(db, options(t0 + 30_000))
-    expect(warm.cadence_computed_at).toBe(first.cadence_computed_at)
-    expect(warm.cadence_age_ms).toBe(30_000)
-    // The journal half is the cached one: the new request/response pair is not counted.
-    expect(warm.response_latency).toEqual(first.response_latency)
-    expect(warm.response_latency.count).toBe(firstLatencies)
-    // inbox_lag is live: the row written after the cold read is visible now.
-    const warmLag = warm.inbox_lag.find((row) => row.session === "@worker")
-    if (warmLag === undefined) throw new Error("no warm inbox_lag row for @worker")
-    expect(warmLag.rows).toBe(firstLag.rows + 1)
-
-    const fresh = memo.project(db, options(t0 + 30_000), true)
-    expect(fresh.cadence_age_ms).toBe(0)
-    expect(fresh.response_latency.count).toBe(firstLatencies + 1)
+    const asked = cadence({ fresh: true })
+    expect(asked.not_computed).toBeUndefined()
+    expect(asked.response_latency).toEqual(expect.objectContaining({ count: 1 }))
+    expect(
+      Object.keys(asked)
+        .filter((key) => half.includes(key))
+        .sort(),
+    ).toEqual([...half].sort())
+    expect(asked.inbox_lag).toEqual([expect.objectContaining({ session: "@worker", rows: 1 })])
   })
 
   it("pins each newest-leave-fact statement to one index descent with no temp b-tree (#43526)", () => {
@@ -146,34 +139,13 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
     expect(stmts.selectNewestSessionLeftFactArchived).toBeDefined()
   })
 
-  it("a read past the TTL recomputes instead of serving the stale memo", () => {
-    const { worker, chief } = seats()
-    const t0 = Date.now()
-    const memo = createHealthCadenceMemo()
-    const first = memo.project(db, options(t0))
-
-    const request = sendMessage(chief, "@worker", "request after first read", "request")
-    answer(worker, chief, request, "answer after first read")
-
-    const atTtl = memo.project(db, options(t0 + HEALTH_CADENCE_MEMO_TTL_MS))
-    expect(atTtl.cadence_age_ms).toBe(HEALTH_CADENCE_MEMO_TTL_MS)
-    expect(atTtl.response_latency).toEqual(first.response_latency)
-
-    const pastTtl = memo.project(db, options(t0 + HEALTH_CADENCE_MEMO_TTL_MS + 1))
-    expect(pastTtl.cadence_age_ms).toBe(0)
-    expect(pastTtl.response_latency.count).toBe(first.response_latency.count + 1)
-  })
-
-  it("a cold computation that throws propagates and caches nothing", () => {
-    const t0 = Date.now()
-    const memo = createHealthCadenceMemo()
+  it("a journal half that cannot be read throws instead of reading as empty", () => {
+    const now = Date.now()
     db.exec("DROP TABLE pending_request")
-    expect(() => memo.project(db, options(t0))).toThrow(/pending_request/)
-    expect(() => memo.project(db, options(t0 + 1_000))).toThrow(/pending_request/)
-    expect(() => memo.project(db, options(t0 + 1_000), true)).toThrow(/pending_request/)
+    expect(() => projectHealthCadence(db, options(now))).toThrow(/pending_request/)
   })
 
-  it("pins the plans of the two journal-half statements the memo removes from the warm path", () => {
+  it("pins the plans of the two journal-half statements a probe never prepares", () => {
     const { worker, chief } = seats()
     const request = sendMessage(chief, "@worker", "plan pin request", "request")
     answer(worker, chief, request, "plan pin answer")
@@ -193,8 +165,7 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
       },
     }) as Database
 
-    const memo = createHealthCadenceMemo()
-    memo.project(recording, options(now))
+    projectHealthCadence(recording, options(now))
     const coldPrepared = prepared.length
 
     const latencySql = prepared.find((sql) => sql.includes("event.ball.settled"))
@@ -203,11 +174,11 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
       throw new Error(`journal-half statements not prepared: got ${prepared.length} statements`)
     }
 
-    memo.project(recording, options(now + 1_000))
-    const warmPrepared = prepared.slice(coldPrepared)
-    expect(warmPrepared.filter((sql) => sql.includes("event.ball.settled"))).toEqual([])
-    expect(warmPrepared.filter((sql) => sql.includes("AS message_rows"))).toEqual([])
-    expect(warmPrepared.filter((sql) => sql.startsWith("PRAGMA page_count"))).toEqual([])
+    projectLiveHealthCadence(recording, options(now + 1_000))
+    const probePrepared = prepared.slice(coldPrepared)
+    expect(probePrepared.filter((sql) => sql.includes("event.ball.settled"))).toEqual([])
+    expect(probePrepared.filter((sql) => sql.includes("AS message_rows"))).toEqual([])
+    expect(probePrepared.filter((sql) => sql.startsWith("PRAGMA page_count"))).toEqual([])
 
     const plan = (sql: string) =>
       (
@@ -267,21 +238,11 @@ describe("cadence's journal-only half is memoized and says its age (#43526, @cto
 
   it("health memoizes the fleet-wide unread count and names its age (#43526)", () => {
     const { worker, chief } = seats()
-    const opts = {
-      cleanup: () => {},
-      userRenamed: false,
-      setUserRenamed: () => {},
-      getActiveSessionIds: () => new Set<string>(),
-      hasActiveTransport: () => false,
-      isReconnectGraceProtected: () => false,
-      getActiveSessionInfo: () => [],
-    } as HandlerOpts
     const health = (args: Record<string, unknown>) =>
-      parseToolJson(handleToolCall(worker, "tribe.health", args, opts)) as {
+      parseToolJson(handleToolCall(worker, "tribe.health", args, handlerOpts)) as {
         unread: Array<{ recipient: string; count: number }>
         unread_computed_at: string
         unread_age_ms: number
-        cadence: { cadence_age_ms: number }
       }
     const workerUnread = (body: ReturnType<typeof health>) =>
       body.unread.find((row) => row.recipient === "@worker")?.count ?? 0

@@ -1123,7 +1123,7 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
         pending: Array<{ request_id: string; settlement: string; settled_at: string }>
       }
       const attention = readAttentionProjection(ctx, "@chief", now, 0, makeOpts()).attention
-      const health = parseToolJson(handleToolCall(ctx, "tribe.health", {}, makeOpts())) as {
+      const health = parseToolJson(handleToolCall(ctx, "tribe.health", { fresh: true }, makeOpts())) as {
         pending_balls?: { count: number }
         cadence?: {
           open_balls: { count: number }

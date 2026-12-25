@@ -4,6 +4,10 @@
 
 ### Changed
 
+- **`tribe.health` and `cli_health` compute answer times, open balls and store growth only with `fresh: true`
+  (44810).** The default reply leaves out `cadence.response_latency`, `open_balls`, `database` and
+  `role_actionable_response`, and names them in `cadence.not_computed`. `cadence.cadence_computed_at` and
+  `cadence_age_ms` are gone: nothing in `cadence` is served from memory any more. `inbox_lag` is unchanged.
 - **The hosted webhook wake is removed (45661, commit `a450ba77`).** Hab's route is the only way to wake a
   hosted agent; a leftover `TRIBE_HOSTED_WEBHOOK_URL`/`TRIBE_HOSTED_WEBHOOK_SECRET_FILE` is refused at launch by name.
 - **`inbox-wait` and `wait` wait the whole `--timeout`, also past 30 minutes (30526).** The CLI capped

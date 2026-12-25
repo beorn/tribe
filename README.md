@@ -325,17 +325,19 @@ after the caller gave up at its 10 s limit. Settled history, if it is ever neede
 is a separate read bounded by an owner and a time window. Paging, reminders,
 transfer, and escalation remain consumer policy.
 
-**Health cadence.** The daemon projects a health snapshot — response-latency
-percentiles by role and message type, open-ball counts and oldest age, per-
-session inbox lag, and database growth — surfaced via `tribe.health` /
-`tribe-wire health`. It reports; it does not act.
+**Health cadence.** The daemon projects a health snapshot, surfaced via `tribe.health` /
+`tribe-wire health`, with per-session inbox lag in every reply. Response-latency
+percentiles by role and message type, open-ball counts and oldest age, and database
+growth are computed only on request (`--fresh`, `fresh: true`): they read more than
+100 MB of a large journal, and every other caller waits meanwhile. A reply without
+them names them in `cadence.not_computed`. It reports; it does not act.
 
 `tribe health` and `tribe health --full` print the same human diagnostic view.
 `tribe health --json` is the lightweight service probe: one `hab-service-health/2`
 document, suitable for recurring liveness checks. It does not collect full diagnostics.
 
-Use `tribe health --full --json > health.json` for the full diagnostic snapshot,
-including `cadence.inbox_lag`. Optional `cadence.inbox_lag_excluded` names known service
+Use `tribe health --full --json > health.json` for the diagnostic snapshot,
+including `cadence.inbox_lag`; add `--fresh` for the figures computed on request. Optional `cadence.inbox_lag_excluded` names known service
 principals with reason `service-never-read`: excluded from lag and warnings until a
 canonical READ is observed. Agents and services that have read remain observed.
 Exit 0 means stdout is exactly the existing MCP health

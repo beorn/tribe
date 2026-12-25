@@ -7,7 +7,7 @@
  *          kind, sender, ts) WHERE kind IN ('direct', 'broadcast')`; `messages` lacked the twin covering index.
  * @level l1
  * @consumer inboxLagProjection (cli_health / tribe.health cadence.inbox_lag)
- * @testonly none: real SQLite, real sendMessage rows, real createHealthCadenceMemo().project(); pins covering-index
+ * @testonly none: real SQLite, real sendMessage rows, real projectLiveHealthCadence(); pins covering-index
  *           EXPLAIN QUERY PLAN and verifies loud refusal when the index is dropped.
  */
 import type { Database } from "bun:sqlite"
@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import { createTribeContext, type TribeContext } from "./context.ts"
 import { createStatements, openDatabase, type TribeStatements } from "./database.ts"
-import { createHealthCadenceMemo } from "./health-cadence.ts"
+import { projectLiveHealthCadence } from "./health-cadence.ts"
 import { sendMessage } from "./messaging.ts"
 import { registerSession } from "./session.ts"
 
@@ -79,8 +79,7 @@ describe("inboxLagProjection reads messages through covering index idx_messages_
     sendMessage(b, "@other", "other recipient", "notify", undefined, undefined, "direct")
 
     const now = Date.now() + 500
-    const memo = createHealthCadenceMemo()
-    const projected = memo.project(db, { now, connectedSessionNames: ["@a"] }, true)
+    const projected = projectLiveHealthCadence(db, { now, connectedSessionNames: ["@a"] })
     const row = projected.inbox_lag.find((entry) => entry.session === "@a")
     expect(row).toBeDefined()
 
@@ -100,15 +99,14 @@ describe("inboxLagProjection reads messages through covering index idx_messages_
     const dbPath = join(tmpDir, "reopen.db")
     const first = openDatabase(dbPath)
     first.run("DROP INDEX IF EXISTS idx_messages_inbox_lag")
-    const memo = createHealthCadenceMemo()
-    expect(() => memo.project(first, { now: Date.now(), connectedSessionNames: ["@a"] }, true)).toThrow(
+    expect(() => projectLiveHealthCadence(first, { now: Date.now(), connectedSessionNames: ["@a"] })).toThrow(
       /idx_messages_inbox_lag/u,
     )
     first.close()
 
     const second = openDatabase(dbPath)
     try {
-      const projection = memo.project(second, { now: Date.now(), connectedSessionNames: ["@a"] }, true)
+      const projection = projectLiveHealthCadence(second, { now: Date.now(), connectedSessionNames: ["@a"] })
       expect(projection.inbox_lag).toBeDefined()
     } finally {
       second.close()
