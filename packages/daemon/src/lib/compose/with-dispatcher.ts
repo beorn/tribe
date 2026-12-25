@@ -3666,6 +3666,9 @@ export function withDispatcher<
               }
             }
 
+            const sameRunReturns =
+              adopted !== null &&
+              (launchIdentity !== null || pidCwdAdopted !== null || adopted.id === samePidHolder?.ctx.sessionId)
             const name = deduplicateName(resolvedName)
             const pid = Number(p.pid ?? 0)
 
@@ -3774,7 +3777,7 @@ export function withDispatcher<
             registry.markTransportConnected(client.ctx.sessionId)
             clearEndedDuplicateJoin(client, verifiedSid, verifiedGen)
 
-            resetOffsetsToTail(client)
+            if (!sameRunReturns) resetOffsetsToTail(client)
             announceJoin(client)
             log.info?.("session.identified", {
               ...identityLogFields(client),

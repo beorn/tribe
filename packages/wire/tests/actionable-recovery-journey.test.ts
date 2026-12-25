@@ -2872,6 +2872,70 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
     pushClient.close()
   }, 60_000)
 
+  it("a session that reconnects after a daemon restart still reads what it was sent before it (#48599)", async () => {
+    const socketPath = join(tmpDir, "restart-unread.sock")
+    const dbPath = join(tmpDir, "restart-unread.db")
+    const identityVerifier = launchVerifier()
+    const launchId = "provider-launch-48599"
+    const seatName = "@dev/restart"
+    const connectSeat = async (): Promise<DaemonClient> => {
+      const client = await connectToDaemon(socketPath)
+      await client.call("register", {
+        name: seatName,
+        idToken: launchToken(launchId, seatName),
+        launchId,
+        launchParentPid: process.pid,
+        role: "member",
+        domains: ["test"],
+        project: tmpDir,
+        projectName: "test",
+        protocolVersion: TRIBE_PROTOCOL_VERSION,
+        pid: process.pid,
+        delivery: "push",
+        showsText: true,
+        filterMode: "focus",
+      })
+      return client
+    }
+    const read = async (client: DaemonClient): Promise<string[]> => {
+      const result = mcpJsonContent(await client.call("tribe.fetch", { limit: 10 })) as {
+        attention: { actionable_unread: Array<{ id: string }> }
+        events: Array<{ id: string }>
+      }
+      return [...result.attention.actionable_unread, ...result.events].map((row) => row.id).toSorted()
+    }
+    const insert = (id: string, type: string, attention: 0 | 1, recipient = seatName): void => {
+      const db = openDatabase(dbPath)
+      try {
+        db.prepare(`
+          INSERT INTO messages (id, type, sender, recipient, kind, content, ts, delivery, sender_authority, attention_required)
+          VALUES (?, ?, '@chief', ?, ?, ?, ?, 'push', 'verified', ?)
+        `).run(id, type, recipient, recipient === "*" ? "broadcast" : "direct", id, Date.now(), attention)
+      } finally {
+        db.close()
+      }
+    }
+
+    daemonProc = spawnDaemon(socketPath, dbPath, { identityVerifier })
+    await waitForDaemonSocket(daemonProc, socketPath)
+    const before = await connectSeat()
+    insert("read-before", "notify", 0)
+    expect(await read(before)).toEqual(["read-before"])
+    insert("unread-answer", "response", 1)
+    insert("unread-notify", "notify", 0)
+    insert("unread-to-all", "notify", 1, "*")
+    before.close()
+    await stopChild(daemonProc, "daemon")
+
+    daemonProc = spawnDaemon(socketPath, dbPath, { identityVerifier })
+    await waitForDaemonSocket(daemonProc, socketPath)
+    const after = await connectSeat()
+    await after.call("tribe.send", { to: "@chief", type: "notify", message: "the seat acts before it reads" })
+    expect(await read(after)).toEqual(["unread-answer", "unread-notify", "unread-to-all"])
+    expect(await read(after)).toEqual([])
+    after.close()
+  }, 60_000)
+
   it("does not send wakeup when a session has only pull connections (#26969 order 4: no-push-connection no-op)", async () => {
     const socketPath = join(tmpDir, "order4-pull-only.sock")
     const dbPath = join(tmpDir, "order4-pull-only.db")
