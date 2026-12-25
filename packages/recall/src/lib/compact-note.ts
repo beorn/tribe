@@ -1,5 +1,5 @@
 /** The longest note. A longer one buries what is the agent's own (#45128). */
-export const COMPACT_NOTE_MAX = 3_000
+const COMPACT_NOTE_MAX = 3_000
 
 /** One message of the agent, as the journal returns it; only these fields count here. */
 export interface SentMessage {
