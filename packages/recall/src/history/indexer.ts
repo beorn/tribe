@@ -897,6 +897,7 @@ export interface IndexResult {
   research: number
   /** 45130: doc rows dropped because their project (worktree) path no longer exists, and how many paths. */
   removedProjectDocs: { paths: number; rows: number }
+  projectKeys: ProjectKeyMove
   codexSessions?: number
   codexMessages?: number
   codexSkipped?: number
@@ -1539,9 +1540,11 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     claudeMd: 0,
     research: 0,
     removedProjectDocs: { paths: 0, rows: 0 },
+    projectKeys: { moved: 0, withoutProject: 0, taken: 0 },
   }
 
   if (!options.path && stoppedAtBudget === undefined) {
+    projectSourceResult.projectKeys = moveRowsToProjectKeys(db)
     // B3: Timer run indexes project sources for every project it discovers under the same writer
     const projectRootsToIndex = new Set<string>()
     if (options.projectRoot) {
@@ -1756,7 +1759,7 @@ function indexBeads(db: Database, projectRoot: string, projectPath: string): num
   if (!fs.existsSync(issuesPath)) return 0
 
   const stats = fs.statSync(issuesPath)
-  const metaKey = `mtime:beads:${projectPath}`
+  const metaKey = `mtime:bead:${projectSourceId("bead:", projectPath, "issues.jsonl")}`
   if (!hasChanged(db, metaKey, stats.mtime.getTime())) return 0
 
   const content = fs.readFileSync(issuesPath, "utf8")
@@ -1773,7 +1776,8 @@ function indexBeads(db: Database, projectRoot: string, projectPath: string): num
           ? new Date(bead.created_at).getTime()
           : Date.now()
 
-      upsertContent(db, "bead", bead.id, projectPath, title, beadContent, timestamp)
+      const sourceId = projectSourceId("bead:", projectPath, bead.id)
+      upsertContent(db, "bead", sourceId, projectPath, title, beadContent, timestamp)
       count++
     } catch {
       // Skip malformed lines
@@ -1784,75 +1788,50 @@ function indexBeads(db: Database, projectRoot: string, projectPath: string): num
   return count
 }
 
-/**
- * Index session memory files from ~/.claude/projects/<encoded>/memory/sessions/*.md
- * (Falls back to <projectRoot>/memory/sessions/ for legacy files)
- */
-function indexSessionMemory(db: Database, projectRoot: string, projectPath: string): number {
-  const encodedPath = encodeProjectPath(projectRoot)
-  const primaryDir = path.join(os.homedir(), ".claude", "projects", encodedPath, "memory", "sessions")
-  const legacyDir = path.join(projectRoot, "memory", "sessions")
-  const memoryDir = fs.existsSync(primaryDir) ? primaryDir : legacyDir
-  if (!fs.existsSync(memoryDir)) return 0
-
+function indexNotes(
+  db: Database,
+  kind: "session_memory" | "project_memory" | "llm_research",
+  projectPath: string,
+  folder: string,
+  titleOf: (content: string, name: string) => string,
+): number {
   let count = 0
-  for (const entry of fs.readdirSync(memoryDir, { withFileTypes: true })) {
+  const dropRow = db.prepare("DELETE FROM content WHERE content_type = ? AND source_id = ?")
+  const dropMtime = db.prepare("DELETE FROM index_meta WHERE key = ?")
+  const entries = fs.existsSync(folder) ? fs.readdirSync(folder, { withFileTypes: true }) : []
+  for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".md")) continue
-
-    const filePath = path.join(memoryDir, entry.name)
-    const stats = fs.statSync(filePath)
-    const sourceId = `session-memory:${entry.name}`
-    const metaKey = `mtime:session_memory:${sourceId}`
-
-    if (!hasChanged(db, metaKey, stats.mtime.getTime())) continue
-
+    const filePath = path.join(folder, entry.name)
+    const sourceId = projectSourceId(`${kind}:`, projectPath, entry.name)
+    const metaKey = `mtime:${kind}:${sourceId}`
+    if (isRecallIgnored(filePath)) {
+      dropRow.run(kind, sourceId)
+      dropMtime.run(metaKey)
+      continue
+    }
     try {
+      const mtime = fs.statSync(filePath).mtime.getTime()
+      if (!hasChanged(db, metaKey, mtime)) continue
       const content = fs.readFileSync(filePath, "utf8")
       if (!content.trim()) continue
-
-      const title = `Session memory: ${entry.name.replace(/\.md$/, "")}`
-      upsertContent(db, "session_memory", sourceId, projectPath, title, content, stats.mtime.getTime())
-      recordMtime(db, metaKey, stats.mtime.getTime())
+      upsertContent(db, kind, sourceId, projectPath, titleOf(content, entry.name.replace(/\.md$/, "")), content, mtime)
+      recordMtime(db, metaKey, mtime)
       count++
-    } catch {
-      // Skip unreadable files
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+      throw new Error(`recall notes index: cannot read or index ${filePath}`, { cause: error })
     }
   }
   return count
 }
 
-/**
- * Index project memory files from ~/.claude/projects/<encoded>/memory/*.md
- */
-function indexProjectMemory(db: Database, projectRoot: string, projectPath: string): number {
-  const encodedPath = encodeProjectPath(projectRoot)
-  const memoryDir = path.join(os.homedir(), ".claude", "projects", encodedPath, "memory")
-  if (!fs.existsSync(memoryDir)) return 0
+function claudeMemoryDir(projectRoot: string): string {
+  return path.join(currentProjectsDir(), encodeProjectPath(projectRoot), "memory")
+}
 
-  let count = 0
-  for (const entry of fs.readdirSync(memoryDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith(".md")) continue
-
-    const filePath = path.join(memoryDir, entry.name)
-    const stats = fs.statSync(filePath)
-    const sourceId = `project-memory:${entry.name}`
-    const metaKey = `mtime:project_memory:${sourceId}`
-
-    if (!hasChanged(db, metaKey, stats.mtime.getTime())) continue
-
-    try {
-      const content = fs.readFileSync(filePath, "utf8")
-      if (!content.trim()) continue
-
-      const title = extractMarkdownTitle(content, `Project memory: ${entry.name.replace(/\.md$/, "")}`)
-      upsertContent(db, "project_memory", sourceId, projectPath, title, content, stats.mtime.getTime())
-      recordMtime(db, metaKey, stats.mtime.getTime())
-      count++
-    } catch {
-      // Skip unreadable files
-    }
-  }
-  return count
+function sessionMemoryDir(projectRoot: string): string {
+  const own = path.join(claudeMemoryDir(projectRoot), "sessions")
+  return fs.existsSync(own) ? own : path.join(projectRoot, "memory", "sessions")
 }
 
 interface ProjectDocumentationRoot {
@@ -1872,13 +1851,68 @@ interface ProjectDocumentationRoot {
   readonly scopeRoot?: string
 }
 
-function projectDocumentationSourceId(
-  sourcePrefix: ProjectDocumentationRoot["sourcePrefix"],
-  projectPath: string,
-  relativePath: string,
-): string {
+function projectSourceId(prefix: string, projectPath: string, name: string): string {
   const projectScope = createHash("sha256").update(path.resolve(projectPath)).digest("hex")
-  return `${sourcePrefix}${projectScope}:${relativePath}`
+  return `${prefix}${projectScope}:${name}`
+}
+
+const PREFIX_WITHOUT_PROJECT = {
+  bead: "",
+  session_memory: "session-memory:",
+  project_memory: "project-memory:",
+  llm_research: "llm-research:",
+  claude_md: "claude-md:",
+} as const
+
+export interface ProjectKeyMove {
+  moved: number
+  /** Kept the old key: the row names no absolute project path. */
+  withoutProject: number
+  /** Kept the old key: another row holds the new one. */
+  taken: number
+}
+
+/**
+ * Gives rows written before the project was part of the key their new key, in place: until then two projects with a
+ * file of the same name shared one row. The project is the path the row itself carries. All rows or none are moved;
+ * nothing is deleted or overwritten, since the index may hold the only copy of a note whose file is gone. Issues and
+ * instruction files keep no read mark, so that the next pass reads them from the main checkout.
+ */
+export function moveRowsToProjectKeys(db: Database): ProjectKeyMove {
+  const result: ProjectKeyMove = { moved: 0, withoutProject: 0, taken: 0 }
+  const keysOf = db.prepare("SELECT id, source_id FROM content WHERE content_type = ?")
+  const projectOf = db.prepare("SELECT project_path FROM content WHERE id = ?")
+  const holder = db.prepare("SELECT 1 AS one FROM content WHERE content_type = ? AND source_id = ?")
+  const rename = db.prepare("UPDATE content SET source_id = ? WHERE id = ?")
+  const renameMtime = db.prepare("UPDATE OR REPLACE index_meta SET key = ? WHERE key = ?")
+  const checkouts = new Map<string, string>()
+  const move = db.transaction(() => {
+    for (const [kind, oldPrefix] of Object.entries(PREFIX_WITHOUT_PROJECT)) {
+      const hasProject = new RegExp(`^${kind}:[0-9a-f]{64}:`)
+      for (const { id, source_id: oldId } of keysOf.all(kind) as Array<{ id: number; source_id: string }>) {
+        if (hasProject.test(oldId)) continue
+        const { project_path: projectPath } = projectOf.get(id) as { project_path: string | null }
+        if (projectPath === null || !path.isAbsolute(projectPath)) {
+          result.withoutProject++
+          continue
+        }
+        const perRepository = kind === "bead" || kind === "claude_md"
+        if (perRepository && !checkouts.has(projectPath)) checkouts.set(projectPath, inMainCheckout(projectPath))
+        const folder = (perRepository && checkouts.get(projectPath)) || projectPath
+        const name = oldId.startsWith(oldPrefix) ? oldId.slice(oldPrefix.length) : oldId
+        const newId = projectSourceId(`${kind}:`, folder, name)
+        if (holder.get(kind, newId) !== null) {
+          result.taken++
+          continue
+        }
+        rename.run(newId, id)
+        if (!perRepository) renameMtime.run(`mtime:${kind}:${newId}`, `mtime:${kind}:${oldId}`)
+        result.moved++
+      }
+    }
+  })
+  move.immediate()
+  return result
 }
 
 // `doc:` is a textual prefix of `doc:hub:` and the other named kinds, so a reconcile classifies.
@@ -1896,6 +1930,15 @@ function docSourcePrefix(sourceId: string): ProjectDocumentationRoot["sourcePref
   return named !== undefined && NAMED_DOC_PREFIXES.has(named)
     ? (`doc:${named}:` as ProjectDocumentationRoot["sourcePrefix"])
     : "doc:"
+}
+
+// Every linked worktree carries its own copy of the repository's issues and instruction files.
+function inMainCheckout(folder: string): string {
+  const paths = gitAbsolutePath(folder, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])
+  const [top, store] = paths?.split("\n") ?? []
+  if (top === undefined || store === undefined || path.basename(store) !== ".git") return folder
+  const main = path.join(path.dirname(store), path.relative(top, fs.realpathSync(folder)))
+  return fs.existsSync(main) ? main : folder
 }
 
 function gitAbsolutePath(directory: string, args: readonly string[]): string | null {
@@ -2006,7 +2049,7 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
     // project that owns it so two worktrees/projects that share one
     // container docs tree cannot steal each other's rows.
     const scope = source.scopeRoot ?? projectPath
-    const sourceId = projectDocumentationSourceId(source.sourcePrefix, scope, relPath)
+    const sourceId = projectSourceId(source.sourcePrefix, scope, relPath)
     const metaKey = `mtime:doc:${sourceId}`
     track(source, sourceId, scope)
 
@@ -2062,7 +2105,7 @@ function indexDocs(db: Database, projectRoot: string, projectPath: string): numb
       }
       const text = message?.text ?? message?.caption
       if (message === undefined || message.from?.is_bot !== false || text === undefined || text.trim() === "") return
-      const sourceId = projectDocumentationSourceId(
+      const sourceId = projectSourceId(
         source.sourcePrefix,
         containerRoot,
         `telegram/${message.chat?.id ?? "unknown"}/${message.message_id}`,
@@ -2173,14 +2216,18 @@ function projectPathExists(projectPath: string): boolean {
  */
 export function pruneRemovedProjectDocs(db: Database): { paths: number; rows: number } {
   const projects = db
-    .prepare("SELECT DISTINCT project_path FROM content WHERE content_type = 'doc' AND project_path IS NOT NULL")
+    .prepare(
+      "SELECT DISTINCT project_path FROM content WHERE content_type IN ('doc', 'claude_md') AND project_path IS NOT NULL",
+    )
     .all() as Array<{ project_path: string }>
-  const countRows = db.prepare("SELECT COUNT(*) AS n FROM content WHERE content_type = 'doc' AND project_path = ?")
+  const countRows = db.prepare(
+    "SELECT COUNT(*) AS n FROM content WHERE content_type IN ('doc', 'claude_md') AND project_path = ?",
+  )
   const removeMeta = db.prepare(
-    "DELETE FROM index_meta WHERE key IN (SELECT 'mtime:doc:' || source_id FROM content WHERE content_type = 'doc' AND project_path = ?)",
+    "DELETE FROM index_meta WHERE key IN (SELECT 'mtime:' || content_type || ':' || source_id FROM content WHERE content_type IN ('doc', 'claude_md') AND project_path = ?)",
   )
   const removeContainerKey = db.prepare("DELETE FROM index_meta WHERE key = ?")
-  const removeRows = db.prepare("DELETE FROM content WHERE content_type = 'doc' AND project_path = ?")
+  const removeRows = db.prepare("DELETE FROM content WHERE content_type IN ('doc', 'claude_md') AND project_path = ?")
 
   let paths = 0
   let rows = 0
@@ -2219,7 +2266,7 @@ function indexClaudeMd(db: Database, projectRoot: string, projectPath: string): 
 
     const relPath = path.relative(projectRoot, filePath)
     const stats = fs.statSync(filePath)
-    const sourceId = `claude-md:${relPath}`
+    const sourceId = projectSourceId("claude_md:", projectPath, relPath)
     const metaKey = `mtime:claude_md:${sourceId}`
 
     if (!hasChanged(db, metaKey, stats.mtime.getTime())) continue
@@ -2230,40 +2277,6 @@ function indexClaudeMd(db: Database, projectRoot: string, projectPath: string): 
 
       const title = extractMarkdownTitle(content, relPath)
       upsertContent(db, "claude_md", sourceId, projectPath, title, content, stats.mtime.getTime())
-      recordMtime(db, metaKey, stats.mtime.getTime())
-      count++
-    } catch {
-      // Skip unreadable files
-    }
-  }
-  return count
-}
-
-/**
- * Index LLM research outputs from ~/.claude/projects/<encoded>/memory/research/*.md
- */
-function indexResearch(db: Database, projectRoot: string, projectPath: string): number {
-  const encodedPath = encodeProjectPath(projectRoot)
-  const researchDir = path.join(os.homedir(), ".claude", "projects", encodedPath, "memory", "research")
-  if (!fs.existsSync(researchDir)) return 0
-
-  let count = 0
-  for (const entry of fs.readdirSync(researchDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith(".md")) continue
-
-    const filePath = path.join(researchDir, entry.name)
-    const stats = fs.statSync(filePath)
-    const sourceId = `llm-research:${entry.name}`
-    const metaKey = `mtime:llm_research:${sourceId}`
-
-    if (!hasChanged(db, metaKey, stats.mtime.getTime())) continue
-
-    try {
-      const content = fs.readFileSync(filePath, "utf8")
-      if (!content.trim()) continue
-
-      const title = extractMarkdownTitle(content, `LLM research: ${entry.name.replace(/\.md$/, "")}`)
-      upsertContent(db, "llm_research", sourceId, projectPath, title, content, stats.mtime.getTime())
       recordMtime(db, metaKey, stats.mtime.getTime())
       count++
     } catch {
@@ -2289,13 +2302,28 @@ export function indexProjectSources(
   research: number
 } {
   const projectPath = projectRoot
+  const mainCheckout = inMainCheckout(projectRoot)
 
   return {
-    beads: indexBeads(db, projectRoot, projectPath),
-    sessionMemory: indexSessionMemory(db, projectRoot, projectPath),
-    projectMemory: indexProjectMemory(db, projectRoot, projectPath),
+    beads: indexBeads(db, mainCheckout, mainCheckout),
+    sessionMemory: indexNotes(
+      db,
+      "session_memory",
+      projectPath,
+      sessionMemoryDir(projectRoot),
+      (_, name) => `Session memory: ${name}`,
+    ),
+    projectMemory: indexNotes(db, "project_memory", projectPath, claudeMemoryDir(projectRoot), (content, name) =>
+      extractMarkdownTitle(content, `Project memory: ${name}`),
+    ),
     docs: indexDocs(db, projectRoot, projectPath),
-    claudeMd: indexClaudeMd(db, projectRoot, projectPath),
-    research: indexResearch(db, projectRoot, projectPath),
+    claudeMd: indexClaudeMd(db, mainCheckout, mainCheckout),
+    research: indexNotes(
+      db,
+      "llm_research",
+      projectPath,
+      path.join(claudeMemoryDir(projectRoot), "research"),
+      (content, name) => extractMarkdownTitle(content, `LLM research: ${name}`),
+    ),
   }
 }

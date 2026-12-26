@@ -16,7 +16,7 @@ import {
   type LlmCostCall,
   type LlmCostFields,
 } from "../lib/llm-backend.ts"
-import { log, SynthesisFailure, suggestRetryTimeoutMs } from "./recall-shared.ts"
+import { log, nameInProject, SynthesisFailure, suggestRetryTimeoutMs } from "./recall-shared.ts"
 import type {
   RecallSearchResult,
   SynthesisAttempt,
@@ -408,7 +408,8 @@ export function formatResultsForLlm(query: string, results: RecallSearchResult[]
 
   results.forEach((r, i) => {
     const date = new Date(r.timestamp).toISOString().split("T")[0]
-    const sessionLabel = r.sessionTitle ? `${r.sessionTitle} (${r.sessionId.slice(0, 8)})` : r.sessionId.slice(0, 8)
+    const id = nameInProject(r.sessionId).slice(0, 8)
+    const sessionLabel = r.sessionTitle ? `${r.sessionTitle} (${id})` : id
 
     lines.push(`--- Result ${i + 1} [${r.type}] ${date} - ${sessionLabel} ---`)
 

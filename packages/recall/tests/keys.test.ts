@@ -435,6 +435,7 @@ const useEcho = (): void => {
      }`,
   )
   vi.stubEnv("TRIBE_LLM_DIR", root)
+  vi.stubEnv("RECALL_LLM_DENY_PROVIDERS", "")
 }
 
 describe("what is handed on", () => {
@@ -495,7 +496,7 @@ describe("what is handed on", () => {
     const log = join(root, "hook.jsonl")
     const prompt = `why does src/lib/keys.ts show ${made("hook")}`
     const said = [JSON.stringify({ prompt, session_id: "a", cwd: root }), `no JSON ${made("hook")}`].map((input) =>
-      call("hooks.ts", "at.cmdHook()", input, { INJECTION_DEBUG_LOG: log }),
+      call("hooks.ts", "at.cmdHook()", input, { INJECTION_DEBUG_LOG: log, LOG_LEVEL: "info" }),
     )
 
     const written = readFileSync(log, "utf8")

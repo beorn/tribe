@@ -20,6 +20,7 @@ import {
 import {
   DEFAULT_SYNTHESIS_TIMEOUT_MS,
   isStopword,
+  nameInProject,
   type IndexProvenanceDetail,
   type RecallSkip,
 } from "../history/recall-shared.ts"
@@ -1345,7 +1346,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
       })),
       ...contentResults.results.map((r) => ({
         contentType: r.content_type,
-        sourceId: r.source_id,
+        sourceId: r.content_type === "bead" ? nameInProject(r.source_id) : r.source_id,
         projectPath: r.project_path,
         title: r.title,
         timestamp: r.timestamp,
