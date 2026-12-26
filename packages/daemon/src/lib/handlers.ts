@@ -1108,7 +1108,7 @@ function requesterCurrentName(ctx: TribeContext, messageId: string, storedSender
 }
 
 /** The requester of the caller's open ball `reply` names: a reply needs no `to`, because the daemon knows who asked. */
-function replyRequester(ctx: TribeContext, reply: unknown): string | undefined {
+export function replyRequester(ctx: TribeContext, reply: unknown): string | undefined {
   if (typeof reply !== "string") return undefined
   const open = ctx.stmts.selectPendingForReplyRecipient.get({ $reply_id: reply, $recipient: ctx.getName() }) as {
     sender: string

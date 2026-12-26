@@ -71,6 +71,7 @@ import {
   readParticipantGrant,
   readUnackedAttentionRows,
   removedTribeMethodMessage,
+  replyRequester,
   TRIBE_COORD_METHODS,
   readSeatTransportFacts,
   resolveRuntimeJoinIdentity,
@@ -2064,7 +2065,7 @@ export function withDispatcher<
         if (targets.includes("*")) return "broadcast"
         const ungranted = targets.filter((target) => !PARTICIPANT_NAMED_SEATS.has(target))
         if (ungranted.length === 0) return null
-        if (type === "response" && targets.length === 1 && repliesToOwnBall(args.reply, self, targets[0] as string)) {
+        if (type === "response" && ownBallReplyRefusal(client.ctx, args, targets) === null) {
           return null
         }
         if (PARTICIPANT_NAMED_SEATS.size === 0) {
@@ -2110,29 +2111,20 @@ export function withDispatcher<
       return reverifyParticipant(client, method, id)
     }
 
-    /**
-     * True when `reply` names an open ball `self` owns whose requester is `target`: the own-ball exception the
-     * participant gate grants (#30968 ruling 5) and the claimed gate keeps as its one send right (#37676 ruling 2).
-     */
-    function repliesToOwnBall(reply: unknown, self: string, target: string): boolean {
-      if (typeof reply !== "string" || reply.length === 0) return false
-      const row = db
-        .prepare("SELECT 1 AS hit FROM pending_request WHERE request_id = ? AND recipient = ? AND sender = ? LIMIT 1")
-        .get(reply, self, target) as { hit: number } | null
-      return row !== null
+    function ownBallReplyRefusal(ctx: TribeContext, args: Record<string, unknown>, targets: string[]): string | null {
+      if (args.request !== undefined) return "opening a request"
+      if (targets.length !== 1) return `sending to ${targets.length} recipients`
+      return replyRequester(ctx, args.reply) === targets[0] ? null : "a response that settles no open ball of its own"
     }
 
     /** The right a claimed session's send lacks, or null when it is the own-ball response it keeps (#37676). */
-    function claimedSendRefusal(self: string, args: Record<string, unknown>, targets: string[]): string | null {
+    function claimedSendRefusal(ctx: TribeContext, args: Record<string, unknown>, targets: string[]): string | null {
       if (args.incident !== undefined) return "incident raise or clear"
       const type = typeof args.type === "string" ? args.type : "notify"
       if (targets.length === 0) return "sending to an unnamed address"
       if (targets.includes("*")) return "broadcast"
       if (type !== "response") return `sending ${type} (an unverified session sends no such message)`
-      if (targets.length !== 1) return `sending to ${targets.length} recipients`
-      return repliesToOwnBall(args.reply, self, targets[0] as string)
-        ? null
-        : "a response that settles no open ball of its own"
+      return ownBallReplyRefusal(ctx, args, targets)
     }
 
     /**
@@ -2195,7 +2187,7 @@ export function withDispatcher<
       id: number | string,
       targets: string[],
     ): string | null {
-      const refusal = claimedSendRefusal(client.name, p, targets)
+      const refusal = claimedSendRefusal(client.ctx, p, targets)
       if (refusal === null) return null
       // #41051 (@cto 304459f5): the sender relays this word for word, so it says first that nothing was delivered,
       // then where the message can go instead, then which right was missing.

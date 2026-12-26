@@ -246,6 +246,16 @@ describe("a claimed session's send rights (#37676)", () => {
     const connId = h.connect()
     expect((await h.register(connId, CLAIMED)).error).toBeUndefined()
     h.openBall("ball-37676-own", CLAIMED)
+    const tracked = await h.tool(connId, "tribe.send", {
+      to: "@chief",
+      type: "response",
+      reply: "ball-37676-own",
+      message: "done",
+      request: true,
+    })
+    expect(tracked.error?.data).toMatchObject({ reason: "unverified-session-send-refused" })
+    expect(h.ballsOn("@chief")).toBe(0)
+    expect(h.ballOpen("ball-37676-own")).toBe(true)
     const settled = await h.tool(connId, "tribe.send", {
       to: "@chief",
       type: "response",
@@ -266,6 +276,23 @@ describe("a claimed session's send rights (#37676)", () => {
     expect(settled.error).toBeUndefined()
     expect(settled.body).toMatchObject({ sent: true })
     expect(h.messages("@chief").n).toBeGreaterThan(0)
+  })
+
+  it("delivers an implicit reply to the requester's current name after a rename", async () => {
+    const h = harness()
+    const asker = h.connect()
+    const claimed = h.connect()
+    expect((await h.register(asker, VERIFIED, verifiedToken)).error).toBeUndefined()
+    expect((await h.register(claimed, CLAIMED)).error).toBeUndefined()
+    const asked = await h.tool(asker, "tribe.send", { to: CLAIMED, type: "notify", message: "question" })
+    const reply = asked.body?.id as string
+    expect(reply).toEqual(expect.any(String))
+    h.openBall(reply, CLAIMED, VERIFIED)
+    h.db.prepare("UPDATE sessions SET name = ? WHERE name = ?").run("@dev/renamed", VERIFIED)
+    const answer = await h.tool(claimed, "tribe.send", { type: "response", reply, message: "done" })
+    expect(answer.error).toBeUndefined()
+    expect(h.messages("@dev/renamed").n).toBe(1)
+    expect(h.ballOpen(reply)).toBe(false)
   })
 
   it("refuses a response whose reply names no ball it owns", async () => {
