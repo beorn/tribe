@@ -76,7 +76,7 @@ export const INDEX_WINDOW_MS = INDEX_WINDOW_DAYS * 24 * 60 * 60 * 1000
 // emission captures, adversarial corpora) whose mere presence in the
 // recall index pumps trigger tokens into future sessions. See
 // hub/silvercode/design/ambient-context-safety.md §9 (content quarantine).
-let _ignoreCache: { mtime: number; matchers: ((p: string) => boolean)[] } | null = null
+let _ignoreCache: { path: string; mtime: number; matchers: ((p: string) => boolean)[] } | null = null
 
 function loadRecallIgnore(): ((p: string) => boolean)[] {
   const claudeDir = process.env.CLAUDE_DIR || path.join(os.homedir(), ".claude")
@@ -86,11 +86,11 @@ function loadRecallIgnore(): ((p: string) => boolean)[] {
     mtime = fs.statSync(ignorePath).mtime.getTime()
   } catch {
     // silent-fallback-allow: missing .recall-ignore means an empty recall ignore list.
-    if (_ignoreCache && _ignoreCache.mtime === 0) return _ignoreCache.matchers
-    _ignoreCache = { mtime: 0, matchers: [] }
+    if (_ignoreCache?.path === ignorePath && _ignoreCache.mtime === 0) return _ignoreCache.matchers
+    _ignoreCache = { path: ignorePath, mtime: 0, matchers: [] }
     return []
   }
-  if (_ignoreCache && _ignoreCache.mtime === mtime) return _ignoreCache.matchers
+  if (_ignoreCache?.path === ignorePath && _ignoreCache.mtime === mtime) return _ignoreCache.matchers
 
   const lines = fs
     .readFileSync(ignorePath, "utf8")
@@ -112,7 +112,7 @@ function loadRecallIgnore(): ((p: string) => boolean)[] {
     }
   })
 
-  _ignoreCache = { mtime, matchers }
+  _ignoreCache = { path: ignorePath, mtime, matchers }
   return matchers
 }
 

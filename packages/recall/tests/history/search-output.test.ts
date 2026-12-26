@@ -2,7 +2,20 @@
  * @reach fs-walk <fixture-only: snapshot sidecar checks list only this test's mkdtempSync directory>
  */
 import { assertSingleStatement } from "@bearly/sqlite"
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
+import {
+  appendFileSync,
+  chmodSync,
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -2031,7 +2044,7 @@ describe("recall search output", () => {
           ])
         expect(result.stdout).toBe(
           [
-            `Searching for "${token}" in session content...\n`,
+            `Searching for "${token}" in Claude conversations only (not Codex, Grok or Antigravity)...\n`,
             "Found 7 matches in 1 files:\n",
             HEAVY,
             `\u{1F4C1} Session: ${session.slice(0, 12)}...  |  Project: proj/gold  |  2026-10-09 19:00:00Z`,
@@ -2164,4 +2177,144 @@ test("the summary sees hook text as nothing and other sessions' requests as quot
     prompt.includes("owed"),
     SYNTHESIS_PROMPT.includes("never messages to you"),
   ]).toEqual([true, false, true])
+})
+
+describe("the pattern mode, which held every conversation whole and took 26 GB (#48708)", () => {
+  const HOUR = 60 * 60 * 1000
+  const [middle, newest, old] = ["1", "2", "3"].map((n) => `7c1a2b3d-000${n}-4c2d-8e3f-888888888888`) as [
+    string,
+    string,
+    string,
+  ]
+  let home: string
+  let env: NodeJS.ProcessEnv
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "recall-pattern-"))
+    mkdirSync(join(home, ".claude", "projects", "proj"), { recursive: true })
+    env = { ...process.env, HOME: home, RECALL_DB_PATH: ":memory:", RECALL_AGENT: "0" }
+    delete env.CLAUDE_DIR
+  })
+  afterEach(() => {
+    safeRemoveSync(home, { within: tmpdir() })
+  })
+
+  function conversation(id: string, ageMs: number, ...said: string[]): string {
+    const timestamp = new Date(Date.now() - ageMs).toISOString()
+    const file = join(home, ".claude", "projects", "proj", `${id}.jsonl`)
+    writeFileSync(
+      file,
+      said.map((content) => `${JSON.stringify({ type: "user", timestamp, message: { content } })}\n`).join(""),
+    )
+    utimesSync(file, new Date(timestamp), new Date(timestamp))
+    return file
+  }
+
+  function read(stdout: string): Record<string, unknown> {
+    const { durationMs, query, mode, results, ...counts } = JSON.parse(stdout) as Record<string, unknown> & {
+      results: { sessionId: string }[]
+    }
+    return { ...counts, sessions: [...new Set(results.map((one) => one.sessionId))] }
+  }
+
+  test("reads the newest files first and names the older ones it didn't reach", async () => {
+    conversation(middle, 2 * HOUR, "needle one", "needle two")
+    conversation(newest, HOUR, "needle three", "needle four")
+    conversation(old, 48 * HOUR, "needle five")
+    const pattern = ["need.e", "--grep", "--since", "1d"]
+
+    const cut = await runRecallCli([...pattern, "--json", "-n", "2"], env)
+    const text = await runRecallCli([...pattern, "-n", "2"], env)
+    const whole = await runRecallCli([...pattern, "--json", "-n", "9"], env)
+    const asked = await runRecallCli([...pattern, "--json", "--session", old], env)
+    const one = await runRecallCli([...pattern, "--session", middle, "-n", "1"], env)
+
+    const none = { unreadable: [], linesTooLong: 0, stopped: false }
+    expect(read(cut.stdout)).toEqual({ ...none, total: 2, filesSearched: 1, filesLeftOut: 2, sessions: [newest] })
+    expect(text.stdout).toContain(
+      "Stopped at 2 matches (-n for more). Newest conversations first; not read to the end: 2\n",
+    )
+    expect(one.stdout).toContain(
+      "Stopped at 1 matches (-n for more). Newest conversations first; not read to the end: 1\n",
+    )
+    expect(read(whole.stdout)).toEqual({
+      ...none,
+      total: 4,
+      filesSearched: 2,
+      filesLeftOut: 0,
+      sessions: [newest, middle],
+    })
+    expect(asked.code, asked.stderr).toBe(0)
+    expect(read(asked.stdout)).toEqual({ ...none, total: 0, filesSearched: 0, filesLeftOut: 0, sessions: [] })
+  }, 20_000)
+
+  test("holds one line at a time, each whole, and counts the one it won't hold", async () => {
+    const file = conversation(newest, 0, `${"\u20ac".repeat(700_000)} needle`)
+    truncateSync(file, statSync(file).size + 400 * (1 << 20))
+    appendFileSync(file, " needle\n")
+    const line = `{"type":"user","message":{"content":"${"x".repeat(1 << 20)}"}}\n`
+    for (let i = 0; i < 256; i++) appendFileSync(file, line)
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        fileURLToPath(new URL("../../src/cli.ts", import.meta.url)),
+        "^\u20ac+ needle$",
+        "-g",
+        "--json",
+      ],
+      { env, stdout: "pipe", stderr: "pipe" },
+    )
+    const stdout = await new Response(child.stdout).text()
+    await child.exited
+
+    expect(read(stdout)).toMatchObject({ total: 1, linesTooLong: 1 })
+    expect(child.resourceUsage()!.maxRSS / 1e6, "MB at most, for a conversation of 650 MB").toBeLessThan(350)
+  }, 20_000)
+
+  test("a conversation it can't read is named, and the search goes on", async () => {
+    conversation(old, 2 * HOUR, "needle one")
+    chmodSync(conversation(middle, HOUR, "needle two"), 0)
+    const shut = join(home, ".claude", "projects", "shut")
+    mkdirSync(shut)
+    writeFileSync(join(shut, `${newest}.jsonl`), "{}\n")
+    chmodSync(shut, 0o444)
+    const found = await runRecallCli(["need.e", "--grep", "--json"], env)
+    const text = await runRecallCli(["need.e", "--grep"], env)
+    chmodSync(shut, 0o700)
+
+    const unreadable = [`shut/${newest}.jsonl`, `proj/${middle}.jsonl`]
+    expect(read(found.stdout)).toEqual({
+      total: 1,
+      filesSearched: 1,
+      filesLeftOut: 0,
+      unreadable: unreadable.map((file) => ({ file, reason: "EACCES" })),
+      linesTooLong: 0,
+      stopped: false,
+      sessions: [old],
+    })
+    for (const file of unreadable) expect(text.stdout).toContain(`Couldn't be read: ${file} (EACCES)\n`)
+  }, 20_000)
+
+  test.each(["messages", "lines of one message"])(
+    "stopped from outside inside slow %s, it ends at once and answers",
+    async (what) => {
+      const slow = Array<string>(400).fill("ordinary words that a careless pattern reads again and again ".repeat(3))
+      const said = ["needle:", ...slow]
+      conversation(newest, 0, ...(what === "messages" ? said : [said.join("\n")]))
+      conversation(old, HOUR, "needle:")
+      const child = Bun.spawn(
+        [process.execPath, fileURLToPath(new URL("../../src/cli.ts", import.meta.url)), "(\\w+\\s?)+:", "-g", "--json"],
+        { env, stdout: "pipe", stderr: "pipe", timeout: 10_000, killSignal: "SIGKILL" },
+      )
+      await child.stderr.getReader().read()
+      const untilItReads = 500
+      await Bun.sleep(untilItReads)
+      child.kill("SIGTERM")
+      const stdout = await new Response(child.stdout).text()
+
+      expect(await child.exited).toBe(143)
+      expect(read(stdout)).toMatchObject({ stopped: true, total: 1, filesLeftOut: 2, sessions: [newest] })
+    },
+    20_000,
+  )
 })
