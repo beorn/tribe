@@ -4911,10 +4911,11 @@ export function resolveRuntimeJoinIdentity(
   ctx: TribeContext,
   a: ToolArgs,
   hasActiveTransport: HandlerOpts["hasActiveTransport"],
-): { joinName: string; identityToken: string | null } {
+): { joinName: string; joinRole: string; identityToken: string | null } {
   // #37247 (@cto ruling): the required-argument boundary in handleToolCall guarantees `name` is a non-empty
   // string here; a nameless join is refused before any identity is touched, so there is no placeholder fallback.
   let joinName = a.name as string
+  const joinRole = (a.role as string) ?? ctx.sessionRole
   const identityToken = (a.identity_token as string) ?? (a.identityToken as string) ?? null
   // Identity-token adoption: if the caller supplies a token that matches a
   // non-active prior session, inherit its name when the caller didn't pass
@@ -4932,7 +4933,7 @@ export function resolveRuntimeJoinIdentity(
       if (!a.name) joinName = prior.name
     }
   }
-  return { joinName, identityToken }
+  return { joinName, joinRole, identityToken }
 }
 
 function handleJoin(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResult {
@@ -4942,11 +4943,11 @@ function handleJoin(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   if (a.delivery !== undefined && !opts.declareTransportDelivery) {
     return jsonResult({ error: "tribe.join delivery needs a registered transport; invoke through the dispatcher" })
   }
-  const joinRole = a.role === undefined ? (ctx.sessionRole === "watch" ? "watch" : "member") : a.role
-  if (joinRole !== "member" && joinRole !== "watch") {
+  if (a.role !== undefined && a.role !== "member" && a.role !== "watch") {
     return jsonResult({ error: "tribe.join role must be member or watch" }, { isError: true })
   }
-  const { joinName, identityToken } = resolveRuntimeJoinIdentity(ctx, a, opts.hasActiveTransport)
+  const { joinName, joinRole: role, identityToken } = resolveRuntimeJoinIdentity(ctx, a, opts.hasActiveTransport)
+  const joinRole = role === "watch" ? "watch" : "member"
   const joinDomains = (a.domains as string[]) ?? ctx.domains
   // @km/tribe/19975 — a join/refresh is authoritative for the session's
   // account/provider label. ag sets these from TRIBE_ACCOUNT / TRIBE_PROVIDER
