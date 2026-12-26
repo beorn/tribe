@@ -208,6 +208,12 @@ describe("dispatcher self-registration collision handling (@ag/tribe/19594)", ()
 
   it.each([
     ["broadcast", { to: "*", type: "notify", message: "fleet", summary: "s" }, "broadcast"],
+    ["a padded broadcast", { to: " *", type: "verdict", message: "v", summary: "s" }, "broadcast"],
+    ["a padded seat", { to: " @chief", type: "verdict", message: "v", summary: "s" }, "verdict"],
+    ["a recipient list", { to: "bob,@chief", type: "notify", message: "m", summary: "s" }, "2 recipients"],
+    ["a list in an array", { to: ["bob,alice"], type: "notify", message: "m", summary: "s" }, "2 recipients"],
+    ["a tracked notify", { to: "receiver", message: "m", summary: "s", request: true }, "request"],
+    ["a tracked verdict", { to: "receiver", type: "verdict", message: "v", summary: "s", request: "r" }, "request"],
     ["notify to a seat", { to: "@chief", type: "notify", message: "status", summary: "s" }, "notify"],
     ["request to a seat", { to: "@chief", type: "request", message: "do this", summary: "s" }, "request"],
     ["assign to a seat", { to: "@chief", type: "assign", message: "take this", summary: "s" }, "assign"],

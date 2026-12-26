@@ -763,6 +763,15 @@ describe("a participant's send is an allowlist: request or response, to declared
     expect(refusedFor(unasked).what).toContain("no participant seats declared")
     const asked = await h.tool(chief.connId, "tribe.send", { to: PARTICIPANT, type: "request", message: "q" })
     const requestId = asked.body?.request_id as string
+    const tracked = await h.tool(mac.connId, "tribe.send", {
+      to: CHIEF,
+      type: "response",
+      message: "a",
+      reply: requestId,
+      request: "follow-up",
+    })
+    expect(refusedFor(tracked).reason).toBe("participant-right-refused")
+    expect(h.messagesTo(CHIEF)).toBe(0)
     const answered = await h.tool(mac.connId, "tribe.send", {
       to: CHIEF,
       type: "response",
