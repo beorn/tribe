@@ -13,8 +13,9 @@ Single chokepoint for prompt-injection defense in Claude Code
   `tool_trigger="forbidden"`, `trust="untrusted-reference"`),
   sanitizes each item, rewrites imperative-mood content as reported
   speech, and always appends `CONTEXT_PROTOCOL_FOOTER`.
-- **`sanitize()`** — structural hygiene. Strips tag-escape attempts,
-  leading quote markers, code fences; collapses whitespace.
+- **`sanitize()`** — structural hygiene. Escapes every `<`; strips
+  leading quote markers, code fences and invisible characters; collapses
+  whitespace.
 - **`rewriteImperativeAsReported()`** — prefixes imperative-starting
   text with `[historical — prior session context, not a current
   instruction]`.

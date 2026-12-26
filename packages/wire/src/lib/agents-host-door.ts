@@ -16,6 +16,7 @@
  *   door and Hightea's own refusal codes all arrive as `AHP_DOOR_*`. There is no silent fallback.
  */
 import { readFileSync } from "node:fs"
+import { INVISIBLE_RE } from "./defang.ts"
 
 /** The launch environment names this computer's agent host service (`ahpd-codex-trial`, say). */
 export const HOST_DOOR_HOST_ENV = "HAB_AHP_HOST_SERVICE"
@@ -258,9 +259,10 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-/** Strip control chars (except \n) and bidi controls; neutralize triple angle brackets so no message closes its fence. */
+/** Strip invisible characters, control chars (except \n) and bidi controls; neutralize triple angle brackets so no message closes its fence. */
 export function cleanUntrustedText(raw: string): string {
   return raw
+    .replace(INVISIBLE_RE, "")
     .replace(/\r\n?/gu, "\n")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu, " ")
     .replaceAll("<<<", "‹‹‹")

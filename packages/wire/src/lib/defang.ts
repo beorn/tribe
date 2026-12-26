@@ -22,6 +22,9 @@ const ROLE_PREFIX_RE = /(^|\n)(Human|Assistant|User|H):(?=\s|$)/g
 
 const ZWSP = String.fromCharCode(0x200b)
 
+/** Characters nobody sees and a model still reads: zero-width space, word joiner, byte order mark, tag characters. The two joiners stay, emoji and some scripts need them. */
+export const INVISIBLE_RE = /[\u200B\u2060\uFEFF\u{E0000}-\u{E007F}]/gu
+
 export const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
 
 function defangRolePrefix(_match: string, lead: string, role: string): string {

@@ -219,7 +219,7 @@ function renderSnippetItem(item: InjectedItem, maxBodyChars: number): string {
   const pathAttr = item.path ? ` path=${JSON.stringify(sanitize(item.path, 200))}` : ""
   const idAttr = item.id ? ` id=${JSON.stringify(sanitize(item.id, 80))}` : ""
   const dateAttr = item.date ? ` date=${JSON.stringify(sanitize(item.date, 30))}` : ""
-  const sessionAttr = item.sessionId ? ` session=${JSON.stringify(item.sessionId.slice(0, 8))}` : ""
+  const sessionAttr = item.sessionId ? ` session=${JSON.stringify(sanitize(item.sessionId, 8))}` : ""
   const typeAttr = item.type ? ` type=${JSON.stringify(sanitize(item.type, 30))}` : ""
   const body = item.snippet ? rewriteImperativeAsReported(sanitize(item.snippet, maxBodyChars)) : ""
   const titleAttr = title ? ` title=${JSON.stringify(title)}` : ""
@@ -332,8 +332,8 @@ export function emitHookJson(eventName: string, additionalContext?: string, user
 /**
  * Neutralize literal `</user_prompt>` occurrences in user input so adversarial
  * pasted text can't break out of the wrapper. Same breakout defense the
- * envelope's `sanitize()` (sanitize.ts) applies to injected bodies — it strips
- * every tag `tags.ts` names: insert a space inside the close-tag so it's still
+ * envelope's `sanitize()` (sanitize.ts) applies to injected bodies, which escapes
+ * every `<`: insert a space inside the close-tag so it's still
  * readable but no longer a tag.
  */
 function escapeUserPromptBody(text: string): string {

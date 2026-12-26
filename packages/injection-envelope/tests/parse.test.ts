@@ -113,9 +113,9 @@ describe("parseInjectedContext — round-trips the chokepoint shape", () => {
     expect(env.items[0]!.body).toBe("vault: not bound")
   })
 
-  test("a body cannot forge a closing tag — sanitize strips the structural tags", () => {
-    // sanitize() strips every tag in INJECTION_TAG_NAMES, so `<item>` in a
-    // snippet body can never break the parse or forge a wrapper.
+  test("a body cannot forge a closing tag — sanitize escapes every opening bracket", () => {
+    // sanitize() escapes every `<`, so `<item>` in a snippet body can never
+    // break the parse or forge a wrapper.
     const out = wrapInjectedContext({
       source: "recall",
       mode: "snippet",
