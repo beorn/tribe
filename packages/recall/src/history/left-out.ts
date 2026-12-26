@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite"
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs"
 import * as path from "node:path"
 import { getIndexMeta, setIndexMeta } from "./db"
 import type { ProfileRoots } from "./profile-roots.ts"
@@ -9,6 +9,19 @@ const KEPT_AS = "left_out"
 const ID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/
 const HOLDS_NO_CONVERSATION = /^(?:\..+|node_modules|cache|plugins|skills|worktrees|pnpm|tmp)$/
 const DIFFERS_PER_CONVERSATION = /^\d{4}$|^[-%]|[0-9a-f]{8}-[0-9a-f]{4}-/
+// Muse keeps a run per reminder below the conversation it watches: a copy of that conversation, written by no one.
+const REMINDER_RUN = '"prompt":"You are a reminder observer for the main agent'
+
+function isReminderRun(file: string): boolean {
+  if (path.basename(path.resolve(file, "../..")) !== "subagent") return false
+  const beginning = Buffer.alloc(8_192)
+  const opened = openSync(file, "r")
+  try {
+    return beginning.toString("utf8", 0, readSync(opened, beginning, 0, beginning.length, 0)).includes(REMINDER_RUN)
+  } finally {
+    closeSync(opened)
+  }
+}
 
 /** Counts, under each program's folder, the conversations changed since `since` that the index doesn't hold. */
 export function recordLeftOut(
@@ -70,6 +83,7 @@ export function recordLeftOut(
         if (id === undefined || accountedFor.has(id) || missing.get(id)?.onPurpose === false) return
         const file = statSync(at, { throwIfNoEntry: false })
         if (file === undefined || file.mtimeMs < since || Math.floor(file.birthtimeMs) > begun) return
+        if (isReminderRun(at)) return
         missing.set(id, { folder, onPurpose: ignored(at) })
       })
     }
