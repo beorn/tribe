@@ -770,6 +770,7 @@ export function handleToolCall(
   a: ToolArgs,
   opts: HandlerOpts,
   connId?: string,
+  targets?: string[],
 ): ToolResult | Promise<ToolResult> {
   const missing = missingRequiredArgument(ctx, name, a, opts)
   if (missing !== null) return missing
@@ -787,7 +788,7 @@ export function handleToolCall(
   ctx.stmts.touchSessionPresence.run({ $id: ctx.sessionId, $now: now })
   switch (name) {
     case TRIBE_COORD_METHODS.send:
-      return handleSend(ctx, a, opts)
+      return handleSend(ctx, a, opts, targets ?? sendTargets(ctx, a))
     case TRIBE_COORD_METHODS.fetch:
       return handleFetch(ctx, a, opts)
     case TRIBE_COORD_METHODS.members:
@@ -873,21 +874,19 @@ function parseDomains(value: string): string[] {
   return Array.isArray(parsed) && parsed.every((v) => typeof v === "string") ? parsed : []
 }
 
-function normalizeRecipients(value: unknown): string | string[] | null {
+export function sendTargets(ctx: TribeContext, a: ToolArgs): string[] {
+  const value = a.to ?? replyRequester(ctx, a.reply)
   const raw = typeof value === "string" ? [value] : Array.isArray(value) ? value : null
-  if (!raw || raw.length === 0 || raw.some((recipient) => typeof recipient !== "string")) return null
+  if (!raw || raw.some((recipient) => typeof recipient !== "string")) return []
 
   const recipients: string[] = []
   for (const recipient of raw as string[]) {
     const segments = recipient.split(",").map((segment) => segment.trim())
-    if (segments.some((segment) => segment.length === 0)) return null
+    if (segments.some((segment) => segment.length === 0)) return []
     recipients.push(...segments)
   }
   const unique = [...new Set(recipients)]
-  if (unique.includes("*") && unique.length > 1) return null
-  const only = unique.at(0)
-  if (unique.length === 1 && only !== undefined) return only
-  return unique
+  return unique.includes("*") && unique.length > 1 ? [] : unique
 }
 
 function activeBroadcastRecipients(ctx: TribeContext, answerableNames: ReadonlySet<string>): string[] {
@@ -1166,13 +1165,13 @@ function ctoRulingLineRefusal(sender: string, msgType: string, body: string): st
   )
 }
 
-function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResult {
+function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts, targets: string[]): ToolResult {
   // The tribe-wire daemon is role-agnostic (F12 of
   // @km/tribe/15496-coordination-drift): every message type is delivered to
   // every session with no role gate. `assign` / `verdict` are ordinary
   // message types — coordination authority is an L3 concern, not a daemon one.
-  const recipients = normalizeRecipients(a.to ?? replyRequester(ctx, a.reply))
-  if (recipients === null) {
+  const first = targets[0]
+  if (first === undefined) {
     return jsonResult({
       error:
         "tribe.send: invalid to - must be a non-empty string or array of non-empty strings" +
@@ -1181,6 +1180,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
           : ""),
     })
   }
+  const recipients = targets.length === 1 ? first : targets
   // The MCP surface is where a model writes `type` by hand, so it is the ONE
   // place an unknown value can arrive; the CLI already refuses it
   // (wire/src/cli/send.ts). Accepting it here STORED the message and opened no

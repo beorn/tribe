@@ -74,6 +74,7 @@ import {
   TRIBE_COORD_METHODS,
   readSeatTransportFacts,
   resolveRuntimeJoinIdentity,
+  sendTargets,
   type HandlerOpts,
   type ParticipantGrantRecord,
   type ParticipantGrantState,
@@ -2043,6 +2044,7 @@ export function withDispatcher<
       p: Record<string, unknown>,
       client: ClientSession,
       id: number | string,
+      targets: string[],
     ): Promise<string | null> {
       const refuseRight = (what: string): string => {
         const message =
@@ -2058,12 +2060,9 @@ export function withDispatcher<
         if (args.incident !== undefined) return "incident raise or clear"
         const type = typeof args.type === "string" ? args.type : "notify"
         if (!PARTICIPANT_SEND_TYPES.has(type)) return `sending ${type} (a participant sends request or response only)`
-        const targets = sendTargets(args, self)
-        if (targets.length === 0 || targets.some((target) => typeof target !== "string" || target.length === 0)) {
-          return "sending to an unnamed address"
-        }
+        if (targets.length === 0) return "sending to an unnamed address"
         if (targets.includes("*")) return "broadcast"
-        const ungranted = (targets as string[]).filter((target) => !PARTICIPANT_NAMED_SEATS.has(target))
+        const ungranted = targets.filter((target) => !PARTICIPANT_NAMED_SEATS.has(target))
         if (ungranted.length === 0) return null
         if (type === "response" && targets.length === 1 && repliesToOwnBall(args.reply, self, targets[0] as string)) {
           return null
@@ -2115,16 +2114,6 @@ export function withDispatcher<
      * True when `reply` names an open ball `self` owns whose requester is `target`: the own-ball exception the
      * participant gate grants (#30968 ruling 5) and the claimed gate keeps as its one send right (#37676 ruling 2).
      */
-    function sendTargets(args: Record<string, unknown>, self: string): unknown[] {
-      if (args.to === undefined && args.type === "response" && typeof args.reply === "string") {
-        const row = db
-          .prepare("SELECT sender FROM pending_request WHERE request_id = ? AND recipient = ? LIMIT 1")
-          .get(args.reply, self) as { sender: string } | null
-        if (row !== null) return [row.sender]
-      }
-      return Array.isArray(args.to) ? args.to : [args.to]
-    }
-
     function repliesToOwnBall(reply: unknown, self: string, target: string): boolean {
       if (typeof reply !== "string" || reply.length === 0) return false
       const row = db
@@ -2134,13 +2123,10 @@ export function withDispatcher<
     }
 
     /** The right a claimed session's send lacks, or null when it is the own-ball response it keeps (#37676). */
-    function claimedSendRefusal(self: string, args: Record<string, unknown>): string | null {
+    function claimedSendRefusal(self: string, args: Record<string, unknown>, targets: string[]): string | null {
       if (args.incident !== undefined) return "incident raise or clear"
       const type = typeof args.type === "string" ? args.type : "notify"
-      const targets = sendTargets(args, self)
-      if (targets.length === 0 || targets.some((target) => typeof target !== "string" || target.length === 0)) {
-        return "sending to an unnamed address"
-      }
+      if (targets.length === 0) return "sending to an unnamed address"
       if (targets.includes("*")) return "broadcast"
       if (type !== "response") return `sending ${type} (an unverified session sends no such message)`
       if (targets.length !== 1) return `sending to ${targets.length} recipients`
@@ -2156,12 +2142,10 @@ export function withDispatcher<
      * read.ts probeDoctorRail, and `tribe send --anonymous` is a shipped CLI right). The bound is no broadcast,
      * no seat recipient, and no ball-opening type: request/assign/response stay out of reach.
      */
-    function pendingSocketSendRefusal(args: Record<string, unknown>): string | null {
-      const targets: unknown[] = Array.isArray(args.to) ? args.to : [args.to]
-      if (targets.length === 0 || targets.some((target) => typeof target !== "string" || target.length === 0)) {
-        return "sending to an unnamed address"
-      }
+    function pendingSocketSendRefusal(args: Record<string, unknown>, targets: string[]): string | null {
+      if (targets.length === 0) return "sending to an unnamed address"
       if (targets.includes("*")) return "broadcast"
+      if (args.request !== undefined) return "opening a request"
       if (args.incident !== undefined) {
         return "raising or clearing an incident"
       }
@@ -2178,16 +2162,15 @@ export function withDispatcher<
     /** #38022: the pending-socket bound, applied at the same seam as the claimed gate (#37676) and skipped for a call
      *  that presents an `idToken`, whose own verdict path decides it. */
     function pendingSocketGate(
-      method: string,
       p: Record<string, unknown>,
       client: ClientSession,
       id: number | string,
+      targets: string[],
     ): string | null {
-      if (method !== TRIBE_COORD_METHODS.send) return null
-      const refusal = pendingSocketSendRefusal(p)
+      const refusal = pendingSocketSendRefusal(p, targets)
       if (refusal === null) return null
       const message =
-        `${method} refused: ${client.name} is an unidentified socket, and ${refusal} is not one of its rights; an ` +
+        `${TRIBE_COORD_METHODS.send} refused: ${client.name} is an unidentified socket, and ${refusal} is not one of its rights; an ` +
         "unidentified socket may only send a notify or verdict to a non-seat mailbox (#38022, @cto 66dbe7c4)"
       log.warn?.(message)
       return makeError(id, -32003, message, {
@@ -2207,25 +2190,21 @@ export function withDispatcher<
      * has no session to attribute a message to — its sends name the socket, never a seat (#28294, 26899).
      */
     function claimedOperationGate(
-      method: string,
       p: Record<string, unknown>,
       client: ClientSession,
       id: number | string,
+      targets: string[],
     ): string | null {
-      if (method !== TRIBE_COORD_METHODS.send) return null
-      const refusal = claimedSendRefusal(client.name, p)
+      const refusal = claimedSendRefusal(client.name, p, targets)
       if (refusal === null) return null
       // #41051 (@cto 304459f5): the sender relays this word for word, so it says first that nothing was delivered,
       // then where the message can go instead, then which right was missing.
-      const named = (Array.isArray(p.to) ? p.to : [p.to]).filter(
-        (target): target is string => typeof target === "string" && target.length > 0,
-      )
-      const to = named.length === 0 ? "anyone" : named.includes("*") ? "everyone" : named.join(", ")
+      const to = targets.length === 0 ? "anyone" : targets.includes("*") ? "everyone" : targets.join(", ")
       const route = t.config.unverifiedSendRoute
       const message =
         `This session (${client.name}) isn't a verified Wire member, so nothing was delivered to ${to}. ` +
         `${route === undefined ? "No other route to a seat is declared on this Wire (TRIBE_UNVERIFIED_SEND_ROUTE is unset)." : route.replaceAll("{to}", to)} ` +
-        `(${method} refused: ${refusal} is not one of an unverified session's rights; it may only answer a ball it ` +
+        `(${TRIBE_COORD_METHODS.send} refused: ${refusal} is not one of an unverified session's rights; it may only answer a ball it ` +
         "already owns, #37676.)"
       log.warn?.(message)
       return makeError(id, -32003, message, {
@@ -2703,24 +2682,25 @@ export function withDispatcher<
             `launch authority for ${liveClient.name} is unavailable; its service owner is disconnected`,
           )
         }
+        let targets: string[] | undefined
+        const restrictedTargets = (client: ClientSession) =>
+          p.to === null || (p.to === undefined && p.type !== "response") ? [] : sendTargets(client.ctx, p)
         // #30968 rulings 4-5: a participant transport's rights, and its token re-verified at each protected call.
         if (method !== "register" && liveClient?.principalClass === "participant") {
-          const refused = await participantOperationGate(method, p, liveClient, id)
+          if (method === TRIBE_COORD_METHODS.send) targets = restrictedTargets(liveClient)
+          const refused = await participantOperationGate(method, p, liveClient, id, targets ?? [])
           if (refused !== null) return refused
         }
         // #37676 (@cto 9581cc76): the participant gate's send clause, extended to claimed authority, so a session
         // with no verified token can neither broadcast nor open a ball on a seat.
-        if (
-          method !== "register" &&
-          liveClient !== undefined &&
-          liveClient.principalClass !== "participant" &&
-          p.idToken === undefined
-        ) {
+        else if (method === TRIBE_COORD_METHODS.send && liveClient && p.idToken === undefined) {
           if (liveClient.name.startsWith("pending-")) {
-            const refused = pendingSocketGate(method, p, liveClient, id)
+            targets = restrictedTargets(liveClient)
+            const refused = pendingSocketGate(p, liveClient, id, targets)
             if (refused !== null) return refused
           } else if (holderIdentity(liveClient.ctx.sessionId).authority === "claimed") {
-            const refused = claimedOperationGate(method, p, liveClient, id)
+            targets = restrictedTargets(liveClient)
+            const refused = claimedOperationGate(p, liveClient, id, targets)
             if (refused !== null) return refused
           }
         }
@@ -4162,7 +4142,7 @@ export function withDispatcher<
                 : {
                     ...DAEMON_HANDLER_OPTS,
                   }
-            const result = await handleToolCall(ctx, method, toolParams, opts, connId)
+            const result = await handleToolCall(ctx, method, toolParams, opts, connId, targets)
             const current = clients.get(connId)
             if ((method === TRIBE_COORD_METHODS.join || method === TRIBE_COORD_METHODS.rename) && current) {
               current.name = ctx.getName()
