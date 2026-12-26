@@ -4,6 +4,8 @@ import { assertSingleStatement } from "@bearly/sqlite"
  */
 
 import * as path from "path"
+import { StringDecoder } from "node:string_decoder"
+import { setImmediate } from "node:timers/promises"
 import * as fs from "fs"
 import { getDb, closeDb, getIndexMeta, getSnapshotPath, PROJECTS_DIR, type MessageSearchOptions } from "../history/db"
 import {
@@ -1519,6 +1521,35 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
 // Grep (regex search through raw session files)
 // ============================================================================
 
+const LONGEST_LINE_HELD = 64 << 20
+const TOO_LONG = Symbol("a line over the limit")
+
+function* linesOneAtATime(file: string): Generator<string | typeof TOO_LONG> {
+  const fd = fs.openSync(file, "r")
+  try {
+    const decoder = new StringDecoder("utf8")
+    const chunk = Buffer.allocUnsafe(1 << 20)
+    let open = ""
+    let tooLong = false
+    const closed = (end: string) => {
+      const line = tooLong || open.length + end.length > LONGEST_LINE_HELD ? TOO_LONG : open + end
+      open = ""
+      tooLong = false
+      return line
+    }
+    for (let read = fs.readSync(fd, chunk); read > 0; read = fs.readSync(fd, chunk)) {
+      const ended = decoder.write(chunk.subarray(0, read)).split("\n")
+      const rest = ended.pop() ?? ""
+      for (const line of ended) yield closed(line)
+      tooLong ||= open.length + rest.length > LONGEST_LINE_HELD
+      open = tooLong ? "" : open + rest
+    }
+    yield closed(decoder.end())
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 async function cmdGrep(
   pattern: string,
   options: { project?: string; limit?: number; session?: string; json?: boolean; sinceTime?: number },
@@ -1527,12 +1558,17 @@ async function cmdGrep(
   const contextLines = 2
   const startedAt = Date.now()
 
+  // `timeout` and an agent's shell end a command with SIGTERM.
+  let stopped = false
+  const stop = () => (stopped = true)
+  process.once("SIGTERM", stop)
+
   // @i/20-search-and-memory/28427: in regex mode a scoped query must never
   // answer wider than asked. --session and --json reach this function now;
   // a --json caller gets one JSON envelope on stdout and nothing else, so the
   // prefaces go to stderr exactly as rawSearch does.
   const preface = (line: string) => (json ? console.error(line) : console.log(line))
-  preface(`Searching for "${pattern}" in session content...\n`)
+  preface(`Searching for "${pattern}" in Claude conversations only (not Codex, Grok or Antigravity)...\n`)
 
   const regex = new RegExp(pattern, "i")
   interface GrepMatch {
@@ -1545,6 +1581,7 @@ async function cmdGrep(
     matchLine: string
   }
   const matches: GrepMatch[] = []
+  const files: { sessionFile: string; relativePath: string; sessionId: string; changed: number }[] = []
   let filesSearched = 0
   // Files belonging to the requested session, counted before any other filter
   // so "no Claude transcript for this id" is distinguishable from "no hits".
@@ -1571,14 +1608,25 @@ async function cmdGrep(
       continue
     }
 
+    // A file last written before the window holds no message from within it.
+    const changed = fs.statSync(sessionFile).mtimeMs
+    if (sinceTime !== undefined && changed < sinceTime) continue
+    files.push({ sessionFile, relativePath, sessionId: sessionInfo.id, changed })
+  }
+  files.sort((a, b) => b.changed - a.changed)
+
+  let linesTooLong = 0
+  for (const { sessionFile, relativePath, sessionId } of files) {
+    await setImmediate()
+    if (stopped) break
     filesSearched++
 
-    const fileContent = fs.readFileSync(sessionFile, "utf8")
-    const lines = fileContent.split("\n")
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]
-      if (!line?.trim()) continue
+    for (const line of linesOneAtATime(sessionFile)) {
+      if (line === TOO_LONG) {
+        linesTooLong++
+        continue
+      }
+      if (!line.trim()) continue
 
       try {
         const record = JSON.parse(line) as JsonlRecord
@@ -1598,7 +1646,7 @@ async function cmdGrep(
 
           matches.push({
             sessionFile: relativePath,
-            sessionId: sessionInfo.id,
+            sessionId,
             timestamp: record.timestamp || "",
             type: record.type || "unknown",
             lineNumber: j + 1,
@@ -1630,6 +1678,14 @@ async function cmdGrep(
   }
 
   const durationMs = Date.now() - startedAt
+  process.off("SIGTERM", stop)
+  if (stopped) process.exitCode = 143
+  const filesLeftOut = files.length - filesSearched
+  const leftOut = [
+    filesLeftOut > 0 &&
+      `${stopped ? "Stopped from outside" : `Stopped at ${limit} matches`}, newest files first. Older files not searched: ${filesLeftOut}`,
+    linesTooLong > 0 && `Lines over ${LONGEST_LINE_HELD >> 20} MB not searched: ${linesTooLong}`,
+  ].filter((line) => line !== false)
 
   if (json) {
     console.log(
@@ -1642,6 +1698,9 @@ async function cmdGrep(
           mode: "regex",
           total: matches.length,
           filesSearched,
+          filesLeftOut,
+          linesTooLong,
+          stopped,
           durationMs,
           results: matches.map((m) => ({
             sessionId: m.sessionId,
@@ -1660,11 +1719,12 @@ async function cmdGrep(
   }
 
   if (matches.length === 0) {
-    console.log(`No matches found for "${pattern}" in ${filesSearched} session files.`)
+    console.log([`No matches found for "${pattern}" in ${filesSearched} session files.`, ...leftOut].join("\n"))
     return
   }
 
   console.log(`Found ${matches.length} matches in ${filesSearched} files:\n`)
+  if (leftOut.length > 0) console.log(`${leftOut.join("\n")}\n`)
 
   const bySession = groupBy(matches, (m) => m.sessionId)
 
