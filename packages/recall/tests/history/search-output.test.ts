@@ -26,6 +26,7 @@ import { safeRemoveSync } from "removely"
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { unavailableCostMethods } from "../helpers/llm-mock.ts"
 import { makeKmVault } from "../helpers/km-vault.ts"
+import { runRecallCli } from "../helpers/recall-cli.ts"
 
 process.env.RECALL_DB_PATH = ":memory:"
 
@@ -40,20 +41,6 @@ delete process.env.TRIBE_LLM_DIR
 afterAll(() => {
   safeRemoveSync(emptyTranscriptRoot, { within: realpathSync(tmpdir()), allowMissing: true })
 })
-
-async function runRecallCli(argv: string[], env: NodeJS.ProcessEnv) {
-  const child = Bun.spawn([process.execPath, fileURLToPath(new URL("../../src/cli.ts", import.meta.url)), ...argv], {
-    env,
-    stdout: "pipe",
-    stderr: "pipe",
-  })
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ])
-  return { stdout, stderr, code }
-}
 
 const mockAgent: {
   result: Awaited<typeof import("../../src/lib/agent")>["recallAgent"] | null

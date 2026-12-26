@@ -25,6 +25,7 @@ import {
 } from "./query-refresh.ts"
 import { judgeIndexFreshness, provenanceForRefreshCoverage } from "../lib/staleness.ts"
 import { leftOutOf } from "./left-out.ts"
+import { hideKeys } from "../lib/keys.ts"
 import { loadLlm } from "../lib/llm-backend.ts"
 import {
   DEFAULT_SYNTHESIS_TIMEOUT_MS,
@@ -324,7 +325,7 @@ export function searchLiveSession(query: string, limit: number): RecallSearchRes
         }
         if (msg.type !== "human" && msg.type !== "assistant") continue
 
-        const text =
+        const said =
           typeof msg.message?.content === "string"
             ? msg.message.content
             : Array.isArray(msg.message?.content)
@@ -333,8 +334,9 @@ export function searchLiveSession(query: string, limit: number): RecallSearchRes
                   .map((c) => c.text)
                   .join(" ")
               : ""
-        if (!text) continue
+        if (!said) continue
 
+        const text = hideKeys(said)
         const lower = text.toLowerCase()
         const matchCount = terms.filter((t) => lower.includes(t)).length
         if (matchCount < Math.ceil(terms.length / 2)) continue

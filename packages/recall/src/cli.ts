@@ -39,6 +39,7 @@ import { bindSnapshot, getSnapshotPath } from "./history/db.ts"
 import { cmdStatus } from "./lib/status"
 import { cmdSessions, cmdIndex, RECALL_INDEX_BUSY_EXIT, RECALL_INDEX_PRUNE_REFUSED_EXIT } from "./lib/sessions"
 import { cmdFiles } from "./lib/files"
+import { hideKeysInOutput } from "./lib/keys.ts"
 import { cmdRemember } from "./lib/hooks"
 import { cmdSummarize, cmdWeekly, cmdShow } from "./lib/summarize-daily"
 import { cmdExport } from "./qmd-export"
@@ -297,6 +298,7 @@ program
 // ============================================================================
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  hideKeysInOutput()
   // Resolve leading file selections before default-search routing or any command action.
   try {
     const leading = takeLeadingBindings(argv)

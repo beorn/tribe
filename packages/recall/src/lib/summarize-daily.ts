@@ -17,6 +17,7 @@ import * as os from "os"
 import { getDb, closeDb, DB_PATH } from "../history/db"
 import { summarizeSessionBatch, type SessionSummary } from "./summarize-session"
 import { findSessionJsonl } from "./extract"
+import { hideKeys } from "./keys.ts"
 import { loadLlm, resolveAvailableCheapModel } from "./llm-backend.ts"
 import { createRetroBeads } from "./summarize-beads"
 
@@ -318,6 +319,7 @@ async function summarizeDayOwned(
   }
 
   // Truncate to ~30KB for LLM context
+  context = hideKeys(context)
   if (context.length > 30000) {
     context = context.slice(0, 30000) + "\n\n[...truncated]"
   }
@@ -899,7 +901,7 @@ function loadMemoryMd(log: (msg: string) => void): string | null {
   const memoryPath = path.join(os.homedir(), ".claude", "projects", encodedPath, "memory", "MEMORY.md")
 
   try {
-    let content = fs.readFileSync(memoryPath, "utf8")
+    let content = hideKeys(fs.readFileSync(memoryPath, "utf8"))
     // Truncate to ~4KB to fit within context budget
     if (content.length > 4000) {
       content = content.slice(0, 4000) + "\n\n[...truncated]"

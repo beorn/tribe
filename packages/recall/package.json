@@ -21,6 +21,7 @@
     ".": "./src/index.ts",
     "./cli": "./src/cli.ts",
     "./prompt-filter": "./src/lib/prompt-filter.ts",
+    "./lib/keys": "./src/lib/keys.ts",
     "./lib/staleness": "./src/lib/staleness.ts",
     "./lib/llm-backend": "./src/lib/llm-backend.ts",
     "./lib/agent": "./src/lib/agent.ts",

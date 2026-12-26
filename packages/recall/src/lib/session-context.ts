@@ -18,6 +18,7 @@ import {
   type SessionDiscoveryDiagnostics,
   type SessionFormat,
 } from "./session-discovery.ts"
+import { hideKeys } from "./keys.ts"
 import { readParentPid } from "tribe-wire/lib/process-parent"
 import { CLAUDE_SESSION_ID_ENV } from "tribe-wire/lib/session-identity-env"
 
@@ -525,7 +526,7 @@ function extractUserAssistantText(lines: string[]): Exchange[] {
 
     const role: "user" | "assistant" = t === "assistant" ? "assistant" : "user"
     const content = rec.message?.content
-    const text = extractText(content)
+    const text = hideKeys(extractText(content))
     if (!text || text.length < 3) continue
 
     const ts =
@@ -591,7 +592,7 @@ function extractCodexText(lines: string[]): Exchange[] {
     if (!p || p.type !== "message") continue
     if (p.role !== "user" && p.role !== "assistant") continue
 
-    const text = extractCodexContent(p.content)
+    const text = hideKeys(extractCodexContent(p.content))
     if (!text || text.length < 3) continue
 
     out.push({ role: p.role, text, timestamp: parseTimestamp(rec.timestamp) })

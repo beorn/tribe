@@ -32,6 +32,7 @@ import { mergeRecallResults, recall } from "../history/search.ts"
 import type { RecallOptions, RecallPhase, RecallResult } from "../history/recall-shared.ts"
 import { deriveVaultAnchor, type VaultAnchor } from "../history/vault-glossary.ts"
 import { VaultDbError, type VaultQuery } from "../history/vault-fts.ts"
+import { hideKeys } from "./keys.ts"
 import { RecallDeadlineError } from "./recall-deadline.ts"
 import { RECALL_WALL_MS } from "../history/recall-budget.ts"
 // Envelope framing primitives live in the shared library. Re-exported here so
@@ -308,7 +309,7 @@ export async function runInjectDelta(
 ): Promise<RunInjectDeltaResult> {
   const vaultDb = opts.vaultDb
   const notice = vaultDb === null && store.get(VAULT_UNBOUND_NOTICE_KEY) === undefined
-  const result = await runRecallInjection(rawPrompt, store, opts, notice, vaultDb)
+  const result = await runRecallInjection(hideKeys(rawPrompt), store, opts, notice, vaultDb)
   if (!notice) return result
   store.set(VAULT_UNBOUND_NOTICE_KEY, Number.MAX_SAFE_INTEGER)
   store.flush?.()
@@ -531,15 +532,17 @@ async function runRecallInjection(
     HOOK_RECALL_LIMIT,
   )
   const frame = (framed: InjectedItem[]): string =>
-    wrapInjectedContext({
-      source: "recall",
-      mode: "snippet",
-      items: notice ? [vaultNoticeItem(), ...framed] : framed,
-      // Forward recall's snippet cap so the chokepoint does not re-cap at its own
-      // 300 default — a caller that set `snippetChars` above 300 would otherwise
-      // be truncated silently (28904 review).
-      snippetChars,
-    })
+    hideKeys(
+      wrapInjectedContext({
+        source: "recall",
+        mode: "snippet",
+        items: notice ? [vaultNoticeItem(), ...framed] : framed,
+        // Forward recall's snippet cap so the chokepoint does not re-cap at its own
+        // 300 default — a caller that set `snippetChars` above 300 would otherwise
+        // be truncated silently (28904 review).
+        snippetChars,
+      }),
+    )
   // Nothing to inject is said in one line naming what was searched and how long it took, never silence (Phase 3).
   const searched = (): string =>
     [

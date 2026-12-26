@@ -1,8 +1,11 @@
 /**
  * The commit messages a question searches (45128): read live from each repository the call line names.
  *
- * @failure Why a line of code was changed stood only in its commit message, and no search looked there. A repository
- *          that didn't answer must never read like one that holds nothing.
+ * @failure  Why a line of code was changed stood only in its commit message, and no search looked there. A repository
+ *           that didn't answer must never read like one that holds nothing.
+ * @level    l2 — git runs for real, on a repository made in a temp folder.
+ * @consumer every `recall` question asked with --git-logs.
+ * @testonly none
  */
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"

@@ -11,6 +11,7 @@ import * as fs from "fs"
 import * as path from "path"
 import * as os from "os"
 import type { RecallSkip } from "../history/recall-shared.ts"
+import { hideKeys } from "./keys.ts"
 import type { LlmCostCall, LlmCostFields } from "./llm-backend.ts"
 
 export interface TracePayload {
@@ -80,7 +81,7 @@ export function writeTrace(payload: TracePayload): string | null {
     const hash = simpleHash(payload.query).toString(16).padStart(8, "0")
     const file = path.join(dir, `${ts}-${hash}.json`)
 
-    fs.writeFileSync(file, JSON.stringify(payload, null, 2))
+    fs.writeFileSync(file, hideKeys(JSON.stringify(payload, null, 2)))
     return file
   } catch {
     // silent-fallback-allow: trace persistence failure should not fail the recall query itself.

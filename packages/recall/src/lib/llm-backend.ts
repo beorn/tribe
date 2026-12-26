@@ -16,6 +16,8 @@
  * resolve into a repo that may not be checked out.
  */
 
+import { hideKeys } from "./keys.ts"
+
 export type LlmModel = { provider: string; modelId: string; typicalLatencyMs?: number }
 
 export type LlmProviderAvailabilityFact = {
@@ -528,7 +530,12 @@ export async function loadLlm(
       }
       const observationStore = bearly.createProviderObservationStore()
       return {
-        queryModel: bearly.queryModel,
+        queryModel: (query) =>
+          bearly.queryModel({
+            ...query,
+            question: hideKeys(query.question),
+            ...(query.systemPrompt === undefined ? {} : { systemPrompt: hideKeys(query.systemPrompt) }),
+          }),
         deniedProviders: denied,
         resolveQueryRoute: bearly.resolveQueryRoute,
         readProviderFact: (provider, requireApiKey) =>

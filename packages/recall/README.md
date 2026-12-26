@@ -137,6 +137,14 @@ incident.
 3. LLM synthesis (optional) summarizes results into a coherent narrative
 4. File recovery extracts written file contents from past sessions
 
+### Keys and tokens
+
+Whatever looks like a key, a token, a password or a private key is replaced by `«REDACTED:<kind>»` before it is indexed, and once more before anything is printed, exported or handed to a model, so a match read straight from a transcript is covered too. The one list of shapes is `src/lib/keys.ts`. The text around a key stays, and so do commit ids, checksums and message ids. What to know:
+
+- `files --restore` gives a file back without its keys.
+- Rows that an older version indexed still hold theirs in the index file until it is rebuilt; no command shows them.
+- A password made of words can't be told from other words, and stays.
+
 ### Query stopwords, all-stopword fallback, and context exclusions
 
 `toFts5Query`, vault FTS (`vaultTerms`), and raw-probe token extraction share one 95-word query stopword set (`QUERY_STOPWORDS` / `isStopword` in `src/history/recall-shared.ts`).

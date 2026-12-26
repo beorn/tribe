@@ -9,8 +9,9 @@
  */
 
 import { openIndex, type Filter, type ItemId, type ItemIndex } from "@ds/core"
-import { statSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
 import { basename, dirname, join, posix } from "node:path"
+import { hideKeys } from "../lib/keys.ts"
 import { resolveVaultDbFlag } from "../lib/vault-db.ts"
 import { isStopword } from "./recall-shared.ts"
 
@@ -269,11 +270,11 @@ export async function searchVault(query: string, limit: number, vaultDb: string 
   try {
     if (asWritten) {
       const filter = parseAsWrittenFilter(query)
-      return filter ? { ...none, ...matchVault(idx, filter, limit) } : none
+      return filter ? { ...none, ...matchVault(idx, filter, limit, vaultDb) } : none
     }
     if (terms.length === 0) return none
     const unmatched = terms.filter((text) => idx.count({ text }).count === 0)
-    return { ...none, unmatched, ...matchVault(idx, { or: terms.map((text) => ({ text })) }, limit) }
+    return { ...none, unmatched, ...matchVault(idx, { or: terms.map((text) => ({ text })) }, limit, vaultDb) }
   } catch (error) {
     throw vaultDbError(vaultDb, `FTS query failed (${errorMessage(error)})`)
   }
@@ -292,7 +293,12 @@ const stemOf = (doc: string): string => posix.basename(doc).replace(/\.[^.]*$/u,
  * One FTS filter's matches, attributed to their document path, best rank per document, best first, with the
  * count of items the filter matched before its window.
  */
-function matchVault(idx: ItemIndex, filter: Filter, limit: number): { matches: VaultMatch[]; matched: number } {
+function matchVault(
+  idx: ItemIndex,
+  filter: Filter,
+  limit: number,
+  vaultDb: string,
+): { matches: VaultMatch[]; matched: number } {
   const page = idx.read(filter, {
     limit: limit * 4,
     snippet: { column: "text", tokens: 24, mark: ["«", "»"], ellipsis: "…" },
@@ -327,9 +333,26 @@ function matchVault(idx: ItemIndex, filter: Filter, limit: number): { matches: V
     const current = bestBySource.get(fsPath)
     if (!current || match.rank < current.rank) bestBySource.set(fsPath, match)
   }
-  const matches = [...bestBySource.values()].sort((a, b) => a.rank - b.rank).slice(0, limit)
+  const matches = [...bestBySource.values()]
+    .sort((a, b) => a.rank - b.rank)
+    .slice(0, limit)
+    .map((match) => (holdsKey(match, vaultDb) ? { ...match, snippet: KEY_IN_DOCUMENT } : match))
   const matched = idx.count(filter).count
   return { matches, matched }
+}
+
+const KEY_IN_DOCUMENT = "(no excerpt: something in this document looks like a key)"
+
+/** Asked of the whole document: the index cuts its excerpt and puts marks in it, and a cut key can't be recognised. */
+function holdsKey({ fsPath, snippet }: VaultMatch, vaultDb: string): boolean {
+  const excerpt = snippet.replace(/[«»]/gu, "")
+  let text = excerpt
+  try {
+    text += readFileSync(join(vaultRootOf(vaultDb), fsPath ?? ""), "utf8")
+  } catch {
+    // silent-fallback-allow: a document deleted after the index was built is judged by its excerpt alone.
+  }
+  return hideKeys(text) !== text
 }
 
 function localDay(stored = ""): string | undefined {
