@@ -16,6 +16,10 @@
  *      lone surrogate becomes invalid JSON the Anthropic API rejects.
  */
 
+import { INJECTION_TAG_NAMES } from "./injection-tags.ts"
+
+export * from "./injection-tags.ts"
+
 const LOG_LINE_RE = /\d{2}:\d{2}:\d{2}\s+(?:INFO|WARN|ERROR|DEBUG|TRACE)\s+\S+(?:\s[^\n]*)?/g
 
 const ROLE_PREFIX_RE = /(^|\n)(Human|Assistant|User|H):(?=\s|$)/g
@@ -44,4 +48,20 @@ export function defangModelInput(text: string): string {
     .replace(ROLE_PREFIX_RE, defangRolePrefix)
     .replace(/\n{3,}/g, "\n\n")
     .replace(LONE_SURROGATE_RE, "�")
+}
+
+const UNSEEN = "\\p{Default_Ignorable_Code_Point}"
+const SPELLED_TAGS = INJECTION_TAG_NAMES.map((tag) => [...tag].join(`${UNSEEN}*`)).join("|")
+const STRUCTURAL_TAG_START_RE = new RegExp(
+  `<(?=(?:[\\s${UNSEEN}]*/[\\s${UNSEEN}]*|${UNSEEN}*)(?:${SPELLED_TAGS})(?!${UNSEEN}*[\\w-]))`,
+  "giu",
+)
+
+/**
+ * Escape the `<` of every structural tag in one sender's words, also with unseen characters in it, so the words can't
+ * open or close the frame around them. Nothing is taken out. Only for text BEFORE it is framed: our own frame is made
+ * of these tags.
+ */
+export function escapeStructuralTags(text: string): string {
+  return text.replace(STRUCTURAL_TAG_START_RE, "&lt;")
 }
