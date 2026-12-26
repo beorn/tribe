@@ -75,7 +75,7 @@ import { isExplicitTribePersonaName, isTribeNameShape, TRIBE_NAME_SHAPE_ERROR } 
 import { createLogger, setSuppressConsole } from "loggily"
 import { createTimers } from "./timers.ts"
 import { TRIBE_ACTIONABLE_TYPES } from "./command-descriptors.ts"
-import { defangModelInput } from "./lib/defang.ts"
+import { defangModelInput, escapeStructuralTags } from "./lib/defang.ts"
 import { composeForwardedRowContent, isWakeReadDirectiveId, wakeReadDirective } from "./lib/wake-read-directive.ts"
 import { FOREIGN_REFUSAL_KINDS } from "./lib/foreign-refusal-kinds.ts"
 import { refuseRemovedHostedWebhookSettings } from "./lib/removed-hosted-webhook-settings.ts"
@@ -667,8 +667,8 @@ let daemonDegradedReason: string | null = null
 /**
  * Forward a channel notification to Claude Code.
  *
- * The `content` is defanged via `defangModelInput` before reaching the
- * MCP wire. This is the third leg of the autocatalytic-trigger fix
+ * The `content` is defanged via `defangModelInput` and then `escapeStructuralTags` before reaching the
+ * MCP wire: a sender's words must not open or close the host's own frame. This is the third leg of the autocatalytic-trigger fix
  * (alongside the hook-stdio muzzle in `lib/tribe/hook-dispatch.ts` and
  * the envelope-defang in `injection-envelope/src/emit.ts`):
  *
@@ -696,7 +696,7 @@ function sendChannel(content: string, meta: Record<string, string | undefined>):
   if (meta.from !== "tribe-startup" && (!joined || !currentDeliveryCapability().channel)) return undefined
   if (!CLAUDE_CHANNEL_ENABLED) return undefined
   if (!mcp) return undefined // Not yet initialized
-  const safeContent = defangModelInput(content)
+  const safeContent = escapeStructuralTags(defangModelInput(content))
   // 29327 row 5 (@cto 66ffa581 req 2, amended by @cto 51217743 GO (a)): the ONE
   // place envelope meta is assembled before it reaches the host. The host escapes
   // attributes itself (Claude Code 2.1.302 escapes & < > " '), so the wire only
