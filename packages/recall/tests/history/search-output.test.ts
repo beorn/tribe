@@ -4,6 +4,7 @@
 import { assertSingleStatement } from "@bearly/sqlite"
 import {
   appendFileSync,
+  existsSync,
   chmodSync,
   mkdtempSync,
   mkdirSync,
@@ -2247,6 +2248,17 @@ describe("the pattern mode, which held every conversation whole and took 26 GB (
     expect(asked.code, asked.stderr).toBe(0)
     expect(read(asked.stdout)).toEqual({ ...none, total: 0, filesSearched: 0, filesLeftOut: 0, sessions: [] })
   }, 20_000)
+
+  test("answers without an index and makes none", async () => {
+    conversation(newest, 0, "needle one")
+    const index = join(home, "index.db")
+
+    const answer = await runRecallCli(["need.e", "--grep"], { ...env, RECALL_DB_PATH: index })
+
+    expect(answer.stdout).toContain("Found 1 matches in 1 files")
+    expect(answer.code, answer.stderr).toBe(0)
+    expect(existsSync(index)).toBe(false)
+  })
 
   test("holds one line at a time, each whole, and counts the one it won't hold", async () => {
     const file = conversation(newest, 0, `${"\u20ac".repeat(700_000)} needle`)

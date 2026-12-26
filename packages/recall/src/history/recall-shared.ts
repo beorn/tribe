@@ -92,6 +92,10 @@ export interface IndexRefreshScope {
 export interface LeftOut {
   conversations: number
   folders: { folder: string; conversations: number }[]
+  /** Left out by `.recall-ignore`. */
+  onPurpose: number
+  /** Programs the index holds conversations of, and nobody names a folder to count in. */
+  uncounted: string[]
   unreadable: { folder: string; reason: string }[]
 }
 
