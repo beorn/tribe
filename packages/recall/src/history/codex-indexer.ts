@@ -144,9 +144,26 @@ export interface CodexIndexOptions {
   deadlineMs?: number
   skipCodex?: boolean
   cutoffTime?: number
-  /** Read a long transcript that grew whole again only when the version in the index was written longer ago than this. */
+  /**
+   * Read a long transcript that only grew whole again when its version in the index was written longer ago than this.
+   * One that got shorter, was ever rewritten or could not be read last time never waits: its words may be gone from the file later.
+   * Infinity leaves every long one the index already holds to another run.
+   */
   rereadLongAfterMs?: number
   onProgress?: (progress: { sessionsProcessed: number; messagesIndexed: number; currentSession?: string }) => void
+}
+
+function leavesLongOneForLater(
+  stored: SessionRecord | null | undefined,
+  sizeBytes: number,
+  rereadLongAfterMs: number | undefined,
+): boolean {
+  if (rereadLongAfterMs === undefined || sizeBytes <= LONG_TRANSCRIPT_BYTES) return false
+  if (stored?.status !== "complete" && stored?.status !== "incomplete-tail") return false
+  if (rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
+  const everRewritten = stored.tail_fingerprint != null
+  if (everRewritten || stored.size_bytes == null || sizeBytes <= stored.size_bytes) return false
+  return stored.mtime_ms != null && Date.now() - stored.mtime_ms < rereadLongAfterMs
 }
 
 /** One source policy shared by the provider consumer and rebuild/prune owner. */
@@ -177,8 +194,8 @@ export interface CodexIndexResult {
   rows: number
   tools: number
   skipped: number
-  /** Long transcripts that grew and wait for `rereadLongAfterMs`: the index keeps the version it has. */
-  waiting: number
+  /** Keys of the long transcripts that only grew and wait for `rereadLongAfterMs`: the index keeps the version it has. */
+  waiting: string[]
   unreadable: number
   errors: number
   failures: CodexFailureRecord[]
@@ -534,7 +551,7 @@ export async function indexCodexTranscripts(
       rows: 0,
       tools: 0,
       skipped: 0,
-      waiting: 0,
+      waiting: [],
       unreadable: 0,
       errors: 0,
       failures: [{ kind: "skipped", reason, timestamp: Date.now() }],
@@ -587,7 +604,7 @@ export async function indexCodexTranscripts(
   const skippedSessionIds: string[] = []
   const tooOld: string[] = []
   let skipped = 0
-  let waiting = 0
+  const waiting: string[] = []
 
   if (options.path) {
     if (failedProviders.length > 0) {
@@ -706,15 +723,8 @@ export async function indexCodexTranscripts(
           skippedSessionIds.push(copyKey)
           continue
         }
-        // A failed reading stores the file's date too, and it is no reason to wait.
-        const lastRead = stored?.status === "complete" || stored?.status === "incomplete-tail" ? stored.mtime_ms : null
-        if (
-          options.rereadLongAfterMs !== undefined &&
-          copy.sizeBytes > LONG_TRANSCRIPT_BYTES &&
-          lastRead != null &&
-          Date.now() - lastRead < options.rereadLongAfterMs
-        ) {
-          waiting++
+        if (leavesLongOneForLater(stored, copy.sizeBytes, options.rereadLongAfterMs)) {
+          waiting.push(copyKey)
           skippedSessionIds.push(copyKey)
           continue
         }

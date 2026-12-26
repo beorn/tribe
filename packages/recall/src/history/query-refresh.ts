@@ -160,6 +160,7 @@ export async function refreshIndexForQuery(
             incremental: true,
             catalog: { ...catalog, sessions, failures: [] },
             signal: controller.signal,
+            rereadLongAfterMs: options.session === undefined ? Number.POSITIVE_INFINITY : undefined,
             onProgress: ({ sessionsProcessed }) => {
               indexed = claude.indexed + sessionsProcessed
             },
@@ -167,6 +168,12 @@ export async function refreshIndexForQuery(
           excluded,
         )
         indexed = claude.indexed + result.sessions
+        for (const provider of providers) {
+          const left = result.waiting.filter((key) => key.startsWith(`${provider}:`)).length
+          if (left === 0) continue
+          const reasons = [partial.get(provider), `long conversations left to the next index run: ${left}`]
+          partial.set(provider, reasons.filter(Boolean).join("; "))
+        }
         if (result.errors > 0 || result.unreadable > 0) {
           for (const { provider } of sessions) {
             if (provider !== "agy") partial.set(provider, Object.keys(result.reasonCounts).join(", "))
