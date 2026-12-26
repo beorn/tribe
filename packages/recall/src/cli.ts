@@ -162,6 +162,11 @@ program
     "The caller's wall-clock budget for this whole run (lock wait, transcript phase, and vault embed phase); stops cleanly with a partial summary on budget expiry",
     uint,
   )
+  .option(
+    "--reread-long-after-ms <ms>",
+    "Read a long codex, grok or agy transcript that grew whole again only when its version in the index was written longer ago than this (default: every run)",
+    uint,
+  )
   .action(
     async (opts: {
       incremental?: boolean
@@ -174,6 +179,7 @@ program
       migrate?: boolean
       vaultSeedQmd?: string
       runBudgetMs?: number
+      rereadLongAfterMs?: number
     }) => {
       await cmdIndex({
         ...opts,

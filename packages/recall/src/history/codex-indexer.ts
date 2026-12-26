@@ -144,6 +144,8 @@ export interface CodexIndexOptions {
   deadlineMs?: number
   skipCodex?: boolean
   cutoffTime?: number
+  /** Read a long transcript that grew whole again only when the version in the index was written longer ago than this. */
+  rereadLongAfterMs?: number
   onProgress?: (progress: { sessionsProcessed: number; messagesIndexed: number; currentSession?: string }) => void
 }
 
@@ -164,6 +166,9 @@ export interface CodexFailureRecord {
   line?: number
 }
 
+// Read whole, 50 MB take two to three seconds; shorter ones are cheap enough for every run.
+const LONG_TRANSCRIPT_BYTES = 50_000_000
+
 export interface CodexIndexResult {
   discovered: number
   canonical: number
@@ -172,6 +177,8 @@ export interface CodexIndexResult {
   rows: number
   tools: number
   skipped: number
+  /** Long transcripts that grew and wait for `rereadLongAfterMs`: the index keeps the version it has. */
+  waiting: number
   unreadable: number
   errors: number
   failures: CodexFailureRecord[]
@@ -527,6 +534,7 @@ export async function indexCodexTranscripts(
       rows: 0,
       tools: 0,
       skipped: 0,
+      waiting: 0,
       unreadable: 0,
       errors: 0,
       failures: [{ kind: "skipped", reason, timestamp: Date.now() }],
@@ -579,6 +587,7 @@ export async function indexCodexTranscripts(
   const skippedSessionIds: string[] = []
   const tooOld: string[] = []
   let skipped = 0
+  let waiting = 0
 
   if (options.path) {
     if (failedProviders.length > 0) {
@@ -697,6 +706,18 @@ export async function indexCodexTranscripts(
           skippedSessionIds.push(copyKey)
           continue
         }
+        // A failed reading stores the file's date too, and it is no reason to wait.
+        const lastRead = stored?.status === "complete" || stored?.status === "incomplete-tail" ? stored.mtime_ms : null
+        if (
+          options.rereadLongAfterMs !== undefined &&
+          copy.sizeBytes > LONG_TRANSCRIPT_BYTES &&
+          lastRead != null &&
+          Date.now() - lastRead < options.rereadLongAfterMs
+        ) {
+          waiting++
+          skippedSessionIds.push(copyKey)
+          continue
+        }
         if (targetPath) {
           pathsToExport.push([targetPath])
         }
@@ -713,6 +734,7 @@ export async function indexCodexTranscripts(
       rows: 0,
       tools: 0,
       skipped,
+      waiting,
       unreadable: failures.filter((failure) => failure.kind === "unreadable").length,
       errors: failures.filter((failure) => failure.kind === "error").length,
       retainedSessionIds: protectedSessionIds,
@@ -1437,6 +1459,7 @@ export async function indexCodexTranscripts(
     rows: batchResult.rows,
     tools: batchResult.tools,
     skipped,
+    waiting,
     unreadable: batchResult.unreadable,
     errors: batchResult.errors,
     failures: batchResult.failures,

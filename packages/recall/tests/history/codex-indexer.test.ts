@@ -1853,6 +1853,47 @@ if (args.includes("list")) {
   })
 
   describe("Growth, Skip Keys & Full History", () => {
+    test("a long conversation still being written is read whole once a day, a short one in every run", async () => {
+      const day = 86_400_000
+      const now = join(tempDir, "now.json")
+      const ag = makeMockAg(`
+const { sizeBytes, mtimeMs } = JSON.parse(require("node:fs").readFileSync(${JSON.stringify(now)}, "utf8"))
+const file = { path: "/hosted/long.jsonl", sizeBytes, mtimeMs, lastEventAtMs: mtimeMs }
+const say = (record) => console.log(JSON.stringify(record))
+say({ kind: "schema", version: 1 })
+if (process.argv.includes("list")) {
+  say({ kind: "session", provider: "codex", nativeId: "long", canonicalPath: file.path, copies: [file], status: "canonical", key: "codex:long" })
+  say({ kind: "done", discovered: 1, canonical: 1 })
+} else {
+  say({ kind: "session", provider: "codex", nativeId: "long", sessionKey: "codex:long", ...file, keys: ["codex:long"] })
+  say({ kind: "row", sessionKey: "codex:long", line: 1, role: "user", text: "written at " + mtimeMs, timestamp: null, recordKind: "event_msg", duplicateOf: null })
+  say({ kind: "end", nativeId: "long", keys: ["codex:long"], rows: 1, skipped: 0, status: "complete" })
+  say({ kind: "done", sessions: 1, rows: 1, errors: 0 })
+}
+`)
+      const run = async (sizeBytes: number, hoursAgo: number, rereadLongAfterMs?: number) => {
+        writeFileSync(now, JSON.stringify({ sizeBytes, mtimeMs: Date.now() - hoursAgo * 3_600_000 }))
+        const { codexSessions, codexWaiting } = await rebuildIndex(db, {
+          incremental: true,
+          agBin: ag,
+          rereadLongAfterMs,
+        })
+        return { read: codexSessions, waiting: codexWaiting }
+      }
+      const long = 60_000_000
+      expect(await run(long, 30, day)).toEqual({ read: 1, waiting: 0 })
+      expect(await run(long + 1, 5, day)).toEqual({ read: 1, waiting: 0 })
+      expect(await run(long + 2, 1, day)).toEqual({ read: 0, waiting: 1 })
+      expect(getSession(db, "codex:long")).toMatchObject({ status: "complete", message_count: 1, size_bytes: long + 1 })
+      const lastEnded = (status: string) => db.run("UPDATE sessions SET status = ? WHERE id = 'codex:long'", [status])
+      lastEnded("incomplete-tail")
+      expect(await run(long + 3, 1, day)).toEqual({ read: 0, waiting: 1 })
+      lastEnded("stale-unreadable")
+      expect(await run(long + 4, 1, day)).toEqual({ read: 1, waiting: 0 })
+      expect(await run(long + 5, 1)).toEqual({ read: 1, waiting: 0 })
+      expect(await run(1_000, 0, day)).toEqual({ read: 1, waiting: 0 })
+    })
+
     test("session growth updates message count and ingests new messages", async () => {
       // First version with 2 messages
       const mockV1 = makeMockAg(`

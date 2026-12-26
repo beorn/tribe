@@ -58,6 +58,8 @@ export async function cmdIndex(opts: {
   vaultSeedQmd?: string
   /** 38987 / 41637: the caller's own wall-clock budget for the whole run (transcripts + vault embed + lock wait). */
   runBudgetMs?: number
+  /** How old the indexed version of a long provider transcript must be before one that grew is read whole again. */
+  rereadLongAfterMs?: number
   /** Internal/test override for lock-wait polling cadence when `runBudgetMs` is set. */
   lockWaitPollMs?: number
 }): Promise<void> {
@@ -97,6 +99,7 @@ export async function cmdIndex(opts: {
       force: opts.force,
       path: opts.path,
       runDeadlineMs: runDeadline ?? undefined,
+      rereadLongAfterMs: opts.rereadLongAfterMs,
       onProgress: (progress) => {
         if (progress.filesProcessed - lastProgressUpdate >= 50) {
           lastProgressUpdate = progress.filesProcessed
@@ -124,6 +127,11 @@ export async function cmdIndex(opts: {
     }
     if (result.codexSkipped !== undefined && result.codexSkipped > 0) {
       console.log(`  (skipped ${result.codexSkipped} unchanged provider transcripts)`)
+    }
+    if (result.codexWaiting !== undefined && result.codexWaiting > 0) {
+      console.log(
+        `  (${result.codexWaiting} long provider transcripts grew and wait: the index keeps what it has of them)`,
+      )
     }
     if (result.codexUnreadable !== undefined && result.codexUnreadable > 0) {
       console.log(`  (${result.codexUnreadable} unreadable provider transcripts)`)
