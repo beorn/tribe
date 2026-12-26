@@ -13,7 +13,13 @@ import { excludedTranscriptProviders, fetchCodexCatalog, indexCodexTranscripts, 
 import { getIndexMeta } from "./db-queries.ts"
 import { acquireIndexWriter, getSnapshotPath, IndexWriterBusyError } from "./db.ts"
 import type { IndexRefreshScope } from "./recall-shared.ts"
-import { currentProjectsDir, findSessionFiles, indexSessionFile, projectPathFromRelative } from "./indexer.ts"
+import {
+  currentProjectsDir,
+  findSessionFiles,
+  INDEX_WINDOW_MS,
+  indexSessionFile,
+  projectPathFromRelative,
+} from "./indexer.ts"
 import { profileRootsFromAg, claudeProjectDirs, canonicalRootPath, type ProfileRoots } from "./profile-roots.ts"
 
 /** @cto a78c4127: the foreground share a query may spend on indexing before it must answer from what it has. */
@@ -211,7 +217,7 @@ async function refreshClaudeForQuery(
     (dir, at, all) => all.indexOf(dir) === at,
   )
   const walked: QueryRefreshRoot[] = []
-  const candidates: Array<{ file: string; stats: fs.Stats; projectsDir: string }> = []
+  const candidates: Array<{ file: string; stats: fs.Stats; toRead: number }> = []
   for (const root of roots) {
     let readable = false
     let reason: string | undefined
@@ -233,6 +239,9 @@ async function refreshClaudeForQuery(
           if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
           throw error
         }
+        // The scheduled run drops what is older than its window: loaded back here it would use up the cap every time.
+        const asked = options.session !== undefined && file.includes(options.session)
+        if (!asked && stats.mtime.getTime() < began - INDEX_WINDOW_MS) continue
         const relative = path.relative(root, file)
         if (options.projectRoot !== undefined) {
           if (!matchProjectGlob(projectPathFromRelative(relative), options.projectRoot)) continue
@@ -240,7 +249,8 @@ async function refreshClaudeForQuery(
         const held = known.get(file) ?? known.get(relative)
         if (held && held.m === stats.mtime.getTime() && held.s === stats.size) continue
         entry.newer++
-        candidates.push({ file, stats, projectsDir: root })
+        const before = held?.s ?? 0
+        candidates.push({ file, stats, toRead: stats.size > before ? stats.size - before : stats.size })
       }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
@@ -263,8 +273,8 @@ async function refreshClaudeForQuery(
   // A machine that never ran a seat through ag genuinely has no root: answer from what the index holds, and say so.
   if (!walked.some((entry) => entry.readable)) return receipt({ stoppedBy: "source-missing", roots: walked })
   if (candidates.length === 0) return receipt({ roots: walked })
-  // Oldest first, so the transcripts most likely to be behind the question are the ones a cap still reaches.
-  candidates.sort((a, b) => a.stats.mtimeMs - b.stats.mtimeMs)
+  // Shortest reading first: what was added to running conversations takes milliseconds, one whole file can take the cap.
+  candidates.sort((a, b) => a.toRead - b.toRead)
 
   let lock: ReturnType<typeof acquireIndexWriter>
   try {
