@@ -662,6 +662,29 @@ describe("recall search output", () => {
     expect(result.results.map((row) => row.session_id)).toEqual(["sess-prose", "sess-tool"])
   })
 
+  test("a search over all conversations reads whole messages only for the hits it ranks or shows", () => {
+    for (const id of ["one", "two", "three"]) seedRankedMessage(id, `narrowneedle ${id}`, id === "two" ? "Bash" : null)
+    const db = getDb()
+    const wholeRowReads = (mode: "exact" | "hook") => {
+      const prepare = vi.spyOn(db, "prepare")
+      const { results } = ftsSearchWithSnippet(db, "narrowneedle", { mode, sinceTime: Date.now() - 60_000 })
+      const asked = prepare.mock.calls.map(([sql]) => String(sql))
+      prepare.mockRestore()
+      expect(results).toHaveLength(3)
+      return asked.filter((sql) =>
+        (db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all() as { detail: string }[]).some(
+          ({ detail }) => detail.startsWith("SEARCH m USING INTEGER PRIMARY KEY"),
+        ),
+      )
+    }
+
+    expect(wholeRowReads("exact")).toEqual([expect.stringContaining("snippet(")])
+    expect(wholeRowReads("hook")).toEqual([
+      expect.stringContaining("ORDER BY rank"),
+      expect.stringContaining("m.id IN ("),
+    ])
+  })
+
   // Regression for @i/20-search-and-memory/23189/recall-bay-scope-empty:
   // rawSearch() (the `--raw` path) predates vault search and never called
   // searchVault() — a --raw query silently never saw beads/docs/CLAUDE.md

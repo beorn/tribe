@@ -550,7 +550,7 @@ function exactCopyOverFetch(limit: number, offset: number): number {
 
 /** The eligible ids held before scoring, and whether the cap cut the window (@ag/recall/29622). */
 interface HeldMessageCandidates {
-  held: { id: number; session_id: string }[]
+  held: { id: number }[]
   proseHeld: number
   toolsHeld: number
   /** True when at least one further eligible match exists beyond the cap. */
@@ -565,21 +565,19 @@ interface HeldMessageCandidates {
 function holdMessageCandidates(
   db: Database,
   ftsQuery: string,
-  filter: { sql: string; params: (string | number)[] },
+  filter: { sql: string; params: (string | number)[]; countFrom: string },
   options: { toolName?: string; candidateLimit: number },
 ): HeldMessageCandidates {
   const { candidateLimit } = options
-  const selectCandidates = (toolFilter: string, take: number): { id: number; session_id: string }[] =>
+  const selectCandidates = (toolFilter: string, take: number): { id: number }[] =>
     db
       .prepare(
-        assertSingleStatement(`SELECT m.id AS id, m.session_id AS session_id
-       FROM messages_fts f
-       JOIN messages m ON f.rowid = m.id
-       JOIN sessions s ON m.session_id = s.id
+        assertSingleStatement(`SELECT m.id AS id
+       ${filter.countFrom}
        WHERE messages_fts MATCH ? AND ${filter.sql} ${toolFilter}
        ORDER BY f.rowid DESC LIMIT ?`),
       )
-      .all(ftsQuery, ...filter.params, take) as { id: number; session_id: string }[]
+      .all(ftsQuery, ...filter.params, take) as { id: number }[]
   // The extra eligible ID witnesses overflow without COUNT or ranking it. An explicit tool
   // lookup must not spend its candidate capacity on prose.
   const prose = options.toolName ? [] : selectCandidates("AND m.tool_name IS NULL", candidateLimit + 1)
