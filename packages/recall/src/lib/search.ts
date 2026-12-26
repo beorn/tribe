@@ -1522,6 +1522,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
 // ============================================================================
 
 const LONGEST_LINE_HELD = 64 << 20
+const LOOK_UP_EVERY_MS = 200
 const TOO_LONG = Symbol("a line over the limit")
 
 function* linesOneAtATime(file: string): Generator<string | typeof TOO_LONG> {
@@ -1582,6 +1583,9 @@ async function cmdGrep(
   }
   const matches: GrepMatch[] = []
   const files: { sessionFile: string; relativePath: string; sessionId: string; changed: number }[] = []
+  const unreadable: { file: string; reason: string }[] = []
+  const notRead = (file: string, error: unknown) =>
+    unreadable.push({ file, reason: (error as NodeJS.ErrnoException).code ?? String(error) })
   let filesSearched = 0
   // Files belonging to the requested session, counted before any other filter
   // so "no Claude transcript for this id" is distinguishable from "no hits".
@@ -1609,19 +1613,31 @@ async function cmdGrep(
     }
 
     // A file last written before the window holds no message from within it.
-    const changed = fs.statSync(sessionFile).mtimeMs
-    if (sinceTime !== undefined && changed < sinceTime) continue
-    files.push({ sessionFile, relativePath, sessionId: sessionInfo.id, changed })
+    try {
+      const changed = fs.statSync(sessionFile).mtimeMs
+      if (sinceTime !== undefined && changed < sinceTime) continue
+      files.push({ sessionFile, relativePath, sessionId: sessionInfo.id, changed })
+    } catch (error) {
+      notRead(relativePath, error)
+    }
   }
   files.sort((a, b) => b.changed - a.changed)
 
   let linesTooLong = 0
-  for (const { sessionFile, relativePath, sessionId } of files) {
-    await setImmediate()
-    if (stopped) break
-    filesSearched++
-
-    for (const line of linesOneAtATime(sessionFile)) {
+  let filesLeftOut = files.length
+  let lookedUp = startedAt
+  async function* untilStopped<T>(lines: Iterable<T>): AsyncGenerator<T> {
+    for (const line of lines) {
+      yield line
+      if (Date.now() - lookedUp > LOOK_UP_EVERY_MS) {
+        await setImmediate()
+        lookedUp = Date.now()
+      }
+      if (stopped) return
+    }
+  }
+  const search = async ({ sessionFile, relativePath, sessionId }: (typeof files)[number]) => {
+    for await (const line of untilStopped(linesOneAtATime(sessionFile))) {
       if (line === TOO_LONG) {
         linesTooLong++
         continue
@@ -1636,8 +1652,7 @@ async function cmdGrep(
         if (!textContent || !regex.test(textContent)) continue
 
         const contentLines = textContent.split("\n")
-        for (let j = 0; j < contentLines.length; j++) {
-          const contentLine = contentLines[j]
+        for await (const [j, contentLine] of untilStopped(contentLines.entries())) {
           if (!contentLine || !regex.test(contentLine)) continue
 
           const startIdx = Math.max(0, j - contextLines)
@@ -1654,14 +1669,22 @@ async function cmdGrep(
             matchLine: contentLine,
           })
 
-          if (matches.length >= limit) break
+          if (matches.length >= limit) return
         }
-        if (matches.length >= limit) break
       } catch {
         // Skip malformed JSON
       }
     }
-    if (matches.length >= limit) break
+  }
+  for (const file of files) {
+    try {
+      await search(file)
+      filesSearched++
+      if (stopped || matches.length >= limit) break
+    } catch (error) {
+      notRead(file.relativePath, error)
+    }
+    filesLeftOut--
   }
 
   // A requested session with no Claude transcript is a refusal, never a wider
@@ -1680,10 +1703,11 @@ async function cmdGrep(
   const durationMs = Date.now() - startedAt
   process.off("SIGTERM", stop)
   if (stopped) process.exitCode = 143
-  const filesLeftOut = files.length - filesSearched
   const leftOut = [
     filesLeftOut > 0 &&
-      `${stopped ? "Stopped from outside" : `Stopped at ${limit} matches`}, newest files first. Older files not searched: ${filesLeftOut}`,
+      `Stopped ${stopped ? "from outside" : `at ${limit} matches (-n for more)`}. Newest conversations first; not read to the end: ${filesLeftOut}`,
+    ...unreadable.slice(0, 3).map(({ file, reason }) => `Couldn't be read: ${file} (${reason})`),
+    unreadable.length > 3 && `Couldn't be read: ${unreadable.length - 3} more`,
     linesTooLong > 0 && `Lines over ${LONGEST_LINE_HELD >> 20} MB not searched: ${linesTooLong}`,
   ].filter((line) => line !== false)
 
@@ -1699,6 +1723,7 @@ async function cmdGrep(
           total: matches.length,
           filesSearched,
           filesLeftOut,
+          unreadable,
           linesTooLong,
           stopped,
           durationMs,
@@ -1761,9 +1786,5 @@ async function cmdGrep(
       console.log(`\n  ... and ${sessionMatches.length - 5} more matches in this session`)
     }
     console.log()
-  }
-
-  if (matches.length >= limit) {
-    console.log(`\n(showing first ${limit} matches, use -n/--limit for more)`)
   }
 }

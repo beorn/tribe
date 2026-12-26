@@ -114,7 +114,7 @@ program
   .option("-n, --limit <num>", "Max results (default: 10)", int)
   .option("--timeout <ms>", `LLM timeout in ms (default: ${DEFAULT_SYNTHESIS_TIMEOUT_MS})`, uint)
   .option("-p, --project <glob>", "Project filter")
-  .option("-g, --grep", "Regex mode (slower, scans files)")
+  .option("-g, --grep", "Regex mode: reads Claude's own files, newest conversation first, each from its start (slower)")
   .option("-q, --question", "User messages only (implies --raw)")
   .option("-r, --response", "Assistant messages only (implies --raw)")
   .option("-t, --tool <name>", "Tool filter: Write, Bash, etc. (implies --raw)")

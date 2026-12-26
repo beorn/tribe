@@ -4,6 +4,7 @@
 import { assertSingleStatement } from "@bearly/sqlite"
 import {
   appendFileSync,
+  chmodSync,
   mkdtempSync,
   mkdirSync,
   realpathSync,
@@ -2226,10 +2227,16 @@ describe("the pattern mode, which held every conversation whole and took 26 GB (
     const text = await runRecallCli([...pattern, "-n", "2"], env)
     const whole = await runRecallCli([...pattern, "--json", "-n", "9"], env)
     const asked = await runRecallCli([...pattern, "--json", "--session", old], env)
+    const one = await runRecallCli([...pattern, "--session", middle, "-n", "1"], env)
 
-    const none = { linesTooLong: 0, stopped: false }
-    expect(read(cut.stdout)).toEqual({ ...none, total: 2, filesSearched: 1, filesLeftOut: 1, sessions: [newest] })
-    expect(text.stdout).toContain("Stopped at 2 matches, newest files first. Older files not searched: 1\n")
+    const none = { unreadable: [], linesTooLong: 0, stopped: false }
+    expect(read(cut.stdout)).toEqual({ ...none, total: 2, filesSearched: 1, filesLeftOut: 2, sessions: [newest] })
+    expect(text.stdout).toContain(
+      "Stopped at 2 matches (-n for more). Newest conversations first; not read to the end: 2\n",
+    )
+    expect(one.stdout).toContain(
+      "Stopped at 1 matches (-n for more). Newest conversations first; not read to the end: 1\n",
+    )
     expect(read(whole.stdout)).toEqual({
       ...none,
       total: 4,
@@ -2264,18 +2271,50 @@ describe("the pattern mode, which held every conversation whole and took 26 GB (
     expect(child.resourceUsage()!.maxRSS / 1e6, "MB at most, for a conversation of 650 MB").toBeLessThan(350)
   }, 20_000)
 
-  test("stopped from outside, it still answers and names what is left", async () => {
-    truncateSync(conversation(newest, 0, "needle one"), 2 ** 31)
-    conversation(old, HOUR, "needle two")
-    const child = Bun.spawn(
-      [process.execPath, fileURLToPath(new URL("../../src/cli.ts", import.meta.url)), "need.e", "-g", "--json"],
-      { env, stdout: "pipe", stderr: "pipe" },
-    )
-    await child.stderr.getReader().read()
-    child.kill("SIGTERM")
+  test("a conversation it can't read is named, and the search goes on", async () => {
+    conversation(old, 2 * HOUR, "needle one")
+    chmodSync(conversation(middle, HOUR, "needle two"), 0)
+    const shut = join(home, ".claude", "projects", "shut")
+    mkdirSync(shut)
+    writeFileSync(join(shut, `${newest}.jsonl`), "{}\n")
+    chmodSync(shut, 0o444)
+    const found = await runRecallCli(["need.e", "--grep", "--json"], env)
+    const text = await runRecallCli(["need.e", "--grep"], env)
+    chmodSync(shut, 0o700)
 
-    const { stopped, filesLeftOut } = read(await new Response(child.stdout).text())
-    expect({ code: await child.exited, stopped }).toEqual({ code: 143, stopped: true })
-    expect(filesLeftOut).toBeGreaterThan(0)
+    const unreadable = [`shut/${newest}.jsonl`, `proj/${middle}.jsonl`]
+    expect(read(found.stdout)).toEqual({
+      total: 1,
+      filesSearched: 1,
+      filesLeftOut: 0,
+      unreadable: unreadable.map((file) => ({ file, reason: "EACCES" })),
+      linesTooLong: 0,
+      stopped: false,
+      sessions: [old],
+    })
+    for (const file of unreadable) expect(text.stdout).toContain(`Couldn't be read: ${file} (EACCES)\n`)
   }, 20_000)
+
+  test.each(["messages", "lines of one message"])(
+    "stopped from outside inside slow %s, it ends at once and answers",
+    async (what) => {
+      const slow = Array<string>(400).fill("ordinary words that a careless pattern reads again and again ".repeat(3))
+      const said = ["needle:", ...slow]
+      conversation(newest, 0, ...(what === "messages" ? said : [said.join("\n")]))
+      conversation(old, HOUR, "needle:")
+      const child = Bun.spawn(
+        [process.execPath, fileURLToPath(new URL("../../src/cli.ts", import.meta.url)), "(\\w+\\s?)+:", "-g", "--json"],
+        { env, stdout: "pipe", stderr: "pipe", timeout: 10_000, killSignal: "SIGKILL" },
+      )
+      await child.stderr.getReader().read()
+      const untilItReads = 500
+      await Bun.sleep(untilItReads)
+      child.kill("SIGTERM")
+      const stdout = await new Response(child.stdout).text()
+
+      expect(await child.exited).toBe(143)
+      expect(read(stdout)).toMatchObject({ stopped: true, total: 1, filesLeftOut: 2, sessions: [newest] })
+    },
+    20_000,
+  )
 })
