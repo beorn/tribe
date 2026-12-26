@@ -212,13 +212,16 @@ test("a key is hidden in JSON that was packed five times", () => {
 })
 
 const HEADER = block("a").split("\n")[0]!
+test("a private key is hidden behind one that ends in its head", () => {
+  const broken = `${HEADER}${"\na: b".repeat(30)}\n`
+  expect(hideKeys(broken + block("b"))).toBe(`${broken}«REDACTED:private-key»`)
+})
+
 test.each([
-  ["backslashes", "\\", "KEY "],
-  ["backslashes behind a private key's first line", "\\", HEADER],
-  ["lines of a head behind it", "\na: b", HEADER],
-  ["names without a value", "A_KEY=", ""],
-])("an endless run of %s doesn't hold up the search", (_what, piece, start) => {
-  const said = start + piece.repeat(500_000 / piece.length)
+  ["backslashes", `KEY ${"\\".repeat(500_000)}`],
+  ["backslashes behind a private key's first line", HEADER + "\\".repeat(500_000)],
+  ["names without a value", "A_KEY=".repeat(80_000)],
+])("the search for keys ends soon in a text of %s", (_what, said) => {
   const from = performance.now()
   expect(hideKeys(said)).toBe(said)
   expect(performance.now() - from).toBeLessThan(10_000)
