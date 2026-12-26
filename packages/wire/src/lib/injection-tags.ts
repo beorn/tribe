@@ -2,13 +2,9 @@
  * The envelope's structural tag names — THE one home for every transcript-shape
  * tag an injection surface emits (28904).
  *
- * A sanitizer, a broadcast scrubber, a transcript highlighter and the parser all
- * need the same list. Before this module each of them re-listed the tags by
- * hand, so adding a wrapper tag (the chokepoint's `<injected_context>` /
- * `<item>`) left the scrubber blind to it: a seat quoting its injected context
- * into a broadcast would have passed the very tags the scrubber exists to
- * neutralise. Read the list from here and a new tag is neutralised everywhere by
- * construction.
+ * The adapter that shows a message (`escapeStructuralTags`), a sanitizer, a
+ * transcript highlighter and the parser all need the same list. Read it from
+ * here and a new tag is neutralised everywhere by construction.
  */
 
 /** The outer wrapper every emitter opens. */
@@ -27,13 +23,13 @@ export const SYSTEM_REMINDER_TAG = "system-reminder"
 /**
  * Legacy recall wrapper/snippet tags the chokepoint replaced (recall's hook path
  * now emits `<injected_context>` / `<item>`). Kept in the neutralise set so a
- * pre-landing transcript, or a broadcast quoting one, is still scrubbed.
+ * pre-landing transcript, or a message quoting one, is still neutralised.
  */
 export const LEGACY_INJECTION_TAGS: readonly string[] = ["session_memory", "recall-memory", "snippet"]
 
 /**
  * Every tag any injection surface emits, plus the legacy tags it replaced. THE
- * list a scrubber, sanitizer or highlighter keys off.
+ * list a sanitizer or highlighter keys off.
  */
 export const INJECTION_TAG_NAMES: readonly string[] = [
   INJECTION_ENVELOPE_TAG,
@@ -52,7 +48,7 @@ function escapeRegExp(s: string): string {
 /**
  * A regex alternation of {@link INJECTION_TAG_NAMES}, longest name first so a
  * shorter tag can never shadow a longer one (`recall-memory` before `memory`).
- * Build a scrubber/highlighter pattern from this, never from a hand-list.
+ * Build a highlighter pattern from this, never from a hand-list.
  */
 export function injectionTagAlternation(): string {
   return [...INJECTION_TAG_NAMES]
