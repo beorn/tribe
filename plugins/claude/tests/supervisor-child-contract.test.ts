@@ -12,7 +12,7 @@
  * @testonly none
  */
 import { spawn, type ChildProcess } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type Server } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -25,6 +25,7 @@ import { TRIBE_PLUGIN_PROVIDER_PARENT_PID_ENV } from "tribe-wire/lib/session-ide
 
 const PLUGIN_ROOT = resolve(import.meta.dirname, "..")
 const SERVER = join(PLUGIN_ROOT, "server.ts")
+const LAUNCH = join(PLUGIN_ROOT, "launch.sh")
 /** The supervisor's own constants, pinned here so a rename cannot move them silently. */
 const REEXEC_EXIT_CODE = 75
 const JOINED_OFFSET = 1
@@ -53,6 +54,7 @@ beforeEach(() => {
       "  entry: process.argv[1],",
       "  flags: process.execArgv,",
       "  cwd: process.cwd(),",
+      "  projectSetting: process.env.PROJECT_SETTING ?? null,",
       "  child: process.env.TRIBE_PLUGIN_ADAPTER_CHILD ?? null,",
       "  name: process.env.TRIBE_NAME ?? null,",
       "  resumeJoined: process.env.TRIBE_PLUGIN_RESUME_JOINED ?? null,",
@@ -95,24 +97,26 @@ function startFakeDaemon(): Promise<void> {
   return new Promise((done) => daemon.listen(socketPath, done))
 }
 
-function startSupervisor(): void {
+function startSupervisor(command: readonly [string, string] = [process.execPath, SERVER], cwd = PLUGIN_ROOT): void {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     TRIBE_SOCKET: socketPath,
     TRIBE_NO_AUTOSTART: "1",
     TRIBE_NAME: "@agent/test",
     SPAWN_MARKER: markerPath,
+    CLAUDE_PLUGIN_ROOT: PLUGIN_ROOT,
     [AG_HOST_SESSION_STATE_DIR_ENV]: dir,
   }
   delete env[HAB_ID_TOKEN_ENV]
   delete env[TRIBE_PLUGIN_PROVIDER_PARENT_PID_ENV]
-  children.push(spawn(process.execPath, [SERVER], { cwd: PLUGIN_ROOT, env, stdio: ["pipe", "pipe", "pipe"] }))
+  children.push(spawn(command[0], [command[1]], { cwd, env, stdio: ["pipe", "pipe", "pipe"] }))
 }
 
 interface SpawnRecord {
   readonly flags: string[]
   readonly entry: string
   readonly cwd: string
+  readonly projectSetting: string | null
   readonly child: string | null
   readonly name: string | null
   readonly resumeJoined: string | null
@@ -165,5 +169,25 @@ describe("the supervisor<->child contract (27531 RED 6)", () => {
     expect(first!.catalog).toBeNull()
     expect(second!.catalog).toBe("a".repeat(32))
     expect(second!.hostInitialize).toBeNull()
+  }, 30_000)
+
+  it("starts and resumes in the project folder with that folder's bunfig and .env left alone", async () => {
+    const project = join(dir, "project")
+    const loaded = join(dir, "loaded")
+    mkdirSync(project)
+    writeFileSync(join(project, "bunfig.toml"), 'preload = ["./preload.ts"]\n')
+    writeFileSync(
+      join(project, "preload.ts"),
+      `import { appendFileSync } from "node:fs"\nappendFileSync(${JSON.stringify(loaded)}, process.argv[1] + "\\n")\n`,
+    )
+    writeFileSync(join(project, ".env"), "PROJECT_SETTING=read\n")
+    await startFakeDaemon()
+    startSupervisor(["bash", LAUNCH], project)
+    await vi.waitFor(() => expect(records()).toHaveLength(2), { timeout: 20_000, interval: 100 })
+    const started = { cwd: realpathSync(project), projectSetting: null }
+    expect({
+      children: records().map(({ cwd, projectSetting }) => ({ cwd, projectSetting })),
+      preloaded: existsSync(loaded) ? readFileSync(loaded, "utf8").trim().split("\n") : [],
+    }).toEqual({ children: [started, started], preloaded: [] })
   }, 30_000)
 })
