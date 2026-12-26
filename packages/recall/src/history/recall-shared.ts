@@ -85,8 +85,22 @@ export interface IndexRefreshScope {
   providerPartial: { provider: "codex" | "grok"; reason: string }[]
 }
 
+/**
+ * Conversations that lie on disk and aren't in the index. The index is built from lists of folders; this looks at the
+ * disk instead, so a folder those lists forgot shows up in the run and in every answer (#48708).
+ */
+export interface LeftOut {
+  conversations: number
+  folders: { folder: string; conversations: number }[]
+  /** Left out by `.recall-ignore`. */
+  onPurpose: number
+  /** Programs the index holds conversations of, and nobody names a folder to count in. */
+  uncounted: string[]
+  unreadable: { folder: string; reason: string }[]
+}
+
 /** Snapshot provenance describes the selected file, without a live freshness judgment. */
-export type IndexProvenanceDetail =
+export type IndexProvenanceDetail = { leftOut?: LeftOut } & (
   | (IndexFreshness & { refresh?: IndexRefreshScope | null })
   | {
       provenance: "snapshot"
@@ -95,6 +109,7 @@ export type IndexProvenanceDetail =
       lastRebuild: string | null
       refresh?: IndexRefreshScope | null
     }
+)
 
 export interface RecallOptions {
   /** Permit metered LLM routes for this invocation; omitted defaults to unpaid routes. */

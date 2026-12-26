@@ -4,6 +4,8 @@ import { assertSingleStatement } from "@bearly/sqlite"
  */
 
 import * as path from "path"
+import { StringDecoder } from "node:string_decoder"
+import { setImmediate } from "node:timers/promises"
 import * as fs from "fs"
 import { getDb, closeDb, getIndexMeta, getSnapshotPath, PROJECTS_DIR, type MessageSearchOptions } from "../history/db"
 import {
@@ -101,6 +103,7 @@ export function resolveProjectScope(project: string | undefined, _cwd = process.
 // ============================================================================
 
 import { describeFreshness, describeMs, judgeIndexFreshness, provenanceForRefreshCoverage } from "./staleness"
+import { leftOutLines, leftOutOf } from "../history/left-out.ts"
 
 /** Read `last_rebuild` index meta — returns null if missing, throws on DB access errors. */
 function readLastRebuild(): string | null {
@@ -135,16 +138,17 @@ export function readIndexFreshness(options: { refresh?: boolean }): IndexProvena
       path: snapshot,
       root: "index_meta.last_rebuild",
       lastRebuild: readLastRebuild(),
+      ...leftOutOf(getDb()),
       refresh: null,
     }
   }
   if (options.refresh === false) {
     // --no-refresh: this run deliberately did not classify the index, so there is
     // no window verdict to name. provenance stays "unknown" (unchanged contract).
-    return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
+    return { ...judgeIndexFreshness(null), ...leftOutOf(getDb()), provenance: "unknown", refresh: null }
   }
   try {
-    return { ...judgeIndexFreshness(readLastRebuild()), refresh: null }
+    return { ...judgeIndexFreshness(readLastRebuild()), ...leftOutOf(getDb()), refresh: null }
   } catch {
     return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
   }
@@ -168,6 +172,8 @@ function indexAgeLine(provenance: IndexProvenance, freshness?: IndexProvenanceDe
 function printIndexAge(provenance: IndexProvenance, freshness?: IndexProvenanceDetail): void {
   const line = indexAgeLine(provenance, freshness)
   if (line !== null) console.log(line)
+  if (freshness?.leftOut !== undefined)
+    for (const left of leftOutLines(freshness.leftOut, 3)) console.log(`${DIM}  ${left}${RESET}`)
 }
 
 export function unprovenSuffix(provenance: IndexProvenance, freshness?: IndexProvenanceDetail): string {
@@ -325,19 +331,6 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     }
   }
 
-  // The vault is bound only explicitly (25149): the CLI's leading --vault-db, resolved here once at the command
-  // boundary into what every search below is handed (@cto 456e6e77). Nothing bound is said out loud, so an absent
-  // vault never reads as "no vault hits".
-  const vaultDb = getVaultDbPath()
-  if (!regexMode && vaultDb === null) console.error("vault: not bound (pass --vault-db)")
-
-  // Search is a read path: classify the index without starting index work.
-  // Lifecycle hints and the host scheduler own incremental indexing cadence, and the read itself refreshes only the
-  // transcripts its own roots gained (37777), so the verdict is judged again after the read where the index changed.
-  const freshness = readIndexFreshness(options)
-  const provenance = freshness.provenance
-  if (!regexMode && provenance !== "complete" && provenance !== "snapshot") process.exitCode = 3
-
   // Regex mode delegates to grep
   if (regexMode) {
     if (!query) {
@@ -349,6 +342,19 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     await cmdGrep(query, { project, limit, session, json, sinceTime })
     return
   }
+
+  // The vault is bound only explicitly (25149): the CLI's leading --vault-db, resolved here once at the command
+  // boundary into what every search below is handed (@cto 456e6e77). Nothing bound is said out loud, so an absent
+  // vault never reads as "no vault hits".
+  const vaultDb = getVaultDbPath()
+  if (vaultDb === null) console.error("vault: not bound (pass --vault-db)")
+
+  // Search is a read path: classify the index without starting index work.
+  // Lifecycle hints and the host scheduler own incremental indexing cadence, and the read itself refreshes only the
+  // transcripts its own roots gained (37777), so the verdict is judged again after the read where the index changed.
+  const freshness = readIndexFreshness(options)
+  const provenance = freshness.provenance
+  if (provenance !== "complete" && provenance !== "snapshot") process.exitCode = 3
 
   // No query and no filters → show help
   if (!query && !question && !response && !tool && !since && !session) {
@@ -793,10 +799,10 @@ async function formatRecallOutput(result: RecallResult, options: { json?: boolea
       console.log(`No results returned from partial search for "${result.query}"`)
     } else if (result.provenance === "complete") {
       console.log(`No results found for "${result.query}"`)
-      printIndexAge(result.provenance, result.provenanceDetail)
     } else {
       console.log(`0 results${unprovenSuffix(result.provenance, result.provenanceDetail)} for "${result.query}"`)
     }
+    printIndexAge(result.provenance, result.provenanceDetail)
     console.log(options.searched)
     if (result.query.trim().length > 0) {
       const probeToken = literalRawProbeTokens(result.query)[0] ?? result.query.split(/\s+/)[0]
@@ -1390,10 +1396,10 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
     const queryPart = query ? ` for "${query}"` : ""
     if (provenance === "complete") {
       console.log(`No matches found${queryPart} (searched in ${duration}ms)`)
-      printIndexAge(provenance, provenanceDetail)
     } else {
       console.log(`0 matches${unprovenSuffix(provenance, provenanceDetail)}${queryPart} (searched in ${duration}ms)`)
     }
+    printIndexAge(provenance, provenanceDetail)
     console.log(searched)
     if (provenance === "partial") process.exitCode = 3
     closeDb()
@@ -1540,6 +1546,36 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
 // Grep (regex search through raw session files)
 // ============================================================================
 
+const LONGEST_LINE_HELD = 64 << 20
+const LOOK_UP_EVERY_MS = 200
+const TOO_LONG = Symbol("a line over the limit")
+
+function* linesOneAtATime(file: string): Generator<string | typeof TOO_LONG> {
+  const fd = fs.openSync(file, "r")
+  try {
+    const decoder = new StringDecoder("utf8")
+    const chunk = Buffer.allocUnsafe(1 << 20)
+    let open = ""
+    let tooLong = false
+    const closed = (end: string) => {
+      const line = tooLong || open.length + end.length > LONGEST_LINE_HELD ? TOO_LONG : open + end
+      open = ""
+      tooLong = false
+      return line
+    }
+    for (let read = fs.readSync(fd, chunk); read > 0; read = fs.readSync(fd, chunk)) {
+      const ended = decoder.write(chunk.subarray(0, read)).split("\n")
+      const rest = ended.pop() ?? ""
+      for (const line of ended) yield closed(line)
+      tooLong ||= open.length + rest.length > LONGEST_LINE_HELD
+      open = tooLong ? "" : open + rest
+    }
+    yield closed(decoder.end())
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 async function cmdGrep(
   pattern: string,
   options: { project?: string; limit?: number; session?: string; json?: boolean; sinceTime?: number },
@@ -1548,12 +1584,17 @@ async function cmdGrep(
   const contextLines = 2
   const startedAt = Date.now()
 
+  // `timeout` and an agent's shell end a command with SIGTERM.
+  let stopped = false
+  const stop = () => (stopped = true)
+  process.once("SIGTERM", stop)
+
   // @i/20-search-and-memory/28427: in regex mode a scoped query must never
   // answer wider than asked. --session and --json reach this function now;
   // a --json caller gets one JSON envelope on stdout and nothing else, so the
   // prefaces go to stderr exactly as rawSearch does.
   const preface = (line: string) => (json ? console.error(line) : console.log(line))
-  preface(`Searching for "${pattern}" in session content...\n`)
+  preface(`Searching for "${pattern}" in Claude conversations only (not Codex, Grok or Antigravity)...\n`)
 
   const regex = new RegExp(pattern, "i")
   interface GrepMatch {
@@ -1566,6 +1607,10 @@ async function cmdGrep(
     matchLine: string
   }
   const matches: GrepMatch[] = []
+  const files: { sessionFile: string; relativePath: string; sessionId: string; changed: number }[] = []
+  const unreadable: { file: string; reason: string }[] = []
+  const notRead = (file: string, error: unknown) =>
+    unreadable.push({ file, reason: (error as NodeJS.ErrnoException).code ?? String(error) })
   let filesSearched = 0
   // Files belonging to the requested session, counted before any other filter
   // so "no Claude transcript for this id" is distinguishable from "no hits".
@@ -1592,14 +1637,37 @@ async function cmdGrep(
       continue
     }
 
-    filesSearched++
+    // A file last written before the window holds no message from within it.
+    try {
+      const changed = fs.statSync(sessionFile).mtimeMs
+      if (sinceTime !== undefined && changed < sinceTime) continue
+      files.push({ sessionFile, relativePath, sessionId: sessionInfo.id, changed })
+    } catch (error) {
+      notRead(relativePath, error)
+    }
+  }
+  files.sort((a, b) => b.changed - a.changed)
 
-    const fileContent = fs.readFileSync(sessionFile, "utf8")
-    const lines = fileContent.split("\n")
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]
-      if (!line?.trim()) continue
+  let linesTooLong = 0
+  let filesLeftOut = files.length
+  let lookedUp = startedAt
+  async function* untilStopped<T>(lines: Iterable<T>): AsyncGenerator<T> {
+    for (const line of lines) {
+      yield line
+      if (Date.now() - lookedUp > LOOK_UP_EVERY_MS) {
+        await setImmediate()
+        lookedUp = Date.now()
+      }
+      if (stopped) return
+    }
+  }
+  const search = async ({ sessionFile, relativePath, sessionId }: (typeof files)[number]) => {
+    for await (const line of untilStopped(linesOneAtATime(sessionFile))) {
+      if (line === TOO_LONG) {
+        linesTooLong++
+        continue
+      }
+      if (!line.trim()) continue
 
       try {
         const record = JSON.parse(line) as JsonlRecord
@@ -1609,8 +1677,7 @@ async function cmdGrep(
         if (!textContent || !regex.test(textContent)) continue
 
         const contentLines = textContent.split("\n")
-        for (let j = 0; j < contentLines.length; j++) {
-          const contentLine = contentLines[j]
+        for await (const [j, contentLine] of untilStopped(contentLines.entries())) {
           if (!contentLine || !regex.test(contentLine)) continue
 
           const startIdx = Math.max(0, j - contextLines)
@@ -1619,7 +1686,7 @@ async function cmdGrep(
 
           matches.push({
             sessionFile: relativePath,
-            sessionId: sessionInfo.id,
+            sessionId,
             timestamp: record.timestamp || "",
             type: record.type || "unknown",
             lineNumber: j + 1,
@@ -1627,14 +1694,22 @@ async function cmdGrep(
             matchLine: contentLine,
           })
 
-          if (matches.length >= limit) break
+          if (matches.length >= limit) return
         }
-        if (matches.length >= limit) break
       } catch {
         // Skip malformed JSON
       }
     }
-    if (matches.length >= limit) break
+  }
+  for (const file of files) {
+    try {
+      await search(file)
+      filesSearched++
+      if (stopped || matches.length >= limit) break
+    } catch (error) {
+      notRead(file.relativePath, error)
+    }
+    filesLeftOut--
   }
 
   // A requested session with no Claude transcript is a refusal, never a wider
@@ -1651,6 +1726,15 @@ async function cmdGrep(
   }
 
   const durationMs = Date.now() - startedAt
+  process.off("SIGTERM", stop)
+  if (stopped) process.exitCode = 143
+  const leftOut = [
+    filesLeftOut > 0 &&
+      `Stopped ${stopped ? "from outside" : `at ${limit} matches (-n for more)`}. Newest conversations first; not read to the end: ${filesLeftOut}`,
+    ...unreadable.slice(0, 3).map(({ file, reason }) => `Couldn't be read: ${file} (${reason})`),
+    unreadable.length > 3 && `Couldn't be read: ${unreadable.length - 3} more`,
+    linesTooLong > 0 && `Lines over ${LONGEST_LINE_HELD >> 20} MB not searched: ${linesTooLong}`,
+  ].filter((line) => line !== false)
 
   if (json) {
     console.log(
@@ -1663,6 +1747,10 @@ async function cmdGrep(
           mode: "regex",
           total: matches.length,
           filesSearched,
+          filesLeftOut,
+          unreadable,
+          linesTooLong,
+          stopped,
           durationMs,
           results: matches.map((m) => ({
             sessionId: m.sessionId,
@@ -1681,11 +1769,12 @@ async function cmdGrep(
   }
 
   if (matches.length === 0) {
-    console.log(`No matches found for "${pattern}" in ${filesSearched} session files.`)
+    console.log([`No matches found for "${pattern}" in ${filesSearched} session files.`, ...leftOut].join("\n"))
     return
   }
 
   console.log(`Found ${matches.length} matches in ${filesSearched} files:\n`)
+  if (leftOut.length > 0) console.log(`${leftOut.join("\n")}\n`)
 
   const bySession = groupBy(matches, (m) => m.sessionId)
 
@@ -1722,9 +1811,5 @@ async function cmdGrep(
       console.log(`\n  ... and ${sessionMatches.length - 5} more matches in this session`)
     }
     console.log()
-  }
-
-  if (matches.length >= limit) {
-    console.log(`\n(showing first ${limit} matches, use -n/--limit for more)`)
   }
 }

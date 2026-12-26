@@ -6,12 +6,10 @@
  * never named. Silence here reads as "nothing was ever recorded", which is the bug this row was filed for.
  */
 import type { IndexResult } from "../history/indexer.ts"
+import { leftOutLines } from "../history/left-out.ts"
 
 export function indexRootsReport(result: IndexResult): string[] {
   const lines: string[] = []
-  for (const failure of result.profileRootFailures ?? []) {
-    lines.push(`  (ag did not name ${failure.provider} profile roots: ${failure.reason})`)
-  }
   const roots = result.claudeRoots ?? []
   if (roots.length > 0) {
     const read = roots.filter((root) => root.readable)
@@ -25,6 +23,7 @@ export function indexRootsReport(result: IndexResult): string[] {
       )
     }
   }
+  if (result.leftOut !== undefined) lines.push(...leftOutLines(result.leftOut).map((line) => `  ${line}`))
   const seats = result.seatProfiles
   if (seats === undefined) return lines
   if (seats.failure !== undefined) {

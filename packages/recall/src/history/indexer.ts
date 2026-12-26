@@ -32,6 +32,8 @@ import {
   type ProfileRoots,
   type SeatWithoutProfile,
 } from "./profile-roots.ts"
+import { recordLeftOut } from "./left-out.ts"
+import type { LeftOut } from "./recall-shared.ts"
 import {
   PROJECTS_DIR,
   MAX_CONTENT_SIZE,
@@ -76,7 +78,7 @@ export const INDEX_WINDOW_MS = INDEX_WINDOW_DAYS * 24 * 60 * 60 * 1000
 // emission captures, adversarial corpora) whose mere presence in the
 // recall index pumps trigger tokens into future sessions. See
 // hub/silvercode/design/ambient-context-safety.md §9 (content quarantine).
-let _ignoreCache: { mtime: number; matchers: ((p: string) => boolean)[] } | null = null
+let _ignoreCache: { path: string; mtime: number; matchers: ((p: string) => boolean)[] } | null = null
 
 function loadRecallIgnore(): ((p: string) => boolean)[] {
   const claudeDir = process.env.CLAUDE_DIR || path.join(os.homedir(), ".claude")
@@ -86,11 +88,11 @@ function loadRecallIgnore(): ((p: string) => boolean)[] {
     mtime = fs.statSync(ignorePath).mtime.getTime()
   } catch {
     // silent-fallback-allow: missing .recall-ignore means an empty recall ignore list.
-    if (_ignoreCache && _ignoreCache.mtime === 0) return _ignoreCache.matchers
-    _ignoreCache = { mtime: 0, matchers: [] }
+    if (_ignoreCache?.path === ignorePath && _ignoreCache.mtime === 0) return _ignoreCache.matchers
+    _ignoreCache = { path: ignorePath, mtime: 0, matchers: [] }
     return []
   }
-  if (_ignoreCache && _ignoreCache.mtime === mtime) return _ignoreCache.matchers
+  if (_ignoreCache?.path === ignorePath && _ignoreCache.mtime === mtime) return _ignoreCache.matchers
 
   const lines = fs
     .readFileSync(ignorePath, "utf8")
@@ -112,7 +114,7 @@ function loadRecallIgnore(): ((p: string) => boolean)[] {
     }
   })
 
-  _ignoreCache = { mtime, matchers }
+  _ignoreCache = { path: ignorePath, mtime, matchers }
   return matchers
 }
 
@@ -873,8 +875,7 @@ export interface IndexResult {
   skippedOld: number
   /** Every claude transcript directory this run read (stock home plus each ag profile home), with its own counts. */
   claudeRoots?: ClaudeRootReport[]
-  /** Providers whose root ag could not name, so the caller reports them instead of indexing nothing quietly. */
-  profileRootFailures?: Array<{ provider: string; reason: string }>
+  leftOut?: LeftOut
   /** Declared seats checked against ag's profile roots, so a seat whose words cannot be read is named (#38420). */
   seatProfiles?: {
     /** Seats the habitat's published plan declares. */
@@ -1465,6 +1466,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
   let codexErrors = 0
   let codexFailures: CodexFailureRecord[] = []
   let codexReasonCounts: Record<string, number> = {}
+  let tooOld: readonly string[] = []
 
   if (stoppedAtBudget === undefined && (!options.path || !isClaudeTarget)) {
     const codexResult = await indexCodexTranscripts(
@@ -1498,6 +1500,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     codexErrors = codexResult.errors
     codexFailures = codexResult.failures
     codexReasonCounts = codexResult.reasonCounts
+    tooOld = codexResult.tooOld ?? []
     totalFiles += codexSessions
     totalMessages += codexMessages
     if (codexResult.indexedSessionIds) {
@@ -1657,6 +1660,22 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     }
   }
 
+  const leftOut = options.path
+    ? undefined
+    : recordLeftOut(
+        db,
+        [
+          ...profileRoots.roots.map((one) => ({ ...one, holdsAccounts: true })),
+          { provider: "claude", root: path.dirname(currentProjectsDir()), holdsAccounts: false },
+        ],
+        {
+          since: cutoffTime,
+          begun: startTime,
+          failures: profileRoots.failures,
+          tooOld,
+          ignored: isRecallIgnored,
+        },
+      )
   setIndexMeta(db, "last_codex_failures", JSON.stringify(codexFailures))
   setIndexMeta(db, "last_codex_reason_counts", JSON.stringify(codexReasonCounts))
 
@@ -1673,7 +1692,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     writes: totalWrites,
     skippedOld,
     claudeRoots: [...claudeRootReports.values()],
-    profileRootFailures: profileRoots.failures,
+    ...(leftOut === undefined ? {} : { leftOut }),
     seatProfiles: {
       declared: declaredSeats.seats.length,
       checked: seatCheck.checked,
