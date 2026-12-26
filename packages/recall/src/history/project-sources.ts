@@ -5,7 +5,7 @@
 import { statSync } from "node:fs"
 import { assertSingleStatement } from "@bearly/sqlite"
 import { getDb, acquireIndexWriter, DB_BUSY_TIMEOUT_MS } from "./db.ts"
-import { indexProjectSources } from "./indexer.ts"
+import { indexProjectSources, moveRowsToProjectKeys } from "./indexer.ts"
 import { log } from "./recall-shared.ts"
 
 /** Another connection holds SQLite's write lock, so this project-source refresh did not run (@ag/tribe/25071). */
@@ -64,6 +64,7 @@ function refreshProjectSources(db: ReturnType<typeof getDb>, projectRoot: string
     throw new Error(`Recall project source is not a directory: ${projectRoot}`)
   }
   const startTime = Date.now()
+  moveRowsToProjectKeys(db)
   const result = indexProjectSources(db, projectRoot)
   const total =
     result.beads + result.sessionMemory + result.projectMemory + result.docs + result.claudeMd + result.research

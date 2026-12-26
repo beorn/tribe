@@ -1130,6 +1130,39 @@ describe("recall search output", () => {
     }
   })
 
+  /** @failure The key that tells two projects apart came out where a person or a model reads an issue's id (#48752). */
+  test("an issue shows its own id, not the key that names its project", async () => {
+    const insert = getDb().prepare(
+      "INSERT INTO content (content_type, source_id, project_path, title, content, timestamp) VALUES ('bead', ?, ?, 'Sign-in', 'plainidneedle', ?)",
+    )
+    for (const [sha, folder] of [
+      ["a", "/test/one"],
+      ["b", "/test/two"],
+    ] as const)
+      insert.run(`bead:${sha.repeat(64)}:km-signin`, folder, Date.now())
+    setIndexMeta(getDb(), "last_rebuild", new Date().toISOString())
+
+    const { buildQueryContext } = await import("../../src/lib/context.ts")
+    expect(buildQueryContext({ noCache: true }).scopeEpics).toEqual(["km-signin: Sign-in", "km-signin: Sign-in"])
+
+    await cmdSearch("plainidneedle", { raw: true, json: true, project: "*" })
+    const { results } = jsonStdout<{ results: Array<{ sourceId: string; projectPath: string }> }>(logSpy)
+    expect(results.map(({ sourceId, projectPath }) => `${projectPath} ${sourceId}`).sort()).toEqual([
+      "/test/one km-signin",
+      "/test/two km-signin",
+    ])
+
+    const { formatResultsForLlm } = await import("../../src/history/synthesize.ts")
+    const hit = {
+      type: "bead",
+      sessionId: `bead:${"a".repeat(64)}:km-1`,
+      sessionTitle: null,
+      timestamp: 0,
+      rank: 1,
+    } as const
+    expect(formatResultsForLlm("sign-in", [{ ...hit, snippet: "plainidneedle" }])).toContain(" - km-1 ---")
+  })
+
   test.each([
     ["--question", { question: true }, ["message:user"]],
     ["--response", { response: true }, ["message:assistant"]],

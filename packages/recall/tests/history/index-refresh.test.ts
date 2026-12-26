@@ -6,6 +6,7 @@ import { execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { once } from "node:events"
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -16,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { safeRemoveSync } from "removely"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
@@ -363,8 +364,9 @@ describe("Recall refresh completion", () => {
       writeFileSync(join(dir, "docs", "README.md"), `# ${word}\n\n${word} body\n`)
       execFileSync("git", ["init", "-q", dir])
     }
+    writeFileSync(join(dead, "AGENTS.md"), "deadinstructions")
     expect(indexProjectSources(db, alive).docs).toBe(1)
-    expect(indexProjectSources(db, dead).docs).toBe(1)
+    expect(indexProjectSources(db, dead)).toMatchObject({ docs: 1, claudeMd: 1 })
     expect(getIndexMeta(db, `container-root:${alive}`)).toBe(container)
     const other = join(container, "other-project")
     mkdirSync(other, { recursive: true })
@@ -391,7 +393,9 @@ describe("Recall refresh completion", () => {
 
     const result = await rebuildIndex(db, { incremental: true })
 
-    expect(result.removedProjectDocs).toEqual({ paths: 1, rows: 1 })
+    expect(result.removedProjectDocs).toEqual({ paths: 1, rows: 2 })
+    expect(db.prepare("SELECT * FROM content WHERE content_type = 'claude_md'").all()).toEqual([])
+    expect(db.prepare("SELECT * FROM index_meta WHERE key LIKE 'mtime:claude_md:%'").all()).toEqual([])
     expect(db.prepare("SELECT project_path, title FROM content WHERE content_type = 'doc' ORDER BY 1").all()).toEqual([
       { project_path: container, title: "Container guide" },
       { project_path: alive, title: "aliveword" },
@@ -1017,5 +1021,163 @@ describe("scheduled incremental ingest with an exact ignore entry", () => {
     expect(hits("quarantinedmarker")).toBe(0)
     expect((db.prepare("SELECT COUNT(*) c FROM sessions WHERE id = ?").get(QUARANTINED) as { c: number }).c).toBe(0)
     expect((db.prepare("SELECT COUNT(*) c FROM sessions").get() as { c: number }).c).toBe(sessionsAfterFirst)
+  })
+})
+
+/** @failure Two projects with a file of the same name shared one row, so one project's text replaced the other's (#48752). */
+describe("the project is part of the key of issues, notes and instruction files (#48752)", () => {
+  const KEYS_BEFORE = {
+    bead: "app-1",
+    claude_md: "claude-md:AGENTS.md",
+    llm_research: "llm-research:plan.md",
+    project_memory: "project-memory:MEMORY.md",
+    session_memory: "session-memory:2026-12-26.md",
+  }
+  const KINDS = Object.keys(KEYS_BEFORE)
+
+  beforeEach(() => vi.stubEnv("CLAUDE_DIR", root))
+
+  /** A project whose issue, instruction file and notes are called the same as in every other project. */
+  function project(name: string, text: string): string {
+    const folder = join(root, name)
+    const memory = join(corpus.projects, folder.replaceAll("/", "-"), "memory")
+    const issue = { id: "app-1", title: "Sign-in", status: "open", description: text }
+    for (const [file, content] of [
+      [join(folder, ".beads", "issues.jsonl"), JSON.stringify(issue)],
+      [join(folder, "AGENTS.md"), text],
+      [join(memory, "MEMORY.md"), text],
+      [join(memory, "sessions", "2026-12-26.md"), text],
+      [join(memory, "research", "plan.md"), text],
+    ] as const) {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, content)
+    }
+    return folder
+  }
+
+  function addRow(kind: string, sourceId: string, projectPath: string | null, text = "written before") {
+    db.prepare(
+      "INSERT INTO content (content_type, source_id, project_path, title, content, timestamp) VALUES (?, ?, ?, 't', ?, 0)",
+    ).run(kind, sourceId, projectPath, text)
+    setIndexMeta(db, `mtime:${kind}:${sourceId}`, String(Date.now() + 60_000))
+  }
+
+  const rows = () =>
+    db
+      .prepare(
+        "SELECT id, content_type AS kind, source_id AS key, project_path AS folder, content AS text FROM content ORDER BY kind, folder",
+      )
+      .all() as Array<{ id: number; kind: string; key: string; folder: string | null; text: string }>
+
+  test("two projects keep their own text, and a token typed in one never reaches the other", () => {
+    const token = ["sk", "ant", "x7Kq".repeat(10)].join("-")
+    const one = project("one", `oneword ${token}`)
+    const two = project("two", "twoword")
+    for (const folder of [one, two, one]) indexProjectSources(db, folder)
+
+    expect(rows().map(({ kind, folder, text }) => [kind, folder, /oneword|twoword/.exec(text)?.[0]])).toEqual(
+      KINDS.flatMap((kind) => [
+        [kind, one, "oneword"],
+        [kind, two, "twoword"],
+      ]),
+    )
+    expect(JSON.stringify(rows())).not.toContain(token)
+  })
+
+  test("rows from before get their project's key in place, once, also when their file is gone", async () => {
+    const folder = project("app", "read again")
+    for (const [kind, key] of Object.entries(KEYS_BEFORE)) addRow(kind, key, folder)
+    addRow("project_memory", "project-memory:gone.md", join(root, "gone"))
+    const before = rows()
+
+    const result = await rebuildIndex(db, { incremental: true, projectRoot: folder })
+    expect(result.projectKeys).toEqual({ moved: 6, withoutProject: 0, taken: 0 })
+    const after = rows()
+    expect(after.map(({ id, kind }) => [id, kind])).toEqual(before.map(({ id, kind }) => [id, kind]))
+    expect(after.filter(({ text }) => text !== "written before").map(({ kind }) => kind)).toEqual(["bead", "claude_md"])
+    expect(after.every(({ kind, key }) => new RegExp(`^${kind}:[0-9a-f]{64}:`).test(key))).toBe(true)
+    expect(db.prepare("SELECT count(*) AS n FROM content_fts WHERE content_fts MATCH 'written'").get()).toEqual({
+      n: 4,
+    })
+
+    const again = await rebuildIndex(db, { incremental: true, projectRoot: folder })
+    expect(again.projectKeys).toEqual({ moved: 0, withoutProject: 0, taken: 0 })
+    expect(rows()).toEqual(after)
+  })
+
+  test("a row that names no folder, or whose new key is taken, stays as it is and is counted", async () => {
+    const folder = project("app", "new text")
+    indexProjectSources(db, folder)
+    addRow("project_memory", KEYS_BEFORE.project_memory, folder)
+    addRow("llm_research", KEYS_BEFORE.llm_research, null)
+    addRow("session_memory", KEYS_BEFORE.session_memory, "app")
+    const before = rows()
+
+    await cmdIndex({ incremental: true })
+    expect(rows()).toEqual(before)
+    expect(vi.mocked(console.log).mock.calls.flat().join("\n")).toContain(
+      "the old key stays for 2 that name no project folder and 1 whose new key is taken",
+    )
+  })
+
+  test("a move that fails half way changes nothing", async () => {
+    const folder = project("app", "text")
+    for (const [kind, key] of Object.entries(KEYS_BEFORE)) addRow(kind, key, folder)
+    db.exec(
+      "CREATE TRIGGER refuse BEFORE UPDATE OF source_id ON content WHEN old.content_type = 'claude_md' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    const before = rows()
+    await expect(rebuildIndex(db, { incremental: true, projectRoot: folder })).rejects.toThrow("refused")
+    expect(rows()).toEqual(before)
+    expect(getIndexMeta(db, `mtime:project_memory:${KEYS_BEFORE.project_memory}`)).toBeDefined()
+  })
+
+  test("the refresh of one project moves the rows from before too", () => {
+    const folder = project("app", "text")
+    addRow("project_memory", KEYS_BEFORE.project_memory, folder)
+    vi.stubEnv("CLAUDE_PROJECT_DIR", folder)
+    ensureProjectSourcesIndexed()
+    expect(rows().filter(({ kind }) => kind === "project_memory")).toHaveLength(1)
+  })
+
+  test("a note on the ignore list isn't in the index, whether it was there before or not", () => {
+    const folder = project("app", "text")
+    indexProjectSources(db, folder)
+    writeFileSync(join(root, ".recall-ignore"), "**/memory/sessions/*.md\n")
+    indexProjectSources(db, folder)
+    indexProjectSources(db, project("late", "text"))
+    expect(rows().filter(({ kind }) => kind === "session_memory")).toEqual([])
+    expect(rows().filter(({ kind }) => kind === "project_memory")).toHaveLength(2)
+    writeFileSync(join(root, ".recall-ignore"), "# nothing\n")
+    indexProjectSources(db, folder)
+    expect(rows().filter(({ kind }) => kind === "session_memory")).toHaveLength(1)
+  })
+
+  test("a repository's issues and instruction files count once, from its main checkout, however many worktrees it has", async () => {
+    const main = project("main", "maintext")
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", main, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args])
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    const one = join(root, "copy-1")
+    const two = join(root, "copy-2")
+    for (const copy of [one, two]) {
+      git("worktree", "add", "-q", "--detach", copy)
+      writeFileSync(join(copy, "AGENTS.md"), "copytext")
+    }
+    addRow("claude_md", KEYS_BEFORE.claude_md, one, "copytext")
+    for (const copy of [one, two]) await rebuildIndex(db, { incremental: true, projectRoot: copy })
+    expect(rows().map(({ kind, folder, text }) => [kind, folder, text.includes("maintext")])).toEqual([
+      ["bead", main, true],
+      ["claude_md", main, true],
+    ])
+  })
+
+  test("a note that can't be read ends the run with its path, never silently", async () => {
+    const folder = project("app", "text")
+    const note = join(corpus.projects, folder.replaceAll("/", "-"), "memory", "MEMORY.md")
+    chmodSync(note, 0)
+    await expect(rebuildIndex(db, { incremental: true, projectRoot: folder })).rejects.toThrow(note)
   })
 })

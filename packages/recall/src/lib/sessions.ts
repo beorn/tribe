@@ -175,6 +175,12 @@ export async function cmdIndex(opts: {
     if (result.claudeMd > 0) {
       console.log(`  ${result.claudeMd.toLocaleString()} CLAUDE.md files`)
     }
+    const { moved, withoutProject, taken } = result.projectKeys
+    if (moved + withoutProject + taken > 0) {
+      console.log(
+        `  (${moved.toLocaleString()} issues, notes and instruction files now have their project in the key; the old key stays for ${withoutProject} that name no project folder and ${taken} whose new key is taken)`,
+      )
+    }
     if (result.skippedOld > 0) {
       console.log(`  (skipped ${result.skippedOld} sessions older than ${INDEX_WINDOW_DAYS} days)`)
     }

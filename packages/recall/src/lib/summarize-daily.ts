@@ -15,6 +15,7 @@ import * as fs from "fs"
 import * as path from "path"
 import * as os from "os"
 import { getDb, closeDb, DB_PATH } from "../history/db"
+import { nameInProject } from "../history/recall-shared.ts"
 import { summarizeSessionBatch, type SessionSummary } from "./summarize-session"
 import { findSessionJsonl } from "./extract"
 import { hideKeys } from "./keys.ts"
@@ -852,7 +853,7 @@ async function extractBeadsActivity(
     const lines = ["### Beads Activity\n"]
     for (const r of beadRows) {
       const snippet = r.content.length > 500 ? r.content.slice(0, 500) + "..." : r.content
-      lines.push(`**${r.title}** (${r.source_id})\n${snippet}\n`)
+      lines.push(`**${r.title}** (${nameInProject(r.source_id)})\n${snippet}\n`)
     }
     return lines.join("\n")
   } catch {

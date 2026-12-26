@@ -13,7 +13,7 @@ import * as fs from "fs"
 import { execSync } from "child_process"
 import type { Database } from "bun:sqlite"
 import { getDb, DB_PATH, getAllSessionTitles } from "../history/db.ts"
-import { QUERY_STOPWORDS } from "../history/recall-shared.ts"
+import { nameInProject, QUERY_STOPWORDS } from "../history/recall-shared.ts"
 import { getCurrentSessionContext, renderSessionContextForPlanner, type SessionContext } from "./session-context.ts"
 
 // ============================================================================
@@ -240,8 +240,8 @@ function loadRecentBeads(db: Database, max: number): RecentBead[] {
       .all(max) as { source_id: string; title: string | null; content: string; timestamp: number }[]
 
     return rows.map((r) => ({
-      id: r.source_id,
-      title: r.title ?? r.source_id,
+      id: nameInProject(r.source_id),
+      title: r.title ?? nameInProject(r.source_id),
       status: extractBeadStatus(r.content),
     }))
   } catch {

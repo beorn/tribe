@@ -59,6 +59,11 @@ export function isStopword(token: string): boolean {
   return QUERY_STOPWORDS.has(token.toLowerCase())
 }
 
+/** What a source is called within its project: an issue's id, a note's file name. Its key names the project too. */
+export function nameInProject(sourceId: string): string {
+  return sourceId.replace(/^[a-z_]+:(?:[a-z-]+:)?[0-9a-f]{64}:/, "")
+}
+
 // ============================================================================
 // Types
 // ============================================================================
