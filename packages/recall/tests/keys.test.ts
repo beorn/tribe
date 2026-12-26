@@ -141,6 +141,16 @@ describe("what counts as a key", () => {
       `{"cookies":[{"name":"app_session","value":"${made("a", "", 43)}"}]}`,
       '{"cookies":[{"name":"app_session","value":"«REDACTED:cookie»"}]}',
     ],
+    [
+      "a sign-in without the word cookie",
+      `C='${made("a", "app_session=", 43)}' {'name': 'app_session', 'value': '${made("b", "", 43)}'}`,
+      "C='app_session=«REDACTED:cookie»' {'name': 'app_session', 'value': '«REDACTED:cookie»'}",
+    ],
+    [
+      "what curl sends along",
+      `curl -s -b "a=1; ${made("a", "who=", 43)}" https://a.invalid/`,
+      'curl -s -b "a=1; who=«REDACTED:cookie»" https://a.invalid/',
+    ],
     ["named-secret", made("a", "SOME_TOKEN=", 24), "SOME_TOKEN=«REDACTED:named-secret»"],
     ["named-key", made("a", "SIGNING_KEY: ", 40), "SIGNING_KEY: «REDACTED:named-key»"],
     ["a name in small letters", made("a", "?page=2&access_token=", 24), "?page=2&access_token=«REDACTED:named-secret»"],
@@ -177,6 +187,10 @@ describe("what counts as a key", () => {
     ["keys that say they are made up", `${made("a", "GOCSPX-EXAMPLE-")} ${made("a", "sk-ant-FAKE-")}`],
     ["a session's id", "--session=ses_3f2bAbCdEf4567GhIjKl cookie: room=room_01JFZ8Q2W3E4R5T6Y7V8B9N0MK"],
     [
+      "a link to a conversation",
+      `Claude-Session=https://a.invalid/code/${made("a", "session_01", 22)} https://a.invalid/?${made("a", "session=", 43)}`,
+    ],
+    [
       "what stands near a cookie",
       `Cookie: sha=${digest("a", "hex").slice(0, 40)}; open https://a.invalid/b?${made("a", "next=")}\n${made("a", "STATE=")}`,
     ],
@@ -189,6 +203,28 @@ describe("what counts as a key", () => {
     expect(hideKeys(said)).toBe(said)
     expect(hideKeys(JSON.stringify({ said }))).toBe(JSON.stringify({ said }))
   })
+})
+
+test("a key is hidden in JSON that was packed five times", () => {
+  let said = `{"SOME_TOKEN":"${made("a", "", 24)}"}`
+  for (let times = 0; times < 5; times++) said = JSON.stringify(said)
+  expect(shows(hideKeys(said), made("a", "", 24))).toBe(false)
+})
+
+const HEADER = block("a").split("\n")[0]!
+test("a private key is hidden behind one that ends in its head", () => {
+  const broken = `${HEADER}${"\na: b".repeat(30)}\n`
+  expect(hideKeys(broken + block("b"))).toBe(`${broken}«REDACTED:private-key»`)
+})
+
+test.each([
+  ["backslashes", `KEY ${"\\".repeat(500_000)}`],
+  ["backslashes behind a private key's first line", HEADER + "\\".repeat(500_000)],
+  ["names without a value", "A_KEY=".repeat(80_000)],
+])("the search for keys ends soon in a text of %s", (_what, said) => {
+  const from = performance.now()
+  expect(hideKeys(said)).toBe(said)
+  expect(performance.now() - from).toBeLessThan(10_000)
 })
 
 test("nothing of a key gets into the index, and the words beside it are found", () => {

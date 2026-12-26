@@ -14,20 +14,23 @@ export interface KeyShape {
   readonly looksRight?: (value: string) => boolean
 }
 
+/** JSON packed into JSON doubles its backslashes, so 64 reach six times. An endless run would make the search endless too. */
+const BACKSLASHES = String.raw`\\{1,64}`
+
 /** A quotation mark, with the backslashes it gets inside JSON. */
-export const QUOTE = String.raw`\\*["']`
+export const QUOTE = String.raw`(?:${BACKSLASHES})?["']`
 
 /** A line break as such or as JSON writes it, however often it was packed. */
-const LINE_BREAK = String.raw`(?:\r?\n|\r(?!\n)|\\+[nr])`
+const LINE_BREAK = String.raw`(?:\r?\n|\r(?!\n)|${BACKSLASHES}[nr])`
 
 /** How a private-key block is written, also for a reader that takes a file line by line. */
 export const PEM = {
   maxBytes: 64 * 1024,
   header: ["-----BEGIN ([A-Z0-9 ]*PRIVATE", "KEY)-----"].join(" "),
-  line: String.raw`[ \t]*(?:[A-Za-z0-9+/]|\\+/){4,}={0,2}[ \t]*`,
-  metadata: String.raw`[ \t]*[A-Za-z][A-Za-z0-9-]*:[ \t]*(?:(?!${LINE_BREAK})[^\r\n])*`,
+  line: String.raw`[ \t]*(?:[A-Za-z0-9+/]|${BACKSLASHES}/){4,}={0,2}[ \t]*`,
+  metadata: String.raw`[ \t]*[A-Za-z][A-Za-z0-9-]*:(?:(?!${LINE_BREAK})[^\r\n])*`,
 } as const
-const PEM_METADATA = String.raw`(?:${LINE_BREAK}${PEM.metadata})*`
+const PEM_METADATA = String.raw`(?:${LINE_BREAK}${PEM.metadata}){0,20}`
 const PEM_BODY = String.raw`${LINE_BREAK}(?:[ \t]*${LINE_BREAK})*${PEM.line}`
 
 /** A key starts after a sign it can't contain, or after an escaped one: in JSON the n of \n stands right before it. */
@@ -42,7 +45,7 @@ const ENCODED_PEM_HEADERS = ["", "RSA ", "EC ", "DSA ", "OPENSSH ", "ENCRYPTED "
 const BASE64_LETTER = "[A-Za-z0-9+/_-]"
 const NEXT_ENCODED_LINE = String.raw`(?:${LINE_BREAK})+[ \t]*`
 const LAST_ENCODED_LINE = `(?:(?:${BASE64_LETTER}{4})*(?:${BASE64_LETTER}{2}==|${BASE64_LETTER}{3}=)|(?:${BASE64_LETTER}{4}){2,})`
-const ENCODED_PEM = String.raw`(?:${ENCODED_PEM_HEADERS.join("|")})${BASE64_LETTER}*={0,2}(?:${NEXT_ENCODED_LINE}${BASE64_LETTER}{60,}={0,2})*(?:${NEXT_ENCODED_LINE}${LAST_ENCODED_LINE}(?=$|${LINE_BREAK}|\\*["']))?`
+const ENCODED_PEM = String.raw`(?:${ENCODED_PEM_HEADERS.join("|")})${BASE64_LETTER}*={0,2}(?:${NEXT_ENCODED_LINE}${BASE64_LETTER}{60,}={0,2})*(?:${NEXT_ENCODED_LINE}${LAST_ENCODED_LINE}(?=$|${LINE_BREAK}|${QUOTE}))?`
 
 /**
  * Keys that show what they are by their beginning, and private keys as whole blocks: to hide only the first line of a
@@ -83,15 +86,15 @@ export const KEY_SHAPES: readonly KeyShape[] = [
   {
     /** A block whose end is cut off. */
     name: "private-key-open",
-    re: new RegExp(String.raw`${PEM.header}${PEM_METADATA}(?:${PEM_BODY})+(?=$|${LINE_BREAK}|\\*["'])`, "g"),
+    re: new RegExp(String.raw`${PEM.header}${PEM_METADATA}(?:${PEM_BODY})+(?=$|${LINE_BREAK}|${QUOTE})`, "g"),
   },
   { name: "private-key-encoded", re: new RegExp(ENCODED_PEM, "g") },
 ]
 
 const NOT_A_NAME = String.raw`(?![A-Z][A-Z0-9_]*=)`
-const CUT_OFF = String.raw`(?:…|\\+u2026)\d+ (?:chars|tokens) truncated(?:…|\\+u2026)`
-const LINE_NUMBER = String.raw`\d+(?:[:|→\t-]|\\+(?:t|u2192))`
-const NEXT_LINE = String.raw`[ \t│|]*${LINE_BREAK}(?:${LINE_NUMBER}|\d+ |[ \t│|>+-]|\\+t){0,40}`
+const CUT_OFF = String.raw`(?:…|${BACKSLASHES}u2026)\d+ (?:chars|tokens) truncated(?:…|${BACKSLASHES}u2026)`
+const LINE_NUMBER = String.raw`\d+(?:[:|→\t-]|${BACKSLASHES}(?:t|u2192))`
+const NEXT_LINE = String.raw`[ \t│|]*${LINE_BREAK}(?:${LINE_NUMBER}|\d+ |[ \t│|>+-]|${BACKSLASHES}t){0,40}`
 const PACKED_LINE = String.raw`${NOT_A_NAME}(?=[a-z0-9_-]*[A-Z])(?=[A-Z0-9_-]*[a-z])[A-Za-z0-9_-]{20,}={0,2}(?=[\s"'\\]|$)`
 const KEY_LINE = String.raw`${NOT_A_NAME}(?=[A-Za-z0-9_-]*[0-9]|[A-Z0-9_-]*[a-z][a-z0-9_-]*[A-Z])[A-Za-z0-9_-]{8,}={0,2}(?=[ \t]*(?:${LINE_BREAK}|${QUOTE}|$))`
 
@@ -131,7 +134,10 @@ export const isOversizedPem = (shape: KeyShape, value: string): boolean =>
 const LONG_BASE64 = `(?!sk-|xai-|xox|gh[pousr]_|${ENCODED_PEM_HEADERS.join("|")})[A-Za-z0-9+/_-]{200,}={0,2}`
 const SEALED_FIELD_NAMES = ["data", "base64", "signature", "thinkingSignature", "thoughtSignature", "encrypted_content"]
 const SEALED_VALUES = [
-  new RegExp(String.raw`((\\*")(?:${SEALED_FIELD_NAMES.join("|")})\2\s*:\s*\2)(${LONG_BASE64})(?=\2)`, "g"),
+  new RegExp(
+    String.raw`(((?:${BACKSLASHES})?")(?:${SEALED_FIELD_NAMES.join("|")})\2\s*:\s*\2)(${LONG_BASE64})(?=\2)`,
+    "g",
+  ),
   new RegExp(`(data:()image/[a-z0-9.+-]+;base64,)(${LONG_BASE64})`, "g"),
 ]
 
@@ -185,7 +191,7 @@ const looksRandom =
 
 const VALUE_SIGN = "[A-Za-z0-9_.+/=-]"
 const NO_PATH = String.raw`(?!~?\.{0,2}/[\w.@-]+/|sha\d+-)`
-const VALUE = `${NO_PATH}(?=${VALUE_SIGN}*[0-9])${VALUE_SIGN}{16,8192}(?!${VALUE_SIGN})`
+const VALUE = `${NO_PATH}(?=${VALUE_SIGN}{0,8191}[0-9])${VALUE_SIGN}{16,8192}(?!${VALUE_SIGN})`
 const NOT_ABOUT_IT = "(?!_(?:ID|NAME|FILE|PATH|DIR|URL|URI|HASH|SHA|SHA256|LENGTH|TTL|PREFIX|VERSION)(?![A-Z0-9]))"
 const SAYS_SECRET = "TOKEN|SECRET|PASSWORD|PASSPHRASE|API_?KEY|ACCESS_KEY|PRIVATE_KEY"
 const IN_SMALL_LETTERS = "[Tt]oken|[Ss]ecret|[Pp]assword|[Pp]assphrase|(?:[Aa]pi|[Aa]ccess|[Pp]rivate)[_-]?[Kk]ey"
@@ -195,6 +201,13 @@ const named = (word: string): string =>
 const behind = (name: string, is = IS): RegExp => new RegExp(`((?:${name})${is})(${VALUE})`, "g")
 
 const IN_A_PAIR = String.raw`(?:(?!${LINE_BREAK})[^\n;])`
+
+/** How a cookie's value follows its name, also where a browser lists its cookies. */
+const THEN_VALUE = String.raw`(?:=|${QUOTE},[ \t]*${QUOTE}value${QUOTE}[ \t]*:[ \t]*${QUOTE})`
+const BESIDE_THE_WORD = String.raw`[Cc]ookie${IN_A_PAIR}{0,120}(?:;${IN_A_PAIR}{0,600}){0,20}`
+/** Not where the id of a conversation follows, or a link to one. */
+const NAMED_SESSION = String.raw`[Ss]ession${THEN_VALUE}(?!ses(?:sion)?_|[a-z]+:/)`
+const GIVEN_TO_CURL = String.raw`\s-b[ \t]*(?:${QUOTE})?(?:[\w.-]{1,40}=[^\s;,"'\\]{0,600};[ \t]*){0,20}[\w.-]{2,40}=`
 
 /** What only its place gives away, so it must look random too; a commit id or checksum in a cookie or behind a plain `…_KEY` stays. */
 const BY_PLACE: readonly KeyShape[] = [
@@ -208,9 +221,9 @@ const BY_PLACE: readonly KeyShape[] = [
   },
   {
     name: "cookie",
-    requires: /ookie/,
+    requires: /ookie|ession|\s-b/,
     re: new RegExp(
-      String.raw`((?<![\w.?&#-])[\w.-]{2,40}(?:=|${QUOTE},[ \t]*${QUOTE}value${QUOTE}[ \t]*:[ \t]*${QUOTE})(?<=[Cc]ookie${IN_A_PAIR}{0,120}(?:;${IN_A_PAIR}{0,600}){0,20}))(${NO_PATH}[^\s;,"'\\\x60<>(){}$]{16,8192})`,
+      String.raw`((?<![\w.?&#-])[\w.-]{2,40}${THEN_VALUE}(?<=${BESIDE_THE_WORD}|${NAMED_SESSION}|${GIVEN_TO_CURL}))(${NO_PATH}[^\s;,"'\\\x60<>(){}$]{16,8192})`,
       "g",
     ),
     valueGroup: 2,
@@ -223,7 +236,7 @@ const BY_PLACE: readonly KeyShape[] = [
 
 const HIDDEN: readonly KeyShape[] = [...KEY_SHAPES, ...BY_PLACE, PACKED_ENV, BROKEN_KEY]
 const HINT =
-  /sk[-_]|xai-|AKIA|gh[pousr]_|xox|AIza|GOCSPX-|LS0tLS|DIRENV_DIFF|KEY|TOKEN|SECRET|PASS|[Kk]ey|[Tt]oken|[Ss]ecret|[Pp]ass|earer|asic|ookie|eyJ|:AA/
+  /sk[-_]|xai-|AKIA|gh[pousr]_|xox|AIza|GOCSPX-|LS0tLS|DIRENV_DIFF|KEY|TOKEN|SECRET|PASS|[Kk]ey|[Tt]oken|[Ss]ecret|[Pp]ass|earer|asic|ookie|ession|\s-b|eyJ|:AA/
 
 /** The text with every key in it replaced by its kind. What goes into the index and what is printed runs through here. */
 export function hideKeys(text: string): string {

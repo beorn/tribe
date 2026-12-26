@@ -144,6 +144,8 @@ Whatever looks like a key, a token, a password or a private key is replaced by `
 - `files --restore` gives a file back without its keys.
 - Rows that an older version indexed still hold theirs in the index file until it is rebuilt; no command shows them.
 - A password made of words can't be told from other words, and stays.
+- A sign-in cookie is known by the word cookie on its line, by a name ending in `session`, or by curl's `-b`. One that stands alone under another name stays.
+- A private key of more than 64 KiB stays.
 
 ### Query stopwords, all-stopword fallback, and context exclusions
 
