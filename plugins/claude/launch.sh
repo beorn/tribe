@@ -16,4 +16,4 @@ if ! (cd "$root" && bun -e 'import.meta.resolve("tribe-wire/lib/persona-name"); 
   echo "tribe plugin: dependencies do not resolve from $root; running bun install" >&2
   (cd "$root" && bun install --no-summary)
 fi
-exec bun "$root/server.ts"
+exec bun --no-env-file --config=/dev/null "$root/server.ts"

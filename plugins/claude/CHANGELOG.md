@@ -9,6 +9,8 @@ and this package adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The plugin and its hooks now start Bun with explicit options and keep the
+  project folder as their working directory. Run `tribe install` once after updating.
 - Keep the host stdio bridge alive across rapid daemon-generation bursts by
   supervising up to five current-disk adapter replacements with exponential
   backoff and resetting the budget after a stable runtime.

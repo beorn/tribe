@@ -34,6 +34,8 @@ job; LLM features are opt-in and degrade loudly when unconfigured.
 
 ## Install
 
+Already using Tribe hooks? Run `tribe install` once after updating.
+
 There are two ways in, depending on your host.
 
 ### Path A — Claude Code plugin

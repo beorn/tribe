@@ -18,6 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, resolve } from "node:path"
+import { TRIBE_BUN_FLAGS } from "tribe-wire/lib/daemon-environment"
 import {
   DEFAULT_AUTOSTART,
   VALID_AUTOSTART_MODES,
@@ -148,7 +149,7 @@ interface HookMatcher {
 }
 
 function buildHookCommand(env: InstallEnv, tribeArg: string): string {
-  return `${env.bunPath} ${env.tribeCliPath} hook ${tribeArg}`
+  return `${env.bunPath} ${TRIBE_BUN_FLAGS.join(" ")} ${env.tribeCliPath} hook ${tribeArg}`
 }
 
 function findTribeIndex(matchers: HookMatcher[], tribeArg: string): { mi: number; hi: number } | null {
@@ -377,7 +378,6 @@ export async function doctorReport(env: InstallEnv): Promise<DoctorReport> {
         })
       } else {
         const cmd = matchers[found.mi]?.hooks[found.hi]?.command ?? ""
-        // Command format: `<bun> <tribe-cli> hook <event>`. Extract the path.
         const parts = cmd.split(/\s+/).filter(Boolean)
         const cliPath = parts.find((p) => p.endsWith("daemon.ts") || p.endsWith("tribe-cli.ts"))
         if (!cliPath) {

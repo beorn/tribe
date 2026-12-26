@@ -51,6 +51,7 @@ beforeEach(() => {
       'import { appendFileSync } from "node:fs"',
       "const seen = {",
       "  entry: process.argv[1],",
+      "  flags: process.execArgv,",
       "  cwd: process.cwd(),",
       "  child: process.env.TRIBE_PLUGIN_ADAPTER_CHILD ?? null,",
       "  name: process.env.TRIBE_NAME ?? null,",
@@ -109,6 +110,7 @@ function startSupervisor(): void {
 }
 
 interface SpawnRecord {
+  readonly flags: string[]
   readonly entry: string
   readonly cwd: string
   readonly child: string | null
@@ -143,6 +145,9 @@ describe("the supervisor<->child contract (27531 RED 6)", () => {
     startSupervisor()
     await vi.waitFor(() => expect(records()).toHaveLength(2), { timeout: 20_000, interval: 100 })
     const [first, second] = records()
+    for (const child of [first, second]) {
+      expect(child?.flags).toEqual(expect.arrayContaining(["--no-env-file", "--config=/dev/null"]))
+    }
     // The child is the landing's entry, told it is the child, with the host cwd.
     expect(first!.entry).toBe(join(landing, "plugins", "claude", "server.ts"))
     expect(first!.cwd).toBe(PLUGIN_ROOT)
