@@ -24,6 +24,8 @@ const ZWSP = String.fromCharCode(0x200b)
 
 /** Characters nobody sees and a model still reads: zero-width space, word joiner, byte order mark, tag characters. The two joiners stay, emoji and some scripts need them. */
 export const INVISIBLE_RE = /[\u200B\u2060\uFEFF\u{E0000}-\u{E007F}]/gu
+/** Every character a screen may show as nothing, soft hyphen, joiners and variation selectors too. Look past them, don't remove them from ordinary text. */
+export const UNSEEN_RE = /\p{Default_Ignorable_Code_Point}/gu
 
 export const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
 
