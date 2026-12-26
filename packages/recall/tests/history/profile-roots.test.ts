@@ -12,9 +12,10 @@
  * @testonly none
  */
 import { Database } from "bun:sqlite"
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { safeRemoveSync } from "removely"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 
@@ -23,6 +24,9 @@ process.env.RECALL_DB_PATH = ":memory:"
 const { refreshIndexForQuery, reportQueryRefresh } = await import("../../src/history/query-refresh.ts")
 const { claudeProjectDirs, readDeclaredSeats, checkDeclaredSeats } = await import("../../src/history/profile-roots.ts")
 const { initSchema } = await import("../../src/history/db.ts")
+const { INDEX_WINDOW_MS, rebuildIndex } = await import("../../src/history/indexer.ts")
+const { recordLeftOut } = await import("../../src/history/left-out.ts")
+const { indexRootsReport } = await import("../../src/lib/index-roots-report.ts")
 
 const TOKEN = "hosted_seat_phrase_4b19"
 let root: string
@@ -165,6 +169,95 @@ describe("ag profile roots are transcript roots (38420)", () => {
     expect((receipt.roots ?? []).map((entry) => entry.root)).toEqual([realpathSync.native(shared)])
     expect(receipt.indexed).toBe(1)
     expect(found()).toBe(1)
+  })
+
+  test("conversations in a folder no list names are counted by the run and named in every answer", async () => {
+    const codex = join(root, "profiles", "codex")
+    const account = join(codex, "seat@example.org")
+    const born = (n: number) => `0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d7${n}`
+    const rollout = (folder: string, id: string, { day = "25", changed = new Date() } = {}) => {
+      const at = join(account, folder, "2026", "11", day)
+      mkdirSync(at, { recursive: true })
+      const file = join(at, `rollout-2026-11-25T07-37-00-${id}.jsonl`)
+      writeFileSync(file, "{}\n")
+      utimesSync(file, changed, changed)
+    }
+    const held = born(0)
+    transcript(join(claudeDir, "projects"), "-hh", held, "in the index")
+    rollout("hosts/dev-9/chats", held)
+    rollout("hosts/dev-9/chats", born(1))
+    rollout("hosts/dev-9/chats", born(2))
+    rollout("hosts/dev-4/chats", born(3))
+    rollout("hosts/dev-9/chats", born(2), { day: "26" })
+    rollout("hosts/dev-4/chats", born(4), { changed: new Date(Date.now() - INDEX_WINDOW_MS - 60_000) })
+    rollout("plugins", born(5))
+    rollout("sessions", born(6))
+    db.run("INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at) VALUES (?, '-hh', ?, ?, ?)", [
+      `codex:${born(6)}`,
+      `codex:${account}`,
+      Date.now(),
+      Date.now(),
+    ])
+    const shut = join(account, "shut")
+    mkdirSync(shut)
+    chmodSync(shut, 0)
+    const profileRoots = {
+      roots: [
+        ...rootsOf(profileHome).roots,
+        {
+          provider: "codex",
+          root: codex,
+          exists: true,
+          profiles: [{ name: "seat@example.org", dir: account, authenticated: true }],
+        },
+      ],
+      failures: [{ provider: "grok" as const, reason: "ag exited 1" }],
+    }
+
+    const run = await rebuildIndex(db, { incremental: true, profileRoots })
+    chmodSync(shut, 0o700)
+
+    expect(run.leftOut).toEqual({
+      conversations: 3,
+      folders: [
+        { folder: "codex/*/hosts/dev-9/chats", conversations: 2 },
+        { folder: "codex/*/hosts/dev-4/chats", conversations: 1 },
+      ],
+      unreadable: [
+        { folder: "grok", reason: "ag exited 1" },
+        { folder: "codex/*/shut", reason: "EACCES" },
+      ],
+    })
+    const lines = [
+      "left out: 3 conversations that aren't in this index: codex/*/hosts/dev-9/chats 2, codex/*/hosts/dev-4/chats 1",
+      "left out: grok, which can't be read (ag exited 1)",
+      "left out: codex/*/shut, which can't be read (EACCES)",
+    ]
+    expect(indexRootsReport(run).map((line) => line.trim())).toEqual(expect.arrayContaining(lines))
+
+    chmodSync(join(root, "index.db"), 0o600)
+    const answer = async (...asked: string[]) => {
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          fileURLToPath(new URL("../../src/cli.ts", import.meta.url)),
+          ...asked,
+          "--raw",
+          "--no-refresh",
+        ],
+        { env: { ...process.env, RECALL_DB_PATH: join(root, "index.db") }, stdout: "pipe", stderr: "ignore" },
+      )
+      return new Response(child.stdout).text()
+    }
+    for (const word of [TOKEN, "nothing_holds_this_word"]) {
+      const text = await answer(word)
+      for (const line of lines) expect(text).toContain(line)
+    }
+    const { provenanceDetail } = JSON.parse(await answer(TOKEN, "--json")) as { provenanceDetail: unknown }
+    expect(provenanceDetail).toMatchObject({ leftOut: run.leftOut })
+
+    const beforeTheyWereBorn = { since: undefined, begun: Date.now() - 60_000 }
+    expect(recordLeftOut(db, profileRoots, beforeTheyWereBorn).conversations).toBe(0)
   })
 
   test("a declared seat with no readable profile is named, with the reason it cannot be read", () => {

@@ -32,6 +32,8 @@ import {
   type ProfileRoots,
   type SeatWithoutProfile,
 } from "./profile-roots.ts"
+import { recordLeftOut } from "./left-out.ts"
+import type { LeftOut } from "./recall-shared.ts"
 import {
   PROJECTS_DIR,
   MAX_CONTENT_SIZE,
@@ -875,6 +877,7 @@ export interface IndexResult {
   claudeRoots?: ClaudeRootReport[]
   /** Providers whose root ag could not name, so the caller reports them instead of indexing nothing quietly. */
   profileRootFailures?: Array<{ provider: string; reason: string }>
+  leftOut?: LeftOut
   /** Declared seats checked against ag's profile roots, so a seat whose words cannot be read is named (#38420). */
   seatProfiles?: {
     /** Seats the habitat's published plan declares. */
@@ -1657,6 +1660,19 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     }
   }
 
+  const leftOut = options.path
+    ? undefined
+    : recordLeftOut(
+        db,
+        {
+          roots: [
+            ...profileRoots.roots,
+            { provider: "claude", root: path.dirname(currentProjectsDir()), profiles: [] },
+          ],
+          failures: profileRoots.failures,
+        },
+        { since: cutoffTime, begun: startTime },
+      )
   setIndexMeta(db, "last_codex_failures", JSON.stringify(codexFailures))
   setIndexMeta(db, "last_codex_reason_counts", JSON.stringify(codexReasonCounts))
 
@@ -1674,6 +1690,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     skippedOld,
     claudeRoots: [...claudeRootReports.values()],
     profileRootFailures: profileRoots.failures,
+    ...(leftOut === undefined ? {} : { leftOut }),
     seatProfiles: {
       declared: declaredSeats.seats.length,
       checked: seatCheck.checked,
