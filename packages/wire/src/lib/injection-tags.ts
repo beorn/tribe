@@ -22,7 +22,7 @@ export const SYSTEM_REMINDER_TAG = "system-reminder"
 
 /**
  * Legacy recall wrapper/snippet tags the chokepoint replaced (recall's hook path
- * now emits `<injected_context>` / `<item>`). Kept in the neutralise set so a
+ * now emits the injected_context envelope and its items). Kept in the neutralise set so a
  * pre-landing transcript, or a message quoting one, is still neutralised.
  */
 export const LEGACY_INJECTION_TAGS: readonly string[] = ["session_memory", "recall-memory", "snippet"]
