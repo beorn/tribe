@@ -163,6 +163,7 @@ export async function searchCommits(
         if (log.exitCode !== 0) throw new Error(log.stderr.trim().split("\n")[0])
         return parseCommits(name, log.stdout)
       } catch (error) {
+        // silent-fallback-allow: the answer names this repository and the reason under what wasn't searched.
         const late = error instanceof BoundedProcessCommandError && error.failure.kind === "timeout"
         notSearched.push(`${name}: ${late ? `no answer in ${timeoutMs / 1000} s` : (error as Error).message}`)
         return []

@@ -38,6 +38,7 @@ export function recordLeftOut(
     try {
       return read()
     } catch (error) {
+      // silent-fallback-allow: a folder that can't be read is named with its reason in the line about what is left out.
       const { code = String(error) } = error as NodeJS.ErrnoException
       if (code !== "ENOENT") unreadable.set(folder, code)
       return undefined
