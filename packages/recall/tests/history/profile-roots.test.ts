@@ -385,6 +385,26 @@ describe("ag profile roots are transcript roots (38420)", () => {
     })
   })
 
+  test("a run Muse started for a reminder isn't counted as a conversation left out, its helper is", () => {
+    const muse = join(root, "muse")
+    const begins = (at: string, prompt: string) => {
+      mkdirSync(at, { recursive: true })
+      writeFileSync(join(at, "session.jsonl"), JSON.stringify({ payload: { event: { prompt } } }) + "\n")
+    }
+    const main = join(muse, "sessions", "2026", "12", "11", born(1))
+    begins(main, "You are a reminder observer for the main agent: what does this sentence do?")
+    begins(join(main, "subagent", born(2)), "You are a reminder observer for the main agent. Watch it.")
+    begins(join(main, "subagent", born(3)), "Read the three files and name their owners")
+    const { conversations } = recordLeftOut(db, [{ provider: "muse", root: muse, holdsAccounts: false }], {
+      since: 0,
+      begun: Date.now() + 60_000,
+      failures: [],
+      tooOld: [],
+      ignored: () => false,
+    })
+    expect(conversations).toBe(2)
+  })
+
   test("an old conversation that was only touched isn't called left out when the list says how old it is", async () => {
     vi.stubEnv("RECALL_SKIP_PROVIDER_TRANSCRIPTS", "")
     const [listed, unlisted] = [born(0), born(1)] as const
