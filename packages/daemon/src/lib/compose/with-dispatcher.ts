@@ -80,6 +80,7 @@ import {
   type ParticipantGrantRecord,
   type ParticipantGrantState,
 } from "../handlers.ts"
+import { reservedNameError } from "../validation.ts"
 import { createLifecycleStore } from "../lifecycle-store.ts"
 import { readActionableLagRows } from "../health-cadence.ts"
 import { emptyFetchReadSelectorRefusal, hasEffectiveFetchReadSelector } from "../fetch-read-selector.ts"
@@ -2576,9 +2577,8 @@ export function withDispatcher<
           }
         }
       }
-      const shortProject = client.project.replace(process.env.HOME ?? "", "~")
       const suffix = parentName ? ` (sub-agent of ${parentName})` : ""
-      logActivity("session", `${client.name} joined (${client.role}) pid=${client.pid} ${shortProject}${suffix}`)
+      logActivity("session", `${client.name} joined (${client.role}) pid=${client.pid}${suffix}`)
       channelJoinAnnounced.add(client.id)
     }
 
@@ -3150,6 +3150,8 @@ export function withDispatcher<
             // A bare request may resolve to a persona through pid/cwd adoption, the
             // harness's `claudeSessionName`, or the persisted runtime rename re-applied
             // above. Judge the effective name before any row is reused.
+            const reservedName = reservedNameError(resolvedName)
+            if (reservedName) return makeError(id, -32602, reservedName)
             if (hooks.identityVerifier && identity.personaTokenDefect && isExplicitTribePersonaName(resolvedName)) {
               const refusal = missingPersonaTokenRefusal(resolvedName, identity.personaTokenDefect, "register")
               return refuseRegister(id, resolvedName, refusal, {
@@ -4887,6 +4889,7 @@ export function withDispatcher<
           }
 
           case "log_event": {
+            if (p.content !== undefined) return makeError(id, -32602, "log_event accepts metadata only, omit content")
             const client = clients.get(connId)
             const ctx = client?.ctx ?? daemonCtx
             logEvent(
@@ -4895,7 +4898,6 @@ export function withDispatcher<
               p.bead_id as string | undefined,
               p.meta as Record<string, unknown> | undefined,
             )
-            if (p.content) logActivity(String(p.type ?? "event"), String(p.content))
             return makeResponse(id, { ok: true })
           }
 

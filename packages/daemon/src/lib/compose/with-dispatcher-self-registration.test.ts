@@ -117,6 +117,79 @@ afterEach(async () => {
 })
 
 describe("dispatcher self-registration collision handling (@ag/tribe/19594)", () => {
+  it("keeps a member joined when a role is refused and retains watch on refresh", async () => {
+    const harness = createDispatcherHarness()
+    cleanup = harness.dispose
+    const { connId } = harness.connectClient()
+    const join = async (role?: string) =>
+      parseResult<{ isError?: boolean; structuredContent: Record<string, unknown> }>(
+        await harness.dispatcher.handleRequest(
+          { jsonrpc: "2.0", id: "join", method: "tribe.join", params: { name: "reader", role } },
+          connId,
+        ),
+      )
+
+    expect((await join("member")).structuredContent).toMatchObject({ joined: true, role: "member" })
+    for (const role of ["daemon", "pending", "other"]) {
+      expect(await join(role)).toMatchObject({
+        isError: true,
+        structuredContent: { error: expect.stringContaining("member or watch") },
+      })
+    }
+    expect((await join()).structuredContent).toMatchObject({ joined: true, role: "member" })
+    expect((await join("watch")).structuredContent).toMatchObject({ joined: true, role: "watch" })
+    expect((await join()).structuredContent).toMatchObject({ joined: true, role: "watch" })
+  })
+
+  it("reserves bare internal names and accepts a legacy registration hint as member", async () => {
+    const harness = createDispatcherHarness()
+    cleanup = harness.dispose
+    const { connId } = harness.connectClient()
+    const registration = { project: "/test", pid: liveHolderPid, role: "chief" }
+    for (const name of ["daemon", "Daemon", "tribe", "TRIBE"]) {
+      expect(parseError(await harness.register(connId, { ...registration, name }))).toMatchObject({ code: -32602 })
+    }
+    expect(parseResult(await harness.register(connId, { ...registration, name: "reader" }))).toMatchObject({
+      name: "reader",
+      role: "member",
+    })
+  })
+
+  it("accepts metadata for log_event and refuses message text", async () => {
+    const harness = createDispatcherHarness()
+    cleanup = harness.dispose
+    const { connId } = harness.connectClient()
+    const log = (params: Record<string, unknown>) =>
+      harness.dispatcher.handleRequest({ jsonrpc: "2.0", id: "log", method: "log_event", params }, connId)
+    expect(parseResult(await log({ type: "adapter_reload_decision", meta: { changed: false } }))).toEqual({ ok: true })
+    expect(parseError(await log({ type: "example", content: "test" }))).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining("content"),
+    })
+    expect(harness.db.prepare("SELECT kind, type FROM messages").all()).toEqual([
+      { kind: "event", type: "event.adapter_reload_decision" },
+    ])
+  })
+
+  it.each([false, true])("attributes health reports to their publisher (registered %s)", async (registered) => {
+    const harness = createDispatcherHarness()
+    cleanup = harness.dispose
+    const client = harness.connectClient()
+    const name = registered ? "monitor" : client.name
+    if (registered) await harness.register(client.connId, { name, pid: liveHolderPid, project: "/test" })
+    const { structuredContent } = parseResult<{ structuredContent: { published: boolean; id: string } }>(
+      await harness.dispatcher.handleRequest(
+        { jsonrpc: "2.0", id: "health", method: "tribe.health.publish", params: { content: "recovered" } },
+        client.connId,
+      ),
+    )
+    expect(structuredContent.published).toBe(true)
+    expect(harness.messageProvenance(structuredContent.id)).toMatchObject({ sender: name, sender_authority: "claimed" })
+    expect(
+      harness.db.prepare("SELECT topic, attention_required FROM messages WHERE id = ?").get(structuredContent.id),
+    ).toEqual({ topic: "health:recovery", attention_required: 0 })
+  })
+
   it("attributes a pre-registration send to its socket instead of a claimed sender", async () => {
     const harness = createDispatcherHarness()
     cleanup = harness.dispose
@@ -2772,7 +2845,12 @@ describe("dispatcher session announcement recovery (@ag/tribe/21052/19442)", () 
 
       const announcements = harness.sessionAnnouncements("@agent/6")
       expect(announcements).toHaveLength(2)
-      expect(announcements.every((content) => content.includes("@agent/6 joined (member)"))).toBe(true)
+      expect(announcements).toEqual(Array(2).fill(`@agent/6 joined (member) pid=${liveHolderPid}`))
+      const members = await harness.dispatcher.handleRequest(
+        { jsonrpc: "2.0", id: "project", method: "discover", params: { name: "@agent/6" } },
+        stable.connId,
+      )
+      expect(parseResult(members)).toMatchObject({ results: [{ name: "@agent/6", project: "/tmp/km-wt6" }] })
       expect(harness.sessionAnnouncements("@agent/7")).toHaveLength(1)
       expect(harness.sessionJoinEvents("@agent/6")).toHaveLength(3)
       expect(harness.sessionJoinEvents("@agent/7")).toHaveLength(1)
@@ -3577,6 +3655,7 @@ function createDispatcherHarness(
       connId: string,
       params: {
         name: string
+        role?: string
         pid: number
         project: string
         launchId?: string
@@ -3594,8 +3673,8 @@ function createDispatcherHarness(
         id: `register-${connId}`,
         method: "register",
         params: {
-          ...registerParams,
           role: "member",
+          ...registerParams,
           projectName: "km-wt9",
           projectId: "test-project",
           delivery: "pull",

@@ -21,7 +21,6 @@ import {
 } from "tribe-wire"
 import type { TribeContext } from "./context.ts"
 import type { MailboxReadCapability, MemberObservation } from "tribe-wire/records"
-import type { TribeRole } from "tribe-wire/lib/config"
 import { isExplicitTribePersonaName } from "tribe-wire/lib/persona-name"
 import { HAB_ID_TOKEN_ENV } from "tribe-wire/lib/identity-token"
 import { TRIBE_PROTOCOL_VERSION } from "tribe-wire/lib/socket"
@@ -4944,7 +4943,11 @@ function handleJoin(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
   if (a.delivery !== undefined && !opts.declareTransportDelivery) {
     return jsonResult({ error: "tribe.join delivery needs a registered transport; invoke through the dispatcher" })
   }
-  const { joinName, joinRole, identityToken } = resolveRuntimeJoinIdentity(ctx, a, opts.hasActiveTransport)
+  if (a.role !== undefined && a.role !== "member" && a.role !== "watch") {
+    return jsonResult({ error: "tribe.join role must be member or watch" }, { isError: true })
+  }
+  const { joinName, joinRole: role, identityToken } = resolveRuntimeJoinIdentity(ctx, a, opts.hasActiveTransport)
+  const joinRole = role === "watch" ? "watch" : "member"
   const joinDomains = (a.domains as string[]) ?? ctx.domains
   // @km/tribe/19975 — a join/refresh is authoritative for the session's
   // account/provider label. ag sets these from TRIBE_ACCOUNT / TRIBE_PROVIDER
@@ -5037,7 +5040,7 @@ function handleJoin(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolResu
     $now: Date.now(),
   })
   ctx.setName(joinName)
-  ctx.setRole(joinRole as TribeRole)
+  ctx.setRole(joinRole)
 
   // km-bearly.tribe-dm-delivery-gap: declare delivery mode. `push` (default)
   // means the daemon fans events out on the MCP channel; `pull` queues them
@@ -7362,6 +7365,7 @@ function handleLifecyclePublish(ctx: TribeContext, a: ToolArgs, opts: HandlerOpt
  * the host, not the agent.
  */
 function handleHealthPublish(ctx: TribeContext, a: ToolArgs, _opts: HandlerOpts): ToolResult {
+  if (ctx.getRole() === "daemon") return jsonResult({ error: "health.publish needs a client" }, { isError: true })
   const content = a.content
   if (typeof content !== "string" || content.length === 0) {
     return jsonResult({ error: "content field is required (a non-empty string)" })
@@ -7380,8 +7384,6 @@ function handleHealthPublish(ctx: TribeContext, a: ToolArgs, _opts: HandlerOpts)
     undefined,
     "broadcast",
     { delivery: "pull", topic: HEALTH_RECOVERY_TOPIC },
-    {},
-    { sender: "daemon", senderRole: "daemon" },
   )
   logEvent(ctx, `message.sent.${HEALTH_RECOVERY_TOPIC}`, undefined, { agent, seq, message_id: result.id })
   const warning = maybeTruncationWarning(truncation)

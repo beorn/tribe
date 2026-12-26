@@ -145,6 +145,9 @@ describe("validateName — 21768 successor personas", () => {
     // Sigil-less forms the daemon has always accepted — unchanged by this fix.
     "ci",
     "agent/7",
+    "yrd-tribe",
+    "@tribe",
+    "daemon/worker",
   ] as const
 
   const REJECTED = [
@@ -156,6 +159,8 @@ describe("validateName — 21768 successor personas", () => {
     ["@chief/", "trailing separator"],
     ["@chief//next", "double separator"],
     ["@@chief", "doubled sigil inside one segment"],
+    ["daemon", "reserved for internal activity"],
+    ["tribe", "reserved for internal activity"],
     ["@ch@ief", "sigil mid-segment"],
     [`@${"a".repeat(33)}`, "over the length bound"],
   ] as const
