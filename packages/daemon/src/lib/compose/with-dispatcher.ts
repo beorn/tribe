@@ -2577,9 +2577,8 @@ export function withDispatcher<
           }
         }
       }
-      const shortProject = client.project.replace(process.env.HOME ?? "", "~")
       const suffix = parentName ? ` (sub-agent of ${parentName})` : ""
-      logActivity("session", `${client.name} joined (${client.role}) pid=${client.pid} ${shortProject}${suffix}`)
+      logActivity("session", `${client.name} joined (${client.role}) pid=${client.pid}${suffix}`)
       channelJoinAnnounced.add(client.id)
     }
 

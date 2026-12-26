@@ -141,14 +141,14 @@ describe("dispatcher self-registration collision handling (@ag/tribe/19594)", ()
     expect((await join()).structuredContent).toMatchObject({ joined: true, role: "watch" })
   })
 
-  it("reserves the internal name and accepts a legacy registration hint as member", async () => {
+  it("reserves bare internal names and accepts a legacy registration hint as member", async () => {
     const harness = createDispatcherHarness()
     cleanup = harness.dispose
     const { connId } = harness.connectClient()
     const registration = { project: "/test", pid: liveHolderPid, role: "chief" }
-    expect(parseError(await harness.register(connId, { ...registration, name: "daemon" }))).toMatchObject({
-      code: -32602,
-    })
+    for (const name of ["daemon", "Daemon", "tribe", "TRIBE"]) {
+      expect(parseError(await harness.register(connId, { ...registration, name }))).toMatchObject({ code: -32602 })
+    }
     expect(parseResult(await harness.register(connId, { ...registration, name: "reader" }))).toMatchObject({
       name: "reader",
       role: "member",
@@ -2845,7 +2845,12 @@ describe("dispatcher session announcement recovery (@ag/tribe/21052/19442)", () 
 
       const announcements = harness.sessionAnnouncements("@agent/6")
       expect(announcements).toHaveLength(2)
-      expect(announcements.every((content) => content.includes("@agent/6 joined (member)"))).toBe(true)
+      expect(announcements).toEqual(Array(2).fill(`@agent/6 joined (member) pid=${liveHolderPid}`))
+      const members = await harness.dispatcher.handleRequest(
+        { jsonrpc: "2.0", id: "project", method: "discover", params: { name: "@agent/6" } },
+        stable.connId,
+      )
+      expect(parseResult(members)).toMatchObject({ results: [{ name: "@agent/6", project: "/tmp/km-wt6" }] })
       expect(harness.sessionAnnouncements("@agent/7")).toHaveLength(1)
       expect(harness.sessionJoinEvents("@agent/6")).toHaveLength(3)
       expect(harness.sessionJoinEvents("@agent/7")).toHaveLength(1)

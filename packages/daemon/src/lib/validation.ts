@@ -44,7 +44,8 @@ export function truncateSurrogateSafe(text: string, maxCodeUnits: number): strin
 // ---------------------------------------------------------------------------
 
 export function reservedNameError(name: string): string | null {
-  return name === "daemon" ? 'The name "daemon" is reserved for internal activity' : null
+  const bare = name.toLowerCase()
+  return bare === "daemon" || bare === "tribe" ? `The name "${name}" is reserved for internal activity` : null
 }
 
 export function validateName(name: string): string | null {
