@@ -104,6 +104,17 @@ const rootsOf = (...profiles: string[]) => ({
 })
 
 describe("ag profile roots are transcript roots (38420)", () => {
+  test("a search leaves out a transcript older than the index window, unless that session is asked for", async () => {
+    const old = transcript(join(claudeDir, "projects"), "-hh", "old-session", "from before the window")
+    const past = new Date(Date.now() - INDEX_WINDOW_MS - 60_000)
+    utimesSync(old, past, past)
+    transcript(join(claudeDir, "projects"), "-hh", "new-session", "from today")
+    const refresh = (session?: string) => refreshIndexForQuery(db, { capMs: 10_000, profileRoots: rootsOf(), session })
+    expect(await refresh()).toMatchObject({ indexed: 1, notSearched: 0 })
+    expect(await refresh("old-session")).toMatchObject({ indexed: 1, notSearched: 0 })
+    expect(found()).toBe(2)
+  })
+
   test("a transcript under a profile home is indexed, so the seat's own phrase is found", async () => {
     transcript(join(profileHome, "projects"), "-hh", "hosted-session", "the retro alarm cleared")
     expect(found()).toBe(0)

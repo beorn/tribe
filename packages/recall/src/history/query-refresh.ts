@@ -13,7 +13,13 @@ import { excludedTranscriptProviders, fetchCodexCatalog, indexCodexTranscripts, 
 import { getIndexMeta } from "./db-queries.ts"
 import { acquireIndexWriter, getSnapshotPath, IndexWriterBusyError } from "./db.ts"
 import type { IndexRefreshScope } from "./recall-shared.ts"
-import { currentProjectsDir, findSessionFiles, indexSessionFile, projectPathFromRelative } from "./indexer.ts"
+import {
+  currentProjectsDir,
+  findSessionFiles,
+  INDEX_WINDOW_MS,
+  indexSessionFile,
+  projectPathFromRelative,
+} from "./indexer.ts"
 import { profileRootsFromAg, claudeProjectDirs, canonicalRootPath, type ProfileRoots } from "./profile-roots.ts"
 
 /** @cto a78c4127: the foreground share a query may spend on indexing before it must answer from what it has. */
@@ -233,6 +239,9 @@ async function refreshClaudeForQuery(
           if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
           throw error
         }
+        // The scheduled run drops what is older than its window: loaded back here it would use up the cap every time.
+        const asked = options.session !== undefined && file.includes(options.session)
+        if (!asked && stats.mtime.getTime() < began - INDEX_WINDOW_MS) continue
         const relative = path.relative(root, file)
         if (options.projectRoot !== undefined) {
           if (!matchProjectGlob(projectPathFromRelative(relative), options.projectRoot)) continue
