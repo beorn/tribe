@@ -2,6 +2,7 @@
  * @reach fs-walk <fixture-only: snapshot sidecar checks list only this test's mkdtempSync directory>
  */
 import { assertSingleStatement } from "@bearly/sqlite"
+import { execFileSync } from "node:child_process"
 import {
   appendFileSync,
   existsSync,
@@ -837,6 +838,47 @@ describe("recall search output", () => {
         expect(output).toContain("Conversations weren't searched")
         expect(output).not.toContain("in a conversation")
         expect(callsText(stderrWriteSpy)).not.toContain("claude roots")
+      } finally {
+        safeRemoveSync(dir, { within: tmpdir() })
+      }
+    })
+
+    test("--git-logs adds the commits that fit, and says which source held nothing and which one wasn't read", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "tribe-commit-messages-"))
+      const dbPath = join(dir, ".km2", "index.db")
+      mkdirSync(join(dir, ".km2"))
+      try {
+        await seedVaultDb(dbPath, "nothing that fits")
+        const git = ["-C", dir, "-c", "user.name=a", "-c", "user.email=a@b.invalid"]
+        execFileSync("git", [...git, "init", "-q"])
+        execFileSync("git", [...git, "commit", "-q", "--allow-empty", "-m", "fix: keys\n\nThe thetaneedle broke."])
+        const env = { ...process.env, RECALL_DB_PATH: join(dir, "recall.db") }
+        const logs = `app=${dir},gone=${join(dir, "gone")}`
+
+        const asked = await runRecallCli(["--vault-db", dbPath, "--git-logs", logs, "thetaneedle"], env)
+        const plain = asked.stdout.replaceAll(/\u001b\[\d*m/gu, "")
+        expect(plain).toMatch(
+          /^Commits, as of now\n1\. fix: keys\n   app [0-9a-f]{12} · \d{4}-\d\d-\d\d\n   The thetaneedle broke\.$/mu,
+        )
+        expect(plain).toMatch(/^Nothing in: issues, documents\.\nCommits not searched: gone: .+\.$/mu)
+
+        const data = await runRecallCli(["--vault-db", dbPath, "--git-logs", logs, "--json", "thetaneedle"], env)
+        expect(JSON.parse(data.stdout)).toMatchObject({
+          results: [{ kind: "commit", title: "fix: keys", snippet: "The thetaneedle broke." }],
+          notSearched: [expect.stringMatching(/^gone: /u)],
+        })
+
+        const nowhere = ["--git-logs", logs, "--no-refresh", "omeganeedle"]
+        const nothing = await runRecallCli(nowhere, env)
+        expect(nothing.stdout).toMatch(/^Nothing in: documents, commits\.\nCommits not searched: gone: .+\.$/mu)
+        expect(JSON.parse((await runRecallCli([...nowhere, "--json"], env)).stdout)).toMatchObject({
+          searched: "Searched: documents, conversations (last 30d), commits; every folder. Left out: issues.",
+          notSearched: [expect.stringMatching(/^gone: /u)],
+        })
+        expect((await runRecallCli([...nowhere, "--raw"], env)).stdout).toContain("Left out: issues, commits.")
+
+        const none = await runRecallCli(["--git-logs"], env)
+        expect([none.code, none.stderr]).toEqual([2, expect.stringContaining("--git-logs")])
       } finally {
         safeRemoveSync(dir, { within: tmpdir() })
       }
