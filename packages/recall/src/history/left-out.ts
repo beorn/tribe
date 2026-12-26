@@ -96,7 +96,11 @@ export function recordLeftOut(
 export function leftOutOf(db: Database): { leftOut?: LeftOut } {
   const kept = getIndexMeta(db, KEPT_AS)
   if (kept === undefined) return {}
-  const leftOut: LeftOut = { onPurpose: 0, uncounted: [], ...JSON.parse(kept) }
+  const leftOut: LeftOut = {
+    onPurpose: 0,
+    uncounted: [],
+    ...(JSON.parse(kept) as Omit<LeftOut, "onPurpose" | "uncounted">),
+  }
   return leftOut.conversations === 0 && leftOut.unreadable.length === 0 ? {} : { leftOut }
 }
 
