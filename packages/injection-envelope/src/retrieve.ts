@@ -24,7 +24,7 @@ export interface RetrievedMemory {
   id: string
   /** Registered source that successfully resolved the id. */
   source: string
-  /** Full content (sanitized — tag-escapes stripped, but body preserved). */
+  /** Full content (sanitized: every `<` reads `&lt;`, the body is preserved). */
   content: string
   /** Path on disk (if applicable). */
   path?: string
@@ -52,7 +52,7 @@ export function registerRetrieveSource(fetcher: RetrieveFetcher): void {
  * if no fetcher knows how to handle it.
  *
  * Body content is passed through `sanitize()` with a generous limit
- * (64KB). The goal is structural hygiene — strip tag-escape attempts
+ * (64KB). The goal is structural hygiene — escape every `<`
  * but keep the content the model asked for.
  */
 export async function retrieveMemory(id: string): Promise<RetrievedMemory | null> {

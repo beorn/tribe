@@ -24,7 +24,7 @@
 import { createLogger } from "loggily"
 import { loadLlm, selectAvailableCheapModels } from "../../../recall/src/lib/llm-backend.ts"
 import { injectionTagAlternation } from "tribe-injection-envelope"
-import { INVISIBLE_RE } from "tribe-wire/lib/defang"
+import { INVISIBLE_RE, UNSEEN_RE } from "tribe-wire/lib/defang"
 
 const log = createLogger("tribe:broadcast")
 
@@ -35,6 +35,7 @@ const log = createLogger("tribe:broadcast")
 // pass them through the scrubber that exists to stop exactly that.
 const TAG_ALT = injectionTagAlternation()
 const TAG_OPEN_RE = new RegExp(`<\\/?(?:${TAG_ALT})\\b`, "i")
+const TAG_START_RE = new RegExp(`<(?=\\/?(?:${TAG_ALT})\\b)`, "gi")
 const TAG_STRIP_RE = new RegExp(`<\\/?(?:${TAG_ALT})\\b[^>]*>`, "gi")
 
 // Triggers that make a content string risky for transcript-shape completion.
@@ -70,10 +71,11 @@ function scrubOnce(content: string): string {
  */
 export function scrubInjectionShape(content: string): string {
   if (process.env.TRIBE_SCRUB === "0") return content
-  let text = content.replace(INVISIBLE_RE, "")
+  const seen = content.replace(UNSEEN_RE, "").trim()
+  let text = hasInjectionTrigger(seen) ? seen : content.replace(INVISIBLE_RE, "")
   for (let round = 0; round < MAX_SCRUB_ROUNDS; round++) {
     const next = scrubOnce(text)
-    if (next === text) return next
+    if (next === text) return next.replace(TAG_START_RE, "&lt;")
     text = next
   }
   return scrubOnce(text.replaceAll("<", "&lt;"))

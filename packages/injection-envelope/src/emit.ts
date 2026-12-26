@@ -20,6 +20,7 @@
  *      injection-only.
  */
 
+import { UNSEEN_RE } from "tribe-wire/lib/defang"
 import type { RegisteredSource } from "./registry.ts"
 import { rewriteImperativeAsReported, sanitize } from "./sanitize.ts"
 import { defangModelInput } from "./defang.ts"
@@ -333,9 +334,11 @@ export function emitHookJson(eventName: string, additionalContext?: string, user
  * Neutralize literal `</user_prompt>` occurrences in user input so adversarial
  * pasted text can't break out of the wrapper. Same breakout defense the
  * envelope's `sanitize()` (sanitize.ts) applies to injected bodies, which escapes
- * every `<`: insert a space inside the close-tag so it's still
- * readable but no longer a tag.
+ * every `<`: escape the one that opens a close-tag, however it is spelled.
+ * All other text stays verbatim.
  */
 function escapeUserPromptBody(text: string): string {
-  return text.replaceAll("</user_prompt>", "</ user_prompt>")
+  const seen = text.replace(UNSEEN_RE, "")
+  const escaped = seen.replace(/<(?=\s*\/\s*user_prompt\b)/gi, "&lt;")
+  return escaped === seen ? text : escaped
 }
