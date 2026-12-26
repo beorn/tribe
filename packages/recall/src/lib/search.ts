@@ -29,7 +29,7 @@ import { refreshIndexBeforeRead, retrieveCandidates, searchLiveSession, resolveS
 import { refreshScope } from "../history/query-refresh"
 import { bindVaultDb, getVaultDbPath, searchVault, vaultRootOf, type VaultMatch } from "../history/vault-fts.ts"
 import { documentSearch, ftsPhrase, type DocumentHit } from "../history/db-queries.ts"
-import { getGitLogs, searchCommits } from "../history/commits.ts"
+import { getGitLogs, searchCommits, type CommitSearch } from "../history/commits.ts"
 import type { VaultSemanticSpans } from "../history/vault-semantic.ts"
 import { findSessionFiles, extractTextContent, parseSessionPath } from "../history/indexer"
 import type { ContentType, ContentRecord, MessageRecord, JsonlRecord } from "../history/types"
@@ -220,20 +220,23 @@ function recallJsonEnvelope(
 
 function searchedWhere(
   types: readonly ContentType[],
-  { since, project }: { since: string | undefined; project: string | undefined },
+  { since, project, commits }: { since: string | undefined; project: string | undefined; commits?: boolean },
 ): string {
   const names: Partial<Record<ContentType, string>> = { bead: "issues", doc: "documents", message: "conversations" }
   const window = since === undefined ? "last 30d" : `-s ${since}`
   const looked = types.map((type) => (type === "message" ? `conversations (${window})` : (names[type] ?? type)))
+  if (commits) looked.push("commits")
   const leftOut = Object.entries(names).flatMap(([type, name]) => (types.includes(type as ContentType) ? [] : [name]))
+  if (!commits && getGitLogs().length > 0) leftOut.push("commits")
   const folders = project === undefined ? "every folder" : `folders with "${project}" in their path`
   return `Searched: ${looked.join(", ")}; ${folders}.${leftOut.length === 0 ? "" : ` Left out: ${leftOut.join(", ")}.`}`
 }
 
-function searchedByRecall({ vaultDb, since, projectFilter }: RecallOptions): string {
+function searchedByRecall({ vaultDb, since, projectFilter }: RecallOptions, commits?: boolean): string {
   return searchedWhere([...(vaultDb == null ? [] : (["bead"] as const)), "doc", "message"], {
     since,
     project: projectFilter,
+    commits,
   })
 }
 
@@ -363,9 +366,11 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     process.exit(1)
   }
 
+  let unanswered: Unanswered | null = null
   if (query !== undefined && !indexedRaw && isBareQuestion(options)) {
     const limit = limitStr ? parseInt(limitStr, 10) : 10
-    if (await printedAnswerFromFiles(query, { limit, json, vaultDb, provenance, provenanceDetail: freshness })) return
+    unanswered = await answerFromFiles(query, { limit, json, vaultDb, provenance, provenanceDetail: freshness })
+    if (unanswered === null) return
   }
 
   // If raw/implied-raw with query → direct FTS5 search (old `bun history` behavior)
@@ -424,7 +429,8 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     process.exitCode = 0
   }
   reportSearchSkips(result, json)
-  await formatRecallOutput(result, { json, searched: searchedByRecall(recallOpts) })
+  if (unanswered !== null && getGitLogs().length > 0) result.notSearched = unanswered.notSearched
+  await formatRecallOutput(result, { json, searched: searchedByRecall(recallOpts, (unanswered?.searched ?? 0) > 0) })
   // A timed-out query model may still be loading natively, and agents wait for the process, not the output: once the
   // output is flushed, a degraded leg ends the process (CTO 0edff0e3 fix 2).
   if (result.vaultSemantic?.state === "degraded") {
@@ -445,7 +451,9 @@ function isBareQuestion(options: SearchOptions): boolean {
 
 const COMMITS = { limit: 5, timeoutMs: 3000 }
 
-async function printedAnswerFromFiles(
+type Unanswered = Pick<CommitSearch, "searched" | "notSearched">
+
+async function answerFromFiles(
   query: string,
   options: {
     limit: number
@@ -454,7 +462,7 @@ async function printedAnswerFromFiles(
     provenance: IndexProvenance
     provenanceDetail: IndexProvenanceDetail
   },
-): Promise<boolean> {
+): Promise<Unanswered | null> {
   const { limit, json, vaultDb, provenance, provenanceDetail } = options
   const began = Date.now()
   const asked = query.replaceAll(/"|(?<=^|\s)-+/g, " ")
@@ -479,7 +487,19 @@ async function printedAnswerFromFiles(
     ...documents.map((hit) => ({ kind: "document", ...hit })),
     ...commits.map((hit) => ({ kind: "commit", ...hit })),
   ]
-  if (results.length === 0) return false
+  const empty = [
+    ...(vaultDb !== null && issues.length === 0 ? ["issues"] : []),
+    ...(documents.length === 0 ? ["documents"] : []),
+    ...(searched > 0 && commits.length === 0 ? ["commits"] : []),
+  ]
+  const printEmpty = () => {
+    if (empty.length > 0) console.log(`Nothing in: ${empty.join(", ")}.`)
+    if (notSearched.length > 0) console.log(`Commits not searched: ${notSearched.join("; ")}.`)
+  }
+  if (results.length === 0) {
+    if (!json && getGitLogs().length > 0) printEmpty()
+    return { searched, notSearched }
+  }
   if (json) {
     const answer = { query, provenance, provenanceDetail, synthesis: null, results, notSearched, durationMs }
     console.log(JSON.stringify(answer, null, 2))
@@ -487,17 +507,11 @@ async function printedAnswerFromFiles(
     printFiles("Issues, as of now", issues)
     printFiles(`Documents, as of ${provenanceDetail.lastRebuild ?? "an unknown time"}`, documents)
     printFiles("Commits, as of now", commits)
-    const empty = [
-      ...(vaultDb !== null && issues.length === 0 ? ["issues"] : []),
-      ...(documents.length === 0 ? ["documents"] : []),
-      ...(searched > 0 && commits.length === 0 ? ["commits"] : []),
-    ]
-    if (empty.length > 0) console.log(`Nothing in: ${empty.join(", ")}.`)
-    if (notSearched.length > 0) console.log(`Commits not searched: ${notSearched.join("; ")}.`)
+    printEmpty()
     console.log(`Conversations weren't searched: -s 30d or -i m searches them. (${durationMs}ms)`)
   }
   closeDb()
-  return true
+  return null
 }
 
 type PrintedFile = Pick<DocumentHit, "path" | "title" | "snippet"> &

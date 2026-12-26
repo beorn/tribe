@@ -868,6 +868,15 @@ describe("recall search output", () => {
           notSearched: [expect.stringMatching(/^gone: /u)],
         })
 
+        const nowhere = ["--git-logs", logs, "--no-refresh", "omeganeedle"]
+        const nothing = await runRecallCli(nowhere, env)
+        expect(nothing.stdout).toMatch(/^Nothing in: documents, commits\.\nCommits not searched: gone: .+\.$/mu)
+        expect(JSON.parse((await runRecallCli([...nowhere, "--json"], env)).stdout)).toMatchObject({
+          searched: "Searched: documents, conversations (last 30d), commits; every folder. Left out: issues.",
+          notSearched: [expect.stringMatching(/^gone: /u)],
+        })
+        expect((await runRecallCli([...nowhere, "--raw"], env)).stdout).toContain("Left out: issues, commits.")
+
         const none = await runRecallCli(["--git-logs"], env)
         expect([none.code, none.stderr]).toEqual([2, expect.stringContaining("--git-logs")])
       } finally {

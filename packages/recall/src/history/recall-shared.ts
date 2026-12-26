@@ -238,6 +238,8 @@ export interface RecallResult extends Partial<LlmCostFields> {
   hookSearch?: HookSearchSummary
   /** How the vault was searched, when it was: the form that ran, its terms, and the terms no node holds (29487). */
   vaultQuery?: VaultQuery
+  /** Repositories whose commit messages a bare question could not read, each with why; absent when none was bound. */
+  notSearched?: string[]
   /** What the vault semantic leg did, when it was asked for: degraded with its cause, or its generation and coverage. */
   vaultSemantic?: VaultSemanticReceipt
   /** Each phase skipped rather than run, or cut short (the hook's capped window); absent when none was. */

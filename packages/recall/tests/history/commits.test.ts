@@ -5,12 +5,12 @@
  *          that didn't answer must never read like one that holds nothing.
  */
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, realpathSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { safeRemoveSync } from "removely"
-import { afterAll, beforeAll, describe, expect, test } from "vitest"
-import { parseGitLogs, searchCommits } from "../../src/history/commits.ts"
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest"
+import { askedWords, parseGitLogs, searchCommits } from "../../src/history/commits.ts"
 
 const MESSAGES = [
   "fix(call): a paused call says it once\n\nIt stays away now. The box repeated what the pill\nalready showed.\n\nRefs: #48390",
@@ -28,6 +28,10 @@ describe("the commit messages of the named repositories", () => {
     git("init", "-q", "-b", "main")
     for (const message of MESSAGES) git("commit", "-q", "--allow-empty", "-m", message)
     git("checkout", "-q", "--detach", "main~3")
+    writeFileSync(join(root, "main"), "a file named like the branch")
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
   })
   afterAll(() => {
     safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
@@ -61,15 +65,34 @@ describe("the commit messages of the named repositories", () => {
   })
 
   test("a repository without an answer is named with its reason, and the others still answer", async () => {
-    const logs = parseGitLogs(`gone=${join(root, "gone")},bad=${root}#no-such-branch,app=${root}#main`)
+    const written = join(root, "written")
+    const logs = parseGitLogs(`gone=${join(root, "gone")},bad=${root}#--output=${written},app=${root}#main`)
     const { hits, searched, notSearched } = await searchCommits("pill", logs, asked)
 
     expect(hits).toHaveLength(2)
     expect(searched).toBe(1)
     expect(notSearched.toSorted()).toEqual([
-      expect.stringMatching(/^bad: .*no-such-branch/u),
+      expect.stringMatching(/^bad: .*--output=/u),
       expect.stringMatching(/^gone: .*gone/u),
     ])
+    expect(existsSync(written)).toBe(false)
+  })
+
+  test("neither its parent folder nor GIT_DIR answers for a folder that is no repository", async () => {
+    const empty = join(root, "vendor", "ag")
+    mkdirSync(empty, { recursive: true })
+    vi.stubEnv("GIT_DIR", join(root, ".git"))
+    const { hits, searched, notSearched } = await searchCommits("pill", parseGitLogs(`ag=${empty}#main`), asked)
+
+    expect([hits, searched]).toEqual([[], 0])
+    expect(notSearched).toEqual([expect.stringMatching(/^ag: .*not a git repository/u)])
+  })
+
+  test("a short word keeps its ending, and a question without a word names every repository", async () => {
+    expect(askedWords("red ages, used boxes")).toEqual(["red", "age", "used", "box"])
+    const { hits, searched, notSearched } = await searchCommits("is it", parseGitLogs(`app=${root}#main,notes=`), asked)
+
+    expect([hits, searched, notSearched]).toEqual([[], 0, ["app, notes: no word to look for"]])
   })
 
   test("a repository that never answers is stopped and named", async () => {

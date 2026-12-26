@@ -5,7 +5,8 @@
  *
  * Only messages that say more than their subject count: the reason for a change stands below it.
  */
-import { basename, resolve } from "node:path"
+import { realpathSync } from "node:fs"
+import { basename, dirname, resolve } from "node:path"
 import { BoundedProcessCommandError, runBoundedProcessCommand } from "../lib/bounded-process.ts"
 import { vaultTerms } from "./vault-fts.ts"
 
@@ -90,7 +91,7 @@ export function parseCommits(repository: string, log: string): Commit[] {
   })
 }
 
-const ENDING = /(?:ing|ed|es|s)$/u
+const ENDING = /(?<=.{3})(?:ing|ed|es|s)$/u
 
 /** The question's words less the endings a question and a message rarely share; a message may hold them inside a word. */
 export function askedWords(query: string): string[] {
@@ -122,7 +123,15 @@ export function rankCommits(words: readonly string[], commits: readonly Commit[]
     })
 }
 
-/** Ask every repository at the same time; one that takes longer than `timeoutMs` is stopped and named. */
+const onlyThisRepository = (dir: string) => ({
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+  GIT_CEILING_DIRECTORIES: dirname(realpathSync(dir)),
+})
+
+/**
+ * Ask every repository at the same time; one that takes longer than `timeoutMs` is stopped and named. A folder that is
+ * no repository is named too: left alone, git answers for the parent folder it stands in, or for `GIT_DIR`.
+ */
 export async function searchCommits(
   query: string,
   logs: readonly GitLog[],
@@ -130,7 +139,10 @@ export async function searchCommits(
 ): Promise<CommitSearch> {
   const notSearched: string[] = []
   const words = askedWords(query)
-  if (words.length === 0) return { hits: [], searched: 0, notSearched }
+  if (words.length === 0) {
+    const names = logs.map(({ name }) => name).join(", ")
+    return { hits: [], searched: 0, notSearched: names === "" ? [] : [`${names}: no word to look for`] }
+  }
   const holding = ["--fixed-strings", "--regexp-ignore-case", ...words.map((word) => `--grep=${word}`)]
   const format = `--format=%H${FIELD}%cs${FIELD}%s${FIELD}%b${RECORD}`
   const bounds = { timeoutMs, killGraceMs: 50, reapGraceMs: 200, drainGraceMs: 200, maxOutputBytes: 2 ** 28 }
@@ -142,8 +154,9 @@ export async function searchCommits(
       }
       try {
         const log = await runBoundedProcessCommand(
-          ["git", "-C", dir, "log", ref, "--no-merges", ...holding, format],
+          ["git", "-C", dir, "log", "--no-merges", ...holding, format, "--end-of-options", ref, "--"],
           bounds,
+          { env: onlyThisRepository(dir) },
         )
         if (log.exitCode !== 0) throw new Error(log.stderr.trim().split("\n")[0])
         return parseCommits(name, log.stdout)
