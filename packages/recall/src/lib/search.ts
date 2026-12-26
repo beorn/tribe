@@ -330,19 +330,6 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     }
   }
 
-  // The vault is bound only explicitly (25149): the CLI's leading --vault-db, resolved here once at the command
-  // boundary into what every search below is handed (@cto 456e6e77). Nothing bound is said out loud, so an absent
-  // vault never reads as "no vault hits".
-  const vaultDb = getVaultDbPath()
-  if (!regexMode && vaultDb === null) console.error("vault: not bound (pass --vault-db)")
-
-  // Search is a read path: classify the index without starting index work.
-  // Lifecycle hints and the host scheduler own incremental indexing cadence, and the read itself refreshes only the
-  // transcripts its own roots gained (37777), so the verdict is judged again after the read where the index changed.
-  const freshness = readIndexFreshness(options)
-  const provenance = freshness.provenance
-  if (!regexMode && provenance !== "complete" && provenance !== "snapshot") process.exitCode = 3
-
   // Regex mode delegates to grep
   if (regexMode) {
     if (!query) {
@@ -354,6 +341,19 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     await cmdGrep(query, { project, limit, session, json, sinceTime })
     return
   }
+
+  // The vault is bound only explicitly (25149): the CLI's leading --vault-db, resolved here once at the command
+  // boundary into what every search below is handed (@cto 456e6e77). Nothing bound is said out loud, so an absent
+  // vault never reads as "no vault hits".
+  const vaultDb = getVaultDbPath()
+  if (vaultDb === null) console.error("vault: not bound (pass --vault-db)")
+
+  // Search is a read path: classify the index without starting index work.
+  // Lifecycle hints and the host scheduler own incremental indexing cadence, and the read itself refreshes only the
+  // transcripts its own roots gained (37777), so the verdict is judged again after the read where the index changed.
+  const freshness = readIndexFreshness(options)
+  const provenance = freshness.provenance
+  if (provenance !== "complete" && provenance !== "snapshot") process.exitCode = 3
 
   // No query and no filters → show help
   if (!query && !question && !response && !tool && !since && !session) {

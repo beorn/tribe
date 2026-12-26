@@ -178,6 +178,8 @@ export interface CodexIndexResult {
   reasonCounts: Record<string, number>
   indexedSessionIds: string[]
   retainedSessionIds?: string[]
+  /** Native ids the list names and the window leaves out, by their last event. */
+  tooOld?: string[]
   /** #41637: set when provider transcript indexing stopped cleanly at `deadlineMs`. */
   stoppedAtBudget?: { readonly sessionsRemaining: number }
 }
@@ -575,6 +577,7 @@ export async function indexCodexTranscripts(
   // Filter which transcripts need export
   const pathsToExport: string[][] = []
   const skippedSessionIds: string[] = []
+  const tooOld: string[] = []
   let skipped = 0
 
   if (options.path) {
@@ -635,6 +638,7 @@ export async function indexCodexTranscripts(
         const eventTime = copy.lastEventAtMs ?? copy.mtimeMs
         if (eventTime && eventTime < options.cutoffTime) {
           skipped++
+          tooOld.push(session.nativeId)
           continue
         }
       }
@@ -712,6 +716,7 @@ export async function indexCodexTranscripts(
       unreadable: failures.filter((failure) => failure.kind === "unreadable").length,
       errors: failures.filter((failure) => failure.kind === "error").length,
       retainedSessionIds: protectedSessionIds,
+      tooOld,
       failures,
       reasonCounts,
       indexedSessionIds: skippedSessionIds,
@@ -1438,6 +1443,7 @@ export async function indexCodexTranscripts(
     reasonCounts: batchResult.reasonCounts,
     indexedSessionIds: [...skippedSessionIds, ...batchResult.indexedSessionIds],
     retainedSessionIds: [...protectedSessionIds, ...batchResult.retainedSessionIds],
+    tooOld,
     ...(stoppedAtBudget === undefined ? {} : { stoppedAtBudget }),
   }
 }

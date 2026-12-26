@@ -10,9 +10,6 @@ import { leftOutLines } from "../history/left-out.ts"
 
 export function indexRootsReport(result: IndexResult): string[] {
   const lines: string[] = []
-  for (const failure of result.profileRootFailures ?? []) {
-    lines.push(`  (ag did not name ${failure.provider} profile roots: ${failure.reason})`)
-  }
   const roots = result.claudeRoots ?? []
   if (roots.length > 0) {
     const read = roots.filter((root) => root.readable)
