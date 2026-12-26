@@ -1,13 +1,13 @@
 /** @failure A prune must leave the FTS index exact, atomically, without rebuilding all of it (40965, 40973). */
 import { assertSingleStatement } from "@bearly/sqlite"
 import { Database } from "bun:sqlite"
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { SCHEMA } from "../../src/history/db-schema"
 
-const { pruneIgnoredSessions, pruneOldSessions } = await import("../../src/history/indexer")
+const { isRecallIgnored, pruneIgnoredSessions, pruneOldSessions } = await import("../../src/history/indexer")
 
 const CUTOFF = 5
 
@@ -124,6 +124,19 @@ describe.each([
     expect(matches(TARGET_TOKEN)).toBe(7)
     expect(rows("sessions")).toBe(2)
   })
+})
+
+test("an ignore list written at the same moment in another folder isn't taken for this folder's", () => {
+  const moment = new Date()
+  utimesSync(join(root, ".recall-ignore"), moment, moment)
+  expect(isRecallIgnored(join(root, `${TARGET}.jsonl`))).toBe(true)
+
+  const other = realpathSync(mkdtempSync(join(tmpdir(), "recall-prune-")))
+  writeFileSync(join(other, ".recall-ignore"), `${join(other, "hidden.jsonl")}\n`)
+  utimesSync(join(other, ".recall-ignore"), moment, moment)
+  vi.stubEnv("CLAUDE_DIR", other)
+
+  expect(isRecallIgnored(join(other, "hidden.jsonl"))).toBe(true)
 })
 
 describe("the ordinary index run", () => {
