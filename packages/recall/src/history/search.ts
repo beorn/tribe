@@ -24,6 +24,7 @@ import {
   type QueryRefreshRoot,
 } from "./query-refresh.ts"
 import { judgeIndexFreshness, provenanceForRefreshCoverage } from "../lib/staleness.ts"
+import { leftOutOf } from "./left-out.ts"
 import { loadLlm } from "../lib/llm-backend.ts"
 import {
   DEFAULT_SYNTHESIS_TIMEOUT_MS,
@@ -590,7 +591,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
           // is inside its window; the receipt's gap lowers the verdict the caller prints and exits on.
           const lowered = provenanceForRefreshCoverage(judged.provenance, scope)
           provenance = lowered
-          refreshedDetail = { ...judged, provenance: lowered, refresh: scope }
+          refreshedDetail = { ...judged, ...leftOutOf(db), provenance: lowered, refresh: scope }
         } else if (options.provenanceDetail !== undefined) {
           const prior = options.provenanceDetail
           if (prior.provenance === "snapshot") {

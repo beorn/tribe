@@ -102,6 +102,7 @@ export function resolveProjectScope(project: string | undefined, _cwd = process.
 // ============================================================================
 
 import { describeFreshness, describeMs, judgeIndexFreshness, provenanceForRefreshCoverage } from "./staleness"
+import { leftOutLines, leftOutOf } from "../history/left-out.ts"
 
 /** Read `last_rebuild` index meta — returns null if missing, throws on DB access errors. */
 function readLastRebuild(): string | null {
@@ -136,16 +137,17 @@ export function readIndexFreshness(options: { refresh?: boolean }): IndexProvena
       path: snapshot,
       root: "index_meta.last_rebuild",
       lastRebuild: readLastRebuild(),
+      ...leftOutOf(getDb()),
       refresh: null,
     }
   }
   if (options.refresh === false) {
     // --no-refresh: this run deliberately did not classify the index, so there is
     // no window verdict to name. provenance stays "unknown" (unchanged contract).
-    return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
+    return { ...judgeIndexFreshness(null), ...leftOutOf(getDb()), provenance: "unknown", refresh: null }
   }
   try {
-    return { ...judgeIndexFreshness(readLastRebuild()), refresh: null }
+    return { ...judgeIndexFreshness(readLastRebuild()), ...leftOutOf(getDb()), refresh: null }
   } catch {
     return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
   }
@@ -169,6 +171,8 @@ function indexAgeLine(provenance: IndexProvenance, freshness?: IndexProvenanceDe
 function printIndexAge(provenance: IndexProvenance, freshness?: IndexProvenanceDetail): void {
   const line = indexAgeLine(provenance, freshness)
   if (line !== null) console.log(line)
+  if (freshness?.leftOut !== undefined)
+    for (const left of leftOutLines(freshness.leftOut, 3)) console.log(`${DIM}  ${left}${RESET}`)
 }
 
 export function unprovenSuffix(provenance: IndexProvenance, freshness?: IndexProvenanceDetail): string {
@@ -774,10 +778,10 @@ async function formatRecallOutput(result: RecallResult, options: { json?: boolea
       console.log(`No results returned from partial search for "${result.query}"`)
     } else if (result.provenance === "complete") {
       console.log(`No results found for "${result.query}"`)
-      printIndexAge(result.provenance, result.provenanceDetail)
     } else {
       console.log(`0 results${unprovenSuffix(result.provenance, result.provenanceDetail)} for "${result.query}"`)
     }
+    printIndexAge(result.provenance, result.provenanceDetail)
     console.log(options.searched)
     if (result.query.trim().length > 0) {
       const probeToken = literalRawProbeTokens(result.query)[0] ?? result.query.split(/\s+/)[0]
@@ -1371,10 +1375,10 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
     const queryPart = query ? ` for "${query}"` : ""
     if (provenance === "complete") {
       console.log(`No matches found${queryPart} (searched in ${duration}ms)`)
-      printIndexAge(provenance, provenanceDetail)
     } else {
       console.log(`0 matches${unprovenSuffix(provenance, provenanceDetail)}${queryPart} (searched in ${duration}ms)`)
     }
+    printIndexAge(provenance, provenanceDetail)
     console.log(searched)
     if (provenance === "partial") process.exitCode = 3
     closeDb()
