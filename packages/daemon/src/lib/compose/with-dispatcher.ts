@@ -1413,6 +1413,14 @@ export function withDispatcher<
       return report
     }
 
+    function connectionProofCounts() {
+      const registered = Array.from(clients.values()).filter((client) => client.role !== "pending")
+      return {
+        registered_connections: registered.length,
+        connections_without_proof: registered.filter((client) => client.verifiedName === undefined).length,
+      }
+    }
+
     /** No-op handler opts for daemon-side tool calls. */
     const DAEMON_HANDLER_OPTS = {
       cleanup: () => {},
@@ -1444,20 +1452,17 @@ export function withDispatcher<
       // composing daemon supplied its shutdown.
       triggerStop: hooks.triggerShutdown,
       getDebugState: () => ({
+        ...connectionProofCounts(),
         clients: Array.from(clients.values()).map((c) => ({
           member_id: c.ctx.sessionId,
           name: c.name,
           role: c.role,
           pid: c.pid,
-          launch_id: c.launchId,
-          launch_parent_pid: c.launchParentPid,
           registeredAt: c.registeredAt,
         })),
         members: registry.getActiveSessionInfo().map((member) => ({
           member_id: member.id,
           name: member.name,
-          launch_id: member.launchId,
-          launch_parent_pid: member.launchParentPid,
           transport_pids: member.transportPids,
         })),
         cursors: db.prepare("SELECT id, name, last_delivered_ts, last_delivered_seq FROM sessions").all() as Array<{
