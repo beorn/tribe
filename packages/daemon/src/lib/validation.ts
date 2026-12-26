@@ -43,6 +43,10 @@ export function truncateSurrogateSafe(text: string, maxCodeUnits: number): strin
 // Exports
 // ---------------------------------------------------------------------------
 
+export function reservedNameError(name: string): string | null {
+  return name === "daemon" ? 'The name "daemon" is reserved for internal activity' : null
+}
+
 export function validateName(name: string): string | null {
   // Sigil-prefixed agent names (e.g. `@agent/2`) match slot-bead lease IDs.
   // 21768 — this shares ONE grammar with the adapter's register-time pre-seed:
@@ -51,7 +55,7 @@ export function validateName(name: string): string | null {
   // addressable. The `@` is per-segment, so nested role paths like
   // `@chief/@ci/next` resolve; `/` is a separator, not a body character.
   if (!isTribeNameShape(name)) return TRIBE_NAME_SHAPE_ERROR
-  return null
+  return reservedNameError(name)
 }
 
 /** Hard cap on a tribe message, in UTF-16 code units. Content past it is cut. */
