@@ -27,6 +27,7 @@ import { refreshIndexBeforeRead, retrieveCandidates, searchLiveSession, resolveS
 import { refreshScope } from "../history/query-refresh"
 import { bindVaultDb, getVaultDbPath, searchVault, vaultRootOf, type VaultMatch } from "../history/vault-fts.ts"
 import { documentSearch, ftsPhrase, type DocumentHit } from "../history/db-queries.ts"
+import { getGitLogs, searchCommits } from "../history/commits.ts"
 import type { VaultSemanticSpans } from "../history/vault-semantic.ts"
 import { findSessionFiles, extractTextContent, parseSessionPath } from "../history/indexer"
 import type { ContentType, ContentRecord, MessageRecord, JsonlRecord } from "../history/types"
@@ -436,6 +437,8 @@ function isBareQuestion(options: SearchOptions): boolean {
   return named.every((option) => !option) && process.env.RECALL_AGENT !== "1"
 }
 
+const COMMITS = { limit: 5, timeoutMs: 3000 }
+
 async function printedAnswerFromFiles(
   query: string,
   options: {
@@ -449,8 +452,16 @@ async function printedAnswerFromFiles(
   const { limit, json, vaultDb, provenance, provenanceDetail } = options
   const began = Date.now()
   const asked = query.replaceAll(/"|(?<=^|\s)-+/g, " ")
+  const reading = searchCommits(asked, getGitLogs(), COMMITS)
   const { terms, matches } = await searchVault(asked, limit, vaultDb)
   const documents = terms.length === 0 ? [] : documentSearch(getDb(), terms.map(ftsPhrase).join(" OR "), limit)
+  const { hits, searched, notSearched } = await reading
+  const commits = hits.map(({ repository, id, day, subject, snippet }) => ({
+    path: `${repository} ${id.slice(0, 12)}`,
+    title: subject,
+    changed: day,
+    snippet,
+  }))
   const durationMs = Date.now() - began
   const issues = matches.map(({ id, fsPath, title, ...match }) => ({
     ...match,
@@ -460,13 +471,23 @@ async function printedAnswerFromFiles(
   const results = [
     ...issues.map((hit) => ({ kind: "issue", ...hit })),
     ...documents.map((hit) => ({ kind: "document", ...hit })),
+    ...commits.map((hit) => ({ kind: "commit", ...hit })),
   ]
   if (results.length === 0) return false
   if (json) {
-    console.log(JSON.stringify({ query, provenance, provenanceDetail, synthesis: null, results, durationMs }, null, 2))
+    const answer = { query, provenance, provenanceDetail, synthesis: null, results, notSearched, durationMs }
+    console.log(JSON.stringify(answer, null, 2))
   } else {
     printFiles("Issues, as of now", issues)
     printFiles(`Documents, as of ${provenanceDetail.lastRebuild ?? "an unknown time"}`, documents)
+    printFiles("Commits, as of now", commits)
+    const empty = [
+      ...(vaultDb !== null && issues.length === 0 ? ["issues"] : []),
+      ...(documents.length === 0 ? ["documents"] : []),
+      ...(searched > 0 && commits.length === 0 ? ["commits"] : []),
+    ]
+    if (empty.length > 0) console.log(`Nothing in: ${empty.join(", ")}.`)
+    if (notSearched.length > 0) console.log(`Commits not searched: ${notSearched.join("; ")}.`)
     console.log(`Conversations weren't searched: -s 30d or -i m searches them. (${durationMs}ms)`)
   }
   closeDb()

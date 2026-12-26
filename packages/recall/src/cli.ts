@@ -34,6 +34,7 @@ import { DEFAULT_PLAN_TIMEOUT_MS, DEFAULT_SYNTHESIS_TIMEOUT_MS } from "./history
 import { cmdSearch, type SearchOptions } from "./lib/search"
 import { resolveVaultDbFlag } from "./lib/vault-db"
 import { bindVaultDb } from "./history/vault-fts"
+import { bindGitLogs } from "./history/commits.ts"
 import { bindSnapshot, getSnapshotPath } from "./history/db.ts"
 import { cmdStatus } from "./lib/status"
 import { cmdSessions, cmdIndex, RECALL_INDEX_BUSY_EXIT, RECALL_INDEX_PRUNE_REFUSED_EXIT } from "./lib/sessions"
@@ -72,7 +73,7 @@ program
   .name("recall")
   .description("Search and manage Claude Code session history")
   .version("1.0.0")
-  .usage("[--vault-db <path> | --snapshot <path>] [command|query] [options]")
+  .usage("[--vault-db <path> [--git-logs <dirs>] | --snapshot <path>] [command|query] [options]")
   .exitOverride()
   .configureOutput({
     writeErr: (str) => console.error(str.trimEnd()),
@@ -82,6 +83,9 @@ program
     `\nThe km vault is bound only on the call line, before any command:\n` +
       `  --vault-db <path>  the vault database every command reads; no environment\n` +
       `                     variable binds it, and recall never discovers one from the cwd\n` +
+      `  --git-logs <dirs>  repositories whose commit messages a question searches too, read\n` +
+      `                     live: [name=]dir[#ref], separated by commas; name= alone is only\n` +
+      `                     named in the answer, as not searched\n` +
       `  --snapshot <path>  immutable Recall index; raw indexed search only, no live sources\n` +
       `                     select before the command; cannot combine with --vault-db\n` +
       `\nExit codes:\n` +
@@ -307,6 +311,11 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     }
     const bound = resolveVaultDbFlag(leading.vaultDb)
     if (bound !== null) bindVaultDb(bound)
+    if (leading.gitLogs !== undefined) {
+      if (typeof leading.gitLogs !== "string")
+        throw new Error("--git-logs requires [name=]dir[#ref], separated by commas")
+      bindGitLogs(leading.gitLogs)
+    }
     argv = leading.rest
   } catch (error) {
     // A refused --vault-db is a usage error, exit 2 as the table above documents. The one rule returns the
@@ -376,9 +385,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 function takeLeadingBindings(argv: string[]): {
   vaultDb?: string | boolean
   snapshot?: string | boolean
+  gitLogs?: string | boolean
   rest: string[]
 } {
-  const flags = ["--vault-db", "--snapshot"] as const
+  const flags = ["--vault-db", "--snapshot", "--git-logs"] as const
   const dashDashIndex = argv.indexOf("--")
   const optionTokens = dashDashIndex === -1 ? argv : argv.slice(0, dashDashIndex)
   for (const flag of flags) {
@@ -386,7 +396,7 @@ function takeLeadingBindings(argv: string[]): {
       throw new Error(`error: option '${flag}' cannot be repeated`)
     }
   }
-  const result: { vaultDb?: string | boolean; snapshot?: string | boolean; rest: string[] } = { rest: argv }
+  const result: ReturnType<typeof takeLeadingBindings> = { rest: argv }
   while (result.rest.length > 0) {
     const first = result.rest[0]
     if (first === undefined) break
@@ -403,7 +413,8 @@ function takeLeadingBindings(argv: string[]): {
       result.rest = result.rest.slice(hasValue ? 2 : 1)
     }
     if (flag === "--vault-db") result.vaultDb = raw
-    else result.snapshot = raw
+    else if (flag === "--snapshot") result.snapshot = raw
+    else result.gitLogs = raw
   }
   return result
 }
