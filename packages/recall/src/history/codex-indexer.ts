@@ -144,7 +144,26 @@ export interface CodexIndexOptions {
   deadlineMs?: number
   skipCodex?: boolean
   cutoffTime?: number
+  /**
+   * Read a long transcript that only grew whole again when its version in the index was written longer ago than this.
+   * One that got shorter, was ever rewritten or could not be read last time never waits: its words may be gone from the file later.
+   * Infinity leaves every long one the index already holds to another run.
+   */
+  rereadLongAfterMs?: number
   onProgress?: (progress: { sessionsProcessed: number; messagesIndexed: number; currentSession?: string }) => void
+}
+
+function leavesLongOneForLater(
+  stored: SessionRecord | null | undefined,
+  sizeBytes: number,
+  rereadLongAfterMs: number | undefined,
+): boolean {
+  if (rereadLongAfterMs === undefined || sizeBytes <= LONG_TRANSCRIPT_BYTES) return false
+  if (stored?.status !== "complete" && stored?.status !== "incomplete-tail") return false
+  if (rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
+  const everRewritten = stored.tail_fingerprint != null
+  if (everRewritten || stored.size_bytes == null || sizeBytes <= stored.size_bytes) return false
+  return stored.mtime_ms != null && Date.now() - stored.mtime_ms < rereadLongAfterMs
 }
 
 /** One source policy shared by the provider consumer and rebuild/prune owner. */
@@ -164,6 +183,9 @@ export interface CodexFailureRecord {
   line?: number
 }
 
+// Read whole, 50 MB take two to three seconds; shorter ones are cheap enough for every run.
+const LONG_TRANSCRIPT_BYTES = 50_000_000
+
 export interface CodexIndexResult {
   discovered: number
   canonical: number
@@ -172,6 +194,8 @@ export interface CodexIndexResult {
   rows: number
   tools: number
   skipped: number
+  /** Keys of the long transcripts that only grew and wait for `rereadLongAfterMs`: the index keeps the version it has. */
+  waiting: string[]
   unreadable: number
   errors: number
   failures: CodexFailureRecord[]
@@ -527,6 +551,7 @@ export async function indexCodexTranscripts(
       rows: 0,
       tools: 0,
       skipped: 0,
+      waiting: [],
       unreadable: 0,
       errors: 0,
       failures: [{ kind: "skipped", reason, timestamp: Date.now() }],
@@ -579,6 +604,7 @@ export async function indexCodexTranscripts(
   const skippedSessionIds: string[] = []
   const tooOld: string[] = []
   let skipped = 0
+  const waiting: string[] = []
 
   if (options.path) {
     if (failedProviders.length > 0) {
@@ -697,6 +723,11 @@ export async function indexCodexTranscripts(
           skippedSessionIds.push(copyKey)
           continue
         }
+        if (leavesLongOneForLater(stored, copy.sizeBytes, options.rereadLongAfterMs)) {
+          waiting.push(copyKey)
+          skippedSessionIds.push(copyKey)
+          continue
+        }
         if (targetPath) {
           pathsToExport.push([targetPath])
         }
@@ -713,6 +744,7 @@ export async function indexCodexTranscripts(
       rows: 0,
       tools: 0,
       skipped,
+      waiting,
       unreadable: failures.filter((failure) => failure.kind === "unreadable").length,
       errors: failures.filter((failure) => failure.kind === "error").length,
       retainedSessionIds: protectedSessionIds,
@@ -1437,6 +1469,7 @@ export async function indexCodexTranscripts(
     rows: batchResult.rows,
     tools: batchResult.tools,
     skipped,
+    waiting,
     unreadable: batchResult.unreadable,
     errors: batchResult.errors,
     failures: batchResult.failures,

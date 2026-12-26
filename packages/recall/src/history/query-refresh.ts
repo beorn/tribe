@@ -39,7 +39,7 @@ export interface QueryRefreshReceipt {
   stoppedBy?: QueryRefreshStop
   /** Every claude root this pass walked, with what it found, so a thin answer names the roots it read. */
   roots?: QueryRefreshRoot[]
-  providerPartial?: { provider: "codex" | "grok"; reason: string }[]
+  providerPartial?: { provider: "codex" | "grok"; reason: string; onlyLong?: boolean }[]
 }
 
 /** One claude transcript root the query walked: the stock home, and each ag profile home (#38420). */
@@ -96,7 +96,8 @@ export async function refreshIndexForQuery(
     const claude = await refreshClaudeForQuery(db, options, began, capMs)
     if (discovery === undefined) return claude
     const partial = new Map<(typeof providers)[number], string>()
-    const providerPartial = () => Array.from(partial, ([provider, reason]) => ({ provider, reason }))
+    const leftLong: NonNullable<QueryRefreshReceipt["providerPartial"]> = []
+    const providerPartial = () => [...Array.from(partial, ([provider, reason]) => ({ provider, reason })), ...leftLong]
     let indexed = claude.indexed
     let pendingProviders = providers
     try {
@@ -160,6 +161,7 @@ export async function refreshIndexForQuery(
             incremental: true,
             catalog: { ...catalog, sessions, failures: [] },
             signal: controller.signal,
+            rereadLongAfterMs: options.session === undefined ? Number.POSITIVE_INFINITY : undefined,
             onProgress: ({ sessionsProcessed }) => {
               indexed = claude.indexed + sessionsProcessed
             },
@@ -167,6 +169,11 @@ export async function refreshIndexForQuery(
           excluded,
         )
         indexed = claude.indexed + result.sessions
+        for (const provider of providers) {
+          const left = result.waiting.filter((key) => key.startsWith(`${provider}:`)).length
+          if (left > 0)
+            leftLong.push({ provider, reason: `long conversations left to the index run: ${left}`, onlyLong: true })
+        }
         if (result.errors > 0 || result.unreadable > 0) {
           for (const { provider } of sessions) {
             if (provider !== "agy") partial.set(provider, Object.keys(result.reasonCounts).join(", "))
@@ -327,10 +334,11 @@ export function reportQueryRefresh(receipt: QueryRefreshReceipt, capMs = QUERY_R
   if (receipt.indexed > 0) {
     process.stderr.write(`[recall] indexed ${receipt.indexed} new transcripts (${receipt.elapsedMs}ms)\n`)
   }
-  for (const { provider, reason } of receipt.providerPartial ?? []) {
-    process.stderr.write(
-      `[recall] ${provider} transcript refresh partial (${reason}). Run recall index --incremental to refresh the full scope.\n`,
-    )
+  for (const { provider, reason, onlyLong } of receipt.providerPartial ?? []) {
+    const cure = onlyLong
+      ? "--session <id> reads one now."
+      : "Run recall index --incremental to refresh the full scope."
+    process.stderr.write(`[recall] ${provider} transcript refresh partial (${reason}). ${cure}\n`)
   }
   if (receipt.stoppedBy === "source-missing") {
     const named = (receipt.roots ?? []).map((entry) => `${entry.root} (${entry.reason ?? "unreadable"})`).join("; ")

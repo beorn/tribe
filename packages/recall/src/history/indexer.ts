@@ -149,6 +149,8 @@ export interface IndexOptions {
   windowMs?: number
   /** #41637: wall-clock deadline (Date.now() ms) bounding the transcript indexing phase. */
   runDeadlineMs?: number
+  /** Read a long provider transcript that grew whole again only when the indexed version is older than this. */
+  rereadLongAfterMs?: number
   onProgress?: (progress: IndexProgress) => void
 }
 
@@ -898,6 +900,7 @@ export interface IndexResult {
   codexSessions?: number
   codexMessages?: number
   codexSkipped?: number
+  codexWaiting?: number
   codexUnreadable?: number
   codexErrors?: number
   codexFailures?: CodexFailureRecord[]
@@ -1462,6 +1465,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
   let codexSessions = 0
   let codexMessages = 0
   let codexSkipped = 0
+  let codexWaiting = 0
   let codexUnreadable = 0
   let codexErrors = 0
   let codexFailures: CodexFailureRecord[] = []
@@ -1482,6 +1486,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
         skipCodex: options.skipCodex,
         cutoffTime: options.full ? undefined : cutoffTime,
         deadlineMs: options.runDeadlineMs,
+        rereadLongAfterMs: options.rereadLongAfterMs,
         onProgress: (p) => {
           options.onProgress?.({
             filesProcessed: totalFiles + p.sessionsProcessed,
@@ -1496,6 +1501,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     codexSessions = codexResult.sessions
     codexMessages = codexResult.rows
     codexSkipped = codexResult.skipped
+    codexWaiting = codexResult.waiting.length
     codexUnreadable = codexResult.unreadable
     codexErrors = codexResult.errors
     codexFailures = codexResult.failures
@@ -1703,6 +1709,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     codexSessions,
     codexMessages,
     codexSkipped,
+    codexWaiting,
     codexUnreadable,
     codexErrors,
     codexFailures,

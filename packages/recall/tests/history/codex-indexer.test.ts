@@ -45,7 +45,7 @@ let pruneOldSessions: typeof Indexer.pruneOldSessions
 let isRecallIgnored: typeof Indexer.isRecallIgnored
 import { getPersistedFailedSessions } from "../../src/lib/status.ts"
 import { cmdIndex } from "../../src/lib/sessions.ts"
-import { refreshIndexForQuery } from "../../src/history/query-refresh.ts"
+import { refreshIndexForQuery, reportQueryRefresh } from "../../src/history/query-refresh.ts"
 
 const runReal = Boolean(
   process.env.TEST_REAL_PRODUCER === "1" ||
@@ -1853,6 +1853,94 @@ if (args.includes("list")) {
   })
 
   describe("Growth, Skip Keys & Full History", () => {
+    function agWithGrowingFiles() {
+      const [files, log] = [join(tempDir, "growing.json"), join(tempDir, "growing.log")]
+      const ag = makeMockAg(`
+const fs = require("node:fs")
+const say = (record) => console.log(JSON.stringify(record))
+say({ kind: "schema", version: 1 })
+const files = JSON.parse(fs.readFileSync(${JSON.stringify(files)}, "utf8")).map(({ id, ...file }) => ({ id, path: "/hosted/" + id + ".jsonl", lastEventAtMs: file.mtimeMs, ...file }))
+for (const { id, ...file } of files) {
+  if (process.argv.includes("list")) say({ kind: "session", provider: "codex", nativeId: id, canonicalPath: file.path, copies: [file], status: "canonical", key: "codex:" + id })
+  else if (process.argv.includes(file.path)) {
+    fs.appendFileSync(${JSON.stringify(log)}, id + " ")
+    say({ kind: "session", provider: "codex", nativeId: id, sessionKey: "codex:" + id, ...file, keys: ["codex:" + id] })
+    say({ kind: "row", sessionKey: "codex:" + id, line: 1, role: "user", text: "size " + file.sizeBytes, timestamp: null, recordKind: "event_msg", duplicateOf: null })
+    say({ kind: "end", nativeId: id, keys: ["codex:" + id], rows: 1, skipped: 0, status: "complete" })
+  }
+}
+say({ kind: "done", discovered: files.length, canonical: files.length, sessions: files.length, rows: files.length, errors: 0 })
+`)
+      const now = (sizes: Record<string, number>, hoursAgo: number) => {
+        writeFileSync(log, "")
+        const mtimeMs = Date.now() - hoursAgo * 3_600_000
+        writeFileSync(
+          files,
+          JSON.stringify(Object.entries(sizes).map(([id, sizeBytes]) => ({ id, sizeBytes, mtimeMs }))),
+        )
+      }
+      return { ag, now, read: () => readFileSync(log, "utf8").trim() }
+    }
+
+    test("a long conversation that only grew is read whole once a day, everything else in every run", async () => {
+      const { ag, now, read } = agWithGrowingFiles()
+      const run = async (sizeBytes: number, hoursAgo: number, rereadLongAfterMs?: number) => {
+        now({ long: sizeBytes }, hoursAgo)
+        const { codexWaiting } = await rebuildIndex(db, { incremental: true, agBin: ag, rereadLongAfterMs })
+        return { read: read(), waiting: codexWaiting }
+      }
+      const lastTime = (column: "status" | "tail_fingerprint", value: string | null) =>
+        db.run(`UPDATE sessions SET ${column} = ? WHERE id = 'codex:long'`, [value])
+      const [day, long, isRead, waits] = [
+        86_400_000,
+        60_000_000,
+        { read: "long", waiting: 0 },
+        { read: "", waiting: 1 },
+      ]
+      expect(await run(long, 30, day)).toEqual(isRead)
+      expect(await run(long + 1, 5, day)).toEqual(isRead)
+      expect(await run(long + 2, 1, day)).toEqual(waits)
+      expect(getSession(db, "codex:long")).toMatchObject({ status: "complete", message_count: 1, size_bytes: long + 1 })
+      lastTime("status", "incomplete-tail")
+      expect(await run(long + 3, 1, day)).toEqual(waits)
+      expect(await run(long, 1, day)).toEqual(isRead)
+      lastTime("status", "stale-unreadable")
+      expect(await run(long + 4, 1, day)).toEqual(isRead)
+      expect(await run(long + 5, 1)).toEqual(isRead)
+      lastTime("tail_fingerprint", "compacted:1")
+      expect(await run(long + 6, 1, day)).toEqual(isRead)
+      lastTime("tail_fingerprint", null)
+      expect(await run(1_000, 0, day)).toEqual(isRead)
+      expect(await run(1_001, 0, day)).toEqual(isRead)
+    })
+
+    test("a search leaves a long conversation that grew to the next run, says so, and reads the short one behind it", async () => {
+      const { ag, now, read } = agWithGrowingFiles()
+      using queryDb = privateIndex(join(tempDir, "query-index.db"))
+      initSchema(queryDb)
+      const search = (session?: string) =>
+        refreshIndexForQuery(queryDb, { agBin: ag, capMs: 20_000, session, profileRoots: { roots: [], failures: [] } })
+      now({ long: 60_000_000, short: 1_000 }, 2)
+      await rebuildIndex(queryDb, { incremental: true, agBin: ag })
+      now({ long: 60_000_001, short: 1_001 }, 1)
+      const refreshed = await search()
+      expect(refreshed.indexed).toBe(1)
+      expect(read()).toBe("short")
+      const said = vi.spyOn(process.stderr, "write").mockReturnValue(true)
+      reportQueryRefresh({ ...refreshed, roots: [] })
+      const lines = said.mock.calls.map(([line]) => String(line))
+      said.mockRestore()
+      expect(lines.filter((line) => line.includes("partial"))).toEqual([
+        "[recall] codex transcript refresh partial (long conversations left to the index run: 1). --session <id> reads one now.\n",
+      ])
+      queryDb.run("UPDATE sessions SET tail_fingerprint = 'compacted:1' WHERE id = 'codex:long'")
+      now({ long: 60_000_000, short: 1_001 }, 1)
+      await search()
+      expect(read(), "also when it was ever rewritten or got shorter").toBe("short")
+      expect((await search("long")).providerPartial).toEqual([])
+      expect(read()).toBe("short long")
+    })
+
     test("session growth updates message count and ingests new messages", async () => {
       // First version with 2 messages
       const mockV1 = makeMockAg(`
