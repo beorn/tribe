@@ -12,10 +12,6 @@
  *   3. `broadcastLog(msg, type)` — admits explicit daemon health diagnostics
  *      through a bounded, model-safe persistence gate.
  *
- * The broadcast scrubber (regex + optional Haiku rewrite) lives in
- * `broadcast-scrubber.ts` so it stays unit-testable independently of the
- * daemon plumbing.
- *
  * Raw loggily warn/error records intentionally stay on loggily's local sinks.
  * They do not automatically re-enter Tribe's durable coordination journal.
  * Callers that need a fleet-visible health diagnostic use `Broadcast.log`,
@@ -31,14 +27,6 @@ import { ACTIONABLE_TYPES_SET } from "../database.ts"
 import { createHealthLogAdmission } from "../health-log-admission.ts"
 import { deriveReplyHint, sendMessage, type MessageKind, type ReplyHint } from "../messaging.ts"
 import { makeNotification } from "tribe-wire/lib/socket"
-import {
-  announceRewriteOffIntent,
-  hasInjectionTrigger,
-  probeRewriteBackendAtStart,
-  rewriteViaHaiku,
-  scrubInjectionShape,
-  stopRewriteHealthRetries,
-} from "../broadcast-scrubber.ts"
 import type { BaseTribe } from "./base.ts"
 import type { WithClientRegistry } from "./with-client-registry.ts"
 import type { WithDaemonContext } from "./with-daemon-context.ts"
@@ -196,13 +184,6 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
   t: T,
 ) => T & WithBroadcast {
   return (t) => {
-    announceRewriteOffIntent()
-    // One backend probe per daemon start: the first healthy rewrite is the regex-only alarm's clear edge,
-    // so a restart with a working Haiku resolves an alarm raised before it (@cto pmr-1211-G row 6).
-    void probeRewriteBackendAtStart().catch((error: unknown) => {
-      log.warn?.(`broadcast scrubber startup probe failed: ${error instanceof Error ? error.message : String(error)}`)
-    })
-    t.scope.defer(stopRewriteHealthRetries)
     const { db, stmts, daemonCtx, registry } = t
     const { clients } = registry
 
@@ -301,15 +282,6 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
       // 'pull' rows are inbox-only — durable but not fanned out.
       if (info.delivery === "pull") return
 
-      // Neutralize transcript-shaped triggers. Skip Haiku entirely if the
-      // original content has no trigger patterns AND the regex scrub was a
-      // no-op — short structured messages don't need paraphrasing.
-      const hadTrigger = hasInjectionTrigger(info.content)
-      let cleaned = scrubInjectionShape(info.content)
-      if (hadTrigger || cleaned !== info.content) {
-        cleaned = await rewriteViaHaiku(cleaned)
-      }
-
       // Derive the channel-envelope reply hint from durable metadata
       // (km-tribe.filter-collapse: the response_expected column was dropped).
       // Used only by the `focus` mode of tribe.filter — the wire envelope no
@@ -327,7 +299,6 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
         type: info.type,
         sender: info.sender,
         to: info.recipient,
-        content: cleaned,
         bead_id: info.bead_id,
         replyHint,
         topic: info.topic,
@@ -406,8 +377,7 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
     // and the health-monitor / plugin writers all flow through it.
     const messageTap = (info: MessageInsertedInfo): void => {
       writeActivity(activityFromMessage(info))
-      // Fire-and-forget: toConnected is async (Haiku rewrite path is awaited
-      // inside). Swallow rejections so a flaky LLM can't kill the tap.
+      // Fire-and-forget: a rejected fanout must not kill the tap.
       void toConnected(info).catch(() => {})
     }
     daemonCtx.onMessageInserted = messageTap
@@ -417,7 +387,7 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
       daemonCtx.onMessageInserted = undefined
     })
 
-    log.info?.("broadcast pipeline ready (coalescer + scrubber + bounded health admission)")
+    log.info?.("broadcast pipeline ready (coalescer + bounded health admission)")
 
     // #38676 residual: a wake inserted while this seat had no push transport is durable but was never
     // fanned out — `toConnected` walks connected clients, so an absent transport means nothing is
@@ -461,7 +431,6 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
         type: newest.type,
         sender: newest.sender,
         to: newest.recipient,
-        content: "",
         bead_id: null,
         replyHint: "optional",
         topic: newest.topic,
@@ -535,7 +504,3 @@ export function withBroadcast<T extends BaseTribe & WithDatabase & WithDaemonCon
     return { ...t, broadcast }
   }
 }
-
-// Re-export so callers (tests, surface adapters) can import the message-shape
-// helpers directly without reaching into the scrubber module.
-export { hasInjectionTrigger, scrubInjectionShape } from "../broadcast-scrubber.ts"
