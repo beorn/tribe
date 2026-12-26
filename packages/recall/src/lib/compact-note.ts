@@ -1,3 +1,5 @@
+import { hideKeys } from "./keys.ts"
+
 /** The longest note. A longer one buries what is the agent's own (#45128). */
 const COMPACT_NOTE_MAX = 3_000
 
@@ -31,7 +33,7 @@ const PROMISE_ROW = 100
 const ISSUE_ROW = 76
 
 const clip = (text: string, max: number): string => {
-  const line = text.replace(/\s+/gu, " ").trim()
+  const line = hideKeys(text).replace(/\s+/gu, " ").trim()
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`
 }
 

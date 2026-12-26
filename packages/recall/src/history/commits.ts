@@ -8,6 +8,7 @@
 import { realpathSync } from "node:fs"
 import { basename, dirname, resolve } from "node:path"
 import { BoundedProcessCommandError, runBoundedProcessCommand } from "../lib/bounded-process.ts"
+import { hideKeys } from "../lib/keys.ts"
 import { vaultTerms } from "./vault-fts.ts"
 
 /** One repository: the name its hits carry, its folder and the ref whose history counts; without a folder it isn't read. */
@@ -119,7 +120,8 @@ export function rankCommits(words: readonly string[], commits: readonly Commit[]
     .slice(0, limit)
     .map((at) => {
       const { body, ...commit } = commits[at]!
-      return { ...commit, snippet: sentencesOf(body).reduce((best, next) => (weigh(next) > weigh(best) ? next : best)) }
+      const sentences = sentencesOf(hideKeys(body))
+      return { ...commit, snippet: sentences.reduce((best, next) => (weigh(next) > weigh(best) ? next : best)) }
     })
 }
 

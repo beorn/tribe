@@ -30,6 +30,7 @@ import { createLogger, drainOutput } from "loggily"
 import { hookRecall, type HookResult } from "../history/recall"
 import { summarizeUnprocessedDays } from "./summarize-daily"
 import { roundSteps, timeStepAsync } from "./inject-core"
+import { hideKeys } from "./keys.ts"
 import { createDeadlineRecall } from "./recall-deadline.ts"
 // Route every UserPromptSubmit emission through the envelope so the unified
 // activity log catches it (km-tribe.activity-log phase 2).
@@ -308,7 +309,7 @@ export async function cmdHook(): Promise<void> {
       hookLog.error?.(e instanceof Error ? e : new Error(String(e)), "FATAL: invalid JSON on stdin", {
         elapsed_ms: Date.now() - startTime,
         steps: roundSteps(steps),
-        stdin_preview: stdin.slice(0, 200),
+        stdin_preview: hideKeys(stdin).slice(0, 200),
       })
       reportHookFailure("prompt", `invalid JSON on stdin: ${e instanceof Error ? e.message : String(e)}`)
       // oxlint-disable-next-line typescript/return-await -- drain failure must bypass this catch
@@ -340,7 +341,7 @@ export async function cmdHook(): Promise<void> {
       })
     }
 
-    const prompt = input.prompt
+    const prompt = input.prompt && hideKeys(input.prompt)
     if (!prompt) {
       // A hook must not block a user's prompt over its own input shape, so the exit stays 0 — but it is never a
       // silent exit 0 of nothing: the event the payload named is written to the daemon's log (@cto, 22967).

@@ -102,6 +102,7 @@ export function resolveProjectScope(project: string | undefined, _cwd = process.
 // Read-only index provenance — see @i/20-search-and-memory/23189
 // ============================================================================
 
+import { hideKeys } from "./keys.ts"
 import { describeFreshness, describeMs, judgeIndexFreshness, provenanceForRefreshCoverage } from "./staleness"
 import { leftOutLines, leftOutOf } from "../history/left-out.ts"
 
@@ -1690,7 +1691,7 @@ async function cmdGrep(
         const textContent = extractTextContent(record)
         if (!textContent || !regex.test(textContent)) continue
 
-        const contentLines = textContent.split("\n")
+        const contentLines = hideKeys(textContent).split("\n")
         for await (const [j, contentLine] of untilStopped(contentLines.entries())) {
           if (!contentLine || !regex.test(contentLine)) continue
 

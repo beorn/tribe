@@ -20,6 +20,7 @@ import {
 import { HAB_SESSION_HABITAT_ROOT_ENV } from "tribe-wire/lib/hab-session-env"
 import type { ContentType } from "./types.ts"
 import { loadLlm, selectAvailableCheapModels, type LlmCostFields, type LlmCostCall } from "../lib/llm-backend.ts"
+import { hideKeys } from "../lib/keys.ts"
 import { log, THIRTY_DAYS_MS } from "./recall-shared.ts"
 import { describeFreshness, judgeIndexFreshness, type IndexFreshness } from "../lib/staleness.ts"
 import type { RecallSearchResult } from "./recall-shared.ts"
@@ -70,7 +71,7 @@ export function extractTranscriptMessages(transcriptPath: string): string | null
       }
 
       if (text) {
-        messages.push(`[${entry.type}]: ${text}\n---`)
+        messages.push(`[${entry.type}]: ${hideKeys(text)}\n---`)
       }
     } catch {
       // Skip unparseable lines

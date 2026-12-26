@@ -10,6 +10,7 @@ import * as fs from "fs"
 import type { SessionRecord, MessageRecord, ContentType, ContentRecord, SessionIndexEntry } from "./types.ts"
 import { PROJECTS_DIR } from "./db-schema.ts"
 import { HOOK_CANDIDATE_LIMIT, MESSAGE_RANK_CANDIDATE_LIMIT } from "./recall-budget.ts"
+import { hideKeys } from "../lib/keys.ts"
 import {
   isStopword,
   type CollapsedCopyLocation,
@@ -85,12 +86,12 @@ export function upsertSession(
     createdAt,
     updatedAt,
     messageCount,
-    title ?? null,
+    title ? hideKeys(title) : null,
     meta?.status ?? null,
     meta?.sizeBytes ?? null,
     meta?.mtimeMs ?? null,
     meta?.lastEventAtMs ?? null,
-    meta?.failureReason ?? null,
+    meta?.failureReason ? hideKeys(meta.failureReason) : null,
     meta?.failureTime ?? null,
     meta?.shrinkOldCount ?? null,
     meta?.shrinkNewCount ?? null,
@@ -140,7 +141,7 @@ export function updateSessionStatus(
     WHERE id = ?
   `).run(
     status,
-    details?.failureReason ?? null,
+    details?.failureReason ? hideKeys(details.failureReason) : null,
     details?.failureTime ?? null,
     details?.shrinkOldCount ?? null,
     details?.shrinkNewCount ?? null,
@@ -195,13 +196,13 @@ export function updateSessionTail(
     lastEventAtMs,
     cwd ?? null,
     skipped?.failureTime ?? null,
-    skipped?.failureReason ?? null,
+    skipped ? hideKeys(skipped.failureReason) : null,
     id,
   )
 }
 
 export function updateSessionTitle(db: Database, id: string, title: string | null): void {
-  db.prepare("UPDATE sessions SET title = ? WHERE id = ?").run(title, id)
+  db.prepare("UPDATE sessions SET title = ? WHERE id = ?").run(title && hideKeys(title), id)
 }
 
 export function getSession(db: Database, id: string): SessionRecord | undefined {
@@ -260,9 +261,9 @@ export function insertMessage(
     uuid,
     sessionId,
     type,
-    content,
+    content && hideKeys(content),
     toolName,
-    filePaths,
+    filePaths && hideKeys(filePaths),
     timestamp,
     duplicateOf ?? null,
     line ?? null,
@@ -298,7 +299,7 @@ export function insertWrite(
     filePath,
     contentHash,
     contentSize,
-    content,
+    content && hideKeys(content),
   )
 }
 
@@ -1206,7 +1207,7 @@ export function upsertContent(
       content = excluded.content,
       timestamp = excluded.timestamp,
       project_path = excluded.project_path
-  `).run(contentType, sourceId, projectPath, title, content, timestamp)
+  `).run(contentType, sourceId, projectPath, title && hideKeys(title), hideKeys(content), timestamp)
 }
 
 /**

@@ -19,6 +19,7 @@ import * as fs from "fs"
 import * as path from "path"
 import { getDb, closeDb, PROJECTS_DIR } from "../history/db"
 import { forEachJsonlLine, type OversizedJsonlRecord } from "../qmd-export"
+import { hideKeys } from "./keys.ts"
 
 // ============================================================================
 // Types
@@ -442,7 +443,7 @@ function scanSampledRecords(jsonlPath: string, selected: Set<number> | "all", mo
 
     let entry: JsonlEntry
     try {
-      entry = JSON.parse(line) as JsonlEntry
+      entry = JSON.parse(hideKeys(line)) as JsonlEntry
     } catch {
       // silent-fallback-allow: a malformed JSONL line carries no content; skipping it is the legacy behavior.
       acc.malformed++

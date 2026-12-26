@@ -22,6 +22,7 @@ import { homedir } from "node:os"
 import { spawn } from "node:child_process"
 import { emitHookJson as envelopeEmitHookJson } from "../../injection-envelope/src/index.ts"
 // Reject corrupted/decayed/stuck-loop exports before they reach qmd.
+import { hideKeys } from "./lib/keys.ts"
 import { analyzeQuality } from "./lib/quality-gate.ts"
 
 export interface ExportOptions {
@@ -321,7 +322,7 @@ export function readSessionMeta(
           const txt = extractText(entry).trim()
           // Skip synthetic system-generated user turns (tool results, reminders)
           if (txt && !txt.startsWith("<") && !txt.startsWith("[")) {
-            firstUserText = txt.slice(0, 200)
+            firstUserText = hideKeys(txt).slice(0, 200)
           }
         }
         // Every field is first-write-wins, so once all are known no later line
@@ -624,7 +625,7 @@ function exportTranscripts(options: ExportOptions): void {
       continue
     }
     try {
-      const md = renderSessionMarkdown(meta, report)
+      const md = hideKeys(renderSessionMarkdown(meta, report))
       // Quality gate: reject decayed / stuck-loop / corrupted exports BEFORE
       // they hit qmd's index. Bad docs go to chats-rejected/ with a sidecar
       // .reason so an operator can audit + restore. Reversible quarantine,
