@@ -45,7 +45,7 @@ let pruneOldSessions: typeof Indexer.pruneOldSessions
 let isRecallIgnored: typeof Indexer.isRecallIgnored
 import { getPersistedFailedSessions } from "../../src/lib/status.ts"
 import { cmdIndex } from "../../src/lib/sessions.ts"
-import { refreshIndexForQuery } from "../../src/history/query-refresh.ts"
+import { refreshIndexForQuery, reportQueryRefresh } from "../../src/history/query-refresh.ts"
 
 const runReal = Boolean(
   process.env.TEST_REAL_PRODUCER === "1" ||
@@ -1923,11 +1923,16 @@ say({ kind: "done", discovered: files.length, canonical: files.length, sessions:
       now({ long: 60_000_000, short: 1_000 }, 2)
       await rebuildIndex(queryDb, { incremental: true, agBin: ag })
       now({ long: 60_000_001, short: 1_001 }, 1)
-      expect(await search()).toMatchObject({
-        indexed: 1,
-        providerPartial: [{ provider: "codex", reason: "long conversations left to the next index run: 1" }],
-      })
+      const refreshed = await search()
+      expect(refreshed.indexed).toBe(1)
       expect(read()).toBe("short")
+      const said = vi.spyOn(process.stderr, "write").mockReturnValue(true)
+      reportQueryRefresh({ ...refreshed, roots: [] })
+      const lines = said.mock.calls.map(([line]) => String(line))
+      said.mockRestore()
+      expect(lines.filter((line) => line.includes("partial"))).toEqual([
+        "[recall] codex transcript refresh partial (long conversations left to the index run: 1). --session <id> reads one now.\n",
+      ])
       queryDb.run("UPDATE sessions SET tail_fingerprint = 'compacted:1' WHERE id = 'codex:long'")
       now({ long: 60_000_000, short: 1_001 }, 1)
       await search()
