@@ -66,13 +66,16 @@ function transcript(dir: string, project: string, sessionId: string, text: strin
 
 const born = (n: number) => `0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d7${n}`
 
-const holds = (id: string) =>
+const holds = (id: string) => {
+  const file = join(root, `held-${id.replace(":", "-")}.jsonl`)
+  writeFileSync(file, "")
   db.run("INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at) VALUES (?, '-hh', ?, ?, ?)", [
     id,
-    `held:${id}`,
+    file,
     Date.now(),
     Date.now(),
   ])
+}
 
 const found = () =>
   (db.prepare("SELECT COUNT(*) AS c FROM messages WHERE content LIKE ?").get(`%${TOKEN}%`) as { c: number }).c
@@ -83,7 +86,7 @@ beforeEach(() => {
   claudeDir = join(root, "claude")
   profileHome = join(root, "profiles", "claude", "seat@example.org")
   mkdirSync(join(claudeDir, "projects"), { recursive: true })
-  mkdirSync(profileHome, { recursive: true })
+  mkdirSync(join(profileHome, "projects"), { recursive: true })
   previousClaudeDir = process.env.CLAUDE_DIR
   process.env.CLAUDE_DIR = claudeDir
   db = new Database(join(root, "index.db"))
