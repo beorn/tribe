@@ -12,7 +12,16 @@
  * @testonly none
  */
 import { Database } from "bun:sqlite"
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import {
+  appendFileSync,
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -104,6 +113,18 @@ const rootsOf = (...profiles: string[]) => ({
 })
 
 describe("ag profile roots are transcript roots (38420)", () => {
+  test("a search reads what was added to a running transcript before it reads a whole one", async () => {
+    const refresh = () => refreshIndexForQuery(db, { capMs: 10_000, profileRoots: rootsOf() })
+    const running = transcript(join(claudeDir, "projects"), "-hh", "running", "word ".repeat(2_000))
+    await refresh()
+    appendFileSync(running, JSON.stringify({ type: "user", message: { role: "user", content: "added" } }) + "\n")
+    const older = new Date(Date.now() - 60_000)
+    utimesSync(transcript(join(claudeDir, "projects"), "-hh", "whole", "word ".repeat(1_000)), older, older)
+    await refresh()
+    const order = db.prepare("SELECT session_id AS id FROM messages ORDER BY messages.id").all() as { id: string }[]
+    expect(order.map(({ id }) => id)).toEqual(["running", "running", "whole"])
+  })
+
   test("a search leaves out a transcript older than the index window, unless that session is asked for", async () => {
     const old = transcript(join(claudeDir, "projects"), "-hh", "old-session", "from before the window")
     const past = new Date(Date.now() - INDEX_WINDOW_MS - 60_000)

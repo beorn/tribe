@@ -217,7 +217,7 @@ async function refreshClaudeForQuery(
     (dir, at, all) => all.indexOf(dir) === at,
   )
   const walked: QueryRefreshRoot[] = []
-  const candidates: Array<{ file: string; stats: fs.Stats; projectsDir: string }> = []
+  const candidates: Array<{ file: string; stats: fs.Stats; toRead: number }> = []
   for (const root of roots) {
     let readable = false
     let reason: string | undefined
@@ -249,7 +249,8 @@ async function refreshClaudeForQuery(
         const held = known.get(file) ?? known.get(relative)
         if (held && held.m === stats.mtime.getTime() && held.s === stats.size) continue
         entry.newer++
-        candidates.push({ file, stats, projectsDir: root })
+        const before = held?.s ?? 0
+        candidates.push({ file, stats, toRead: stats.size > before ? stats.size - before : stats.size })
       }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
@@ -272,8 +273,8 @@ async function refreshClaudeForQuery(
   // A machine that never ran a seat through ag genuinely has no root: answer from what the index holds, and say so.
   if (!walked.some((entry) => entry.readable)) return receipt({ stoppedBy: "source-missing", roots: walked })
   if (candidates.length === 0) return receipt({ roots: walked })
-  // Oldest first, so the transcripts most likely to be behind the question are the ones a cap still reaches.
-  candidates.sort((a, b) => a.stats.mtimeMs - b.stats.mtimeMs)
+  // Shortest reading first: what was added to running conversations takes milliseconds, one whole file can take the cap.
+  candidates.sort((a, b) => a.toRead - b.toRead)
 
   let lock: ReturnType<typeof acquireIndexWriter>
   try {
