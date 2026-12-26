@@ -23,9 +23,9 @@ process.env.RECALL_DB_PATH = ":memory:"
 
 const { refreshIndexForQuery, reportQueryRefresh } = await import("../../src/history/query-refresh.ts")
 const { claudeProjectDirs, readDeclaredSeats, checkDeclaredSeats } = await import("../../src/history/profile-roots.ts")
-const { initSchema } = await import("../../src/history/db.ts")
+const { initSchema, setIndexMeta } = await import("../../src/history/db.ts")
 const { INDEX_WINDOW_MS, rebuildIndex } = await import("../../src/history/indexer.ts")
-const { leftOutOf, recordLeftOut } = await import("../../src/history/left-out.ts")
+const { leftOutLines, leftOutOf, recordLeftOut } = await import("../../src/history/left-out.ts")
 const { indexRootsReport } = await import("../../src/lib/index-roots-report.ts")
 
 const TOKEN = "hosted_seat_phrase_4b19"
@@ -54,6 +54,8 @@ function transcript(dir: string, project: string, sessionId: string, text: strin
   )
   return file
 }
+
+const born = (n: number) => `0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d7${n}`
 
 const holds = (id: string) =>
   db.run("INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at) VALUES (?, '-hh', ?, ?, ?)", [
@@ -182,7 +184,6 @@ describe("ag profile roots are transcript roots (38420)", () => {
   test("conversations in a folder no list names are counted by the run and named in every answer", async () => {
     const codex = join(root, "profiles", "codex")
     const account = join(codex, "seat@example.org")
-    const born = (n: number) => `0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d7${n}`
     const rollout = (folder: string, id: string, { day = "25", changed = new Date() } = {}) => {
       const at = join(account, folder, "2026", "11", day)
       mkdirSync(at, { recursive: true })
@@ -207,6 +208,9 @@ describe("ag profile roots are transcript roots (38420)", () => {
     symlinkSync(join(account, "hosts"), join(account, "linked"))
     transcript(join(root, "elsewhere"), "chats", born(7), "behind a link")
     symlinkSync(join(root, "elsewhere"), join(account, "moved"))
+    const beside = join(account, "hosts", "dev-9", "chats", "2026", "11", "25", "circle")
+    symlinkSync(beside, beside)
+    symlinkSync(join(account, "circle"), join(account, "circle"))
     rollout("hosts/dev-4/chats", born(8))
     writeFileSync(join(claudeDir, ".recall-ignore"), `**/*${born(8)}.jsonl\n`)
     holds(`agy:${born(9)}`)
@@ -238,9 +242,11 @@ describe("ag profile roots are transcript roots (38420)", () => {
         { folder: "grok", reason: "ag exited 1" },
         { folder: "codex/*/moved", reason: "it leads to a folder nobody looks in" },
         { folder: "codex/*/shut", reason: "EACCES" },
+        { folder: "codex/*/circle", reason: "ELOOP" },
+        { folder: "codex/*/hosts/dev-9/chats", reason: "ELOOP" },
       ]),
     })
-    expect(run.leftOut?.unreadable).toHaveLength(3)
+    expect(run.leftOut?.unreadable).toHaveLength(5)
     const lines = [
       "left out: 3 conversations that aren't in this index: codex/*/hosts/dev-9/chats 2, codex/*/hosts/dev-4/chats 1",
       "left out: grok, not read (ag exited 1)",
@@ -285,14 +291,9 @@ describe("ag profile roots are transcript roots (38420)", () => {
   })
 
   test("a run tells what it leaves out on purpose and what it can't count, an answer stays quiet about both", async () => {
-    const quarantined = transcript(
-      join(claudeDir, "projects"),
-      "-hh",
-      "0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d70",
-      "kept out",
-    )
+    const quarantined = transcript(join(claudeDir, "projects"), "-hh", born(0), "kept out")
     writeFileSync(join(claudeDir, ".recall-ignore"), `${quarantined}\n`)
-    holds("agy:0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d71")
+    holds(`agy:${born(1)}`)
 
     const run = await rebuildIndex(db, { incremental: true, profileRoots: rootsOf(profileHome) })
 
@@ -305,8 +306,29 @@ describe("ag profile roots are transcript roots (38420)", () => {
     expect(leftOutOf(db)).toEqual({})
   })
 
+  test("a conversation with one copy kept out on purpose and one not is missing, whichever copy is read first", async () => {
+    for (const n of [1, 2, 3, 4]) {
+      transcript(claudeDir, `kept-out-${n}`, born(n), "a copy kept out")
+      transcript(claudeDir, `chats-${n}`, born(5 - n), "a copy nobody keeps out")
+    }
+    writeFileSync(join(claudeDir, ".recall-ignore"), "**/kept-out-*/**\n")
+
+    const { leftOut } = await rebuildIndex(db, { incremental: true, profileRoots: { roots: [], failures: [] } })
+
+    expect(leftOut).toMatchObject({ conversations: 4, onPurpose: 0 })
+  })
+
+  test("an index an earlier recall counted in is read without what that one didn't know", () => {
+    const folders = [{ folder: "codex/*/chats", conversations: 2 }]
+    setIndexMeta(db, "left_out", JSON.stringify({ conversations: 2, folders, unreadable: [] }))
+
+    expect(leftOutLines(leftOutOf(db).leftOut!)).toEqual([
+      "left out: 2 conversations that aren't in this index: codex/*/chats 2",
+    ])
+  })
+
   test("without an answer from ag every program is named as not read, and the stock home is still counted", async () => {
-    holds("agy:0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d71")
+    holds(`agy:${born(1)}`)
     const reason = "ag transcript roots did not answer in 5000 ms"
     const profileRoots = { roots: [], failures: [{ provider: "*", reason }] }
     const nothingFound = {
@@ -320,7 +342,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
     await rebuildIndex(db, { incremental: true, profileRoots })
     expect(leftOutOf(db)).toEqual({ leftOut: nothingFound })
 
-    transcript(join(claudeDir, "retired-agents"), "dev-9", "0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d70", "moved away")
+    transcript(join(claudeDir, "retired-agents"), "dev-9", born(0), "moved away")
     await rebuildIndex(db, { incremental: true, profileRoots })
     expect(leftOutOf(db)).toEqual({
       leftOut: {
@@ -333,7 +355,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
 
   test("an old conversation that was only touched isn't called left out when the list says how old it is", async () => {
     vi.stubEnv("RECALL_SKIP_PROVIDER_TRANSCRIPTS", "")
-    const [listed, unlisted] = ["0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d70", "0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d71"] as const
+    const [listed, unlisted] = [born(0), born(1)] as const
     const account = join(root, "profiles", "codex", "seat@example.org")
     const touched = transcript(account, "sessions", listed, "touched today")
     transcript(account, "chats", unlisted, "in no list")
