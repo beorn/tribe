@@ -527,6 +527,17 @@ describe("boundedIdentityVerifier", () => {
     expect(calls).toBe(2)
   })
 
+  it("rechecks unreadable proof on retry, then caches the verified verdict", async () => {
+    let calls = 0
+    const wrapped = boundedIdentityVerifier(
+      stub(async () => (++calls <= 2 ? { result: "unreadable", reason: "store recovering" } : verified)),
+    )
+    for (const result of ["unreadable", "unreadable", "verified", "verified"]) {
+      expect((await wrapped.verify("tok")).result).toBe(result)
+    }
+    expect(calls).toBe(3)
+  })
+
   /** @failure Concurrent calls for one seat each spawn their own probe (28927 pin 3).
    * @level l1 @consumer The daemon dispatcher (one-shot and register verification). */
   it("concurrent calls for one seat share the probe in flight", async () => {
