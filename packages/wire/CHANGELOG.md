@@ -2,10 +2,13 @@
 
 ## Unreleased
 
+## 0.3.1
+
 ### Changed
 
 - Standalone supervisors and their services now use the same Bun options at startup and on reload.
-  If you use Tribe hooks, run `tribe install` once after updating.
+  If you use Tribe hooks, run `tribe install` once after updating. Include
+  `--autostart library` or `--autostart never` if you use one of those modes.
 - **`tribe.health` and `cli_health` compute answer times, open balls and store growth only with `fresh: true`
   (44810).** The default reply leaves out `cadence.response_latency`, `open_balls`, `database` and
   `role_actionable_response`, and names them in `cadence.not_computed`. `cadence.cadence_computed_at` and
