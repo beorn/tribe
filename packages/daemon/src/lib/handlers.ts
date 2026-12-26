@@ -5639,7 +5639,7 @@ function handleDebug(_ctx: TribeContext, _a: ToolArgs, opts: HandlerOpts): ToolR
   const state = opts.getDebugState
     ? opts.getDebugState()
     : {
-        clients: opts.getActiveSessionInfo(),
+        clients: opts.getActiveSessionInfo().map(({ launchId: _id, launchParentPid: _parent, ...client }) => client),
         cursors: [],
       }
   return jsonResult(state)
