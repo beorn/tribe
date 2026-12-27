@@ -314,6 +314,33 @@ describe("planInstall", () => {
     expect(plan.nextSettings.permissions).toEqual({ allow: ["Bash"] })
   })
 
+  test("takes the retired per-prompt line out in every spelling, and leaves the person's own", () => {
+    const line = (command: string) => ({ matcher: "", hooks: [{ type: "command", command }] })
+    const own = [
+      "/usr/local/bin/my-prompt-hook.sh",
+      "/home/me/my-tribe hook prompt",
+      "tribe hook prompts",
+      "tribe hook prompt && /usr/local/bin/count-prompts.sh",
+    ]
+    const retired = [
+      `${env.bunPath} ${env.tribeCliPath} hook prompt`,
+      `${env.bunPath} "${env.tribeCliPath}" hook prompt --vault-db /gone/index.db`,
+      "/old/bun /old/tribe-cli.ts hook prompt",
+      "tribe hook prompt",
+      "sh -c 'tribe hook prompt'",
+    ]
+    writeJson(env.claudeSettingsPath, { hooks: { UserPromptSubmit: [...retired, ...own].map(line) } })
+
+    const plan = planInstall(env)
+    applyInstall(plan)
+
+    expect(formatInstallPlan(plan, true)).toContain(`[ rm ] UserPromptSubmit: ${retired[0]}`)
+    expect(formatInstallPlan(plan, true).match(/\[keep\].*/gu)).toEqual([`[keep] UserPromptSubmit: ${own[3]}`])
+    const written = JSON.parse(readFileSync(env.claudeSettingsPath, "utf-8")) as { hooks: Record<string, unknown> }
+    expect(written.hooks.UserPromptSubmit).toEqual(own.map(line))
+    expect(planInstall(env).hooks.map((h) => h.action)).toEqual([...TRIBE_HOOK_EVENTS.map(() => "unchanged"), "keep"])
+  })
+
   test("refuses malformed settings.json instead of planning an overwrite", () => {
     mkdirSync(resolve(env.claudeSettingsPath, ".."), { recursive: true })
     writeFileSync(env.claudeSettingsPath, "{ not json", "utf-8")

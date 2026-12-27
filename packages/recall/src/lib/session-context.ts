@@ -96,7 +96,7 @@ export function getCurrentSessionContext(opts: BuildSessionContextOptions = {}):
  *
  * Detection priority (best → fallback):
  *   1. Explicit override (tests) / CLAUDE_SESSION_ID env var
- *   2. Sentinel file written by the UserPromptSubmit hook, keyed by the
+ *   2. Sentinel file written by the SessionStart hook, keyed by the
  *      ancestor claude PID — deterministic even with parallel Claude sessions
  *   3. Cross-root discovery — the freshest cwd-matching transcript across
  *      Claude + Codex + ag-profile roots (handles Codex/ag seats the old
@@ -400,7 +400,7 @@ interface SessionSentinelRead {
 }
 
 /**
- * Read the sentinel written by the UserPromptSubmit hook. Walks up the
+ * Read the sentinel written by the SessionStart hook. Walks up the
  * process tree to find the ancestor `claude` process, then reads
  * `<home>/.claude/bearly-sessions/pid-<pid>.json`.
  *
@@ -418,8 +418,7 @@ function readSessionSentinel(home: string): SessionSentinelRead | null {
       const raw = fs.readFileSync(file, "utf8")
       const parsed = JSON.parse(raw) as SessionSentinelRead
       if (!parsed.sessionId) continue
-      // Stale sentinel check: hook may not have run recently if the session
-      // is idle. 2h is generous for "still the active session".
+      // Written once, at session start: two hours later its process number may be another program's.
       if (Date.now() - parsed.ts > 2 * 60 * 60 * 1000) continue
       return parsed
     } catch {

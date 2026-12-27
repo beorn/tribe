@@ -35,18 +35,12 @@
  *
  * Bound and fields (29681, @cto ruling centralized-logging-fates-2026-10-16):
  *
- *   This file is a RECORD, not a log: `packages/daemon/src/lib/hook-latency-reader.ts`
- *   reads it back, and its parser takes only `recall:hook:prompt` rows, using
- *   `ts`, `pid`, `msg` and the props it needs. So the writer keeps the live
+ *   The writer keeps the live
  *   file plus one previous segment, at most 64 MiB together — it rotates at
  *   32 MiB into `<path>.1`, which the next rotation replaces — and writes only
  *   the fields a reader uses. `producer` (one constant, and the file's own path
  *   already names the writer) and `level` (which nothing reads) are gone: they
  *   were about an eighth of every row when the bound landed.
- *
- *   The reader is the other half of that contract and reads BOTH segments, the
- *   previous one first, so a rotation landing inside its hour cannot hide the
- *   side of the window it moved.
  *
  *   Every writer of this record is a separate hook process. Until 29681 two of
  *   them could each approve a row that fit alone while neither saw the other's:
@@ -74,9 +68,7 @@ import { addWriter, createFileWriter, createLogger, type Event } from "loggily"
 
 /**
  * Bytes of live record before it rotates into the previous segment. Two segments is the ruling's ceiling of 64 MiB,
- * and at the record's measured growth (~4 KiB/min) one segment spans days, so a cut is rare and the previous segment
- * is history a reader only needs at the seam. The reader reads both segments anyway: `hook-latency-reader.ts` reads
- * the previous one alongside the live one, so a rotation never hides a window that straddles it.
+ * and at the record's measured growth (~4 KiB/min) one segment spans days, so a cut is rare.
  */
 const RECORD_SEGMENT_MAX_BYTES = 32 * 1024 * 1024
 
@@ -90,12 +82,8 @@ export function injectionRecordLockPath(path: string): string {
 
 /**
  * The one previous segment. The next rotation replaces it, so there is never a `.2`.
- *
- * Exported because the seam has exactly one spelling and the READER is the other half of it: the daemon's
- * `packages/daemon/src/lib/hook-latency-reader.ts` reads the previous segment with the live one, so it imports this
- * suffix rather than spelling ".1" a second time. Two packages, one rotation contract.
  */
-export const RECORD_PREVIOUS_SEGMENT_SUFFIX = ".1"
+const RECORD_PREVIOUS_SEGMENT_SUFFIX = ".1"
 
 /**
  * What the live segment at `path` is right now: its size and the inode it is, absent, or unmeasurable.

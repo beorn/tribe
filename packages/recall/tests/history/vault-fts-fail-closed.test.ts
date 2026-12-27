@@ -467,6 +467,15 @@ describe("vault-fts fail-closed guards", () => {
     }
   })
 
+  test("an @ref, a path and a kebab-case name stay one word, without the dots and slashes at a word's edge", async () => {
+    const { terms } = await searchVault(
+      "Look at @dev/7, docs/a.md. Then silvery-list!\n(Jev) ./tools/run.sh v1.2.3...",
+      5,
+      null,
+    )
+    expect(terms).toEqual(["Look", "@dev/7", "docs/a.md", "silvery-list", "Jev", "tools/run.sh", "v1.2.3"])
+  })
+
   test("NO DISCOVERY: a vault database up the cwd is never opened when nothing is bound (25149)", async () => {
     const vaultRoot = mkdtempSync(join(tmpdir(), "tribe-vault-guard-nodiscovery-"))
     mkdirSync(join(vaultRoot, ".km2"))

@@ -1878,7 +1878,7 @@ export interface ProjectKeyMove {
  * nothing is deleted or overwritten, since the index may hold the only copy of a note whose file is gone. Issues and
  * instruction files keep no read mark, so that the next pass reads them from the main checkout.
  */
-export function moveRowsToProjectKeys(db: Database): ProjectKeyMove {
+function moveRowsToProjectKeys(db: Database): ProjectKeyMove {
   const result: ProjectKeyMove = { moved: 0, withoutProject: 0, taken: 0 }
   const keysOf = db.prepare("SELECT id, source_id FROM content WHERE content_type = ?")
   const projectOf = db.prepare("SELECT project_path FROM content WHERE id = ?")

@@ -11,9 +11,7 @@
  *
  * Hard rule: none of this may ever block a Claude Code hook. This check's
  * own budget is ~300ms (`budgetMs`); probe failures and spawn failures are
- * swallowed with a single stderr line, and the hook proceeds to its library
- * fallback. It is not the prompt hook's budget, which is its recall's
- * (tribe-recall history/recall-budget.ts, @ag/tribe/25071 row 2).
+ * swallowed with a single stderr line, and the hook proceeds.
  *
  * The tribe daemon hosts both coordination and memory RPC surfaces.
  */

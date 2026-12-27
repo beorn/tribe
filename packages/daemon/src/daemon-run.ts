@@ -15,7 +15,6 @@ import type { TribeAutostart } from "./lib/autostart-config.ts"
 import { githubPlugin } from "./lib/github-plugin.ts"
 import { healthMonitorPlugin } from "./lib/health-monitor-plugin.ts"
 import { accountlyPlugin } from "./lib/accountly-plugin.ts"
-import { hookLatencyPlugin } from "./lib/hook-latency-plugin.ts"
 import { ahpHostPlugins } from "./lib/ahp-host/index.ts"
 import { seatLane } from "./lib/ahp-host/seat-lane.ts"
 import { ahpHostStateDir, hasHostState } from "tribe-wire/lib/ahp-host-join"
@@ -59,7 +58,13 @@ import { sanitizeDaemonProcessEnvironment } from "../../wire/src/daemon-environm
 // ---------------------------------------------------------------------------
 
 if (process.argv[2] === "hook") {
-  const HOOK_EVENTS = ["session-start", "prompt", "session-end", "pre-compact"] as const
+  const HOOK_EVENTS = ["session-start", "session-end", "pre-compact"] as const
+  if (process.argv[3] === "prompt") {
+    const { answerRetiredHook } = await import("./lib/hook-dispatch.ts")
+    await answerRetiredHook()
+    await drainOutput()
+    process.exit(0)
+  }
   const event = process.argv[3] as (typeof HOOK_EVENTS)[number] | undefined
   if (!event || !HOOK_EVENTS.includes(event)) {
     process.stderr.write(`tribe-daemon hook: unknown event "${event ?? ""}" (expected ${HOOK_EVENTS.join("|")})\n`)
@@ -69,8 +74,8 @@ if (process.argv[2] === "hook") {
   const { dispatchHook, parseHookArgs } = await import("./lib/hook-dispatch.ts")
   const hookArgs = parseHookArgs(process.argv.slice(4))
   if ("error" in hookArgs) {
-    // Exit 1, not 2: Claude Code reads a UserPromptSubmit exit 2 as "block this prompt", and a bad hook line must
-    // be loud without stopping every prompt a seat types. The stderr line names the fault.
+    // Exit 1, not 2: Claude Code reads an exit 2 as "block this", and a bad hook line must be loud without stopping
+    // anything. The stderr line names the fault.
     process.stderr.write(`tribe-daemon hook ${event}: ${hookArgs.error}\n`)
     await drainOutput()
     process.exit(1)
@@ -355,7 +360,6 @@ const tribe = withRuntime<typeof withSignalsShape>({
         githubPlugin,
         healthMonitorPlugin,
         accountlyPlugin,
-        hookLatencyPlugin,
         ...ahpHostPlugins({
           lane: (team) => seatLane({ dir: team.dir, log: seatLog, localAgentId: team.localAgentId }),
           socket: partialShape.config.socketPath,

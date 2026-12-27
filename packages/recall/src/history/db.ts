@@ -40,7 +40,7 @@ export function getSnapshotPath(): string | null {
 }
 
 /** How long a statement waits for another connection's SQLite write lock before failing "database is locked". */
-export const DB_BUSY_TIMEOUT_MS = 5000
+const DB_BUSY_TIMEOUT_MS = 5000
 
 function currentDbPath(): string {
   return process.env.RECALL_DB_PATH?.trim() || DB_PATH

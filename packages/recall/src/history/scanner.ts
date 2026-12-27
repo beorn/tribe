@@ -1,12 +1,11 @@
 /**
- * scanner.ts - Session file scanning, hook handling, and diagnostics
+ * scanner.ts - Session file scanning and diagnostics
  *
- * Reads session JSONL files, parses messages, manages hook dedup state,
+ * Reads session JSONL files, parses messages,
  * and runs memory system diagnostics/benchmarks.
  */
 
 import * as fs from "fs"
-import * as os from "os"
 import * as path from "path"
 import {
   getDb,
@@ -24,12 +23,8 @@ import { hideKeys } from "../lib/keys.ts"
 import { log, THIRTY_DAYS_MS } from "./recall-shared.ts"
 import { describeFreshness, judgeIndexFreshness, type IndexFreshness } from "../lib/staleness.ts"
 import type { RecallSearchResult } from "./recall-shared.ts"
-import { runInjectDelta, createTmpfileSeenStore, timeStep, type RunInjectDeltaResult } from "../lib/inject-core.ts"
 import { recall, parseTimeToMs } from "./search.ts"
-import { getVaultDbPath } from "./vault-fts.ts"
 import { SYNTHESIS_PROMPT, raceLlmModels, formatResultsForLlm, type LlmRaceModelResult } from "./synthesize.ts"
-import { CLAUDE_SESSION_ID_ENV } from "tribe-wire/lib/session-identity-env"
-import type { DeadlineRecall } from "../lib/recall-deadline.ts"
 
 // ============================================================================
 // Transcript extraction
@@ -86,73 +81,6 @@ export function extractTranscriptMessages(transcriptPath: string): string | null
 }
 
 // ============================================================================
-// Hook subcommand: search + return additionalContext JSON
-// ============================================================================
-
-export interface HookResult {
-  skipped: boolean
-  reason?: import("../lib/prompt-filter.ts").InjectSkipReason
-  /** Each step skipped rather than waited on, and why (@ag/tribe/25071). Absent when nothing was skipped. */
-  skippedSteps?: Record<string, string>
-  /** Why nothing was injected after a search, and what was searched in how long (29480). */
-  emptyReason?: Extract<import("../lib/prompt-filter.ts").InjectSkipReason, "no_results" | "all_seen" | "low_quality">
-  searched?: string
-  /** How the vault was searched, when it was: the hook's log row carries it (29487). */
-  vaultQuery?: import("./vault-fts.ts").VaultQuery
-  hookOutput?: {
-    hookSpecificOutput: {
-      hookEventName: "UserPromptSubmit"
-      additionalContext: string
-    }
-  }
-}
-
-/**
- * Run recall for a hook context: search + synthesize, return hook-formatted output.
- * Returns { skipped: true } for trivial prompts, { hookOutput } for results.
- * Throws on actual errors (fail loud).
- */
-export async function hookRecall(
-  prompt: string,
-  opts: { steps?: Record<string, number>; recall?: typeof recall | DeadlineRecall } = {},
-): Promise<HookResult> {
-  const claudeSessionId = process.env[CLAUDE_SESSION_ID_ENV]
-  const seenFile = claudeSessionId ? path.join(os.tmpdir(), `recall-hook-seen-${claudeSessionId}.json`) : null
-  const store = timeStep(opts.steps, "seen_store", () => createTmpfileSeenStore(seenFile))
-  const core = await runInjectDelta(prompt, store, {
-    steps: opts.steps,
-    // The hook line's --vault-db, resolved here at the hook's boundary and handed to every recall call: its recall
-    // runs in a Worker the binding never reached (@cto 456e6e77).
-    vaultDb: getVaultDbPath(),
-    ...(opts.recall === undefined
-      ? {}
-      : {
-          deps: {
-            recall: opts.recall,
-            ...("deriveVaultAnchor" in opts.recall ? { deriveVaultAnchor: opts.recall.deriveVaultAnchor } : {}),
-          },
-        }),
-  })
-  return hookResultFromCore(core)
-}
-
-/** The hook's result from one injection decision, carrying what its own log row says about it (29480). */
-export function hookResultFromCore(core: RunInjectDeltaResult): HookResult {
-  const skipped = core.skippedSteps ? { skippedSteps: core.skippedSteps } : {}
-  if (core.skipped) return { skipped: true, reason: core.reason, ...skipped }
-  return {
-    skipped: false,
-    ...skipped,
-    ...(core.emptyRecallReason === undefined ? {} : { emptyReason: core.emptyRecallReason }),
-    ...(core.searched === undefined ? {} : { searched: core.searched }),
-    ...(core.vaultQuery === undefined ? {} : { vaultQuery: core.vaultQuery }),
-    hookOutput: {
-      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: core.additionalContext },
-    },
-  }
-}
-
-// ============================================================================
 // Review / Diagnostics
 // ============================================================================
 
@@ -184,9 +112,7 @@ export interface ReviewResult {
     blockedRebuild?: BlockedRebuildInfo | null
   }
   hookConfig: {
-    userPromptSubmitConfigured: boolean
     sessionEndConfigured: boolean
-    recallHookConfigured: boolean
     rememberHookConfigured: boolean
     sessionMemoryFiles: number
     /**
@@ -688,7 +614,6 @@ function percentile(sorted: number[], pct: number): number {
 export function checkHookConfig(projectRoot: string, recommendations: string[]): ReviewResult["hookConfig"] {
   const settingsPath = path.join(projectRoot, ".claude", "settings.json")
   const localConfigPresent = fs.existsSync(settingsPath)
-  let userPromptSubmitConfigured = false
   let sessionEndConfigured = false
 
   try {
@@ -696,10 +621,7 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
     const settings = JSON.parse(raw) as {
       hooks?: Record<string, unknown[]>
     }
-    if (settings.hooks) {
-      userPromptSubmitConfigured = "UserPromptSubmit" in settings.hooks
-      sessionEndConfigured = "SessionEnd" in settings.hooks
-    }
+    if (settings.hooks) sessionEndConfigured = "SessionEnd" in settings.hooks
   } catch {
     // Distinguish "no local config at this root" (the clean/temp-root shape —
     // unknown, not absent: profile hooks may live elsewhere) from a present but
@@ -714,15 +636,11 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
 
   // Only flag "not configured" when there IS a local config to judge against —
   // otherwise the booleans are unknown-not-absent (see localConfigPresent).
-  if (localConfigPresent && !userPromptSubmitConfigured) {
-    recommendations.push("UserPromptSubmit hook not configured — auto-recall is disabled")
-  }
   if (localConfigPresent && !sessionEndConfigured) {
     recommendations.push("SessionEnd hook not configured — session lessons won't be saved")
   }
 
   // Check hook commands point to recall.ts
-  let recallHookConfigured = false
   let rememberHookConfigured = false
   try {
     const raw = fs.readFileSync(settingsPath, "utf8")
@@ -730,11 +648,6 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
       hooks?: Record<string, { hooks?: { command?: string }[] }[]>
     }
     const hookEntries = settings.hooks ?? {}
-    for (const entry of hookEntries.UserPromptSubmit ?? []) {
-      for (const h of entry.hooks ?? []) {
-        if (h.command?.includes("recall.ts hook")) recallHookConfigured = true
-      }
-    }
     for (const entry of hookEntries.SessionEnd ?? []) {
       for (const h of entry.hooks ?? []) {
         if (h.command?.includes("recall.ts remember")) rememberHookConfigured = true
@@ -745,8 +658,8 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
   }
 
   // Also check shell-based hooks (e.g., .claude/hooks/session-start.sh)
-  // that run recall.ts index/summarize as an alternative to JSON hooks
-  if (!recallHookConfigured || !rememberHookConfigured) {
+  // that run recall.ts summarize as an alternative to JSON hooks
+  if (!rememberHookConfigured) {
     const hooksDir = path.join(projectRoot, ".claude", "hooks")
     try {
       if (fs.existsSync(hooksDir)) {
@@ -754,7 +667,6 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
           const hookPath = path.join(hooksDir, entry)
           try {
             const content = fs.readFileSync(hookPath, "utf8")
-            if (content.includes("recall.ts index")) recallHookConfigured = true
             if (content.includes("recall.ts summarize")) rememberHookConfigured = true
           } catch {
             // Skip unreadable files
@@ -766,9 +678,6 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
     }
   }
 
-  if (userPromptSubmitConfigured && !recallHookConfigured) {
-    recommendations.push("UserPromptSubmit hook exists but doesn't call recall.ts hook")
-  }
   // NOT a defect, and NOT a recommendation: `cmdRemember` is manual-only BY DESIGN.
   // `dispatchHook` deliberately never calls it (c954ecba4, 2026-07-17) because it runs
   // an untimed LLM call, a git spawn, and retro-bead creation with NO per-day lock —
@@ -815,9 +724,7 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
   }
 
   return {
-    userPromptSubmitConfigured,
     sessionEndConfigured,
-    recallHookConfigured,
     rememberHookConfigured,
     sessionMemoryFiles,
     localConfigPresent,
