@@ -1954,11 +1954,11 @@ say({ kind: "done", discovered: files.length, canonical: files.length, sessions:
       initSchema(queryDb)
       now({ cut: 60_000_000 }, 2)
       await rebuildIndex(queryDb, { incremental: true, agBin: ag })
-      now({ cut: 1_000 }, 1, { cut: 60_000_001 })
+      now({ cut: 1_000, back: 1_000 }, 1, { cut: 60_000_001, back: 60_000_001 })
       await refreshIndexForQuery(queryDb, { agBin: ag, capMs: 20_000, profileRoots: { roots: [], failures: [] } })
-      expect(read()).toBe("")
+      expect(read(), "also of a conversation the index doesn't hold").toBe("")
       await rebuildIndex(queryDb, { incremental: true, agBin: ag, rereadLongAfterMs: 86_400_000 })
-      expect(read()).toBe("whole-cut cut")
+      expect(read()).toBe("whole-cut cut whole-back back")
     })
 
     test("session growth updates message count and ingests new messages", async () => {

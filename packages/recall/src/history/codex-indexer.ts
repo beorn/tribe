@@ -148,7 +148,7 @@ export interface CodexIndexOptions {
   /**
    * Read a long transcript that only grew whole again when its version in the index was written longer ago than this.
    * One that got shorter, was ever rewritten or could not be read last time never waits: its words may be gone from the file later.
-   * Infinity leaves every long one the index already holds to another run.
+   * Infinity leaves every long one the index already holds, and every long whole copy laid aside, to another run.
    */
   rereadLongAfterMs?: number
   onProgress?: (progress: { sessionsProcessed: number; messagesIndexed: number; currentSession?: string }) => void
@@ -160,8 +160,9 @@ function leavesLongOneForLater(
   wholeCopies: TranscriptCatalogSession["copies"],
   rereadLongAfterMs: number | undefined,
 ): boolean {
-  const longest = Math.max(sizeBytes, ...wholeCopies.map((copy) => copy.sizeBytes))
-  if (rereadLongAfterMs === undefined || longest <= LONG_TRANSCRIPT_BYTES) return false
+  const longCopy = wholeCopies.some((copy) => copy.sizeBytes > LONG_TRANSCRIPT_BYTES)
+  if (rereadLongAfterMs === undefined || (!longCopy && sizeBytes <= LONG_TRANSCRIPT_BYTES)) return false
+  if (longCopy && rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
   if (stored?.status !== "complete" && stored?.status !== "incomplete-tail") return false
   if (rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
   const everRewritten = stored.tail_fingerprint != null
