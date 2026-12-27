@@ -12,7 +12,6 @@ import {
   getSessionContext,
   type MessageSearchOptions,
   type ContentSearchOptions,
-  type HookMessageSearch,
 } from "./db.ts"
 import type { ContentType } from "./types.ts"
 import { synthesizeResults } from "./synthesize.ts"
@@ -39,7 +38,6 @@ import type {
   IndexProvenanceDetail,
   IndexProvenance,
   RecallOptions,
-  RecallPhase,
   RecallResult,
   RecallSearchResult,
   RecallSkip,
@@ -54,16 +52,7 @@ import type { VaultSemanticReceipt, VaultSemanticSpans } from "./vault-semantic.
 
 // Re-export shared items so existing internal imports continue to work
 export { setRecallLogging, log, ONE_HOUR_MS, ONE_DAY_MS, THIRTY_DAYS_MS } from "./recall-shared.ts"
-export type {
-  HookSearchSummary,
-  IndexProvenance,
-  RecallOptions,
-  RecallPhase,
-  RecallResult,
-  RecallSearchResult,
-  RecallSkip,
-  SearchMode,
-} from "./recall-shared.ts"
+export type { IndexProvenance, RecallOptions, RecallResult, RecallSearchResult, RecallSkip } from "./recall-shared.ts"
 import { CLAUDE_SESSION_ID_ENV } from "tribe-wire/lib/session-identity-env"
 
 // ============================================================================
@@ -477,8 +466,7 @@ export async function retrieveCandidatesYielding(
 
 /**
  * 37777 (@cto a78c4127): every CLI read path answers from the transcript index, so every one of them refreshes it
- * first. `--no-refresh` opts a caller out, and hook mode is the caller that must keep its own wall — it answers a tool
- * prompt, not a person waiting on a search.
+ * first. `--no-refresh` opts a caller out.
  */
 export async function refreshIndexBeforeRead(
   options: { refresh?: boolean; projectRoot?: string; session?: string },
@@ -514,7 +502,6 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     snippetTokens = 200,
     projectFilter,
     excludeCurrentSession = false,
-    mode = "exact",
   } = options
   let provenance: IndexProvenance = options.provenance ?? "unknown"
   const currentSessionId =
@@ -522,19 +509,10 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
 
   const startTime = Date.now()
   const sinceLabel = since ?? "30d"
-  log(
-    `search query="${query.slice(0, 80)}" limit=${limit} since=${sinceLabel} raw=${raw} timeout=${timeout}ms mode=${mode}`,
-  )
+  log(`search query="${query.slice(0, 80)}" limit=${limit} since=${sinceLabel} raw=${raw} timeout=${timeout}ms`)
 
-  // Hook mode (@ag/tribe/25071 row 2): the window's matches ranked under a cap instead of every match, no counts, and
-  // neither the project content nor the synonym variants (@ag/recall/three-dark-search-paths Phase 3).
-  const hook = mode === "hook"
-  // A query's synonym expansion rides the one MATCH each lexical leg runs (@ag/recall/29622); hook mode expands
-  // nothing, and a phase-limited run expands nothing either, as before (Phase 3).
-  const queryVariants = hook || options.phases !== undefined ? null : expandQueryVariants(query)
-  const foldedVariants = queryVariants?.slice(0, 4)
-  // A phase outside `options.phases` is neither run nor timed; absent, every phase runs (Phase 3, @cto 7f55e4f2).
-  const runs = (name: RecallPhase): boolean => options.phases === undefined || options.phases.includes(name)
+  // A query's synonym expansion rides the one MATCH each lexical leg runs (@ag/recall/29622).
+  const foldedVariants = expandQueryVariants(query)?.slice(0, 4)
   const skipped: RecallSkip[] = []
   const phases: Record<string, number> = {}
   const phase = async <T>(name: string, run: () => Promise<T> | T): Promise<T> => {
@@ -545,7 +523,6 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       phases[name] = (phases[name] ?? 0) + performance.now() - began
     }
   }
-  let hookSearch: HookMessageSearch | undefined
   let vaultQuery: VaultQuery | undefined
   let vaultSemantic: VaultSemanticReceipt | undefined
   // A query's own refresh can bring the index current after the caller judged it; the result carries the later
@@ -553,19 +530,8 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
   let refreshedDetail: IndexProvenanceDetail | undefined
   /** The claude roots the refresh walked, kept so a zero-hit answer can name what it searched. */
   let refreshedRoots: QueryRefreshRoot[] | undefined
-  const said = (): Pick<
-    RecallResult,
-    "hookSearch" | "skipped" | "vaultQuery" | "vaultSemantic" | "provenanceDetail"
-  > => ({
+  const said = (): Pick<RecallResult, "skipped" | "vaultQuery" | "vaultSemantic" | "provenanceDetail"> => ({
     ...(refreshedDetail === undefined ? {} : { provenanceDetail: refreshedDetail }),
-    ...(hookSearch === undefined
-      ? {}
-      : {
-          hookSearch: {
-            candidateLimit: hookSearch.candidateLimit,
-            survivors: hookSearch.survivors,
-          },
-        }),
     ...(skipped.length === 0 ? {} : { skipped }),
     ...(vaultQuery === undefined ? {} : { vaultQuery }),
     ...(vaultSemantic === undefined ? {} : { vaultSemantic }),
@@ -576,32 +542,30 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
   try {
     // 37777 (@cto a78c4127): the scheduled pass runs every 4 h, so a query can answer from an index older than its
     // own session. Read the queried roots' newer transcripts first — in the foreground, capped — and let the receipt
-    // say loudly what the cap left unread. Hook mode keeps its wall: it answers a tool prompt, not a person.
-    if (!hook) {
-      const receipt = await refreshIndexBeforeRead({ refresh: options.refresh, projectRoot: projectFilter }, db)
-      refreshedRoots = receipt?.roots
-      // Judge the scheduled watermark while this connection is still open.
-      if (receipt !== undefined) {
-        // The receipt's own scope rides wherever the verdict rides, so a JSON consumer sees exactly what stderr said
-        // (@cto 2026-12-03). A capped pass keeps the pre-read verdict — it must not claim completeness — but still
-        // names the scope that stopped it short.
-        const scope = refreshScope(receipt)
-        if (receipt.stoppedBy === undefined && projectFilter === undefined) {
-          const judged = judgeIndexFreshness(getIndexMeta(db, "last_rebuild") ?? null)
-          // #40868: a pass that named unreadable providers cannot claim a complete answer, even when the index age
-          // is inside its window; the receipt's gap lowers the verdict the caller prints and exits on.
-          const lowered = provenanceForRefreshCoverage(judged.provenance, scope)
+    // say loudly what the cap left unread.
+    const receipt = await refreshIndexBeforeRead({ refresh: options.refresh, projectRoot: projectFilter }, db)
+    refreshedRoots = receipt?.roots
+    // Judge the scheduled watermark while this connection is still open.
+    if (receipt !== undefined) {
+      // The receipt's own scope rides wherever the verdict rides, so a JSON consumer sees exactly what stderr said
+      // (@cto 2026-12-03). A capped pass keeps the pre-read verdict — it must not claim completeness — but still
+      // names the scope that stopped it short.
+      const scope = refreshScope(receipt)
+      if (receipt.stoppedBy === undefined && projectFilter === undefined) {
+        const judged = judgeIndexFreshness(getIndexMeta(db, "last_rebuild") ?? null)
+        // #40868: a pass that named unreadable providers cannot claim a complete answer, even when the index age
+        // is inside its window; the receipt's gap lowers the verdict the caller prints and exits on.
+        const lowered = provenanceForRefreshCoverage(judged.provenance, scope)
+        provenance = lowered
+        refreshedDetail = { ...judged, ...leftOutOf(db), provenance: lowered, refresh: scope }
+      } else if (options.provenanceDetail !== undefined) {
+        const prior = options.provenanceDetail
+        if (prior.provenance === "snapshot") {
+          refreshedDetail = { ...prior, refresh: scope }
+        } else {
+          const lowered = provenanceForRefreshCoverage(prior.provenance, scope)
           provenance = lowered
-          refreshedDetail = { ...judged, ...leftOutOf(db), provenance: lowered, refresh: scope }
-        } else if (options.provenanceDetail !== undefined) {
-          const prior = options.provenanceDetail
-          if (prior.provenance === "snapshot") {
-            refreshedDetail = { ...prior, refresh: scope }
-          } else {
-            const lowered = provenanceForRefreshCoverage(prior.provenance, scope)
-            provenance = lowered
-            refreshedDetail = { ...prior, provenance: lowered, refresh: scope }
-          }
+          refreshedDetail = { ...prior, provenance: lowered, refresh: scope }
         }
       }
     }
@@ -612,27 +576,23 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       untilTime,
       projectFilter,
       snippetTokens,
-      mode,
       ...(foldedVariants ? { variants: foldedVariants } : {}),
     }
 
-    // Project knowledge is searched by normal mode. The hook's vault phase
-    // answers for beads and docs inside its wall.
     const projectContentOpts: ContentSearchOptions = {
       limit: limit * 2,
       untilTime,
       projectFilter,
       snippetTokens,
       types: ["bead", "session_memory", "project_memory", "doc", "claude_md", "llm_research"] as ContentType[],
-      mode,
       ...(foldedVariants ? { variants: foldedVariants } : {}),
     }
     const vaultDb = options.vaultDb ?? null
-    // The vault semantic leg (@ag/recall/three-dark-search-paths slice 3): opt-in, never in hook mode. Its module
+    // The vault semantic leg (@ag/recall/three-dark-search-paths slice 3): opt-in. Its module
     // (no qmd store, no model) is loaded and its one query embedding is started here, before the synchronous lexical
     // work (CTO 0edff0e3 fix 1); its cap is armed after that work (r2 change 1). A module that fails to load degrades
     // the leg like any other failure, keeping the lexical hits (r2 change 2).
-    const semanticWanted = options.vaultSemantic === true && !hook && vaultDb !== null && runs("vault")
+    const semanticWanted = options.vaultSemantic === true && vaultDb !== null
     let semantic:
       | {
           ok: true
@@ -670,9 +630,9 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     const candidateRequest: CandidateRequest = {
       db,
       query,
-      ...(runs("messages") ? { messages: messageOpts } : {}),
-      ...(!hook && options.phases === undefined ? { projectContent: projectContentOpts } : {}),
-      ...(runs("vault") ? { vault: { limit: limit * 2, dbPath: vaultDb } } : {}),
+      messages: messageOpts,
+      projectContent: projectContentOpts,
+      vault: { limit: limit * 2, dbPath: vaultDb },
       measure: phase,
     }
     // While the leg's query embedding is started, the lexical reads yield an event-loop turn before each, so the model
@@ -691,24 +651,13 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     for (const legSkip of contentLegSkips ?? []) skipped.push(legSkip)
     let vaultMatches = vault?.matches ?? []
     const msgMs = phases.messages ?? 0
-    hookSearch = messageResults.hook
-    if (hookSearch?.capped) skipped.push(hookSearch.capped)
-    else if (messageResults.capped) skipped.push(messageResults.capped)
-    if (!runs("messages")) {
-      log(`FTS5 messages: not run (phases ${String(options.phases?.join(","))})`)
-    } else if (hookSearch) {
-      log(
-        `FTS5 messages: total: not counted (hook mode), ${messageResults.results.length} returned (${msgMs}ms) ` +
-          `[window matches ranked ${hookSearch.survivors}, cap ${hookSearch.candidateLimit}]`,
-      )
-    } else {
-      const bounded = (messageResults as { countedBounded?: boolean }).countedBounded === true
-      log(
-        `FTS5 messages: ${bounded ? `more than ${String(messageResults.total)}` : String(messageResults.total)} total ` +
-          `(raw, before null-uuid copy collapse)${bounded ? ", bounded by the candidate cap" : ""}, ` +
-          `${messageResults.results.length} returned (${msgMs}ms)`,
-      )
-    }
+    if (messageResults.capped) skipped.push(messageResults.capped)
+    const bounded = (messageResults as { countedBounded?: boolean }).countedBounded === true
+    log(
+      `FTS5 messages: ${bounded ? `more than ${String(messageResults.total)}` : String(messageResults.total)} total ` +
+        `(raw, before null-uuid copy collapse)${bounded ? ", bounded by the candidate cap" : ""}, ` +
+        `${messageResults.results.length} returned (${msgMs}ms)`,
+    )
 
     // Vault FTS — opt-in: searches the km2 dataset index (index.db) the call names (options.vaultDb, its only binding:
     // @cto 456e6e77). Beads, design docs, CLAUDE.md, and hub/* docs are higher signal than
@@ -724,7 +673,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     }
 
     // Synonym expansion is folded into the one MATCH each lexical leg already runs, so a query costs the same
-    // single pass with or without variants (@ag/recall/29622, @cto 2026-11-30). Hook mode expands nothing.
+    // single pass with or without variants (@ag/recall/29622, @cto 2026-11-30).
     if (foldedVariants) {
       log(`query expansion: "${query}" → ${String(foldedVariants.length)} variants folded into one MATCH`)
     }
@@ -820,12 +769,10 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
     }
 
     // Title enrichment follows the lexical and synonym reads, as before.
-    const sessionTitles = (await retrieveCandidates({ db, query: "", titles: runs("titles"), measure: phase })).titles
+    const sessionTitles = (await retrieveCandidates({ db, query: "", titles: true, measure: phase })).titles
 
     // Search current (live) session — not yet indexed.
-    // Skipped when excludeCurrentSession is set (the inject path uses this to
-    // break the autocatalytic loop where current-session transcript fragments
-    // get re-emitted as if they were prior memory).
+    // Skipped when excludeCurrentSession is set.
     const liveStart = Date.now()
     const liveResults = await phase("live_session", () =>
       excludeCurrentSession ? [] : searchLiveSession(query, limit),
@@ -882,8 +829,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       })
     }
 
-    // Vault matches — typed as "vault" so the inject path can render a
-    // pointer (path + title + snippet) instead of a transcript fragment.
+    // Vault matches — typed as "vault".
     // sessionId here is the node fs_path so dedup-by-session works naturally
     // and titles are vault-relative paths.
     for (const v of vaultMatches) {
@@ -947,7 +893,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       // A zero-hit answer says what it searched: every claude root this pass walked, and every one it could not read
       // (@cto 96afab5d). Silence here would read as "nothing exists", which is the bug this row was filed for.
       const roots = refreshedRoots
-      if (!hook && roots !== undefined && roots.length > 0) {
+      if (roots !== undefined && roots.length > 0) {
         process.stderr.write(
           `[recall] searched claude roots: ${roots
             .map((entry) => (entry.readable ? entry.root : `${entry.root} [${entry.reason ?? "unreadable"}]`))

@@ -154,32 +154,16 @@ export interface RecallOptions {
    */
   provenanceDetail?: IndexProvenanceDetail
   /**
-   * "exact" (the default, and the CLI's) ranks every match and counts totals. "hook" ranks the time window's matches,
-   * at most HOOK_CANDIDATE_LIMIT of them with a loud cap line, inside the prompt hook's budget and counts nothing
-   * (@ag/tribe/25071 row 2); see recall-budget.ts.
-   */
-  mode?: SearchMode
-  /**
-   * The search phases this call runs; absent, every one runs. A phase outside the list is neither run nor timed.
-   * Corroboration, the live session, the merge and proximity are assembly, run over what the phases collected
-   * (@ag/recall/three-dark-search-paths Phase 3, @cto 7f55e4f2).
-   */
-  phases?: readonly RecallPhase[]
-  /**
    * The vault database this call searches: recall()'s only vault binding (@cto 456e6e77). Absent or null, no vault
-   * is searched, and the entry point says so. Each entry point resolves `--vault-db` into it at its boundary, so a
-   * Worker the binding never reached (the prompt hook's) still searches the vault.
+   * is searched, and the entry point says so. Each entry point resolves `--vault-db` into it at its boundary.
    */
   vaultDb?: string | null
   /**
    * Add the vault semantic leg (@ag/recall/three-dark-search-paths): default false. Normal CLI search turns it on only
-   * with a bound vault; raw, regex and the prompt hook never do, and hook mode ignores it.
+   * with a bound vault; raw and regex never do.
    */
   vaultSemantic?: boolean
 }
-
-/** A search phase one recall call may run (Phase 3). */
-export type RecallPhase = "vault" | "messages" | "titles"
 
 /** How a search reaches FTS: every match ranked and counted, or the window's matches ranked under a cap (@ag/tribe/25071 row 2). */
 export type SearchMode = "exact" | "hook"
@@ -195,7 +179,7 @@ export interface RecallSkip {
   phase: string
   /** The query the phase would have searched. */
   anchor: string
-  /** The line the hook prints. */
+  /** The line printed for it. */
   message: string
 }
 
@@ -239,15 +223,13 @@ export interface RecallResult extends Partial<LlmCostFields> {
     /** Each search phase's wall time in ms, so a slow run names the slow phase (@ag/tribe/25071). */
     phases?: Record<string, number>
   }
-  /** Hook mode only: how the candidate search went. */
-  hookSearch?: HookSearchSummary
   /** How the vault was searched, when it was: the form that ran, its terms, and the terms no node holds (29487). */
   vaultQuery?: VaultQuery
   /** Repositories whose commit messages a bare question could not read, each with why; absent when none was bound. */
   notSearched?: string[]
   /** What the vault semantic leg did, when it was asked for: degraded with its cause, or its generation and coverage. */
   vaultSemantic?: VaultSemanticReceipt
-  /** Each phase skipped rather than run, or cut short (the hook's capped window); absent when none was. */
+  /** Each phase skipped rather than run, or cut short (a capped window); absent when none was. */
   skipped?: RecallSkip[]
   /**
    * Set when the lexical search succeeded (results is non-empty) but LLM
