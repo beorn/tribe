@@ -941,6 +941,13 @@ async function reportSendTimeout(input: SendPayloadInput, messageId: string, tim
   process.exit(1)
 }
 
+async function failSend(input: SendPayloadInput, code: 1 | 2, error: string, detail?: string): Promise<never> {
+  console.error(error)
+  if (typeof detail === "string" && detail.length > 0) console.error(`  detail: ${detail}`)
+  if (input.json) await writeJsonStdout({ error })
+  process.exit(code)
+}
+
 async function cmdSend(input: SendPayloadInput): Promise<void> {
   rejectUnstructuredMessageIntent(input)
   const oversized = oversizedMessageError(input.message)
@@ -958,9 +965,7 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
   if (input.anonymous && anonymousWouldTrack) {
     const error =
       "tribe.send: invalid options - --anonymous is limited to untracked messages; it cannot be combined with reply/request tracking or request, query, or assign types."
-    console.error(error)
-    if (input.json) await writeJsonStdout({ error })
-    process.exit(2)
+    return failSend(input, 2, error)
   }
   const caller = await resolveSendCaller(input.reply, input.anonymous)
   // A new request may mint its own correlation id; it need not exist yet.
@@ -1002,6 +1007,14 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
       !input.anonymous,
     )
   } catch (error) {
+    const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason
+    if (input.anonymous && reason === "unidentified-socket-send-refused") {
+      return failSend(
+        input,
+        1,
+        "Nothing sent. Use --anonymous for a notification or verdict to one mailbox such as ci-reports. To contact a seat, send from a managed session without --anonymous.",
+      )
+    }
     if (!isDaemonCallTimeoutError(error)) throw error
     if (sendMessageId === undefined) {
       const seconds = `${Number((error.timeoutMs / 1000).toFixed(1))} s`
@@ -1047,12 +1060,7 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
     not_delivered?: Array<{ recipient: string; reason: string }>
   }
   if (typeof result.error === "string" && result.error.length > 0) {
-    console.error(result.error)
-    if (typeof result.detail === "string" && result.detail.length > 0) {
-      console.error(`  detail: ${result.detail}`)
-    }
-    if (input.json) await writeJsonStdout({ error: result.error })
-    process.exit(1)
+    return failSend(input, 1, result.error, result.detail)
   }
   if (caller) reportBallReference(caller.name, input, result)
   if (result.delivery?.state === "bounced") {

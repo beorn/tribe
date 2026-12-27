@@ -148,19 +148,20 @@ open balls) ahead of the chronological event log. An owner `status` whose
 removes that ball from idle/wait attention but keeps it visible in pending.
 Only a structured `response` whose `reply` matches the id settles the ball.
 
-The same flow from a terminal, without Claude Code (a daemon must be running):
+With the daemon running, you can send a notification from a standalone
+terminal to an ordinary mailbox such as `build-reports`.
 
-```bash
-tribe-wire send '@bob' 'starting on the parser refactor' --type notify --anonymous
+```sh
+tribe-wire send build-reports 'Build passed' --type notify --anonymous
 tribe-wire members            # tribe-members/2: registration + mailbox_progress
 tribe-wire log                # recent messages
 tribe-wire pending            # open balls awaiting replies
 ```
 
-The standalone shell has no managed seat identity, so this notification opts
-into anonymous delivery explicitly. Managed provider seats omit `--anonymous`;
-the daemon resolves and attributes them from their launch authority. Anonymous
-delivery is restricted to untracked messages.
+The daemon can accept a message even when nobody is online to read it.
+Use `--anonymous` for an untracked notification or verdict to one mailbox.
+To message a managed seat such as `@bob`, send from a managed session and
+omit `--anonymous`. The daemon identifies the sender.
 
 ---
 

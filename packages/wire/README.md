@@ -40,11 +40,17 @@ tribe-wire --help                                 # full Commander help + addHel
 tribe-wire status                                 # active sessions with uptime + last-seen
 tribe-wire members --all                          # JSON registration history, connector transport and mailbox READ progress
 tribe-wire repair --reap-stale-transports --json # bounded stale connection-row repair with reason counts
-tribe-wire send '@alice' 'task X done' --type=notify --anonymous
-tribe-wire send '@ci' 'R656 failed; see journal evidence' --type=notify --delivery=pull --anonymous
+tribe-wire send ci-reports 'Tests passed' --type=notify --anonymous
+tribe-wire send ci-reports 'Build failed' --type=notify --delivery=pull --anonymous
 tribe-wire retro --since 2h --format markdown
 tribe-wire mcp --name '@bob' --role member    # argv-forwarded; what .mcp.json invokes
 ```
+
+From a standalone shell, use `--anonymous` for an untracked notification
+or verdict to one mailbox such as `ci-reports`. To message a managed seat
+such as `@alice`, send from a managed session and omit `--anonymous`.
+The daemon identifies the sender. A successful send means the daemon
+accepted the message. The recipient may still be offline.
 
 `send --delivery push|pull` classifies one message independently of the
 recipient session's delivery mode. `push` is the default and permits live
@@ -68,10 +74,6 @@ is `null`/`null`. The human CLI reports unavailable if an older daemon omits
 these fields. Incidents, uncorrelated statuses and settled-request history are
 excluded, so zero does not mean no quiet messages exist. Recover a request's
 statuses with `tribe-wire log --ref-prefix <request-id> --json`.
-
-The shell examples opt into `--anonymous` because no managed launch identity is
-present; anonymous sends are limited to untracked messages. Managed provider
-seats omit the flag and are attributed through daemon launch authority.
 
 Launch controllers can set `TRIBE_FILTER_MODE=focus|normal|ambient` on the MCP
 stdio or loopback-HTTP adapter. The preference is persisted during registration,
