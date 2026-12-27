@@ -994,6 +994,30 @@ describe("recall search output", () => {
       }
     })
 
+    const OLDER = ["conversations older than 42 days; they aren't searched yet"]
+    test.each([
+      [{ include: "m", since: "400d" }, OLDER],
+      [{ include: "m", since: "all", refresh: false }, OLDER],
+      [{ include: "m", since: "41d" }, undefined],
+      [{ since: "400d" }, OLDER],
+      [{ since: "all", refresh: false }, OLDER],
+      [{ since: "41d" }, undefined],
+    ])(
+      "an answer says that it lacks the conversations older than 42 days it was asked for, %o",
+      async (options, lacking) => {
+        seedMessage("muneedle said today")
+
+        await cmdSearch("muneedle", { ...options, json: true })
+
+        const { results, provenanceDetail } = jsonStdout<{
+          results: unknown[]
+          provenanceDetail: { leftOut?: { partsNotRead: string[] } }
+        }>(logSpy)
+        expect(results).toHaveLength(1)
+        expect(provenanceDetail.leftOut?.partsNotRead).toEqual(lacking)
+      },
+    )
+
     test("the excerpt is the passage with the most different words, and a short word isn't found inside a longer one", async () => {
       const filler = "filler ".repeat(60)
       const passage = "deltaneedle agent ag epsilonneedle"

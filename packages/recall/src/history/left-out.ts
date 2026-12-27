@@ -109,9 +109,10 @@ export function recordLeftOut(
   return leftOut
 }
 
-/** What the last run left out, as a field for a verdict; no field when nothing is missing that should be there. */
-export function leftOutOf(db: Database): { leftOut?: LeftOut } {
+/** What the last run left out and this question misses, as a field for a verdict; no field when nothing is missing. */
+export function leftOutOf(db: Database, missedByTheQuestion: string[] = []): { leftOut?: LeftOut } {
   const holdsCodex = db.prepare("SELECT 1 FROM sessions WHERE id LIKE 'codex:%' LIMIT 1").get() !== null
+  const partsNotRead = [...(holdsCodex ? [NEWER_CODEX_CALLS] : []), ...missedByTheQuestion]
   const leftOut: LeftOut = {
     conversations: 0,
     folders: [],
@@ -119,9 +120,9 @@ export function leftOutOf(db: Database): { leftOut?: LeftOut } {
     uncounted: [],
     unreadable: [],
     ...(JSON.parse(getIndexMeta(db, KEPT_AS) ?? "{}") as Partial<LeftOut>),
-    ...(holdsCodex ? { partsNotRead: [NEWER_CODEX_CALLS] } : {}),
+    ...(partsNotRead.length === 0 ? {} : { partsNotRead }),
   }
-  return leftOut.conversations === 0 && leftOut.unreadable.length === 0 && !holdsCodex ? {} : { leftOut }
+  return leftOut.conversations === 0 && leftOut.unreadable.length === 0 && partsNotRead.length === 0 ? {} : { leftOut }
 }
 
 /** The lines that name what was left out, with the `most` biggest folders by name. */

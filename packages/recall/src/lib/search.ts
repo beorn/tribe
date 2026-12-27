@@ -26,7 +26,13 @@ import {
 } from "../history/recall-shared.ts"
 import type { AgentRecallOptions, AgentRecallResult } from "./agent.ts"
 import type { QueryPlan } from "./plan.ts"
-import { refreshIndexBeforeRead, retrieveCandidates, searchLiveSession, resolveSearchWindow } from "../history/search"
+import {
+  olderThanTheIndex,
+  refreshIndexBeforeRead,
+  resolveSearchWindow,
+  retrieveCandidates,
+  searchLiveSession,
+} from "../history/search"
 import { refreshScope } from "../history/query-refresh"
 import { bindVaultDb, getVaultDbPath, searchVault, vaultRootOf, type VaultMatch } from "../history/vault-fts.ts"
 import { documentSearch, ftsPhrase, type DocumentHit } from "../history/db-queries.ts"
@@ -130,7 +136,7 @@ export { bindVaultDb }
  * judged over; a caller attaches it as `provenanceDetail` so a stale answer
  * says what it judged.
  */
-export function readIndexFreshness(options: { refresh?: boolean }): IndexProvenanceDetail {
+export function readIndexFreshness(options: { refresh?: boolean; since?: string }): IndexProvenanceDetail {
   const snapshot = getSnapshotPath()
   if (snapshot !== null) {
     // `refresh: null` says this read ran no refresh, rather than leaving an older recall's silence ambiguous (@cto
@@ -144,13 +150,14 @@ export function readIndexFreshness(options: { refresh?: boolean }): IndexProvena
       refresh: null,
     }
   }
+  const tooOld = olderThanTheIndex(resolveSearchWindow(options.since))
   if (options.refresh === false) {
     // --no-refresh: this run deliberately did not classify the index, so there is
     // no window verdict to name. provenance stays "unknown" (unchanged contract).
-    return { ...judgeIndexFreshness(null), ...leftOutOf(getDb()), provenance: "unknown", refresh: null }
+    return { ...judgeIndexFreshness(null), ...leftOutOf(getDb(), tooOld), provenance: "unknown", refresh: null }
   }
   try {
-    return { ...judgeIndexFreshness(readLastRebuild()), ...leftOutOf(getDb()), refresh: null }
+    return { ...judgeIndexFreshness(readLastRebuild()), ...leftOutOf(getDb(), tooOld), refresh: null }
   } catch {
     return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
   }
@@ -1105,7 +1112,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
   // index, so it takes the same foreground refresh — capped, and loud about whatever the cap left unread.
   const refreshReceipt = await refreshIndexBeforeRead({ refresh: options.refresh, projectRoot: project, session }, db)
   // The refresh may have brought the index up to date; the printed suffix and age line describe the index just read.
-  const afterRefresh = readIndexFreshness({ refresh: options.refresh })
+  const afterRefresh = readIndexFreshness({ refresh: options.refresh, since })
   provenance = afterRefresh.provenance
   // The same receipt whose lines stderr already shows, so a machine consumer can tell a partial refresh from a full
   // one: `refresh: null` when this read ran none. #40868: an age-fresh verdict is lowered to "partial" when that
