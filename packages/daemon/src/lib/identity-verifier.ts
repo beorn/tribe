@@ -7,8 +7,7 @@
  * missing function refuses startup naming the path. With no flag the daemon serves sessions on their claimed name only, and a one-shot caller that needs its
  * own session is refused by name (25074 3d-3: the launcher-minted bearer is gone).
  * With the flag, an explicit `@` persona with no token, a syntactically malformed token, or an absent verifier verdict
- * is refused before registration (26524). Bare and unnamed joins remain claimed; a verifier's unreadable verdict for
- * a syntactically readable token retains the claimed fallback during a broken signing-key incident.
+ * is refused before registration (26524). An unreadable verdict is retryable for a managed persona.
  *
  * Authority is a facet of a session: verified or claimed. A claimed registration never displaces a live verified
  * holder (24767's refusal, the holder untouched); a verified registration displaces a holder that only claimed the
@@ -179,6 +178,8 @@ export function boundedIdentityVerifier(
     const tracked = TRACKED_VERIFY in loaded ? (loaded as TrackedIdentityVerifier)[TRACKED_VERIFY](token) : undefined
     const started = (async (): Promise<IdentityVerdict> => {
       const verdict = await (tracked === undefined ? loaded.verify(token) : tracked.promise)
+      cache.delete(token)
+      if (verdict.result === "unreadable") return verdict
       if (cache.size >= VERDICT_CACHE_MAX) {
         for (const [key, held] of cache) {
           if (now() - held.at >= ttlMs) cache.delete(key)
@@ -188,7 +189,6 @@ export function boundedIdentityVerifier(
           if (oldest !== undefined) cache.delete(oldest)
         }
       }
-      cache.delete(token)
       cache.set(token, { verdict, at: now() })
       return verdict
     })()

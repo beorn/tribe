@@ -5268,8 +5268,6 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
         member_id: session.id,
         name: session.name,
         pid: session.pid,
-        launch_id: session.launch_id,
-        launch_parent_pid: session.launch_parent_pid,
         registration_lifetime: lifetime,
         wedge_reason: lifetime === "durable-launch" ? "durable-launch-no-transport" : "malformed-launch-identity",
         // An unreadable process is `unknown`, not `gone`: the row stays a wedge,
@@ -5353,9 +5351,6 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
       role: s.role,
       domains: parseDomains(s.domains),
       pid: active.pid,
-      agent_pid: agentPid,
-      launch_id: active.launchId,
-      launch_parent_pid: active.launchParentPid,
       transport_pids: transportPids,
       mailbox_read_capability: projectMailboxReadCapability(s),
       authority: sessionAuthority(s),
@@ -5492,7 +5487,18 @@ function handleHealth(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolRe
     // Retain unidentified durable history without manufacturing named-seat
     // alarms. One known producer is @ag/tribe/no-tribe-flag-does-not-gate-the-join.
     anonymous_disconnected: disconnected.anonymousDurable.length,
-    ...(membershipDiscrepancy === undefined ? {} : { membership_discrepancy: membershipDiscrepancy }),
+    ...(membershipDiscrepancy === undefined
+      ? {}
+      : {
+          membership_discrepancy: {
+            ...membershipDiscrepancy,
+            missing: membershipDiscrepancy.missing.map((row) => {
+              if (!("launch_parent_pid" in row)) return row
+              const { launch_id: _id, launch_parent_pid: _parent, ...fact } = row
+              return fact
+            }),
+          },
+        }),
     // 25074 3b — the verifier the daemon booted with and how many live sessions each authority serves; tokenless
     // (claimed) sessions stay visible, never an exit code. The bearer count went with the bearer (3d-3).
     identity: {

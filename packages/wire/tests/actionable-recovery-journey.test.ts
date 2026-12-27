@@ -2396,15 +2396,11 @@ describe("19442 actionable-recovery journey (real daemon + real adapter)", () =>
       members?: Array<{
         name?: string
         member_id?: string
-        launch_id?: string
-        launch_parent_pid?: number
         transport_pids?: number[]
       }>
     }
     expect(health.members?.find((session) => session.name === NAME)).toMatchObject({
       member_id: initialMemberId,
-      launch_id: `${launchId}::${encodeURIComponent(NAME)}`,
-      launch_parent_pid: process.pid,
       transport_pids: expect.arrayContaining(launchAdapters.map(({ child }) => child.pid!)),
     })
 

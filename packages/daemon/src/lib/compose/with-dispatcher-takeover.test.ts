@@ -48,8 +48,6 @@ afterEach(() => {
   stdoutSpy = undefined
 })
 
-// Syntactically readable claims whose signature the stub verifier cannot read. This keeps WA-R31's claimed fallback
-// distinct from 26524's absent or malformed-token refusal on a managed persona.
 const TOKEN_WITH_UNREADABLE_SIGNATURE = `e30.${Buffer.from(JSON.stringify({ sid: "unreadable-sid", act: { sub: "@dev/7" } })).toString("base64url")}.sig`
 
 // Most older verifier fixtures name synthetic tokens by a short key. Present those keys in a readable JWT envelope
@@ -790,6 +788,7 @@ function createDispatcherHarness(
   return {
     dispatcher: daemon.dispatcher,
     registry,
+    daemonCtx,
     healthLogs,
     register(connId: string, params: RegisterParams) {
       const req: JsonRpcRequest = {
@@ -1381,7 +1380,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     ])
   })
 
-  it("keeps a readable token with an unreadable signature claimed after pid/cwd adoption", async () => {
+  it("keeps a verified row intact on an unverified pid/cwd match", async () => {
     const harness = createDispatcherHarness({ identityVerifier })
     cleanup = harness.dispose
     harness.addPendingClient("conn-prior")
@@ -1397,7 +1396,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     )
     harness.dropClient("conn-prior")
     harness.addPendingClient("conn-bare")
-    const result = parseResult<RegisterResult>(
+    const refusal = parseError(
       await harness.register("conn-bare", {
         name: "standalone",
         pid: 4101,
@@ -1405,9 +1404,8 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
         idToken: TOKEN_WITH_UNREADABLE_SIGNATURE,
       }),
     )
-    expect(result.name).toBe("@dev/7")
-    expect(identitySid(harness, "@dev/7")).toBeNull()
-    expect(await membersAuthority(harness)).toMatchObject({ "@dev/7": "claimed" })
+    expect(refusal.code).toBe(-32003)
+    expect(identitySid(harness, "@dev/7")).toBe("sid-dev7")
   })
 
   // 25074 step 3 went live at 2026-09-24 08:02 PDT and every verified seat's `tribe inbox-status` answered "resolved to
@@ -1593,58 +1591,11 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     expect(JSON.stringify(journal)).not.toContain("token-leaky")
   })
 
-  /** @failure 25074: a cross-seat health reader loses turn receipts when by-launch reads become self-only. */
-  it("serves a turn receipt to a verified explicit reader and refuses tokenless or launch-targeted reads", async () => {
+  it("has no by-name turn receipt reader", async () => {
     const harness = createDispatcherHarness({ identityVerifier })
     cleanup = harness.dispose
-    harness.addPendingClient("conn-seat")
-    parseResult<RegisterResult>(
-      await harness.register("conn-seat", {
-        name: "@dev/7",
-        pid: 4101,
-        project: "/tmp/p",
-        launchParentPid: process.pid,
-        idToken: "token-dev7",
-      }),
-    )
-    parseResult(
-      await harness.dispatcher.handleRequest(
-        {
-          jsonrpc: "2.0",
-          id: "turn-started",
-          method: "host_turn_started_v1",
-          params: {
-            controller_session_id: "controller-1",
-            provider_session_id: "provider-1",
-            provider_turn_id: "turn-1",
-            started_at: 1234,
-          },
-        },
-        "conn-seat",
-      ),
-    )
-    const read = (id: string, params: Record<string, unknown>) =>
-      harness.dispatcher.handleRequest({ jsonrpc: "2.0", id, method: "cli_turn_start_receipt", params }, "conn-status")
-    const received = parseResult<{ session: string; provider_turn_id: string }>(
-      await read("watcher", { session: "@dev/7", id_token: "token-watch" }),
-    )
-    expect(received).toMatchObject({ session: "@dev/7", provider_turn_id: "turn-1" })
-    expect(JSON.stringify(received)).not.toContain("token-watch")
-    expect(parseError(await read("missing-token", { session: "@dev/7" }))).toMatchObject({
-      code: -32004,
-      message: expect.stringContaining("HAB_ID_TOKEN"),
-    })
-    expect(
-      parseError(
-        await read("launch-override", {
-          session: "@dev/7",
-          launch_id: "sid-dev7",
-          id_token: "token-watch",
-        }),
-      ),
-    ).toMatchObject({ code: -32602, message: expect.stringContaining("not launch identity") })
-    const journal = harness.db.prepare("SELECT content FROM messages").all() as Array<{ content: string }>
-    expect(JSON.stringify(journal)).not.toContain("token-watch")
+    const result = await harness.request("cli_turn_start_receipt", { session: "@dev/7", id_token: "token-watch" })
+    expect(parseError(result).code).toBe(-32601)
   })
 
   it("a token naming another actor, a contradicted token and a verifier fault each refuse register", async () => {
@@ -1931,7 +1882,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
   // 29686 B6 (@cto 937c40b4), trace 1's second half: for an UNVERIFIED register the persisted-rename route is not open
   // to a persona either. The guard at with-dispatcher.ts:2075-2083 skips the rename and says so, so the seat keeps the
   // frozen spawn-time name it registered with and the persona is never reached.
-  it("29686 skips a persisted persona rename for an unverified register instead of adopting the persona", async () => {
+  it("keeps the verified row and its persisted persona rename when the reconnect has no proof", async () => {
     const harness = createDispatcherHarness({
       identityVerifier: siteVerifier({
         "token-dev7": { result: "verified", actor: "@dev/7", sid: "sid-dev7", gen: 1 },
@@ -1965,14 +1916,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     harness.dropClient("conn-standalone")
 
     harness.addPendingClient("conn-standalone-2")
-    // The same LAUNCH tuple, a NEW process id, the frozen spawn-time name, and NO token. The new pid matters: a register
-    // that keeps the old pid is adopted by (pid, cwd) first, which injects the row's CURRENT name — the persona — before
-    // this guard is ever consulted. With the pid of a restarted process there is no pid/cwd row to adopt, so this is the
-    // arm that decides: `verifiedSid` is null and the persisted rename names a persona, so the rename is SKIPPED rather
-    // than re-applied, and — the effective name staying "standalone" — the persona-token guard is never reached either.
-    // Reverting the skip re-applies the rename, resolves a persona, and refuses this register as a persona with a
-    // missing token instead of serving the seat.
-    const reconnected = parseResult<RegisterResult>(
+    const refusal = parseError(
       await harness.register("conn-standalone-2", {
         name: "standalone",
         pid: 6602,
@@ -1981,11 +1925,8 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
         launchParentPid: ownerPid,
       }),
     )
-    expect(reconnected.name).toBe("standalone")
-    const live = parseResult<CliStatusResult>(await harness.cliStatus()).sessions.filter(
-      (session) => session.pid === 6602,
-    )
-    expect(live.map((session) => session.name)).toEqual(["standalone"])
+    expect(refusal.code).toBe(-32003)
+    expect(identitySid(harness, "@dev/7")).toBe("sid-dev7")
   })
 
   // wire-rename-refuse (operator card wire-rename-refuse-1113, @cto 71cf50a5). Live fault 2026-11-13 08:00: the verified
@@ -2487,7 +2428,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
 
     // Parsing a malformed caller token does not prove the key is repaired.
     harness.addPendingClient("conn-malformed")
-    parseResult<RegisterResult>(
+    parseError(
       await harness.register("conn-malformed", {
         name: "@dev/8",
         pid: 4203,
@@ -2782,20 +2723,57 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     expect(await readIssues()).not.toContain(issue)
   })
 
-  it("a syntactically readable token with an unreadable signature is served on its claimed name", async () => {
+  it("keeps an unreadable managed seat unidentified until its own verification succeeds", async () => {
     const harness = createDispatcherHarness({ identityVerifier })
     cleanup = harness.dispose
-    harness.addPendingClient("conn-garbled")
+    const socket = harness.addPendingClient("retry")
+    const seat = { name: "@dev/7", pid: 4301, project: "/tmp/p", launchParentPid: process.pid, launchId: "sid-dev7" }
+    const refusal = parseError(await harness.register("retry", { ...seat, idToken: TOKEN_WITH_UNREADABLE_SIGNATURE }))
+    expect(refusal).toMatchObject({ code: -32003, data: { kind: "identity-undecided" } })
+    expect(refusal.message).toMatch(/unreadable.*retry/i)
+    expect(socket.destroyedByDispatcher).toBe(false)
+    expect(harness.registry.clients.get("retry")?.role).toBe("pending")
+    expect(harness.db.prepare("SELECT id FROM sessions WHERE name = '@dev/7'").get()).toBeNull()
+    parseResult<RegisterResult>(await harness.register("retry", { ...seat, idToken: "token-dev7" }))
+    expect(await membersAuthority(harness)).toMatchObject({ "@dev/7": "verified" })
+  })
+
+  it("keeps an unverified bare name claimed and refuses a move to a managed name", async () => {
+    const harness = createDispatcherHarness({ identityVerifier })
+    cleanup = harness.dispose
+    harness.addPendingClient("bare")
     parseResult<RegisterResult>(
-      await harness.register("conn-garbled", {
-        name: "@dev/7",
-        pid: 4301,
+      await harness.register("bare", {
+        name: "standalone",
+        pid: 4302,
         project: "/tmp/p",
         idToken: TOKEN_WITH_UNREADABLE_SIGNATURE,
       }),
     )
-    expect(identitySid(harness, "@dev/7")).toBeNull()
-    expect(await membersAuthority(harness)).toMatchObject({ "@dev/7": "claimed" })
+    const refused = await harness.dispatcher.handleRequest(
+      {
+        jsonrpc: "2.0",
+        id: "rename",
+        method: "tribe.rename",
+        params: { new_name: "@dev/7" },
+      },
+      "bare",
+    )
+    expect(parseError(refused).code).toBe(-32003)
+    expect(await membersAuthority(harness)).toMatchObject({ standalone: "claimed" })
+  })
+
+  it("also retries unreadable proof when the resolved name is a managed seat", async () => {
+    const harness = createDispatcherHarness({ identityVerifier })
+    cleanup = harness.dispose
+    harness.addPendingClient("unnamed")
+    const result = await harness.register("unnamed", {
+      claudeSessionName: "@dev/7",
+      pid: 4303,
+      project: "/tmp/p",
+      idToken: TOKEN_WITH_UNREADABLE_SIGNATURE,
+    })
+    expect(parseError(result)).toMatchObject({ code: -32003, data: { kind: "identity-undecided" } })
   })
 
   it("with no verifier configured a token verifies nothing: the session is served on its claimed name", async () => {
@@ -2851,14 +2829,7 @@ describe("dispatcher identity verification on register (25074 3b)", () => {
     const harness = createDispatcherHarness({ identityVerifier })
     cleanup = harness.dispose
     const claimedSocket = harness.addPendingClient("conn-claimed")
-    parseResult<RegisterResult>(
-      await harness.register("conn-claimed", {
-        name: "@dev/7",
-        pid: 4501,
-        project: "/tmp/p",
-        idToken: TOKEN_WITH_UNREADABLE_SIGNATURE,
-      }),
-    )
+    await seedLegacyClaim(harness, "conn-claimed", { name: "@dev/7", pid: 4501, project: "/tmp/p" })
     harness.addPendingClient("conn-verified")
     parseResult<RegisterResult>(
       await harness.register("conn-verified", {
@@ -3810,8 +3781,130 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
     })
   })
 
-  // 25666: an unverified claim proves no lineage, so it never takes a verified durable holder's row by launch id alone.
-  // Only the launch's own parent reconnecting without its token is still that launch.
+  it.each(["connected", "disconnected", "same pid"] as const)(
+    "requires proof for each connection to a verified session (%s)",
+    async (state) => {
+      const harness = createDispatcherHarness({ identityVerifier })
+      cleanup = harness.dispose
+      const seat = { name: "state-checkout-sync", project: "/tmp/p", launchParentPid: process.pid }
+      const holder = harness.addPendingClient("owner")
+      const { sessionId } = parseResult<RegisterResult>(
+        await harness.register("owner", { ...seat, pid: 5401, idToken: "token-job" }),
+      )
+      const original = sessionRow(harness, sessionId)
+      if (state === "disconnected") harness.dropClient("owner")
+      harness.addPendingClient("joining")
+      const result = await harness.register(
+        "joining",
+        state === "same pid"
+          ? { name: seat.name, project: seat.project, pid: 5401 }
+          : { ...seat, pid: 5402, launchId: original.launch_id ?? "", idToken: TOKEN_WITH_UNREADABLE_SIGNATURE },
+      )
+      expect(parseError(result).code).toBe(-32003)
+      expect(sessionRow(harness, sessionId)).toEqual(original)
+      expect(holder.destroyedByDispatcher).toBe(false)
+      expect(harness.registry.clients.get("joining")?.role).toBe("pending")
+      expect(
+        parseResult<RegisterResult>(await harness.register("joining", { ...seat, pid: 5402, idToken: "token-job" }))
+          .sessionId,
+      ).toBe(sessionId)
+    },
+  )
+
+  it("reserves a stored verified name even without a matching launch", async () => {
+    const harness = createDispatcherHarness({ identityVerifier })
+    cleanup = harness.dispose
+    const seat = { name: "state-checkout-sync", project: "/tmp/p" }
+    harness.addPendingClient("owner")
+    const { sessionId } = parseResult<RegisterResult>(
+      await harness.register("owner", { ...seat, pid: 5401, launchParentPid: 5400, idToken: "token-job" }),
+    )
+    harness.dropClient("owner")
+    const joining = harness.addPendingClient("joining")
+    expect(parseError(await harness.register("joining", { ...seat, pid: 5402 })).code).toBe(-32003)
+    expect(joining.destroyedByDispatcher).toBe(false)
+    expect(harness.registry.clients.get("joining")?.role).toBe("pending")
+    expect(sessionRow(harness, sessionId)?.identity_gen).toBe(0)
+  })
+
+  it("respects a stored verification on rename even if the verifier is no longer configured", async () => {
+    const harness = createDispatcherHarness()
+    cleanup = harness.dispose
+    harness.addPendingClient("previous")
+    const seat = { name: "previous", pid: 5401, project: "/tmp/p" }
+    const { sessionId } = parseResult<RegisterResult>(await harness.register("previous", seat))
+    harness.dropClient("previous")
+    harness.db.prepare("UPDATE sessions SET identity_sid = ?, identity_gen = 1 WHERE id = ?").run("old", sessionId)
+    harness.addPendingClient("standalone")
+    parseResult(await harness.register("standalone", { ...seat, name: "standalone", pid: 5402 }))
+    const result = await harness.dispatcher.handleRequest(
+      { jsonrpc: "2.0", id: "rename", method: "tribe.rename", params: { new_name: seat.name } },
+      "standalone",
+    )
+    expect(parseError(result).code).toBe(-32003)
+    expect(sessionRow(harness, sessionId)?.identity_sid).toBe("old")
+  })
+
+  it("ends a promoted bootstrap's wait and preserves its unread message for the verified adapter", async () => {
+    const harness = createDispatcherHarness({ identityVerifier })
+    cleanup = harness.dispose
+    const name = "state-checkout-sync"
+    const seat = { name, project: "/tmp/p", launchParentPid: process.pid }
+    const bootstrap = harness.addPendingClient("bootstrap")
+    const close = vi.spyOn(bootstrap, "end")
+    const initial = { ...seat, pid: process.pid, launchId: "state-checkout-sync:1790263588867" }
+    const owner = parseResult<RegisterResult>(await harness.register("bootstrap", initial))
+    const call = (conn: string, method: string, params: Record<string, unknown> = {}) =>
+      harness.dispatcher.handleRequest({ jsonrpc: "2.0", id: method, method, params }, conn)
+    const waiting = call("bootstrap", "tribe.inbox.wait", { timeout_ms: 1000 })
+    const pushed = sendMessage(harness.daemonCtx, name, "in flight", "response", undefined, undefined, "direct", {
+      summary: "in flight",
+      attentionRequired: true,
+    })
+    harness.stmts.updateLastDelivered.run({ $id: owner.sessionId, $ts: pushed.ts, $seq: pushed.rowid, $at: Date.now() })
+    harness.stmts.markMessageDelivered.run({ $rowid: pushed.rowid, $at: Date.now() })
+    harness.addPendingClient("adapter")
+    const adapter = parseResult<RegisterResult>(
+      await harness.register("adapter", { ...seat, pid: 5402, idToken: "token-job" }),
+    )
+    expect(adapter.sessionId).toBe(owner.sessionId)
+    expect(bootstrap.destroyedByDispatcher).toBe(false)
+    expect(parseError(await waiting)).toMatchObject({
+      code: -32003,
+      message: expect.stringMatching(/verify.*register/i),
+    })
+    const sent = sendMessage(harness.daemonCtx, name, "seat message", "response", undefined, undefined, "direct", {
+      summary: "seat message",
+      attentionRequired: true,
+    })
+    for (const method of ["cli_inbox_status", "tribe.fetch", "tribe.pending", "tribe.inbox.wait", "tribe.send"]) {
+      const refusal = parseError(await call("bootstrap", method, { timeout_ms: 1 }))
+      expect(refusal.code).toBe(-32003)
+      expect(refusal.message).toMatch(/register/i)
+    }
+    const read = async () =>
+      parseResult<{ structuredContent: { attention: { actionable_unread: { id: string }[] } } }>(
+        await call("adapter", "tribe.fetch"),
+      ).structuredContent.attention.actionable_unread.map((row) => row.id)
+    expect(await read()).toEqual([pushed.id, sent.id])
+    expect(await read()).toEqual([])
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(close).toHaveBeenCalledTimes(1)
+    harness.dropClient("bootstrap")
+    const reconnect = harness.addPendingClient("bootstrap")
+    const repeat = vi.spyOn(reconnect, "end")
+    expect(parseError(await harness.register("bootstrap", initial)).code).toBe(-32003)
+    expect(parseError(await call("bootstrap", "tribe.fetch")).message).toMatch(/register/i)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(repeat).not.toHaveBeenCalled()
+    expect(reconnect.destroyedByDispatcher).toBe(false)
+    const restored = parseResult<RegisterResult>(
+      await harness.register("bootstrap", { ...seat, pid: process.pid, idToken: "token-job" }),
+    )
+    expect(restored.sessionId).toBe(adapter.sessionId)
+    expect(parseResult(await call("bootstrap", "tribe.fetch"))).toHaveProperty("structuredContent")
+  })
+
   const verifiedHolderBetweenConnections = async (harness: ReturnType<typeof createDispatcherHarness>) => {
     harness.addPendingClient("conn-g3")
     const holder = parseResult<RegisterResult>(
@@ -3842,10 +3935,7 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
         launchParentPid: process.ppid,
       }),
     )
-    expect(refused.message).toBe(
-      `Name "@dev/7" belongs to launch sid-dev7@3, whose parent process ${process.pid} is alive (same start time). ` +
-        "Its session is between connections, not gone. Stop that process or wait for it to exit, then register again.",
-    )
+    expect(refused.data).toMatchObject({ kind: "identity-undecided" })
     expect(sessionRow(harness, holder.sessionId)).toMatchObject({ launch_id: "sid-dev7@3", identity_sid: "sid-dev7" })
     expect(departures(harness)).not.toContainEqual(expect.objectContaining({ ref: holder.sessionId }))
   })
@@ -3874,7 +3964,7 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
         launchParentPid: process.ppid,
       }),
     )
-    expect(refused.message).toBe('Name "@dev/7" is already taken by live pid 5501')
+    expect(refused.data).toMatchObject({ kind: "identity-undecided" })
     expect(sessionRow(harness, holder.sessionId)).toMatchObject({ launch_id: "sid-dev7@3", identity_sid: "sid-dev7" })
   })
 
@@ -3934,7 +4024,7 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
         launchParentPid: process.ppid,
       }),
     )
-    expect(refused.message).toMatch(/belongs to launch sid-dev7@3, whose parent process \d+ is alive/u)
+    expect(refused.data).toMatchObject({ kind: "identity-undecided" })
     expect(sessionRow(harness, holder.sessionId)).toMatchObject({ launch_id: "sid-dev7@3", identity_sid: "sid-dev7" })
   })
 
@@ -4704,17 +4794,14 @@ describe("token-keyed launch identity (25074 3c-2a)", () => {
     launchParentPid: number,
   ) => {
     const socket = harness.addPendingClient("conn-bootstrap")
-    const registered = parseResult<RegisterResult>(
-      await harness.register("conn-bootstrap", {
-        name: "@dev/7",
-        pid: launchParentPid,
-        project: "/tmp/p",
-        takeover: true,
-        launchId,
-        launchParentPid,
-        idToken: TOKEN_WITH_UNREADABLE_SIGNATURE,
-      }),
-    )
+    const registered = await seedLegacyClaim(harness, "conn-bootstrap", {
+      name: "@dev/7",
+      pid: launchParentPid,
+      project: "/tmp/p",
+      takeover: true,
+      launchId,
+      launchParentPid,
+    })
     return { socket, registered }
   }
   const promotions = (harness: ReturnType<typeof createDispatcherHarness>) =>
@@ -5515,14 +5602,7 @@ describe("one-shot session authority is the identity token alone (25074 3d-3)", 
   /** @dev/8, claimed after a readable token got an unreadable verifier verdict, with its pre-cut bearer hash. */
   const preCutBearerSeat = async (harness: ReturnType<typeof createDispatcherHarness>) => {
     harness.addPendingClient("conn-dev8")
-    parseResult<RegisterResult>(
-      await harness.register("conn-dev8", {
-        name: "@dev/8",
-        pid: 4801,
-        project: "/tmp/p",
-        idToken: TOKEN_WITH_UNREADABLE_SIGNATURE,
-      }),
-    )
+    await seedLegacyClaim(harness, "conn-dev8", { name: "@dev/8", pid: 4801, project: "/tmp/p" })
     harness.db
       .prepare("UPDATE sessions SET mailbox_authority_hash = ? WHERE name = '@dev/8'")
       .run(createHash("sha256").update(bearer).digest("hex"))
@@ -5745,6 +5825,20 @@ describe("one-shot session authority is the identity token alone (25074 3d-3)", 
     })
   })
 })
+
+async function seedLegacyClaim(
+  harness: ReturnType<typeof createDispatcherHarness>,
+  connId: string,
+  params: RegisterParams & { name: string },
+) {
+  const registered = parseResult<RegisterResult>(await harness.register(connId, { ...params, name: "legacy-seat" }))
+  const client = harness.registry.clients.get(connId)
+  if (!client) throw new Error("Missing legacy transport")
+  harness.db.prepare("UPDATE sessions SET name = ? WHERE id = ?").run(params.name, registered.sessionId)
+  client.name = params.name
+  client.ctx.setName(params.name)
+  return { ...registered, name: params.name }
+}
 
 function parseResult<T>(line: string): T {
   const response = JSON.parse(line) as JsonRpcResponse<T>

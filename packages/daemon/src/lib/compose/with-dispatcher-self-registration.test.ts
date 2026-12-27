@@ -585,13 +585,6 @@ describe("dispatcher self-registration collision handling (@ag/tribe/19594)", ()
     )
 
     expect(second.sessionId).toBe(first.sessionId)
-    const debug = parseResult<{ structuredContent: unknown }>(
-      await harness.dispatcher.handleRequest(
-        { jsonrpc: "2.0", id: "debug", method: "tribe.debug", params: {} },
-        firstClient.connId,
-      ),
-    )
-    expect(debug.structuredContent).toMatchObject({ registered_connections: 2, connections_without_proof: 0 })
     expect(harness.transportLifetimeEvents()).toEqual([
       { type: "connected", sessionId: first.sessionId },
       { type: "connected", sessionId: first.sessionId },
@@ -871,7 +864,6 @@ describe("dispatcher self-registration collision handling (@ag/tribe/19594)", ()
       expect(rows).toContainEqual(expect.objectContaining({ name: "@agent/6" }))
     }
     expect(JSON.stringify(result)).not.toMatch(/launch_id|launch_parent_pid|launchId|launchParentPid|launch-agent-6/)
-    expect(result.structuredContent).toMatchObject({ registered_connections: 1, connections_without_proof: 1 })
   })
 
   it("projects launch fan-in as one canonical session and omits pending probes", async () => {

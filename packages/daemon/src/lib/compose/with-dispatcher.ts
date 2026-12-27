@@ -285,6 +285,7 @@ export function withDispatcher<
     const { clients, socketToClient } = registry
     // 33946 / #38997: the ledger of refused registrations that health reports (registration-refusals.ts).
     const registrationRefusals = createRegistrationRefusals(10 * 60_000)
+    const needsRegistration = new WeakSet<ClientSession>()
     // A stop outcome may update an incident only from the watch that received
     // this exact notice. Several successors can be notified while the first
     // stop is pending; retain each pair until the watch transport expires.
@@ -1414,14 +1415,6 @@ export function withDispatcher<
       return report
     }
 
-    function connectionProofCounts() {
-      const registered = Array.from(clients.values()).filter((client) => client.role !== "pending")
-      return {
-        registered_connections: registered.length,
-        connections_without_proof: registered.filter((client) => client.verifiedName === undefined).length,
-      }
-    }
-
     /** No-op handler opts for daemon-side tool calls. */
     const DAEMON_HANDLER_OPTS = {
       cleanup: () => {},
@@ -1453,7 +1446,6 @@ export function withDispatcher<
       // composing daemon supplied its shutdown.
       triggerStop: hooks.triggerShutdown,
       getDebugState: () => ({
-        ...connectionProofCounts(),
         clients: Array.from(clients.values()).map((c) => ({
           member_id: c.ctx.sessionId,
           name: c.name,
@@ -1490,7 +1482,7 @@ export function withDispatcher<
     /** 29686 (@cto ruling 2): every register refusal names its KIND, because the one write path stores that kind as
      *  the last refusal's `kind` on the presented name's newest row. */
     type RegistrationRefusal = { readonly message: string; readonly data: { kind: string } & Record<string, unknown> }
-    type PersonaTokenDefect = "missing" | "malformed" | "absent"
+    type PersonaTokenDefect = "missing" | "malformed" | "absent" | "unreadable"
 
     /** The session's own stored label (#43635: the one label) when it is one of the verified persona's two names. */
     function savedExemptName(sessionId: string, allowed: readonly string[]): string | null {
@@ -1503,6 +1495,12 @@ export function withDispatcher<
     const PARTICIPANT_NAME_PREFIX = "@ext/"
 
     function missingPersonaTokenRefusal(claimed: string, reason: PersonaTokenDefect, action: string) {
+      if (reason === "unreadable") {
+        return {
+          message: `${action} refused: ${claimed}'s identity token is unreadable. Retry registration.`,
+          data: { kind: "identity-undecided" },
+        } as const
+      }
       const cure = claimed.startsWith(PARTICIPANT_NAME_PREFIX)
         ? `${claimed} is a participant, not a hab seat: declare it under \`participants\` in the habitat file, run ` +
           `\`hab participant mint ${claimed}\`, and start its adapter with ${HAB_ID_TOKEN_FILE_ENV}=<the file mint ` +
@@ -1514,8 +1512,7 @@ export function withDispatcher<
     }
 
     /** 25074 3b, 26524 — verify a register's identity token through the composing layer's verifier. A managed
-     *  daemon refuses an explicit persona with no usable token; standalone, bare and unnamed joins stay claimed.
-     *  A cryptographically unreadable token still uses the existing claimed fallback. */
+     *  daemon refuses an explicit persona with no usable token; standalone, bare and unnamed joins stay claimed. */
     async function verifyRegistrationIdentity(
       token: string | null,
       requestedName: unknown,
@@ -1601,11 +1598,13 @@ export function withDispatcher<
               },
             },
           }
-        case "unreadable":
-          log.warn?.(
-            `register: ${claimed}'s identity token is unreadable (${redactIdentityToken(verdict.reason, token)}); not verified`,
-          )
-          return { sid: null, gen: null, ...(malformedToken && { personaTokenDefect: "malformed" as const }) }
+        case "unreadable": {
+          const reason = redactIdentityToken(verdict.reason, token)
+          log.warn?.(`register: ${claimed}'s identity token is unreadable (${reason}); not verified`)
+          return managedPersona
+            ? refuseMissingPersonaToken("unreadable")
+            : { sid: null, gen: null, personaTokenDefect: malformedToken ? "malformed" : "unreadable" }
+        }
         case "absent":
           return managedPersona
             ? refuseMissingPersonaToken("absent")
@@ -2558,6 +2557,34 @@ export function withDispatcher<
       return client
     }
 
+    function detachUnverifiedTransports(sessionId: string): void {
+      for (const client of clients.values()) {
+        if (client.ctx.sessionId !== sessionId || client.verifiedName !== undefined) continue
+        const pending = pendingClient(client.socket, client.id)
+        needsRegistration.add(client)
+        needsRegistration.add(pending)
+        broadcast.discardConnection(client.id)
+        channelJoinAnnounced.delete(client.id)
+        registry.attachTransport(client.id, pending)
+        inboxWait.cancelConnection(client.id)
+        log.warn?.(`Closing ${client.name}'s unverified transport after promotion. Reconnect and register with proof.`)
+        setImmediate(() => {
+          if (!client.socket.destroyed) client.socket.end()
+        })
+      }
+    }
+
+    function registrationRequired(id: number | string): string {
+      return makeError(
+        id,
+        -32003,
+        "This connection did not verify its identity. Register with the current seat token.",
+        {
+          kind: "unauthenticated",
+        },
+      )
+    }
+
     function resetOffsetsToTail(client: ClientSession): void {
       const latest = stmts.getMessageTailSeq.get() as { seq: number } | null
       const tailSeq = latest?.seq ?? 0
@@ -2600,7 +2627,16 @@ export function withDispatcher<
     ): Promise<string> {
       const startedAt = Date.now()
       try {
-        return await dispatchRequest(req, connId, deliverOnWrite)
+        const caller = clients.get(connId)
+        if (req.method !== "register" && caller && needsRegistration.has(caller)) return registrationRequired(req.id)
+        const response = await dispatchRequest(req, connId, deliverOnWrite)
+        if (req.method === "register") {
+          if (caller?.role === "pending" && clients.get(connId) === caller) needsRegistration.add(caller)
+        } else if (caller && needsRegistration.has(caller)) {
+          if (deliverOnWrite) deliverOnWrite.length = 0
+          return registrationRequired(req.id)
+        }
+        return response
       } finally {
         // Clients give up on a fixed 10s timer (wire client.ts) and can report
         // only that the call did not return, so from the outside every wedge
@@ -2644,6 +2680,7 @@ export function withDispatcher<
       /** 39440 — run a mailbox acknowledgement now (no socket / MCP) or after
        * the response write (socket-backed caller). */
       const deliverAck = (acknowledge: () => void): void => {
+        if (liveClient && needsRegistration.has(liveClient)) return
         if (onDelivered === undefined) acknowledge()
         else onDelivered(acknowledge)
       }
@@ -3005,28 +3042,35 @@ export function withDispatcher<
             let adopted: PriorSession | null = launchIdentity
               ? (pidCwdAdopted ?? launchAdopted)
               : (pidCwdAdopted ?? adoptIdentity(db, identityToken, isActive))
-            // #41595: a bare join's weak identity token (cwd + role) proves no lineage, so it never takes a verified seat's
-            // row. Adopting it renamed the seat to a flavor name and restated it claimed: the seat's sends were refused and
-            // its own relaunch got a fresh row. The join is refused by name, and the seat's row is left as it was.
-            if (
-              adopted !== null &&
-              adopted.id !== pidCwdAdopted?.id &&
-              launchIdentity === null &&
-              verifiedSid === null &&
-              holderIdentity(adopted.id).authority === "verified"
-            ) {
+            const attachmentRefusal = (sessionId: string, seat: string): string | null => {
+              const held = holderIdentity(sessionId)
+              if (held.sid === null) return null
+              if (held.sid === verifiedSid && held.gen === verifiedGen && identity.actor !== undefined) {
+                const allowed = namesHeldByVerifiedPersona(identity.actor)
+                if (allowed.includes(seat) || allowed.includes(`@${seat}`)) return null
+              }
               const message =
-                `register refused: this join from ${clientCwd || "(no cwd)"} carries no ${HAB_ID_TOKEN_ENV} and no launch ` +
-                `identity, but its cwd and role match verified seat ${adopted.name}, whose row is kept; launch it through hab ` +
-                "so the seat's token reaches this process, or join from another directory"
+                `register refused: this connection has no matching proof for verified seat ${seat}. ` +
+                `Register with the current launch's ${HAB_ID_TOKEN_ENV} or join under a different name.`
               log.warn?.(message)
               broadcast.log(`tribe:dispatcher: ${message}`, "health:identity-token-missing")
+              const data = isActive(sessionId)
+                ? { kind: "foreign-identity-transport", reason: "identity-precedence", seat }
+                : verifiedSid !== null
+                  ? { kind: "identity-mismatch", seat }
+                  : identity.personaTokenDefect !== undefined && identity.personaTokenDefect !== "unreadable"
+                    ? { kind: "identity-token-missing", reason: identity.personaTokenDefect, seat }
+                    : { kind: "identity-undecided", seat }
               return refuseRegister(
                 id,
                 typeof p.name === "string" ? p.name : "(no name)",
-                { message, data: { kind: "identity-token-missing", reason: "missing", seat: adopted.name } },
-                { launch_id: null, pid: clientPid },
+                { message, data },
+                { target: sessionId, launch_id: provenInstanceId(verifiedSid, verifiedGen), pid: clientPid },
               )
+            }
+            if (adopted !== null) {
+              const refusal = attachmentRefusal(adopted.id, adopted.name)
+              if (refusal !== null) return refusal
             }
 
             const project = String(p.project ?? process.cwd())
@@ -3159,6 +3203,13 @@ export function withDispatcher<
                 pid: Number(p.pid ?? 0),
               })
             }
+            if (verifiedSid === null) {
+              const held = newestDurableRowId(resolvedName)
+              if (held !== undefined) {
+                const refusal = attachmentRefusal(held, resolvedName)
+                if (refusal !== null) return refusal
+              }
+            }
             // Class belongs to the resolved identity, not the optional caller
             // name. PID/cwd adoption and persisted renames must not turn an
             // expired service into an agent with disconnected recovery rights.
@@ -3208,6 +3259,8 @@ export function withDispatcher<
             )
             if (launchFanIn) {
               const { holder, launch, transportClass, promotedFrom } = launchFanIn
+              const refusal = attachmentRefusal(holder.ctx.sessionId, holder.name)
+              if (refusal !== null) return refusal
               // The holder's role describes its already attached transport.
               // This registration adds a separate transport with its own role:
               // a push watch must not turn the pull member into a watch, and a
@@ -3259,6 +3312,9 @@ export function withDispatcher<
                 showsText,
                 adapterExitRecord,
               })
+              if (verifiedSid !== null && holder.verifiedName === undefined) {
+                detachUnverifiedTransports(client.ctx.sessionId)
+              }
               registry.markTransportConnected(client.ctx.sessionId)
               log.debug?.("transport.attached", {
                 ...identityLogFields(client),
@@ -3450,6 +3506,8 @@ export function withDispatcher<
             }
             const samePidHolder = findSamePidNameHolder(resolvedName, clientPid, connId)
             if (samePidHolder) {
+              const refusal = attachmentRefusal(samePidHolder.ctx.sessionId, samePidHolder.name)
+              if (refusal !== null) return refusal
               adopted = { id: samePidHolder.ctx.sessionId, name: samePidHolder.name, role: samePidHolder.role }
               if (!p.role && samePidHolder.role === "member") {
                 role = samePidHolder.role
@@ -3670,22 +3728,6 @@ export function withDispatcher<
             // quota poll + threshold logic live in ag, not tribe.
             const account = typeof p.account === "string" ? p.account : null
             const provider = typeof p.provider === "string" ? p.provider : null
-            // 25688 (@cto 7b5b85c7): a token-less register that adopts a verified row of its OWN launch (same launch id,
-            // same parent) is that launch reconnecting, so the row keeps its verification. Read before registerSession
-            // restates the row; any other token-less register still reads as unverified.
-            const ownLaunchVerification =
-              verifiedSid === null && launchIdentity !== null
-                ? (db
-                    .prepare(
-                      `SELECT identity_sid, verified_id_token, identity_gen FROM sessions
-                       WHERE id = ? AND launch_id = ? AND launch_parent_pid = ? AND identity_sid IS NOT NULL`,
-                    )
-                    .get(clientCtx.sessionId, launchIdentity.id, launchIdentity.parentPid) as {
-                    identity_sid: string
-                    verified_id_token: string | null
-                    identity_gen: number | null
-                  } | null)
-                : null
             if (
               persistedPromotionFrom !== null &&
               launchIdentity !== null &&
@@ -3713,16 +3755,9 @@ export function withDispatcher<
               verifiedSid !== null && verifiedGen !== null ? { sid: verifiedSid, gen: verifiedGen } : null,
             )
             db.prepare("UPDATE sessions SET principal_class = ? WHERE id = ?").run(principalClass, clientCtx.sessionId)
-            // Every register restates the session's verification: an adopted session re-registering without a token
-            // it can verify is no longer served as verified, unless it is its own launch reconnecting (25688).
-            const restated = ownLaunchVerification ?? {
-              identity_sid: verifiedSid,
-              verified_id_token: verifiedToken,
-              identity_gen: verifiedSid === null ? null : verifiedGen,
-            }
             db.prepare(
               "UPDATE sessions SET identity_sid = ?, verified_id_token = ?, identity_gen = ? WHERE id = ?",
-            ).run(restated.identity_sid, restated.verified_id_token, restated.identity_gen, clientCtx.sessionId)
+            ).run(verifiedSid, verifiedToken, verifiedGen, clientCtx.sessionId)
             // G9 P0 row 7 — the launch's adapter-exit record, named by the plugin
             // supervisor that appends to it. Omission keeps a reconnecting
             // session's stored path, as it does for account and provider.
@@ -3935,34 +3970,10 @@ export function withDispatcher<
             })
           }
 
-          /**
-           * A turn receipt is a liveness fact without mailbox content. Any verified identity may read another
-           * session's receipt by explicit name; the by-launch form remains a token-bound self-read. If receipts ever
-           * contain message content, the explicit form must inherit mailbox-read authorization.
-           */
-          case "cli_turn_start_receipt":
           case "cli_turn_start_receipt_by_launch_v1": {
-            const explicit = method === "cli_turn_start_receipt"
-            const target = await resolveInboxTarget(p, explicit ? { mode: "explicit" } : { mode: "launch" }, connId)
+            const target = await resolveInboxTarget(p, { mode: "launch" }, connId)
             if ("errorCode" in target) return makeError(id, target.errorCode, target.errorMessage, target.errorData)
-            if (explicit) {
-              const verified = await verifyOneShotToken(undefined, p.id_token, connId)
-              if (!("verdict" in verified)) {
-                return makeError(id, verified.errorCode, verified.errorMessage, verified.errorData)
-              }
-            }
-            const named = explicit
-              ? (db
-                  .prepare(
-                    "SELECT launch_id, launch_parent_pid FROM sessions WHERE name = $name ORDER BY updated_at DESC LIMIT 1",
-                  )
-                  .get({ $name: target.sessionName }) as {
-                  launch_id: string | null
-                  launch_parent_pid: number | null
-                } | null)
-              : null
-            const launchId = explicit ? named?.launch_id : target.launchId
-            const launchParentPid = explicit ? named?.launch_parent_pid : target.launchParentPid
+            const { launchId, launchParentPid } = target
             if (launchId == null || launchParentPid == null) {
               return makeError(id, -32003, "Turn-start receipt launch authority is incomplete")
             }
@@ -4064,11 +4075,7 @@ export function withDispatcher<
                 sessionlessLaunch: { sid: current.verdict.sid, gen },
               })
             }
-            if (
-              hooks.identityVerifier &&
-              client &&
-              (method === TRIBE_COORD_METHODS.join || method === TRIBE_COORD_METHODS.rename)
-            ) {
+            if (client && (method === TRIBE_COORD_METHODS.join || method === TRIBE_COORD_METHODS.rename)) {
               const nameField = method === TRIBE_COORD_METHODS.rename ? "new_name" : "name"
               let requestedName = p[nameField]
               // wire-rename-refuse (@cto 71cf50a5 conditions 1-2, 5d2291ef): a session whose token verified at register
@@ -4111,11 +4118,12 @@ export function withDispatcher<
                   : typeof requestedName === "string"
                     ? requestedName
                     : null
-              if (targetName !== null && isExplicitTribePersonaName(targetName)) {
-                const identity = db.prepare("SELECT identity_sid FROM sessions WHERE id = ?").get(ctx.sessionId) as {
-                  identity_sid: string | null
-                } | null
-                if (!identity?.identity_sid) {
+              if (targetName !== null && verifiedName === undefined) {
+                const held = newestDurableRowId(targetName)
+                if (
+                  (hooks.identityVerifier && isExplicitTribePersonaName(targetName)) ||
+                  (held && holderIdentity(held).authority === "verified")
+                ) {
                   const refusal = missingPersonaTokenRefusal(targetName, "missing", method)
                   return makeError(id, -32003, refusal.message, refusal.data)
                 }
@@ -4799,6 +4807,7 @@ export function withDispatcher<
             )
             if ("errorCode" in target) return makeError(id, target.errorCode, target.errorMessage, target.errorData)
             const { timeoutMs, wakeOnCorrelatedReply } = resolveInboxWaitOptions(p)
+            if (liveClient && needsRegistration.has(liveClient)) return registrationRequired(id)
             const sessionName = target.sessionName
             const afterSeqRaw = p.after_seq
             if (afterSeqRaw !== undefined && (!Number.isSafeInteger(afterSeqRaw) || Number(afterSeqRaw) < 0)) {
@@ -5024,8 +5033,7 @@ export function withDispatcher<
       }
     }
 
-    function handleConnection(sock: NetSocket): void {
-      const connId = randomUUID()
+    function pendingClient(sock: NetSocket, connId: string): ClientSession {
       const pendingName = `pending-${connId}`
       const pendingCtx = createTribeContext({
         db,
@@ -5038,9 +5046,7 @@ export function withDispatcher<
         claudeSessionName: null,
         onMessageInserted,
       })
-      log.debug?.("connection.accepted", { connection_id: connId })
-
-      const placeholder: ClientSession = {
+      return {
         socket: sock,
         id: connId,
         name: pendingName,
@@ -5060,7 +5066,12 @@ export function withDispatcher<
         lastActivityAt: Date.now(),
         protocolVersion: null,
       }
-      registry.attachTransport(connId, placeholder)
+    }
+
+    function handleConnection(sock: NetSocket): void {
+      const connId = randomUUID()
+      log.debug?.("connection.accepted", { connection_id: connId })
+      registry.attachTransport(connId, pendingClient(sock, connId))
       socketToClient.set(sock, connId)
       onActiveClient()
 

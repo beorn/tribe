@@ -296,7 +296,6 @@ describe("stale transport registration repair (@ag/tribe/21669)", () => {
     expect(health.members).toEqual([
       expect.objectContaining({
         name: "legacy-health",
-        agent_pid: process.pid,
         transport_alive: true,
         agent_alive: true,
         pid_alive: true,
@@ -313,8 +312,6 @@ describe("stale transport registration repair (@ag/tribe/21669)", () => {
         {
           member_id: "durable-health",
           name: "@agent/6",
-          launch_id: "launch-health",
-          launch_parent_pid: process.pid,
           last_refusal: null,
           state: "missing-transport",
         },
@@ -322,6 +319,7 @@ describe("stale transport registration repair (@ag/tribe/21669)", () => {
       meaning: "missing transport does not establish agent absence",
     })
     expect(health.transport_wedges).toHaveLength(2)
+    expect(JSON.stringify(health)).not.toMatch(/"launch_id"|"launch_parent_pid"|"agent_pid"/)
     expect(health.transport_wedges).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -378,8 +376,6 @@ describe("stale transport registration repair (@ag/tribe/21669)", () => {
         expect.objectContaining({
           member_id: "durable-health",
           name: "@agent/6",
-          launch_id: "launch-health",
-          launch_parent_pid: process.pid,
           state: "missing-transport",
         }),
       ],
@@ -449,8 +445,6 @@ describe("stale transport registration repair (@ag/tribe/21669)", () => {
         expect.objectContaining({
           member_id: "durable-health",
           name: "@agent/6",
-          launch_id: "launch-health",
-          launch_parent_pid: process.pid,
           state: "missing-transport",
         }),
       ],
