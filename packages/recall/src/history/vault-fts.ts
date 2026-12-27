@@ -146,26 +146,15 @@ export interface VaultSearch extends VaultQuery {
   matches: VaultMatch[]
 }
 
-export interface PromptWord {
-  token: string
-  /** A capital that opens a sentence is no proper noun. */
-  opensSentence: boolean
-}
-
 /**
- * The vault's tokenizer: a prompt's words, split at anything but letters, digits and `_@/.-`, edge dots, slashes and
+ * The vault's tokenizer: a query's words, split at anything but letters, digits and `_@/.-`, edge dots, slashes and
  * dashes trimmed, so an @ref, a path or a kebab-case name stays one word.
  */
-export function promptWords(prompt: string): PromptWord[] {
-  const words: PromptWord[] = []
-  for (const sentence of prompt.split(/[.!?]+(?:\s+|$)|\n+/u)) {
-    const tokens = sentence
-      .split(/[^A-Za-z0-9_@/.-]+/u)
-      .map((t) => t.replace(/^[./-]+|[./-]+$/gu, ""))
-      .filter((t) => t.length > 0)
-    tokens.forEach((token, i) => words.push({ token, opensSentence: i === 0 }))
-  }
-  return words
+function queryWords(query: string): string[] {
+  return query
+    .split(/[^A-Za-z0-9_@/.-]+/u)
+    .map((word) => word.replace(/^[./-]+|[./-]+$/gu, ""))
+    .filter((word) => word.length > 0)
 }
 
 /**
@@ -175,7 +164,7 @@ export function promptWords(prompt: string): PromptWord[] {
 export function vaultTerms(query: string): string[] {
   const seen = new Set<string>()
   const terms: string[] = []
-  for (const { token } of promptWords(query)) {
+  for (const token of queryWords(query)) {
     const key = token.toLowerCase()
     if (isStopword(token) || seen.has(key)) continue
     seen.add(key)

@@ -5,7 +5,6 @@
  * Split into:
  *   - search.ts: FTS5 search logic, query building, result scoring
  *   - synthesize.ts: LLM synthesis, model racing, lesson extraction
- *   - project-sources.ts: Project source indexing (beads, memory, docs)
  *   - scanner.ts: Session file scanning, diagnostics
  */
 
@@ -45,9 +44,6 @@ export {
   type RememberOptions,
   type RememberResult,
 } from "./synthesize.ts"
-
-// project-sources.ts — project source indexing
-export { ensureProjectSourcesIndexed } from "./project-sources.ts"
 
 // scanner.ts — session file scanning, diagnostics
 export { extractTranscriptMessages, reviewMemorySystem, type ReviewResult } from "./scanner.ts"

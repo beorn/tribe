@@ -49,8 +49,7 @@ const { runVaultEmbedPass } = await import("../../src/history/vault-embed-index.
 
 const { rebuildIndex, indexProjectSources, indexSessionFile } = await import("../../src/history/indexer")
 const { cmdIndex, RECALL_INDEX_BUSY_EXIT } = await import("../../src/lib/sessions")
-const { ensureProjectSourcesIndexed, ProjectSourcesBusyError } = await import("../../src/history/project-sources")
-const { closeDb, getDb, initSchema, getIndexMeta, setIndexMeta } = await import("../../src/history/db")
+const { closeDb, initSchema, getIndexMeta, setIndexMeta } = await import("../../src/history/db")
 const { readIndexFreshness } = await import("../../src/lib/search")
 let root: string
 let db: Database
@@ -487,42 +486,6 @@ describe("Recall refresh completion", () => {
     vi.spyOn(console, "error").mockImplementation(() => {})
     await cmdIndex({ incremental: true })
     expect(process.exitCode).toBe(4)
-  })
-
-  test("the exported project-source helper cannot bypass the active writer", () => {
-    vi.stubEnv("CLAUDE_PROJECT_DIR", root)
-    const marker = getIndexMeta(db, "last_rebuild")
-    using lock = tryAcquireFlock(`${realpathSync(dbPath)}.rebuild.lock`, {
-      body: JSON.stringify({ startedAt: Date.now() }),
-    })
-    expect(lock).not.toBeNull()
-    expect(() => ensureProjectSourcesIndexed()).toThrow("already active")
-    expect(getIndexMeta(db, "last_rebuild")).toBe(marker)
-  })
-
-  test("the project-source helper never waits on another connection's write lock (25071)", () => {
-    vi.stubEnv("CLAUDE_PROJECT_DIR", root)
-    getDb() // opened (WAL, schema) before the lock, as the live DB always is
-    const marker = getIndexMeta(db, "last_rebuild")
-    const holder = new Database(dbPath)
-    holder.run("BEGIN IMMEDIATE")
-    try {
-      const start = performance.now()
-      expect(() => ensureProjectSourcesIndexed()).toThrow(ProjectSourcesBusyError)
-      expect(performance.now() - start).toBeLessThan(1000)
-    } finally {
-      holder.run("ROLLBACK")
-      holder.close()
-    }
-    expect(getIndexMeta(db, "last_rebuild")).toBe(marker)
-  })
-
-  test("a project-source-only refresh retains the older session completion timestamp", () => {
-    vi.stubEnv("CLAUDE_PROJECT_DIR", root)
-    const marker = new Date(Date.now() - 60 * 60_000).toISOString()
-    setIndexMeta(db, "last_rebuild", marker)
-    ensureProjectSourcesIndexed()
-    expect(getIndexMeta(db, "last_rebuild")).toBe(marker)
   })
 
   test("the actual CLI preserves the contention exit without running a second index", async () => {
@@ -1130,14 +1093,6 @@ describe("the project is part of the key of issues, notes and instruction files 
     await expect(rebuildIndex(db, { incremental: true, projectRoot: folder })).rejects.toThrow("refused")
     expect(rows()).toEqual(before)
     expect(getIndexMeta(db, `mtime:project_memory:${KEYS_BEFORE.project_memory}`)).toBeDefined()
-  })
-
-  test("the refresh of one project moves the rows from before too", () => {
-    const folder = project("app", "text")
-    addRow("project_memory", KEYS_BEFORE.project_memory, folder)
-    vi.stubEnv("CLAUDE_PROJECT_DIR", folder)
-    ensureProjectSourcesIndexed()
-    expect(rows().filter(({ kind }) => kind === "project_memory")).toHaveLength(1)
   })
 
   test("a note on the ignore list isn't in the index, whether it was there before or not", () => {

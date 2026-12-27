@@ -5,7 +5,7 @@
 ### Removed — the automatic search before each prompt
 
 - `tribe hook prompt` no longer searches and no longer adds anything to what the agent reads. It wasn't installed any more; an old line in Claude Code's settings lets the prompt through and tells the person, not the agent, that it is retired. `tribe install` takes that line out.
-- With it go `tribe-recall/prompt-filter`, `tribe-recall/lib/inject-core`, `hookRecall`, `HookResult`, `cmdHook` and the daemon's alarm on that hook's duration. The `session-start`, `session-end` and `pre-compact` hooks are unchanged.
+- With it go `tribe-recall/prompt-filter`, `tribe-recall/lib/inject-core`, `hookRecall`, `HookResult`, `cmdHook`, `ensureProjectSourcesIndexed` and the daemon's alarm on that hook's duration. The `session-start`, `session-end` and `pre-compact` hooks are unchanged.
 
 ### BREAKING — `KM_VAULT_DB` no longer binds the vault (25149 row 35)
 

@@ -25,7 +25,7 @@
  *                                      # cmdRemember +
  *                                      # /hh/docs/reference/tribe/recall.md).
  *
- * Note: SessionStart, UserPromptSubmit, and SessionEnd hooks are dispatched
+ * Note: SessionStart, SessionEnd and PreCompact hooks are dispatched
  * via `tribe hook <event>` — not recall CLI — as of @bearly/tribe 0.10.0.
  */
 
