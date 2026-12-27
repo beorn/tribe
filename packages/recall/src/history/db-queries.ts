@@ -391,8 +391,8 @@ export interface MessageSearchOptions {
   untilTime?: number // Inclusive upper bound, before ranking or candidate limits
   messageType?: "user" | "assistant" // Filter by message type
   toolName?: string // Filter by tool name
-  /** A session identity always names whether its direct children belong in the search. */
-  session?: { id: string; scope: "exact" | "family" }
+  /** Only this conversation's own messages, none of its helpers'. */
+  session?: string
   snippetTokens?: number // Snippet window size (default 64)
   /**
    * "exact" (the default) ranks and counts every match in the window. "hook" selects at most
@@ -450,12 +450,21 @@ function messageFilterSql(options: MessageSearchOptions): {
     clauses.push("s.cwd LIKE ?")
     params.push(`%${projectFilter}%`)
   }
+  if (session !== undefined) {
+    // Its row numbers are asked before any row is read: a common word has 150,000 matches, and reading them took 22 s.
+    clauses.push(
+      "f.rowid >= (SELECT MIN(id) FROM messages WHERE session_id = ?)",
+      "f.rowid <= (SELECT MAX(id) FROM messages WHERE session_id = ?)",
+      "+f.rowid IN (SELECT id FROM messages WHERE session_id = ?)",
+    )
+    params.push(session, session, session)
+  }
   if (sinceTime !== undefined) {
     // Superset FTS cursor bound: in-window ids are ≥ the window's MIN(id), so lower matches skip every row read; old
     // timestamps at high ids still meet the next clause (CTO e6b99892). INDEXED BY: unforced, MIN(id) walks the table.
     clauses.push(
       "f.rowid >= (SELECT MIN(id) FROM messages INDEXED BY idx_messages_timestamp WHERE timestamp >= ?)",
-      "m.timestamp >= ?",
+      "m.timestamp >= ?", // old conversations loaded later have low ids on purpose
     )
     params.push(sinceTime, sinceTime)
   }
@@ -471,21 +480,13 @@ function messageFilterSql(options: MessageSearchOptions): {
     clauses.push("m.tool_name = ?")
     params.push(toolName)
   }
-  if (session !== undefined) {
-    if (session.scope === "exact") {
-      clauses.push("m.session_id = ?")
-      params.push(session.id)
-    } else {
-      clauses.push("(m.session_id = ? OR m.session_id IN (SELECT id FROM sessions WHERE parent_session_id = ?))")
-      params.push(session.id, session.id)
-    }
-  }
-  const narrow = !projectFilter && !messageType && session === undefined
+  const narrow = !projectFilter && !messageType
   return { sql: clauses.join(" AND "), params, countFrom: narrow ? MESSAGE_WINDOW_FROM_SQL : MESSAGE_SESSION_FROM_SQL }
 }
 
+// CROSS JOIN keeps the words first: without statistics SQLite else looks them up again for every message.
 const MESSAGE_SESSION_FROM_SQL = `FROM messages_fts f
-    JOIN messages m ON f.rowid = m.id
+    CROSS JOIN messages m ON f.rowid = m.id
     JOIN sessions s ON m.session_id = s.id`
 const MESSAGE_WINDOW_FROM_SQL = `FROM messages_fts f
     JOIN messages m INDEXED BY idx_messages_window ON f.rowid = m.id`
@@ -810,9 +811,7 @@ function hookMessageSearch(
           .prepare(
             assertSingleStatement(`SELECT m.id AS id, m.session_id AS session_id, m.uuid AS uuid, m.line AS line,
          m.content AS content, ${MESSAGE_RANK_SQL} AS rank
-       FROM messages_fts f
-       JOIN messages m ON f.rowid = m.id
-       JOIN sessions s ON m.session_id = s.id
+       ${MESSAGE_SESSION_FROM_SQL}
        WHERE messages_fts MATCH ? AND ${filter.sql}
          AND +f.rowid IN (SELECT value FROM json_each(?))
        ORDER BY rank, m.id ASC`),

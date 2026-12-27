@@ -363,7 +363,7 @@ function findValidEndOffset(fd: number, totalSize: number, searchFrom = 0): numb
 }
 
 // Node's readline also cuts at U+2028 and U+2029, which a JSON text may hold as they are.
-async function* completeLines(bytes: AsyncIterable<Buffer>): AsyncGenerator<string> {
+export async function* completeLines(bytes: AsyncIterable<Buffer>): AsyncGenerator<string> {
   const decoder = new StringDecoder("utf8")
   let line = ""
   for await (const chunk of bytes) {

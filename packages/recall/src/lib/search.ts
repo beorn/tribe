@@ -1198,7 +1198,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
     untilTime,
     messageType,
     toolName: tool,
-    session: resolvedSession === undefined ? undefined : { id: resolvedSession, scope: "exact" },
+    session: resolvedSession,
   }
 
   if (project) {

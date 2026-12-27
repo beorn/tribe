@@ -131,6 +131,20 @@ function seedRankedMessage(id: string, content: string, toolName: string | null)
   ).run(`msg-${id}`, `sess-${id}`, "assistant", content, toolName, null, now)
 }
 
+/** One search in the last minute, with the plan of each statement it asked. */
+function searchWithPlans(options: Parameters<typeof ftsSearchWithSnippet>[2]) {
+  const db = getDb()
+  const prepare = vi.spyOn(db, "prepare")
+  const { results } = ftsSearchWithSnippet(db, "narrowneedle", { sinceTime: Date.now() - 60_000, ...options })
+  const asked = prepare.mock.calls.map(([sql]) => String(sql))
+  prepare.mockRestore()
+  const plans = asked.map((sql) => {
+    const plan = db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all() as { detail: string }[]
+    return { sql, steps: plan.map(({ detail }) => detail) }
+  })
+  return { results, plans }
+}
+
 // Minimal km2 dataset vault index — built through @ds/core via makeKmVault.
 async function seedVaultDb(dbPath: string, content: string, secondContent?: string): Promise<void> {
   const nodes = [
@@ -651,20 +665,20 @@ describe("recall search output", () => {
     expect(result.results.map((row) => row.session_id)).toEqual(["sess-prose", "sess-tool"])
   })
 
-  test("a search over all conversations reads whole messages only for the hits it ranks or shows", () => {
+  test.each([
+    { session: undefined, found: ["later-one", "msg-one", "msg-three", "msg-two"] },
+    { session: "sess-one", found: ["later-one", "msg-one"] },
+  ])("a search reads whole messages only for the hits it ranks or shows, inside: $session", ({ session, found }) => {
     for (const id of ["one", "two", "three"]) seedRankedMessage(id, `narrowneedle ${id}`, id === "two" ? "Bash" : null)
     const db = getDb()
+    db.exec(`INSERT INTO messages (uuid, session_id, type, content, timestamp)
+      VALUES ('later-one', 'sess-one', 'user', 'narrowneedle again', ${Date.now()})`)
     const wholeRowReads = (mode: "exact" | "hook") => {
-      const prepare = vi.spyOn(db, "prepare")
-      const { results } = ftsSearchWithSnippet(db, "narrowneedle", { mode, sinceTime: Date.now() - 60_000 })
-      const asked = prepare.mock.calls.map(([sql]) => String(sql))
-      prepare.mockRestore()
-      expect(results).toHaveLength(3)
-      return asked.filter((sql) =>
-        (db.prepare(assertSingleStatement(`EXPLAIN QUERY PLAN ${sql}`)).all() as { detail: string }[]).some(
-          ({ detail }) => detail.startsWith("SEARCH m USING INTEGER PRIMARY KEY"),
-        ),
-      )
+      const { results, plans } = searchWithPlans({ mode, session })
+      expect(results.map(({ uuid }) => uuid).toSorted()).toEqual(found)
+      return plans
+        .filter(({ steps }) => steps.some((step) => step.startsWith("SEARCH m USING INTEGER PRIMARY KEY")))
+        .map(({ sql }) => sql)
     }
 
     expect(wholeRowReads("exact")).toEqual([expect.stringContaining("snippet(")])
@@ -672,6 +686,19 @@ describe("recall search output", () => {
       expect.stringContaining("ORDER BY rank"),
       expect.stringContaining("m.id IN ("),
     ])
+  })
+
+  test.each([
+    { messageType: "assistant" as const },
+    { projectFilter: "test" },
+    { session: "sess-one", toolName: "Bash" },
+  ])("a search looks its words up once, before any message: %o", (options) => {
+    seedRankedMessage("one", "narrowneedle one", "Bash")
+    const plans = (["exact", "hook"] as const).flatMap((mode) => searchWithPlans({ ...options, mode }).plans)
+    const first = plans
+      .filter(({ sql }) => sql.includes("MATCH"))
+      .map(({ steps }) => steps.find((step) => / [fms] /.test(step))?.slice(0, 7))
+    expect(new Set(first)).toEqual(new Set(["SCAN f "]))
   })
 
   // Regression for @i/20-search-and-memory/23189/recall-bay-scope-empty:

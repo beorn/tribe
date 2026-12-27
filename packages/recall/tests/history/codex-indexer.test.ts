@@ -4572,7 +4572,7 @@ if (process.argv.includes("list")) {
           JSON.stringify({
             timestamp: "2026-10-19T12:01:00.000Z",
             type: "event_msg",
-            payload: { type: "user_message", message: "Hello codex session" },
+            payload: { type: "user_message", message: "Hello\u2028codex session" },
           }),
           JSON.stringify({
             timestamp: "2026-10-19T12:02:00.000Z",

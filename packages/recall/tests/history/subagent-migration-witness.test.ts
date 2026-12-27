@@ -166,23 +166,21 @@ describe("Subagent Migration Witness (CTO Ruling 25158)", () => {
     expect((db.query("SELECT COUNT(*) as c FROM messages").get() as any).c).toBe(4)
   })
 
-  test("search queries support parent-scoped filtering and expose subagent metadata", async () => {
+  test("a search inside a conversation leaves its helpers out, and a helper's hit names both", async () => {
     initSchema(db)
     await rebuildIndex(db, { incremental: true })
 
-    // 1. Family scope matches BOTH parent and subagent messages.
-    const searchParent = ftsSearchWithSnippet(db, "question", { session: { id: "parent-sess", scope: "family" } })
+    const searchParent = ftsSearchWithSnippet(db, "question", { session: "parent-sess" })
     expect(searchParent.results.length).toBe(1)
     const parentHit = searchParent.results[0]!
     expect(parentHit.session_id).toBe("parent-sess")
     expect(parentHit.parent_session_id).toBeNull()
     expect(parentHit.agent_id).toBeNull()
 
-    const searchSubagentUnderParent = ftsSearchWithSnippet(db, "subagent instructions", {
-      session: { id: "parent-sess", scope: "family" },
-    })
-    expect(searchSubagentUnderParent.results.length).toBe(1)
-    const subHitUnderParent = searchSubagentUnderParent.results[0]!
+    expect(ftsSearchWithSnippet(db, "subagent instructions", { session: "parent-sess" }).results).toEqual([])
+    const ofHelper = ftsSearchWithSnippet(db, "subagent instructions", { session: "parent-sess:agent-sub1" })
+    expect(ofHelper.results.length).toBe(1)
+    const subHitUnderParent = ofHelper.results[0]!
     expect(subHitUnderParent.session_id).toBe("parent-sess:agent-sub1")
     expect(subHitUnderParent.parent_session_id).toBe("parent-sess")
     expect(subHitUnderParent.agent_id).toBe("agent-sub1")
