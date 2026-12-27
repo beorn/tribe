@@ -105,6 +105,7 @@ afterEach(() => {
 
 describe("what counts as a key", () => {
   const SIGNED = ["eyJ", ".eyJ", "."].map((start) => made(start, start, 60)).join("")
+  const IN_SHORT_PIECES = ["a", "b", "c", "d"].map((from) => made(from, "", 10)).join("-")
   const KEYS: readonly (readonly [kind: string, key: string, left?: string])[] = [
     ["anthropic", made("a", "sk-ant-", 40)],
     ["openai", made("a", "sk-", 40)],
@@ -163,6 +164,11 @@ describe("what counts as a key", () => {
       `const session = "${made("a", "", 43)}"; guestCookie: ${made("b", "", 43)}, x`,
       'const session = "«REDACTED:cookie»"; guestCookie: «REDACTED:cookie», x',
     ],
+    [
+      "a sign-in whose own - and _ cut it into short pieces",
+      `{"name":"app_session","value":"${IN_SHORT_PIECES}"} const session = "${IN_SHORT_PIECES}"`,
+      '{"name":"app_session","value":"«REDACTED:cookie»"} const session = "«REDACTED:cookie»"',
+    ],
     ["a sign-in behind a name in capitals", `A_SESSION="${made("a", "", 43)}"`, 'A_SESSION="«REDACTED:cookie»"'],
     [
       "a browser's cookies over several lines",
@@ -215,7 +221,7 @@ describe("what counts as a key", () => {
     ["a session's id", "--session=ses_3f2bAbCdEf4567GhIjKl cookie: room=room_01JFZ8Q2W3E4R5T6Y7V8B9N0MK"],
     [
       "what a session is called",
-      `session = "${made("a", "", 42)}" session: "a-work-folder-whose-Name-has-43-signs-in-it" session = "${made("b", "", 43)}.jsonl"`,
+      `session = "${made("a", "", 42)}" session: "a-work-folder-whose-Name-has-43-signs-in-it" session: "run-${digest("a", "hex").slice(0, 39)}" session = "${made("b", "", 43)}.jsonl"`,
     ],
     [
       "a link to a conversation",

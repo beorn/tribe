@@ -195,6 +195,14 @@ const looksRandom =
       return (piece.match(CHANGE)?.length ?? 0) >= piece.length * (mixed ? 0.4 : 0.25)
     })
 
+/** 32 random bytes are 43 signs, - and _ among them: judged whole, since in pieces one in 80 would pass for words. */
+const looksLikeSignIn = (value: string): boolean => {
+  if (looksRandom(Infinity)(value)) return true
+  const signs = value.replace(/[-_]/g, "")
+  const mixed = /[a-z]/.test(signs) && /[A-Z]/.test(signs)
+  return /^[\w-]{43}$/.test(value) && mixed && (signs.match(CHANGE)?.length ?? 0) >= signs.length * 0.35
+}
+
 const VALUE_SIGN = "[A-Za-z0-9_.+/=-]"
 const NO_PATH = String.raw`(?!~?\.{0,2}/[\w.@-]+/|sha\d+-)`
 const VALUE = `${NO_PATH}(?=${VALUE_SIGN}{0,8191}[0-9])${VALUE_SIGN}{16,8192}(?!${VALUE_SIGN})`
@@ -235,9 +243,9 @@ const BY_PLACE: readonly KeyShape[] = [
       "g",
     ),
     valueGroup: 2,
-    looksRight: looksRandom(Infinity),
+    looksRight: looksLikeSignIn,
   },
-  { name: "cookie", re: new RegExp(SIGN_IN_IN_CODE, "g"), valueGroup: 2, looksRight: looksRandom(Infinity) },
+  { name: "cookie", re: new RegExp(SIGN_IN_IN_CODE, "g"), valueGroup: 2, looksRight: looksLikeSignIn },
   { name: "named-secret", re: behind(named(SAYS_SECRET)), valueGroup: 2, looksRight: looksRandom(32) },
   { name: "named-secret", re: behind(IN_SMALL_LETTERS), valueGroup: 2, looksRight: looksRandom(32) },
   { name: "named-key", re: behind(named("KEY")), valueGroup: 2, looksRight: looksRandom(Infinity) },
