@@ -7,6 +7,10 @@
 - When `ag` shortens a Codex transcript it lays the whole file beside it (`archive-rollout-….jsonl`). The index now reads the whole files made since its last reading first, then the shortened one. Until now everything written between that reading and the shortening was missing.
 - A text with a key in it is no longer stored a second time when a shortened transcript is read again.
 
+### Fixed — a sign-in cookie in code is hidden too
+
+- A value of 43 signs behind a name ending in `session` or `cookie`, as in `const session = "…"` or `A_SESSION=…`, and one in a browser's cookie list written over several lines. Rows indexed earlier still hold theirs, but nothing prints them any more.
+
 ### Changed — an answer names what it doesn't search of newer Codex agents
 
 - `ag` doesn't hand over calls of type `custom_tool_call` yet, so what those agents ran, changed and sent isn't in the index. Answers from conversations say so, in `--json` as `provenanceDetail.leftOut.partsNotRead`.

@@ -195,6 +195,14 @@ const looksRandom =
       return (piece.match(CHANGE)?.length ?? 0) >= piece.length * (mixed ? 0.4 : 0.25)
     })
 
+/** 32 random bytes are 43 signs, - and _ among them: judged whole, since in pieces one in 80 would pass for words. */
+const looksLikeSignIn = (value: string): boolean => {
+  if (looksRandom(Infinity)(value)) return true
+  const signs = value.replace(/[-_]/g, "")
+  const mixed = /[a-z]/.test(signs) && /[A-Z]/.test(signs)
+  return /^[\w-]{43}$/.test(value) && mixed && (signs.match(CHANGE)?.length ?? 0) >= signs.length * 0.35
+}
+
 const VALUE_SIGN = "[A-Za-z0-9_.+/=-]"
 const NO_PATH = String.raw`(?!~?\.{0,2}/[\w.@-]+/|sha\d+-)`
 const VALUE = `${NO_PATH}(?=${VALUE_SIGN}{0,8191}[0-9])${VALUE_SIGN}{16,8192}(?!${VALUE_SIGN})`
@@ -209,10 +217,12 @@ const behind = (name: string, is = IS): RegExp => new RegExp(`((?:${name})${is})
 const IN_A_PAIR = String.raw`(?:(?!${LINE_BREAK})[^\n;])`
 
 /** How a cookie's value follows its name, also where a browser lists its cookies. */
-const THEN_VALUE = String.raw`(?:=|${QUOTE},[ \t]*${QUOTE}value${QUOTE}[ \t]*:[ \t]*${QUOTE})`
+const THEN_VALUE = String.raw`(?:=|${QUOTE},(?:[ \t]|${LINE_BREAK}){0,40}(?:${QUOTE})?value(?:${QUOTE})?[ \t]*:[ \t]*${QUOTE})`
 const BESIDE_THE_WORD = String.raw`[Cc]ookie${IN_A_PAIR}{0,120}(?:;${IN_A_PAIR}{0,600}){0,20}`
 /** Not where the id of a conversation follows, or a link to one. */
 const NAMED_SESSION = String.raw`[Ss]ession${THEN_VALUE}(?!ses(?:sion)?_|[a-z]+:/)`
+/** In code: `const session = "…"`. 43 signs are 32 random bytes; the id of a conversation is never that long. */
+const SIGN_IN_IN_CODE = String.raw`((?<![\w.?&#-])[\w.-]{0,40}(?:[Ss]ession|SESSION|[Cc]ookie|COOKIE)${IS})([\w-]{43})(?!${VALUE_SIGN}|%)`
 const GIVEN_TO_CURL = String.raw`\s-b[ \t]*(?:${QUOTE})?(?:[\w.-]{1,40}=[^\s;,"'\\]{0,600};[ \t]*){0,20}[\w.-]{2,40}=`
 
 /** What only its place gives away, so it must look random too; a commit id or checksum in a cookie or behind a plain `…_KEY` stays. */
@@ -233,8 +243,9 @@ const BY_PLACE: readonly KeyShape[] = [
       "g",
     ),
     valueGroup: 2,
-    looksRight: looksRandom(Infinity),
+    looksRight: looksLikeSignIn,
   },
+  { name: "cookie", re: new RegExp(SIGN_IN_IN_CODE, "g"), valueGroup: 2, looksRight: looksLikeSignIn },
   { name: "named-secret", re: behind(named(SAYS_SECRET)), valueGroup: 2, looksRight: looksRandom(32) },
   { name: "named-secret", re: behind(IN_SMALL_LETTERS), valueGroup: 2, looksRight: looksRandom(32) },
   { name: "named-key", re: behind(named("KEY")), valueGroup: 2, looksRight: looksRandom(Infinity) },
@@ -242,7 +253,7 @@ const BY_PLACE: readonly KeyShape[] = [
 
 const HIDDEN: readonly KeyShape[] = [...KEY_SHAPES, ...BY_PLACE, PACKED_ENV, BROKEN_KEY]
 const HINT =
-  /sk[-_]|xai-|AKIA|gh[pousr]_|github_pat_|xox|AIza|GOCSPX-|LS0tLS|DIRENV_DIFF|KEY|TOKEN|SECRET|PASS|[Kk]ey|[Tt]oken|[Ss]ecret|[Pp]ass|earer|asic|ookie|ession|\s-b|eyJ|:AA/
+  /sk[-_]|xai-|AKIA|gh[pousr]_|github_pat_|xox|AIza|GOCSPX-|LS0tLS|DIRENV_DIFF|KEY|TOKEN|SECRET|PASS|[Kk]ey|[Tt]oken|[Ss]ecret|[Pp]ass|earer|asic|ookie|ession|COOKIE|SESSION|\s-b|eyJ|:AA/
 
 /** The text with every key in it replaced by its kind. What goes into the index and what is printed runs through here. */
 export function hideKeys(text: string): string {
