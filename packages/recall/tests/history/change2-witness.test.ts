@@ -577,6 +577,23 @@ describe("Change 2 Witness Tests (A7 & A8 — CTO Ruling 2026-09-22)", () => {
       expect(getPersistedFailedSessions(db).some((f) => f.id === "sess-grow")).toBe(false)
     })
 
+    test("a text that holds U+2028 and U+2029, or a character across two read blocks, is one record", async () => {
+      const projDir = join(projectsDir, "p1")
+      mkdirSync(projDir, { recursive: true })
+      const file = join(projDir, "sess-signs.jsonl")
+      const said = `one\u2028two\u2029three ${"€".repeat(60_000)}`
+      const line = (uuid: string) =>
+        JSON.stringify({ type: "user", uuid, message: { role: "user", content: said } }) + "\n"
+      expect(line("first")).toContain("one\u2028two\u2029three")
+      for (const uuid of ["first", "appended"]) {
+        appendFileSync(file, line(uuid), "utf8")
+        await rebuildIndex(db, { incremental: true, skipCodex: true })
+      }
+      const rows = db.prepare("SELECT content FROM messages WHERE session_id = 'sess-signs'").all()
+      expect(rows).toEqual([{ content: said }, { content: said }])
+      expect(getSession(db, "sess-signs")).toMatchObject({ status: "complete", failure_reason: null })
+    })
+
     test("an incomplete last line waits; a newly malformed append is skipped and recorded at its position", async () => {
       const projDir = join(projectsDir, "p1")
       mkdirSync(projDir, { recursive: true })

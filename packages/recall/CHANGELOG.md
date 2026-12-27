@@ -6,6 +6,10 @@
 
 - A waiting Claude session renews its transcript's date every hour. The search took that for new content, read the whole file again and ran into its 10-second limit before it reached what was new. A transcript that didn't grow is now left to the index run.
 
+### Fixed — a Claude message with the sign U+2028 or U+2029 in it was lost
+
+- The index took such a record for two broken lines and skipped it. A transcript read before gets the message when it's next read whole.
+
 ### Fixed — what a Codex agent said and ran shortly before its transcript was shortened
 
 - When `ag` shortens a Codex transcript it lays the whole file beside it (`archive-rollout-….jsonl`). The index now reads the whole files made since its last reading first, then the shortened one. Until now everything written between that reading and the shortening was missing.

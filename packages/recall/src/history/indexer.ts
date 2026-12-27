@@ -10,8 +10,8 @@ import { createHash } from "crypto"
 import { Glob } from "bun"
 import * as path from "path"
 import * as fs from "fs"
-import * as readline from "readline"
 import * as os from "os"
+import { StringDecoder } from "node:string_decoder"
 import { spawnSync } from "node:child_process"
 import { gitEnvironmentWithoutRootOverrides } from "removely"
 import {
@@ -375,6 +375,21 @@ function findValidEndOffset(fd: number, totalSize: number, searchFrom = 0): numb
   return 0
 }
 
+// Node's readline also cuts at U+2028 and U+2029, which a JSON text may hold as they are.
+async function* completeLines(bytes: AsyncIterable<Buffer>): AsyncGenerator<string> {
+  const decoder = new StringDecoder("utf8")
+  let line = ""
+  for await (const chunk of bytes) {
+    for (const [at, part] of decoder.write(chunk).split("\n").entries()) {
+      if (at > 0) {
+        yield line
+        line = ""
+      }
+      line += part
+    }
+  }
+}
+
 export async function indexSessionFile(
   db: Database,
   filePath: string,
@@ -498,7 +513,6 @@ export async function indexSessionFile(
       const newTailFingerprint = computeBlockFingerprint(fd, newTailStart, newTailLen)
 
       const stream = fs.createReadStream(filePath, { start: offset, end: newValidEnd - 1 })
-      const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
 
       let newMessageCount = 0
       let newWriteCount = 0
@@ -521,7 +535,7 @@ export async function indexSessionFile(
         let lineNum = 0
         let skipped = 0
         let firstSkipped = ""
-        for await (const line of rl) {
+        for await (const line of completeLines(stream)) {
           lineNum++
           if (!line.trim()) continue
 
@@ -681,7 +695,6 @@ export async function indexSessionFile(
     const tailFingerprint = computeBlockFingerprint(fd, tailStart, tailLen)
 
     const stream = fs.createReadStream(filePath, { start: 0, end: validEnd - 1 })
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
 
     let firstTimestamp: number | null = null
     let lastTimestamp: number | null = null
@@ -706,7 +719,7 @@ export async function indexSessionFile(
       let skipped = 0
       let firstSkipped = ""
       let firstSkippedError: unknown = null
-      for await (const line of rl) {
+      for await (const line of completeLines(stream)) {
         lineNum++
         if (!line.trim()) continue
 
