@@ -15,7 +15,7 @@
  * returned plan without touching the real filesystem.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, resolve } from "node:path"
 import { TRIBE_BUN_FLAGS } from "tribe-wire/lib/daemon-environment"
@@ -72,6 +72,15 @@ export interface InstallEnv {
   autostartConfigPath: string
 }
 
+function bunLauncher(): string {
+  const executable = process.execPath.replace(/\/\.bun-wrapped$/, "/bun")
+  for (const profile of [".bun", ".nix-profile"]) {
+    const launcher = resolve(homedir(), profile, "bin/bun")
+    if (existsSync(launcher) && realpathSync(launcher) === executable) return launcher
+  }
+  return process.execPath
+}
+
 export function defaultInstallEnv(overrides: Partial<InstallEnv> = {}): InstallEnv {
   const claudeDir = overrides.claudeSettingsPath ? dirname(overrides.claudeSettingsPath) : resolve(homedir(), ".claude")
   const cliDir = dirname(fileURLToPath(import.meta.url))
@@ -80,7 +89,7 @@ export function defaultInstallEnv(overrides: Partial<InstallEnv> = {}): InstallE
   return {
     claudeSettingsPath: resolve(claudeDir, "settings.json"),
     tribeCliPath: resolve(daemonSrcDir, "daemon.ts"),
-    bunPath: process.execPath,
+    bunPath: bunLauncher(),
     autostartConfigPath: resolveConfigPath(),
     ...overrides,
   }
@@ -149,7 +158,7 @@ interface HookMatcher {
 }
 
 function buildHookCommand(env: InstallEnv, tribeArg: string): string {
-  return `${env.bunPath} ${TRIBE_BUN_FLAGS.join(" ")} ${env.tribeCliPath} hook ${tribeArg}`
+  return `${Bun.$.escape(env.bunPath)} ${TRIBE_BUN_FLAGS.join(" ")} ${env.tribeCliPath} hook ${tribeArg}`
 }
 
 function findTribeIndex(matchers: HookMatcher[], tribeArg: string): { mi: number; hi: number } | null {
