@@ -120,7 +120,6 @@ export const TRIBE_COORD_METHODS = {
   filter: "tribe.filter",
   lifecyclePublish: "tribe.lifecycle.publish",
   lifecycle: "tribe.lifecycle",
-  healthPublish: "tribe.health.publish",
   pending: "tribe.pending",
   /** #44360 S2: the seat ends its own Hightea turn (ahp-host/turn-end.ts). */
   highteaTurnEnd: "tribe.hightea.turn.end",
@@ -130,13 +129,6 @@ export const TRIBE_COORD_METHODS = {
 } as const
 
 /**
- * The lateral recovery channel's topic (km @ag/super/20324-chain-refactor/20327
- * gap-4). `tribe.health.publish` stamps every recovery broadcast with this topic
- * SERVER-SIDE — the diagnostics tribe adapter treats `health:*` events as ambient
- * visibility, so chief/deck SEE an agent's force-settle / restart / rotation
- * instead of it rendering only in the agent's own pane.
- */
-/**
  * #43526: the fleet-wide unread count (getAllUnreadDms) enumerates every direct
  * recipient in the journal and measured about 59 MB of page reads per health
  * call. It reads the stored journal only, so it is kept in an in-process
@@ -144,7 +136,6 @@ export const TRIBE_COORD_METHODS = {
  * A caller naming unread_sessions gets its live per-name counts instead.
  */
 const globalUnreadMemo = createJournalMemo<Array<{ recipient: string; count: number }>>()
-const HEALTH_RECOVERY_TOPIC = "health:recovery"
 
 /**
  * Notification-semantics primer returned in every `tribe.join` response. Host-
@@ -812,8 +803,6 @@ export function handleToolCall(
       return handleFilter(ctx, a)
     case TRIBE_COORD_METHODS.lifecyclePublish:
       return handleLifecyclePublish(ctx, a, opts)
-    case TRIBE_COORD_METHODS.healthPublish:
-      return handleHealthPublish(ctx, a, opts)
     case TRIBE_COORD_METHODS.lifecycle:
       return handleLifecycle(a, opts)
     case TRIBE_COORD_METHODS.pending:
@@ -7347,51 +7336,6 @@ function handleLifecyclePublish(ctx: TribeContext, a: ToolArgs, opts: HandlerOpt
     published: true,
     sessionName: record.sessionName,
     receivedAt: new Date(record.receivedAt).toISOString(),
-  })
-}
-
-/**
- * km @ag/super/20324-chain-refactor/20327 gap-4 — publish an agent recovery
- * (force-settle / restart / rotation) as an ambient `health:recovery` broadcast.
- *
- * Why a dedicated tool (not tribe.send): the send tool deliberately omits topic
- * (clients cannot set arbitrary topics — trust.ts gates registered topics), and
- * `health:*` topics are daemon-classified (the accountly-plugin emits them
- * server-side). This is the host-facing seam for that same server-side
- * classification, mirroring tribe.lifecycle.publish. The recovering agent's
- * identity travels in `content` (and `agent`/`seq` metadata) — the connection is
- * the host, not the agent.
- */
-function handleHealthPublish(ctx: TribeContext, a: ToolArgs, _opts: HandlerOpts): ToolResult {
-  if (ctx.getRole() === "daemon") return jsonResult({ error: "health.publish needs a client" }, { isError: true })
-  const content = a.content
-  if (typeof content !== "string" || content.length === 0) {
-    return jsonResult({ error: "content field is required (a non-empty string)" })
-  }
-  // Optional metadata for consumer dedup/ordering — the per-agent monotonic seq
-  // from the lateral producer. Never load-bearing for the emit itself.
-  const agent = typeof a.agent === "string" ? a.agent : undefined
-  const seq = typeof a.seq === "number" ? a.seq : undefined
-  const truncation = sanitizeMessageWithReport(content)
-  const result = sendMessage(
-    ctx,
-    "*",
-    truncation.content,
-    HEALTH_RECOVERY_TOPIC, // type == topic, mirroring the accountly-plugin's health:* broadcasts
-    undefined,
-    undefined,
-    "broadcast",
-    { delivery: "pull", topic: HEALTH_RECOVERY_TOPIC },
-  )
-  logEvent(ctx, `message.sent.${HEALTH_RECOVERY_TOPIC}`, undefined, { agent, seq, message_id: result.id })
-  const warning = maybeTruncationWarning(truncation)
-  return jsonResult({
-    published: true,
-    id: result.id,
-    agent,
-    seq,
-    ...truncationReport(truncation),
-    ...(warning ? { warning } : {}),
   })
 }
 

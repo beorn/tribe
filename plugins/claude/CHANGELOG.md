@@ -9,6 +9,8 @@ and this package adheres to [Semantic Versioning](https://semver.org/).
 
 ### Removed
 
+- The `health.publish` MCP tool. Silver Code still shows recoveries in the local pane.
+
 - The automatic search before each prompt (`tribe hook prompt`). An old line in your settings only says that it is
   retired; run `tribe install` to take it out. A line that also runs something else stays, and `tribe install`
   names it.
