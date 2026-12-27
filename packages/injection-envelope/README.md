@@ -1,8 +1,8 @@
 # tribe-injection-envelope
 
-Hooks used to put notes in front of an agent's prompt, framed by this package.
-Nothing does that any more: Tribe's search before each prompt was removed on
-Dec 26, 2026, and the code that framed the notes went with it. Two parts are
+Tribe's hooks used to put notes in front of an agent's prompt, framed by this
+package. None does any more: the search before each prompt was removed on
+Dec 26, 2026, and the code that framed its notes went with it. Two parts are
 left.
 
 ## Reading old conversations
@@ -47,6 +47,6 @@ tail -f ~/.local/share/bearly/injection.jsonl | jq 'select(.namespace == "recall
 
 On Apr 21, 2026 an agent took such a note for the person's own words and wrote
 files because of it. In our host repository `tools/lint-injection-emitters.ts`
-refuses code outside this package that adds one. The framing, the sanitizer
-and the check on the agent's tool calls are in Git's history before
-Dec 26, 2026.
+refuses TypeScript outside this package that adds one through
+`hookSpecificOutput.additionalContext`. The framing, the sanitizer and the
+check on the agent's tool calls are in Git's history before Dec 26, 2026.
