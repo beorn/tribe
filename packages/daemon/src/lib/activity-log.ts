@@ -10,9 +10,7 @@
  * discover the offer had never travelled through tribe. The activity log is
  * the observability surface that catches that class of incident live.
  *
- * Phases:
- *   1. Tribe daemon — DMs + broadcasts + session lifecycle ✓
- *   2. Recall hook injections — writeInjectActivity() from emit.ts ✓
+ * The daemon writes DMs, broadcasts and session lifecycle.
  *
  * Path: $TRIBE_ACTIVITY_LOG, or ~/.local/share/tribe/activity.jsonl.
  * Disable with TRIBE_ACTIVITY_LOG=off (used by tests; production leaves
@@ -36,7 +34,6 @@ import {
 } from "../../../wire/src/activity-log-contract.ts"
 import { isDaemonStderrLogFilename } from "../../../wire/src/lib/daemon-stderr-log.ts"
 import { stripLoneSurrogates, truncateSurrogateSafe } from "./validation.ts"
-import { CLAUDE_SESSION_ID_ENV } from "tribe-wire/lib/session-identity-env"
 
 // ---------------------------------------------------------------------------
 // Config
@@ -215,32 +212,4 @@ export function activityFromMessage(msg: {
     id: msg.id,
     bead_id: msg.bead_id,
   }
-}
-
-/**
- * Record a recall hook injection. Called from injection-envelope.emitHookJson
- * whenever a UserPromptSubmit additionalContext is about to land in the
- * Claude Code session.
- *
- * Unlike tribe messages (which carry short broadcasts/DMs and benefit from
- * 200-char preview caps), injections are the whole payload of interest. We
- * log the **full** content verbatim so `tail -f | jq '.preview'` shows what
- * actually reached the prompt. Whitespace is still collapsed for single-line
- * jq output; `chars` reports the post-collapse length.
- *
- * Session attribution: $CLAUDE_SESSION_ID when Claude Code sets it, else
- * `pid-<pid>` as a last resort.
- */
-export function writeInjectActivity(content: string, extra?: { meta?: Record<string, unknown> }): void {
-  const session = process.env[CLAUDE_SESSION_ID_ENV] ?? `pid-${process.pid}`
-  const collapsed = content.replace(/\s+/g, " ").trim()
-  writeActivity({
-    ts: Date.now(),
-    source: "recall",
-    kind: "inject",
-    session,
-    preview: collapsed,
-    chars: collapsed.length,
-    meta: extra?.meta,
-  })
 }

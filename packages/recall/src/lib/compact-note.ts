@@ -1,3 +1,4 @@
+import { escapeStructuralTags } from "tribe-wire/lib/defang"
 import { hideKeys } from "./keys.ts"
 
 /** One message of the agent, as the journal returns it; only these fields count here. */
@@ -30,7 +31,7 @@ const PROMISE_ROW = 100
 const ISSUE_ROW = 76
 
 const clip = (text: string, max: number): string => {
-  const line = hideKeys(text).replace(/\s+/gu, " ").trim()
+  const line = escapeStructuralTags(hideKeys(text)).replace(/\s+/gu, " ").trim()
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`
 }
 

@@ -1,10 +1,9 @@
 /**
- * The envelope's structural tag names — THE one home for every transcript-shape
- * tag an injection surface emits (28904).
+ * THE one home for every tag that frames words which aren't the person's.
  *
- * The adapter that shows a message (`escapeStructuralTags`), a sanitizer, a
- * transcript highlighter and the parser all need the same list. Read it from
- * here and a new tag is neutralised everywhere by construction.
+ * The adapter that shows a message (`escapeStructuralTags`) and the reader of
+ * old conversations need the same list. Read it from here and a new tag is
+ * neutralised everywhere by construction.
  */
 
 /** The outer wrapper every emitter opens. */
@@ -21,9 +20,8 @@ export const CHANNEL_TAG = "channel"
 export const SYSTEM_REMINDER_TAG = "system-reminder"
 
 /**
- * Legacy recall wrapper/snippet tags the chokepoint replaced (recall's hook path
- * now emits the injected_context envelope and its items). Kept in the neutralise set so a
- * pre-landing transcript, or a message quoting one, is still neutralised.
+ * The tags recall's notes had before the injected_context envelope. Kept in the neutralise set so a
+ * message quoting an old transcript is still neutralised.
  */
 export const LEGACY_INJECTION_TAGS: readonly string[] = ["session_memory", "recall-memory", "snippet"]
 

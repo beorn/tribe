@@ -1,10 +1,5 @@
 /**
- * Observability for envelope emission, routed through loggily.
- *
- * Every hook decision (emit / skip / empty / error) flows into the
- * `injection:*` namespace tree:
- * - `injection:wrap`  — successful framed-envelope emission (action="emit")
- * - `injection:skip`  — caller decided not to inject (action="skip" / "empty" / "error")
+ * The hooks' own log, routed through loggily.
  *
  * Output discipline — file only, never stderr:
  *
@@ -117,30 +112,13 @@ function readLiveSegment(path: string): LiveSegment {
 }
 
 export interface InjectionDebugEvent {
-  /** Upstream emitter identity — which logical source produced this (recall, tribe, telegram, …). */
+  /** Which part of the hook process reports this. */
   source: string
-  /** Claude Code session id, if available. */
-  sessionId?: string
-  /** What decision did the emitter make. */
-  action: "emit" | "skip" | "empty" | "error"
-  /**
-   * Which Claude Code hook event triggered this emission, if known
-   * (UserPromptSubmit / PreToolUse / SessionStart / …). Helps attribute
-   * a record to the hook that fired it without inferring from context.
-   */
-  hookEvent?: string
-  /** First ~200 chars of the triggering user prompt, for correlation. */
-  prompt?: string
-  /** Why skipped / why empty / what failed — free-form string. */
-  reason?: string
-  /** Number of items (snippets/pointers) in the envelope. */
-  itemCount?: number
-  /** Total chars of the emitted additionalContext. */
-  chars?: number
-  /** The full emitted additionalContext — so users can see exactly what the model gets. */
-  additionalContext?: string
-  /** Error details when `action="error"` (e.g. file write failure summary). Never echoed to stderr. */
-  errorMessage?: string
+  action: "error"
+  /** What failed. */
+  reason: string
+  /** The error's own words. Never echoed to stderr. */
+  errorMessage: string
 }
 
 // NOTE on muzzling: these loggers are constructed without an explicit
@@ -152,27 +130,9 @@ export interface InjectionDebugEvent {
 // `setSuppressConsole(true)` — see `vendor/bearly/tools/lib/tribe/hook-dispatch.ts`.
 // Doing it there muzzles all loggily output for the lifetime of the hook
 // process while keeping `addWriter` subscribers wired up.
-const wrapLog = createLogger("injection:wrap")
-const skipLog = createLogger("injection:skip")
+const log = createLogger("injection:hook")
 
 const _installedPaths = new Set<string>()
-const _installedWriters = new Map<{ flush(): void }, string>()
-
-/**
- * Flush all active injection file writers synchronously to disk. A writer that cannot flush is named on stderr and the
- * rest still flush: the caller flushes so a record survives a kill (25304), and a lost record must not be silent.
- */
-export function flushInjectionFileWriters(): void {
-  for (const [writer, path] of _installedWriters) {
-    try {
-      writer.flush()
-    } catch (error) {
-      console.error(
-        `injection-envelope: could not flush the debug log ${path}: ${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
-  }
-}
 
 /**
  * Pipe `injection:*`, `recall:*`, and `tribe:*` events to a JSONL file
@@ -238,7 +198,6 @@ export function installInjectionFileWriter(path: string): () => void {
       renameSync(path, path + RECORD_PREVIOUS_SEGMENT_SUFFIX)
     }
     writer = createFileWriter(path)
-    _installedWriters.set(writer, path)
     if (installLock !== undefined) openedIno = liveIno()
   } catch (error) {
     // A failed install registers nothing, so the next call tries again instead of returning a silent no-op.
@@ -261,8 +220,6 @@ export function installInjectionFileWriter(path: string): () => void {
       // Renaming over an existing previous segment keeps exactly one of them.
       if (renameAside) renameSync(path, path + RECORD_PREVIOUS_SEGMENT_SUFFIX)
       writer = createFileWriter(path)
-      _installedWriters.delete(replaced)
-      _installedWriters.set(writer, path)
       openedIno = liveIno()
     } catch (error) {
       console.error(
@@ -270,8 +227,6 @@ export function installInjectionFileWriter(path: string): () => void {
       )
       try {
         writer = createFileWriter(path)
-        _installedWriters.delete(replaced)
-        _installedWriters.set(writer, path)
         openedIno = liveIno()
       } catch (reopenError) {
         console.error(
@@ -372,7 +327,6 @@ export function installInjectionFileWriter(path: string): () => void {
     addWriter({ ns: "tribe:*" }, sink),
   ]
   return () => {
-    _installedWriters.delete(writer)
     for (const u of unsubs) u()
   }
 }
@@ -405,6 +359,5 @@ function ensureFileWriter(): void {
 
 export function emitInjectionDebugEvent(event: InjectionDebugEvent): void {
   ensureFileWriter()
-  const log = event.action === "emit" ? wrapLog : skipLog
   log.info?.(event.action, { ...event })
 }
