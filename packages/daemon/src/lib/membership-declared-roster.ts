@@ -28,11 +28,6 @@ import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { HAB_SESSION_HABITAT_ROOT_ENV } from "tribe-wire/lib/hab-session-env"
 
-export interface DeclaredMember {
-  readonly name: string
-  readonly expected: boolean
-}
-
 export interface DeclaredRoster {
   /** Every declared name, keyed to hab's "is this seat expected up" answer. */
   readonly byName: ReadonlyMap<string, boolean>

@@ -36,8 +36,6 @@ const autostartLog = createLogger("tribe:autostart")
 // Daemon liveness probe
 // ---------------------------------------------------------------------------
 
-export type DaemonProbeResult = "alive" | "dead" | "stale-socket"
-
 /**
  * Attempt to connect to the daemon's Unix socket with a short timeout. Returns
  * `"alive"` on successful connect, `"dead"` when the socket file is absent or

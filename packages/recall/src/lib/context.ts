@@ -396,11 +396,3 @@ const CONTEXT_STOPWORDS = new Set([
   "running", "said", "saw", "say", "says", "see", "seeing", "seen", "them", "thought", "tried", "try", "trying", "two",
   "under", "use", "used", "user", "using", "via", "want", "wants", "went", "will", "you're", "you've",
 ])
-
-// ============================================================================
-// Cache control (tests)
-// ============================================================================
-
-export function resetContextCache(): void {
-  _cache = null
-}

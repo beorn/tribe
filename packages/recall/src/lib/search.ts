@@ -156,10 +156,6 @@ export function readIndexFreshness(options: { refresh?: boolean }): IndexProvena
   }
 }
 
-export function readIndexProvenance(options: { refresh?: boolean }): IndexProvenance {
-  return readIndexFreshness(options).provenance
-}
-
 /**
  * 33868 / 39347: "complete" means inside the declared schedule window (cadence plus run time, 275m at 4h + 30m timeout + 5m slack), not "through now".
  * Name the transcript index's rebuild time on complete text answers so an empty or short answer is never read as
@@ -174,8 +170,9 @@ function indexAgeLine(provenance: IndexProvenance, freshness?: IndexProvenanceDe
 function printIndexAge(provenance: IndexProvenance, freshness?: IndexProvenanceDetail): void {
   const line = indexAgeLine(provenance, freshness)
   if (line !== null) console.log(line)
-  if (freshness?.leftOut !== undefined)
+  if (freshness?.leftOut !== undefined) {
     for (const left of leftOutLines(freshness.leftOut, 3)) console.log(`${DIM}  ${left}${RESET}`)
+  }
 }
 
 export function unprovenSuffix(provenance: IndexProvenance, freshness?: IndexProvenanceDetail): string {

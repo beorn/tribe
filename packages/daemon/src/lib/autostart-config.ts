@@ -39,9 +39,6 @@ export type TribeAutostartConfig = {
 
 export const DEFAULT_AUTOSTART: TribeAutostart = "daemon"
 
-/** Canonical config path (literal — `~` is resolved at read time). */
-export const DEFAULT_CONFIG_PATH = "~/.claude/tribe/config.json"
-
 export const VALID_AUTOSTART_MODES: readonly TribeAutostart[] = ["daemon", "library", "never"] as const
 
 // ---------------------------------------------------------------------------

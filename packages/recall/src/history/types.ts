@@ -152,36 +152,6 @@ export interface ToolUse {
   }
 }
 
-// Search result
-export interface FtsSearchResult {
-  sessionId: string
-  projectPath: string
-  type: string
-  content: string
-  timestamp: number
-  rank: number
-  snippet?: string
-}
-
-// Activity summary
-export interface ActivitySummary {
-  projectPath: string
-  displayPath: string
-  messageCount: number
-  sessionCount: number
-  lastActivity: number
-}
-
-// Similar query result
-export interface SimilarResult {
-  userMessage: string
-  assistantResponse: string
-  sessionId: string
-  projectPath: string
-  timestamp: number
-  rank: number
-}
-
 export interface ClaudeFailureRecord {
   id: string
   file: string

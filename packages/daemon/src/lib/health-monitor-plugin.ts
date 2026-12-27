@@ -1051,24 +1051,6 @@ export function findGitLockPaths(gitDir: string): Array<{ path: string; label: s
 }
 
 /**
- * Check if .git/index.lock exists and identify who holds it.
- * Returns null if no lock, or { pid, command } of the lock holder.
- */
-export async function detectGitLock(gitDir: string): Promise<{ pid: number; command: string } | null> {
-  const lockPath = `${gitDir}/index.lock`
-  if (!existsSync(lockPath)) return null
-
-  try {
-    const proc = Bun.spawn(["lsof", lockPath], { stdout: "pipe", stderr: "ignore" })
-    const output = await new Response(proc.stdout).text()
-    return parseLsofOutput(output)
-  } catch {
-    // silent-fallback-allow: lsof failed, so the existing lock is reported without holder details.
-    return null
-  }
-}
-
-/**
  * Detect all git locks (main repo + submodules) and identify holders via lsof.
  * Returns an array of lock info objects with path, label, and holder details.
  */

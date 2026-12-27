@@ -1,8 +1,5 @@
 import { hideKeys } from "./keys.ts"
 
-/** The longest note. A longer one buries what is the agent's own (#45128). */
-const COMPACT_NOTE_MAX = 3_000
-
 /** One message of the agent, as the journal returns it; only these fields count here. */
 export interface SentMessage {
   readonly id: string
@@ -114,7 +111,7 @@ function list(head: string, listed: Listed, room: number, width: number, all: st
   return [`${head}:`, ...(rows.length === 0 ? ["- none"] : rows)].join("\n")
 }
 
-/** What a summary must carry over the cut, then what the agent still owes: at most {@link COMPACT_NOTE_MAX} characters. */
+/** Carry forward the summary requirements and outstanding work. Keep the note within 3,000 characters (#45128). */
 export function compactNote(
   agent: { readonly name: string; readonly promises: Listed; readonly issues: Listed } | null,
 ): string {

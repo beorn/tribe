@@ -1,11 +1,10 @@
 /**
- * Tribe session — registration, delivery offsets, transcript naming, cleanup.
+ * Tribe session — registration, delivery offsets, cleanup.
  */
 
 import { assertSingleStatement } from "@bearly/sqlite"
 import { createLogger } from "loggily"
 import type { Database } from "bun:sqlite"
-import { readTranscriptSlug } from "tribe-wire/lib/transcript"
 import type { TribeContext } from "./context.ts"
 import {
   judgeLaunchParent,
@@ -20,7 +19,6 @@ import {
   isTerminalSessionLeftReason,
   logEvent,
   logSessionLeft,
-  sendMessage,
   settlePendingRows,
   type PendingSettlementRow,
 } from "./messaging.ts"
@@ -826,35 +824,6 @@ export function registerSession(
     role: ctx.sessionRole,
     domains: ctx.domains,
   })
-}
-
-// ---------------------------------------------------------------------------
-// Matrix-shape rooms (km-tribe.matrix-shape)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Transcript-based naming — moved to `tribe-wire/lib/transcript`
-// (the pure file-reader half; this file keeps the TribeContext-coupled
-// `tryInitialRename` below, which imports the readers from the new home).
-// ---------------------------------------------------------------------------
-
-/** One-time: if session has a generic member-N name, try to set it from the transcript slug */
-export function tryInitialRename(ctx: TribeContext, transcriptPath: string | null): void {
-  if (!ctx.getName().startsWith("member-")) return // Already has a real name
-  const slug = readTranscriptSlug(transcriptPath)
-  if (!slug || slug === ctx.getName()) return
-
-  const existing = ctx.stmts.checkNameTaken.get({ $name: slug, $session_id: ctx.sessionId })
-  if (existing) return
-
-  const oldName = ctx.getName()
-  ctx.stmts.renameSession.run({ $new_name: slug, $session_id: ctx.sessionId, $now: Date.now() })
-  ctx.setName(slug)
-  sendMessage(ctx, "*", `Member "${oldName}" is now "${slug}"`, "notify", undefined, undefined, "broadcast", {
-    topic: "session:renamed",
-  })
-  logEvent(ctx, "session.renamed", undefined, { old_name: oldName, new_name: slug, source: "initial-slug" })
-  log.info?.(`initial name from /rename: ${oldName} → ${slug}`)
 }
 
 // ---------------------------------------------------------------------------

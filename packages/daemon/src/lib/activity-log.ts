@@ -13,7 +13,6 @@
  * Phases:
  *   1. Tribe daemon — DMs + broadcasts + session lifecycle ✓
  *   2. Recall hook injections — writeInjectActivity() from emit.ts ✓
- *   3. Injection-gate verdicts (follow-up bead)
  *
  * Path: $TRIBE_ACTIVITY_LOG, or ~/.local/share/tribe/activity.jsonl.
  * Disable with TRIBE_ACTIVITY_LOG=off (used by tests; production leaves
@@ -244,50 +243,4 @@ export function writeInjectActivity(content: string, extra?: { meta?: Record<str
     chars: collapsed.length,
     meta: extra?.meta,
   })
-}
-
-/**
- * Record a PreToolUse injection-gate verdict. Called from
- * tools/injection-gate.ts after `evaluateGate()` decides allow / ask / deny.
- *
- * `preview` carries the human-readable reason so `tail -f | jq '.preview'`
- * shows why a tool was blocked without needing to look up the manifest. The
- * `meta.reasonCode` field carries the structured slug for filtering /
- * aggregation (e.g. `injection-only-entities`, `shingle-overlap`,
- * `allow-explicit-auth`).
- */
-export function writeGateActivity(args: {
-  decision: "allow" | "ask" | "deny"
-  toolName: string
-  reason: string
-  reasonCode?: string
-  sessionId?: string
-  meta?: Record<string, unknown>
-}): void {
-  const session = args.sessionId ?? process.env[CLAUDE_SESSION_ID_ENV] ?? `pid-${process.pid}`
-  const reasonClean = args.reason.replace(/\s+/g, " ").trim()
-  const preview = stripLoneSurrogates(
-    reasonClean.length <= 200 ? reasonClean : truncateSurrogateSafe(reasonClean, 199) + "…",
-  )
-  writeActivity({
-    ts: Date.now(),
-    source: "gate",
-    kind: "gate",
-    session,
-    type: args.decision,
-    preview,
-    meta: {
-      tool: args.toolName,
-      reasonCode: args.reasonCode,
-      ...args.meta,
-    },
-  })
-}
-
-/** Reset cached state. Tests only. */
-export function __resetActivityLogState(): void {
-  parentEnsuredFor = null
-  warned = false
-  cachedLogger = null
-  cachedLoggerPath = null
 }

@@ -146,8 +146,6 @@ export const TRIBE_COORD_METHODS = {
 const globalUnreadMemo = createJournalMemo<Array<{ recipient: string; count: number }>>()
 const HEALTH_RECOVERY_TOPIC = "health:recovery"
 
-export type TribeCoordMethod = (typeof TRIBE_COORD_METHODS)[keyof typeof TRIBE_COORD_METHODS]
-
 /**
  * Notification-semantics primer returned in every `tribe.join` response. Host-
  * agnostic — every agent calls `tribe.join` exactly once at startup, so this is
@@ -1090,7 +1088,7 @@ function serviceReplyRefusal(ctx: TribeContext, sender: string, replyId: string)
  */
 /**
  * #42344 (@cto 268dbd77): the name a ball's requester reads now. pending_request.sender is the name the request was
- * sent under, and a rename (tribe.rename, tryInitialRename) renames the session row in place without touching it, so
+ * sent under. A tribe.rename updates the session row in place without touching that sender, so
  * the request's own message row names the one source: its session, whose name is the requester's current one. A
  * session a takeover tombstoned is history, and a request with no session row (archived, ended) keeps the stored name.
  */
