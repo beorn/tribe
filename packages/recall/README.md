@@ -153,6 +153,10 @@ Whatever looks like a key, a token, a password or a private key is replaced by `
 - **Planner rare-vocabulary exclusions (`CONTEXT_STOPWORDS`)**: Query-planner rare-vocabulary extraction (`src/lib/context.ts`) combines `QUERY_STOPWORDS` (95 words) with a 55-word conversational/verb delta (`CONTEXT_STOPWORDS`, 150 words total — 38 more entries than the legacy 112-word list, including 20 words of length >= 3: `after`, `again`, `before`, `being`, `between`, `during`, `kind`, `name`, `other`, `perhaps`, `really`, `still`, `such`, `things`, `well`, `while`, `whom`, `whose`, `your`, `yours`).
 - **Message rank tie-break**: Exact (`ftsSearchWithSnippet`) and hook (`hookMessageSearch`) message searches order by `ORDER BY rank, m.id ASC` so equal BM25 scores break ties deterministically by ascending message ID.
 
+### How far back the index reaches
+
+The index drops a conversation 42 days after its last word; the transcript itself stays on disk. An answer to a question that reaches further back (`--since 90d`, `--since all`) says so, in `--json` as `provenanceDetail.leftOut.partsNotRead`. Documents and issues have no such limit.
+
 ### Live index freshness — `RECALL_STALE_THRESHOLD`
 
 The session hooks never write the index: run `recall index --incremental` outside them, for example on a schedule, so the index has one writer. An index older than the threshold reads as stale. Search itself is read-only: `bun recall <query>` checks the index age, reports degraded provenance when it is stale or unavailable, and never starts index work.

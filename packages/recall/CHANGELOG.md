@@ -14,6 +14,7 @@
 ### Changed — an answer names what it doesn't search of newer Codex agents
 
 - `ag` doesn't hand over calls of type `custom_tool_call` yet, so what those agents ran, changed and sent isn't in the index. Answers from conversations say so, in `--json` as `provenanceDetail.leftOut.partsNotRead`.
+- The index drops a conversation 42 days after its last word. A question that reaches further back (`--since 90d`, `--since all`) is now told so in the same place.
 
 ### Removed — the daily and weekly summaries
 

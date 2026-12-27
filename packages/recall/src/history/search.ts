@@ -23,6 +23,7 @@ import {
   type QueryRefreshRoot,
 } from "./query-refresh.ts"
 import { judgeIndexFreshness, provenanceForRefreshCoverage } from "../lib/staleness.ts"
+import { INDEX_WINDOW_DAYS, INDEX_WINDOW_MS } from "./indexer.ts"
 import { leftOutOf } from "./left-out.ts"
 import { hideKeys } from "../lib/keys.ts"
 import { loadLlm } from "../lib/llm-backend.ts"
@@ -143,6 +144,12 @@ export function resolveSearchWindow(
   }
   if (sinceTime != null && untilTime != null && sinceTime > untilTime) throw new Error("--since is after --until")
   return { sinceTime: sinceTime ?? undefined, untilTime: untilTime ?? undefined }
+}
+
+/** What a question misses that reaches further back than the index does; no `sinceTime` means no limit. */
+export function olderThanTheIndex({ sinceTime = 0 }: { sinceTime: number | undefined }): string[] {
+  if (sinceTime >= Date.now() - INDEX_WINDOW_MS) return []
+  return [`conversations older than ${INDEX_WINDOW_DAYS} days; they aren't searched yet`]
 }
 
 // ============================================================================
@@ -557,7 +564,12 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
         // is inside its window; the receipt's gap lowers the verdict the caller prints and exits on.
         const lowered = provenanceForRefreshCoverage(judged.provenance, scope)
         provenance = lowered
-        refreshedDetail = { ...judged, ...leftOutOf(db), provenance: lowered, refresh: scope }
+        refreshedDetail = {
+          ...judged,
+          ...leftOutOf(db, olderThanTheIndex({ sinceTime })),
+          provenance: lowered,
+          refresh: scope,
+        }
       } else if (options.provenanceDetail !== undefined) {
         const prior = options.provenanceDetail
         if (prior.provenance === "snapshot") {
