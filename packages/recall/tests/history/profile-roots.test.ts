@@ -38,6 +38,8 @@ const { leftOutLines, leftOutOf, recordLeftOut } = await import("../../src/histo
 const { indexRootsReport } = await import("../../src/lib/index-roots-report.ts")
 
 const TOKEN = "hosted_seat_phrase_4b19"
+const NEWER_CODEX =
+  "left out: what newer Codex agents ran, changed and sent (calls of type custom_tool_call); of them only what they said is searched"
 let root: string
 let claudeDir: string
 let profileHome: string
@@ -308,10 +310,12 @@ describe("ag profile roots are transcript roots (38420)", () => {
     }
     for (const word of [TOKEN, "nothing_holds_this_word"]) {
       const text = await answer(word)
-      for (const line of lines) expect(text).toContain(line)
+      for (const line of [...lines, NEWER_CODEX]) expect(text).toContain(line)
     }
     const { provenanceDetail } = JSON.parse(await answer(TOKEN, "--json")) as { provenanceDetail: unknown }
-    expect(provenanceDetail).toMatchObject({ leftOut: run.leftOut })
+    expect(provenanceDetail).toMatchObject({
+      leftOut: { ...run.leftOut, partsNotRead: [NEWER_CODEX.replace("left out: ", "")] },
+    })
 
     const beforeTheyWereBorn = Date.now() - 60_000
     expect(
@@ -351,6 +355,12 @@ describe("ag profile roots are transcript roots (38420)", () => {
     const { leftOut } = await rebuildIndex(db, { incremental: true, profileRoots: { roots: [], failures: [] } })
 
     expect(leftOut).toMatchObject({ conversations: 4, onPurpose: 0 })
+  })
+
+  test("an index with Codex conversations says that what the newer ones ran isn't in it, also when nothing else is missing", () => {
+    expect(leftOutOf(db)).toEqual({})
+    holds(`codex:${born(1)}`)
+    expect(leftOutLines(leftOutOf(db).leftOut!)).toEqual([NEWER_CODEX])
   })
 
   test("an index an earlier recall counted in is read without what that one didn't know", () => {

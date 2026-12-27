@@ -102,6 +102,8 @@ export interface LeftOut {
   /** Programs the index holds conversations of, and nobody names a folder to count in. */
   uncounted: string[]
   unreadable: { folder: string; reason: string }[]
+  /** Parts of conversations the index does hold that nothing hands to it. */
+  partsNotRead?: string[]
 }
 
 /** Snapshot provenance describes the selected file, without a live freshness judgment. */

@@ -11,6 +11,8 @@ const HOLDS_NO_CONVERSATION = /^(?:\..+|node_modules|cache|plugins|skills|worktr
 const DIFFERS_PER_CONVERSATION = /^\d{4}$|^[-%]|[0-9a-f]{8}-[0-9a-f]{4}-/
 // Muse keeps a run per reminder below the conversation it watches: a copy of that conversation, written by no one.
 const REMINDER_RUN = '"prompt":"You are a reminder observer for the main agent'
+const NEWER_CODEX_CALLS =
+  "what newer Codex agents ran, changed and sent (calls of type custom_tool_call); of them only what they said is searched"
 
 function isReminderRun(file: string): boolean {
   if (path.basename(path.resolve(file, "../..")) !== "subagent") return false
@@ -109,19 +111,22 @@ export function recordLeftOut(
 
 /** What the last run left out, as a field for a verdict; no field when nothing is missing that should be there. */
 export function leftOutOf(db: Database): { leftOut?: LeftOut } {
-  const kept = getIndexMeta(db, KEPT_AS)
-  if (kept === undefined) return {}
+  const holdsCodex = db.prepare("SELECT 1 FROM sessions WHERE id LIKE 'codex:%' LIMIT 1").get() !== null
   const leftOut: LeftOut = {
+    conversations: 0,
+    folders: [],
     onPurpose: 0,
     uncounted: [],
-    ...(JSON.parse(kept) as Omit<LeftOut, "onPurpose" | "uncounted">),
+    unreadable: [],
+    ...(JSON.parse(getIndexMeta(db, KEPT_AS) ?? "{}") as Partial<LeftOut>),
+    ...(holdsCodex ? { partsNotRead: [NEWER_CODEX_CALLS] } : {}),
   }
-  return leftOut.conversations === 0 && leftOut.unreadable.length === 0 ? {} : { leftOut }
+  return leftOut.conversations === 0 && leftOut.unreadable.length === 0 && !holdsCodex ? {} : { leftOut }
 }
 
 /** The lines that name what was left out, with the `most` biggest folders by name. */
 export function leftOutLines(
-  { conversations, folders, onPurpose, uncounted, unreadable }: LeftOut,
+  { conversations, folders, onPurpose, uncounted, unreadable, partsNotRead = [] }: LeftOut,
   most = folders.length,
 ): string[] {
   const named = folders.slice(0, most).map((one) => `${one.folder} ${one.conversations}`)
@@ -131,6 +136,7 @@ export function leftOutLines(
       ? []
       : [`left out: ${conversations} conversations that aren't in this index: ${named.join(", ")}`]),
     ...unreadable.map(({ folder, reason }) => `left out: ${folder}, not read (${reason})`),
+    ...partsNotRead.map((part) => `left out: ${part}`),
     ...(onPurpose === 0 ? [] : [`left out on purpose, by .recall-ignore: ${onPurpose}`]),
     ...uncounted.map((program) => `not counted: ${program}, ag names no folder for it`),
   ]

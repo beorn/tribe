@@ -12,6 +12,7 @@ import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import * as path from "path"
 import * as fs from "fs"
+import { hideKeys } from "../lib/keys.ts"
 import { getSession, upsertSession, insertMessage, updateSessionStatus } from "./db-queries.ts"
 import type { SessionRecord } from "./types.ts"
 
@@ -156,14 +157,31 @@ export interface CodexIndexOptions {
 function leavesLongOneForLater(
   stored: SessionRecord | null | undefined,
   sizeBytes: number,
+  wholeCopies: TranscriptCatalogSession["copies"],
   rereadLongAfterMs: number | undefined,
 ): boolean {
-  if (rereadLongAfterMs === undefined || sizeBytes <= LONG_TRANSCRIPT_BYTES) return false
+  const longest = Math.max(sizeBytes, ...wholeCopies.map((copy) => copy.sizeBytes))
+  if (rereadLongAfterMs === undefined || longest <= LONG_TRANSCRIPT_BYTES) return false
   if (stored?.status !== "complete" && stored?.status !== "incomplete-tail") return false
   if (rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
   const everRewritten = stored.tail_fingerprint != null
   if (everRewritten || stored.size_bytes == null || sizeBytes <= stored.size_bytes) return false
   return stored.mtime_ms != null && Date.now() - stored.mtime_ms < rereadLongAfterMs
+}
+
+// Before ag shortens a transcript it lays the whole file beside it: `archive-rollout-….jsonl`, dated then.
+function wholeCopiesSince(
+  stored: SessionRecord | null | undefined,
+  copies: TranscriptCatalogSession["copies"],
+): TranscriptCatalogSession["copies"] {
+  return copies
+    .filter((copy) => copy.kind === "archived-prefix" && copy.sizeBytes !== stored?.size_bytes)
+    .filter((copy) => stored?.mtime_ms == null || copy.mtimeMs > stored.mtime_ms)
+    .toSorted((a, b) => a.mtimeMs - b.mtimeMs)
+}
+
+function signatureAsStored(type: string, toolName: string | null, timestamp: number, text: string | null): string {
+  return `${type}\0${toolName ?? ""}\0${timestamp}\0${hideKeys(text ?? "")}`
 }
 
 /** One source policy shared by the provider consumer and rebuild/prune owner. */
@@ -222,6 +240,7 @@ interface TranscriptCatalogSession {
     lastEventAtMs: number | null
     decision: "canonical" | "ambiguous" | "stale" | "invalid"
     key: string
+    kind?: "rollout" | "archived-prefix"
   }>
   status: "canonical" | "ambiguous" | "stale" | "invalid"
   key: string | null
@@ -601,6 +620,13 @@ export async function indexCodexTranscripts(
 
   // Filter which transcripts need export
   const pathsToExport: string[][] = []
+  // Ag gives one conversation once per call: named together, its live file hides the whole copies.
+  const inLaterCall = new Set<string[]>()
+  const exportInOrder = (wholeCopies: TranscriptCatalogSession["copies"], live: string[]) => {
+    const groups = [...wholeCopies.map((copy) => [copy.path]), live]
+    for (const group of groups.slice(1)) inLaterCall.add(group)
+    pathsToExport.push(...groups)
+  }
   const skippedSessionIds: string[] = []
   const tooOld: string[] = []
   let skipped = 0
@@ -637,7 +663,8 @@ export async function indexCodexTranscripts(
             if (copy.path) paths.push(copy.path)
           }
         } else if (session.canonicalPath) {
-          paths.push(session.canonicalPath)
+          const key = session.key ?? session.sessionKey ?? `${session.provider}:${session.nativeId}`
+          exportInOrder(wholeCopiesSince(getSession(db, key), session.copies), [session.canonicalPath])
         } else if (session.copies[0]?.path) {
           paths.push(session.copies[0].path)
         }
@@ -723,14 +750,13 @@ export async function indexCodexTranscripts(
           skippedSessionIds.push(copyKey)
           continue
         }
-        if (leavesLongOneForLater(stored, copy.sizeBytes, options.rereadLongAfterMs)) {
+        const wholeCopies = wholeCopiesSince(stored, session.copies)
+        if (leavesLongOneForLater(stored, copy.sizeBytes, wholeCopies, options.rereadLongAfterMs)) {
           waiting.push(copyKey)
           skippedSessionIds.push(copyKey)
           continue
         }
-        if (targetPath) {
-          pathsToExport.push([targetPath])
-        }
+        if (targetPath) exportInOrder(wholeCopies, [targetPath])
       }
     }
   }
@@ -771,7 +797,10 @@ export async function indexCodexTranscripts(
     const groupBytes = group.reduce((bytes, p) => bytes + Buffer.byteLength(p) + 1 + 7, 0)
     if (
       exportArgs.length > fixedArgs.length &&
-      (options.signal !== undefined || exportGroupCount >= maxGroupsPerBatch || argvBytes + groupBytes > argvBudget)
+      (options.signal !== undefined ||
+        inLaterCall.has(group) ||
+        exportGroupCount >= maxGroupsPerBatch ||
+        argvBytes + groupBytes > argvBudget)
     ) {
       exportBatches.push({ args: exportArgs, groupCount: exportGroupCount })
       exportArgs = [...fixedArgs]
@@ -966,12 +995,15 @@ export async function indexCodexTranscripts(
               if (!currentKeepExisting.get(key)) continue
               const sigMap = new Map<string, number>()
               const rows = db
-                .prepare(
-                  "SELECT type, COALESCE(tool_name, '') AS tool_name, COALESCE(content, '') AS content, timestamp FROM messages WHERE session_id = ?",
-                )
-                .all(key) as Array<{ type: string; tool_name: string; content: string; timestamp: number }>
+                .prepare("SELECT type, tool_name, content, timestamp FROM messages WHERE session_id = ?")
+                .all(key) as Array<{
+                type: string
+                tool_name: string | null
+                content: string | null
+                timestamp: number
+              }>
               for (const r of rows) {
-                const sig = `${r.type}\0${r.tool_name}\0${r.timestamp}\0${r.content}`
+                const sig = signatureAsStored(r.type, r.tool_name, r.timestamp, r.content)
                 sigMap.set(sig, (sigMap.get(sig) ?? 0) + 1)
               }
               existingSigCounts.set(key, sigMap)
@@ -1003,7 +1035,7 @@ export async function indexCodexTranscripts(
 
           let shouldInsert = true
           if (currentKeepExisting.get(key)) {
-            const sig = `${row.role}\0\0${rowTimestamp}\0${row.text ?? ""}`
+            const sig = signatureAsStored(row.role, null, rowTimestamp, row.text)
             let seenMap = seenSigCounts.get(key)
             if (!seenMap) {
               seenMap = new Map()
@@ -1059,7 +1091,7 @@ export async function indexCodexTranscripts(
 
           let shouldInsert = true
           if (currentKeepExisting.get(key)) {
-            const sig = `${toolType}\0${tool.toolName ?? ""}\0${toolTimestamp}\0${tool.text ?? ""}`
+            const sig = signatureAsStored(toolType, tool.toolName, toolTimestamp, tool.text)
             let seenMap = seenSigCounts.get(key)
             if (!seenMap) {
               seenMap = new Map()
