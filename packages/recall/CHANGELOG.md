@@ -2,6 +2,15 @@
 
 ## 0.4.0 (2026-12-26)
 
+### Fixed — what a Codex agent said and ran shortly before its transcript was shortened
+
+- When `ag` shortens a Codex transcript it lays the whole file beside it (`archive-rollout-….jsonl`). The index now reads the whole files made since its last reading first, then the shortened one. Until now everything written between that reading and the shortening was missing.
+- A text with a key in it is no longer stored a second time when a shortened transcript is read again.
+
+### Changed — an answer names what it doesn't search of newer Codex agents
+
+- `ag` doesn't hand over calls of type `custom_tool_call` yet, so what those agents ran, changed and sent isn't in the index. Answers from conversations say so, in `--json` as `provenanceDetail.leftOut.partsNotRead`.
+
 ### Removed — the daily and weekly summaries
 
 - `recall summarize`, `weekly`, `show` and `remember` are gone. The four words are plain search words now: `recall summarize` searches for "summarize". Summaries already written stay on disk; recall writes no new ones.

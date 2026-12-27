@@ -247,6 +247,7 @@ interface DiscoveredSession {
   mtimeMs: number
   cwd: string | null
   createdAt: string | null
+  aside?: boolean
 }
 
 function discoverSessions(): DiscoveredSession[] {
@@ -279,6 +280,7 @@ function discoverSessions(): DiscoveredSession[] {
         mtimeMs: Math.round(st.mtimeMs),
         cwd,
         createdAt,
+        aside: path.basename(f).startsWith("archive-"),
       })
     } catch {}
   }
@@ -299,26 +301,26 @@ if (command === "transcript" && subcommand === "list") {
   let ambiguousCount = 0
 
   for (const [nativeId, copies] of byId.entries()) {
-    if (copies.length === 1) {
+    const live = copies.filter((c) => !c.aside)
+    if (live.length === 1) {
       canonicalCount++
-      const copy = copies[0]!
+      const copy = live[0]!
       console.log(
         JSON.stringify({
           kind: "session",
           provider: "codex",
           nativeId,
           canonicalPath: copy.path,
-          copies: [
-            {
-              path: copy.path,
-              account: copy.account,
-              sizeBytes: copy.sizeBytes,
-              mtimeMs: copy.mtimeMs,
-              lastEventAtMs: null,
-              decision: "canonical",
-              key: copy.key,
-            },
-          ],
+          copies: copies.map((c) => ({
+            path: c.path,
+            account: c.account,
+            sizeBytes: c.sizeBytes,
+            mtimeMs: c.mtimeMs,
+            lastEventAtMs: null,
+            decision: c.aside ? "stale" : "canonical",
+            key: c.key,
+            kind: c.aside ? "archived-prefix" : "rollout",
+          })),
           status: "canonical",
           key: copy.key,
         }),
@@ -421,8 +423,10 @@ if (command === "transcript" && subcommand === "export") {
   let totalExportedRows = 0
   let sessionExportCount = 0
 
-  for (const [nativeId, copies] of byId.entries()) {
+  for (const [nativeId, named] of byId.entries()) {
     sessionExportCount++
+    const live = named.filter((c) => !c.aside)
+    const copies = live.length > 0 ? live : named
     const isAmbiguous = copies.length > 1
     const stableKeys = copies.map((c) => c.key)
     const sessionKey = isAmbiguous ? null : copies[0]!.key
@@ -1860,23 +1864,26 @@ const fs = require("node:fs")
 const say = (record) => console.log(JSON.stringify(record))
 say({ kind: "schema", version: 1 })
 const files = JSON.parse(fs.readFileSync(${JSON.stringify(files)}, "utf8")).map(({ id, ...file }) => ({ id, path: "/hosted/" + id + ".jsonl", lastEventAtMs: file.mtimeMs, ...file }))
-for (const { id, ...file } of files) {
-  if (process.argv.includes("list")) say({ kind: "session", provider: "codex", nativeId: id, canonicalPath: file.path, copies: [file], status: "canonical", key: "codex:" + id })
-  else if (process.argv.includes(file.path)) {
-    fs.appendFileSync(${JSON.stringify(log)}, id + " ")
-    say({ kind: "session", provider: "codex", nativeId: id, sessionKey: "codex:" + id, ...file, keys: ["codex:" + id] })
-    say({ kind: "row", sessionKey: "codex:" + id, line: 1, role: "user", text: "size " + file.sizeBytes, timestamp: null, recordKind: "event_msg", duplicateOf: null })
+for (const { id, aside, ...file } of files) {
+  const whole = { ...file, path: "/hosted/archive-" + id + ".jsonl", sizeBytes: aside }
+  if (process.argv.includes("list")) say({ kind: "session", provider: "codex", nativeId: id, canonicalPath: file.path, copies: aside ? [file, { ...whole, kind: "archived-prefix" }] : [file], status: "canonical", key: "codex:" + id })
+  else for (const copy of [whole, file].filter(({ path }) => process.argv.includes(path))) {
+    fs.appendFileSync(${JSON.stringify(log)}, (copy === whole ? "whole-" : "") + id + " ")
+    say({ kind: "session", provider: "codex", nativeId: id, sessionKey: "codex:" + id, ...copy, keys: ["codex:" + id] })
+    say({ kind: "row", sessionKey: "codex:" + id, line: 1, role: "user", text: "size " + copy.sizeBytes, timestamp: null, recordKind: "event_msg", duplicateOf: null })
     say({ kind: "end", nativeId: id, keys: ["codex:" + id], rows: 1, skipped: 0, status: "complete" })
   }
 }
 say({ kind: "done", discovered: files.length, canonical: files.length, sessions: files.length, rows: files.length, errors: 0 })
 `)
-      const now = (sizes: Record<string, number>, hoursAgo: number) => {
+      const now = (sizes: Record<string, number>, hoursAgo: number, aside: Record<string, number> = {}) => {
         writeFileSync(log, "")
         const mtimeMs = Date.now() - hoursAgo * 3_600_000
         writeFileSync(
           files,
-          JSON.stringify(Object.entries(sizes).map(([id, sizeBytes]) => ({ id, sizeBytes, mtimeMs }))),
+          JSON.stringify(
+            Object.entries(sizes).map(([id, sizeBytes]) => ({ id, sizeBytes, mtimeMs, aside: aside[id] })),
+          ),
         )
       }
       return { ag, now, read: () => readFileSync(log, "utf8").trim() }
@@ -1939,6 +1946,19 @@ say({ kind: "done", discovered: files.length, canonical: files.length, sessions:
       expect(read(), "also when it was ever rewritten or got shorter").toBe("short")
       expect((await search("long")).providerPartial).toEqual([])
       expect(read()).toBe("short long")
+    })
+
+    test("a search leaves a long whole copy laid aside to the next run, which reads it and the live file at once", async () => {
+      const { ag, now, read } = agWithGrowingFiles()
+      using queryDb = privateIndex(join(tempDir, "query-index.db"))
+      initSchema(queryDb)
+      now({ cut: 60_000_000 }, 2)
+      await rebuildIndex(queryDb, { incremental: true, agBin: ag })
+      now({ cut: 1_000 }, 1, { cut: 60_000_001 })
+      await refreshIndexForQuery(queryDb, { agBin: ag, capMs: 20_000, profileRoots: { roots: [], failures: [] } })
+      expect(read()).toBe("")
+      await rebuildIndex(queryDb, { incremental: true, agBin: ag, rereadLongAfterMs: 86_400_000 })
+      expect(read()).toBe("whole-cut cut")
     })
 
     test("session growth updates message count and ingests new messages", async () => {
@@ -4073,6 +4093,101 @@ if (args.includes("list")) {
         }
         delete process.env.RECALL_DB_PATH
       }
+    })
+  })
+
+  describe("a conversation Ag shortened since the last reading", () => {
+    const nativeId = "01b7c2d4-5e6f-7a8b-9c0d-1e2f3a4b5c6d"
+    const live = `rollout-2026-12-22T12-00-00-${nativeId}.jsonl`
+    const began = Date.now() - 3_600_000
+    const line = (second: number, type: string, payload: object) => ({
+      timestamp: new Date(began + second * 1_000).toISOString(),
+      type,
+      payload,
+    })
+    const head = line(0, "session_meta", { id: nativeId, cwd: "/fixture", timestamp: new Date(began).toISOString() })
+    const turn = line(0, "turn_context", { cwd: "/fixture" })
+    const cut = (second: number) => line(second, "compacted", { message: "", replacement_history: [] })
+    const said = (second: number, message = `said ${second}`) =>
+      line(second, "event_msg", { type: "user_message", message })
+
+    function conversation() {
+      const home = join(tempDir, "shortened")
+      const dir = join(home, ".codex/sessions/2026/12/22")
+      mkdirSync(dir, { recursive: true })
+      const agBin = makeFixtureProducer(home)
+      let written = began
+      return {
+        agBin,
+        write: (name: string, ...lines: object[]) => {
+          writeFileSync(join(dir, name), lines.map((one) => JSON.stringify(one)).join("\n") + "\n")
+          written += 60_000
+          utimesSync(join(dir, name), new Date(written), new Date(written))
+        },
+        filesRead: async (how: { incremental: true } | { full: true } = { incremental: true }) =>
+          (await rebuildIndex(db, { ...how, agBin })).codexSessions,
+        stored: () =>
+          (
+            db
+              .prepare("SELECT content FROM messages WHERE session_id = ? ORDER BY timestamp, id")
+              .all(`codex:${nativeId}`) as { content: string }[]
+          ).map(({ content }) => content),
+        livePath: join(dir, live),
+      }
+    }
+
+    test("what was said in between is read from the whole copies laid aside, once and in order", async () => {
+      const { agBin, write, filesRead, stored, livePath } = conversation()
+      write(live, head, turn, said(1), said(2))
+      expect(await filesRead()).toBe(1)
+      write(`archive-${live}`, head, turn, said(1), said(2), said(3), said(4))
+      write(`archive-2-${live}`, head, cut(4), said(4), said(5), said(6))
+      write(live, head, cut(6), said(6), said(7))
+      const stopped = new AbortController()
+      const { signal } = stopped
+      const onProgress = () => stopped.abort()
+      await expect(indexCodexTranscripts(db, { incremental: true, agBin, signal, onProgress })).rejects.toThrow()
+      expect(await filesRead(), "a search that was stopped after the first of the three").toBe(2)
+      expect(stored()).toEqual([1, 2, 3, 4, 5, 6, 7].map((n) => `said ${n}`))
+      expect(getSession(db, `codex:${nativeId}`)).toMatchObject({
+        jsonl_path: livePath,
+        message_count: 7,
+        tail_fingerprint: "compacted:2",
+      })
+      write(live, head, cut(6), said(6), said(7), said(8))
+      expect(await filesRead(), "the copies laid aside are read once").toBe(1)
+      expect(stored()).toHaveLength(8)
+    })
+
+    test.each([{ incremental: true }, { full: true }] as const)(
+      "one the index has never seen is read whole: %o",
+      async (how) => {
+        const { write, filesRead, stored } = conversation()
+        write(`archive-${live}`, head, turn, said(1), said(2), said(3))
+        write(live, head, cut(2), said(3), said(4))
+        expect(await filesRead(how)).toBe(2)
+        expect(stored()).toEqual([1, 2, 3, 4].map((n) => `said ${n}`))
+      },
+    )
+
+    test("a copy laid aside that holds nothing new isn't read again", async () => {
+      const { write, filesRead, stored } = conversation()
+      write(live, head, turn, said(1), said(2))
+      await filesRead()
+      write(`archive-${live}`, head, turn, said(1), said(2))
+      write(live, head, cut(2), said(2), said(3))
+      expect(await filesRead()).toBe(1)
+      expect(stored()).toEqual([1, 2, 3].map((n) => `said ${n}`))
+    })
+
+    test("a message with a key in it isn't stored a second time", async () => {
+      const { write, filesRead, stored } = conversation()
+      const withKey = said(2, `the key is ${["sk-ant", "api03", "x9Kq".repeat(12)].join("-")} for now`)
+      write(live, head, turn, said(1), withKey)
+      await filesRead()
+      write(live, head, cut(2), withKey, said(3))
+      await filesRead()
+      expect(stored()).toEqual(["said 1", expect.stringContaining("«REDACTED:"), "said 3"])
     })
   })
 
