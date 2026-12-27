@@ -28,7 +28,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { setLogLevel, setSuppressConsole } from "loggily"
 import { describe, expect, it } from "vitest"
-import { emitInjectionDebugEvent, flushInjectionFileWriters } from "../src/debug.ts"
+import { emitInjectionDebugEvent } from "../src/debug.ts"
 
 /** The base the tribe setup redirects TMPDIR to; only that setup sets it. */
 const TRIBE_TMP_BASE = `/tmp/tribe-vitest-${process.getuid?.() ?? 0}`
@@ -49,8 +49,7 @@ describe.skipIf(process.env.TMPDIR !== TRIBE_TMP_BASE)("hermetic injection recor
     // The record's sink IS a loggily writer, so the level decides whether the row reaches it at all.
     setSuppressConsole(true)
     setLogLevel("info")
-    emitInjectionDebugEvent({ source: "recall", action: "skip", reason: "hermetic-record-pin" })
-    flushInjectionFileWriters()
+    emitInjectionDebugEvent({ source: "recall", action: "error", reason: "hermetic-record-pin", errorMessage: "" })
     expect(readFileSync(guard!, "utf8"), "the row did not reach the guard path").toContain("hermetic-record-pin")
   })
 })

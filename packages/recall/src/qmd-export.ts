@@ -20,7 +20,6 @@ import { StringDecoder } from "node:string_decoder"
 import { join, resolve } from "node:path"
 import { homedir } from "node:os"
 import { spawn } from "node:child_process"
-import { emitHookJson as envelopeEmitHookJson } from "../../injection-envelope/src/index.ts"
 // Reject corrupted/decayed/stuck-loop exports before they reach qmd.
 import { hideKeys } from "./lib/keys.ts"
 import { analyzeQuality } from "./lib/quality-gate.ts"
@@ -530,12 +529,12 @@ function exportTranscripts(options: ExportOptions): void {
     const sid = input.session_id
     if (!sid) {
       // No session id — emit valid empty hook JSON and exit cleanly.
-      process.stdout.write(envelopeEmitHookJson("SessionEnd"))
+      process.stdout.write("{}")
       return
     }
     const found = findJsonlBySessionId(sid)
     if (!found) {
-      process.stdout.write(envelopeEmitHookJson("SessionEnd"))
+      process.stdout.write("{}")
       return
     }
     jsonlPaths = [found]
@@ -571,7 +570,7 @@ function exportTranscripts(options: ExportOptions): void {
 
   const exportDirs = resolveExportDirs(isHook)
   if (!exportDirs) {
-    if (isHook) process.stdout.write(envelopeEmitHookJson("SessionEnd"))
+    if (isHook) process.stdout.write("{}")
     return
   }
   const { sessionsDir, rejectedDir } = exportDirs
@@ -699,6 +698,6 @@ function exportTranscripts(options: ExportOptions): void {
   if (isHook) {
     // Claude Code's SessionEnd validator doesn't accept hookSpecificOutput
     // for this event. Plain {} is the correct no-op.
-    process.stdout.write(envelopeEmitHookJson("SessionEnd"))
+    process.stdout.write("{}")
   }
 }

@@ -3,8 +3,7 @@
  * lands in user-role context, breaking the autocatalytic role-prefix
  * hallucination trigger.
  *
- * This is the ONE implementation (E2): `packages/injection-envelope/src/defang.ts`
- * re-exports it, and the daemon takes the surrogate pattern from here.
+ * This is the ONE implementation (E2): the daemon takes the surrogate pattern from here.
  *
  * Three transformations, applied in order:
  *
