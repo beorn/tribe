@@ -1430,6 +1430,7 @@ describe("registerSendCommands", () => {
       expect(refused).toMatchObject({ code: 1, stdout: "" })
       expect(refused.stderr).toContain("launch-id-with-no-stored-session")
       expect(refused.stderr).toMatch(/not sending/i)
+      expect(refused.stderr).toMatch(/mailbox.*managed session.*without --anonymous/i)
       expect(calls.some((c) => c.method === "tribe.send")).toBe(false)
 
       calls.length = 0
@@ -2118,7 +2119,7 @@ describe("reply and taking convenience commands (25028)", () => {
     }>
     sendAppliedDue?: { request_id: string; previous_expires_at: number | null; expires_at: number }
     sendError?: string
-    sendRpcError?: { code: number; message: string; data: { reason: string } }
+    sendRpcError?: { code: number; message: string; data: { reason: string; what: string } }
     pendingByOwner?: Record<
       string,
       { rows: NonNullable<MockDaemonOptions["pendingRows"]>; error?: string; rpcError?: string }
@@ -2721,12 +2722,19 @@ describe("reply and taking convenience commands (25028)", () => {
   test.each([false, true])("anonymous seat refusal explains the next step without a stack (json %s)", async (json) => {
     const result = await runMockDaemon(
       ["send", "@alice", "done", "--anonymous", "--summary", "done", ...(json ? ["--json"] : [])],
-      { sendRpcError: { code: -32003, message: "Send refused", data: { reason: "unidentified-socket-send-refused" } } },
+      {
+        sendRpcError: {
+          code: -32003,
+          message: "Send refused",
+          data: { reason: "unidentified-socket-send-refused", what: "sending notify to the seat @alice" },
+        },
+      },
     )
     expect(result.code).toBe(1)
     expect(result.stderr).toMatch(/mailbox.*managed session.*without --anonymous/i)
     expect(result.stderr).not.toMatch(/\n\s*at |\d+ \| /)
-    if (json) expect(JSON.parse(result.stdout)).toEqual({ error: result.stderr.trim() })
+    expect(result.stderr).toContain("sending notify to the seat @alice")
+    if (json) expect(JSON.parse(result.stdout)).toEqual({ error: result.stderr.split("\n")[0] })
     else expect(result.stdout).toBe("")
   })
 

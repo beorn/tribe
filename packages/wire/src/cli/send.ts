@@ -403,6 +403,9 @@ function rejectUnstructuredMessageIntent(input: SendPayloadInput): void {
   process.exit(2)
 }
 
+const SEND_IDENTITY_HINT =
+  "Use --anonymous only for a notification or verdict to one mailbox such as ci-reports. To contact a seat, send from a managed session without --anonymous."
+
 async function resolveSendCaller(reply?: string, anonymous = false): Promise<SendCaller | null> {
   if (anonymous) return null
   let launchId: string | null
@@ -454,7 +457,7 @@ async function resolveSendCaller(reply?: string, anonymous = false): Promise<Sen
     console.error(
       reply
         ? "A tracked reply must be sent by the ball's owner. Inspect with: tribe pending --owner <owner>"
-        : "Restore the managed seat identity, or pass --anonymous for an intentionally unattributed untracked message.",
+        : SEND_IDENTITY_HINT,
     )
     process.exit(1)
   }
@@ -467,9 +470,7 @@ async function resolveSendCaller(reply?: string, anonymous = false): Promise<Sen
   // a running seat is never stolen by a one-shot).
   if (!reply) {
     console.error("tribe.send: delivery refused - no daemon-validated launch identity is available; not sending.")
-    console.error(
-      "Send from a managed Tribe seat, or pass --anonymous for an intentionally unattributed untracked message.",
-    )
+    console.error(SEND_IDENTITY_HINT)
     process.exit(1)
   }
   const owner = replyOwnerFromEnv()
@@ -1007,13 +1008,9 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
       !input.anonymous,
     )
   } catch (error) {
-    const reason = (error as { data?: { reason?: unknown } } | null)?.data?.reason
-    if (input.anonymous && reason === "unidentified-socket-send-refused") {
-      return failSend(
-        input,
-        1,
-        "Nothing sent. Use --anonymous for a notification or verdict to one mailbox such as ci-reports. To contact a seat, send from a managed session without --anonymous.",
-      )
+    const data = (error as { data?: { reason?: unknown; what?: string } } | null)?.data
+    if (input.anonymous && data?.reason === "unidentified-socket-send-refused") {
+      return failSend(input, 1, `Nothing sent. ${SEND_IDENTITY_HINT}`, data.what)
     }
     if (!isDaemonCallTimeoutError(error)) throw error
     if (sendMessageId === undefined) {
