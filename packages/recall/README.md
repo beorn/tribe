@@ -155,7 +155,7 @@ Whatever looks like a key, a token, a password or a private key is replaced by `
 
 ### Live index freshness — `RECALL_STALE_THRESHOLD`
 
-The session hooks never write the index: run `recall index --incremental` outside them, for example on a schedule, so the index has one writer. An index older than the threshold reads as stale. Search itself is read-only: `bun recall <query>` checks the index age, reports degraded provenance when it is stale or unavailable, and never starts index work.
+The session hooks never write the index: run `recall index --incremental` outside them, for example on a schedule, so the index has one writer. An index older than the threshold reads as stale. A search first reads what was written to conversations since, for about 10 seconds at most, and names what it didn't get to. A transcript of the same size as at its last reading counts as unchanged there; the index run reads it again if its date moved. `--no-refresh` skips this reading.
 
 - Default threshold: **cadence plus run time** (275m at the 4-hourly `recall-index` timer: 4h + 30m timeout + 5m slack). Hab's timer cadence is locked to `RECALL_INDEX_CADENCE` by `tools/hab-live-config.test.ts` (fragments cannot import this module). Slower or delayed rebuilds still report stale provenance.
 - Override: `RECALL_STALE_THRESHOLD=10m` (or `1h`, `30s`, `500ms`, bare number = minutes).

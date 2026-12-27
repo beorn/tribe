@@ -130,6 +130,28 @@ describe("ag profile roots are transcript roots (38420)", () => {
     expect(order.map(({ id }) => id)).toEqual(["running", "running", "whole"])
   })
 
+  test("a search doesn't read a transcript again whose date moved without a new byte, and reads what comes after", async () => {
+    const refresh = () => refreshIndexForQuery(db, { capMs: 10_000, profileRoots: rootsOf() })
+    const rows = () => db.prepare("SELECT id, content FROM messages ORDER BY id").all()
+    const waiting = transcript(join(claudeDir, "projects"), "-hh", "waiting", "said before the wait")
+    await refresh()
+    const before = rows()
+    const later = new Date(Date.now() + 3_600_000)
+    utimesSync(waiting, later, later)
+
+    const receipt = await refresh()
+    expect(receipt).toMatchObject({ indexed: 0, notSearched: 0 })
+    expect(receipt.roots).toMatchObject([{ readable: true, newer: 0 }])
+    expect(rows()).toEqual(before)
+
+    appendFileSync(
+      waiting,
+      JSON.stringify({ type: "user", message: { role: "user", content: "said after it" } }) + "\n",
+    )
+    expect(await refresh()).toMatchObject({ indexed: 1, notSearched: 0 })
+    expect(rows()).toEqual([...before, { id: expect.any(Number), content: "said after it" }])
+  })
+
   test("a search leaves out a transcript older than the index window, unless that session is asked for", async () => {
     const old = transcript(join(claudeDir, "projects"), "-hh", "old-session", "from before the window")
     const past = new Date(Date.now() - INDEX_WINDOW_MS - 60_000)
