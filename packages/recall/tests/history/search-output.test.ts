@@ -477,19 +477,7 @@ describe("recall search output", () => {
       expect(human.stdout).not.toContain("should stay outside snapshot")
       expect(human.stdout).not.toContain("UNPROVEN")
 
-      for (const command of [
-        "index",
-        "migrate",
-        "remember",
-        "summarize",
-        "weekly",
-        "export",
-        "sessions",
-        "files",
-        "status",
-        "show",
-        "current-brief",
-      ]) {
+      for (const command of ["index", "migrate", "export", "sessions", "files", "status", "current-brief"]) {
         const refused = await run([command])
         expect(refused.code, command).toBe(2)
         expect(refused.stderr).toContain("raw indexed search only")
@@ -1572,7 +1560,6 @@ describe("recall search output", () => {
       formatCostColumns: format,
       queryModel: query,
       getModel: () => undefined,
-      getCheapModel: () => undefined,
       getCheapModels: () => [],
       isProviderAvailable: () => false,
     })

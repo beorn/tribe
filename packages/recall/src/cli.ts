@@ -17,14 +17,6 @@
  *   recall export [session|--all]      # Export transcript markdown for qmd
  *   recall --vault-db <path> <verb…>  # Bind the km vault for any verb (leading, global)
  *
- * Internal/manual (hook-shaped, but NOT hook-dispatched):
- *   recall remember                   # daily summarization, stdin-JSON shaped
- *                                      # like SessionEnd, but dispatchHook()
- *                                      # never calls it — manual-only by
- *                                      # design (see hooks.ts docstring on
- *                                      # cmdRemember +
- *                                      # /hh/docs/reference/tribe/recall.md).
- *
  * Note: SessionStart, SessionEnd and PreCompact hooks are dispatched
  * via `tribe hook <event>` — not recall CLI — as of @bearly/tribe 0.10.0.
  */
@@ -40,8 +32,6 @@ import { cmdStatus } from "./lib/status"
 import { cmdSessions, cmdIndex, RECALL_INDEX_BUSY_EXIT, RECALL_INDEX_PRUNE_REFUSED_EXIT } from "./lib/sessions"
 import { cmdFiles } from "./lib/files"
 import { hideKeysInOutput } from "./lib/keys.ts"
-import { cmdRemember } from "./lib/hooks"
-import { cmdSummarize, cmdWeekly, cmdShow } from "./lib/summarize-daily"
 import { cmdExport } from "./qmd-export"
 
 // ============================================================================
@@ -56,10 +46,6 @@ const SUBCOMMANDS = new Set([
   "sessions",
   "files",
   "export",
-  "remember",
-  "summarize",
-  "weekly",
-  "show",
   "current-brief",
   "help",
   "--help",
@@ -242,45 +228,6 @@ program
   .option("--hook", "Read SessionEnd input and emit a valid hook response")
   .actionMerged((opts: { session?: string; all?: boolean; force?: boolean; catchup?: boolean; hook?: boolean }) => {
     cmdExport(opts)
-  })
-
-// ── remember (internal) ─────────────────────────────────────────────────
-program
-  .command("remember", { hidden: true })
-  .description(
-    "Manual daily summarization, SessionEnd-stdin-JSON-shaped but NOT hook-dispatched (see /hh/docs/reference/tribe/recall.md)",
-  )
-  .option("--json", "Output as JSON")
-  .action(async (opts: { json?: boolean }) => {
-    await cmdRemember(opts)
-  })
-
-// ── summarize ─────────────────────────────────────────────────────────
-program
-  .command("summarize")
-  .argument("[date]", "Date to summarize (default: all unprocessed days)")
-  .description("Daily summary across all sessions (default: all unprocessed days)")
-  .option("-p, --project <glob>", "Project filter")
-  .actionMerged(async (opts: { date?: string; project?: string }) => {
-    await cmdSummarize(opts.date, { verbose: true, project: opts.project })
-  })
-
-// ── show ────────────────────────────────────────────────────────────
-program
-  .command("show")
-  .argument("[date]", "Date or 'week' (default: list recent)")
-  .description("Show existing summaries (default: list recent; YYYY-MM-DD: that day; 'week': latest weekly)")
-  .actionMerged(async (opts: { date?: string }) => {
-    await cmdShow(opts.date)
-  })
-
-// ── weekly ──────────────────────────────────────────────────────────
-program
-  .command("weekly")
-  .argument("[date]", "Any day in the target week (default: last week)")
-  .description("Weekly summary from daily summaries (date = any day in the target week, default: last week)")
-  .actionMerged(async (opts: { date?: string }) => {
-    await cmdWeekly(opts.date)
   })
 
 // ── current-brief ────────────────────────────────────────────────────

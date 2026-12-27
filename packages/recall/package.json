@@ -1,6 +1,6 @@
 {
   "name": "tribe-recall",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Session history recall — FTS-indexed search, LLM-driven planner, multi-round agent over Claude Code transcripts",
   "license": "MIT",
@@ -24,11 +24,9 @@
     "./lib/staleness": "./src/lib/staleness.ts",
     "./lib/llm-backend": "./src/lib/llm-backend.ts",
     "./lib/agent": "./src/lib/agent.ts",
-    "./lib/summarize-session": "./src/lib/summarize-session.ts",
     "./history/recall-shared": "./src/history/recall-shared.ts"
   },
   "dependencies": {
-    "@bearly/durable-file": "0.2.0",
     "@bearly/flock": "0.2.3",
     "@bearly/sqlite": "0.1.0",
     "@silvery/commander": "0.30.0",

@@ -6,8 +6,8 @@
  * NOT ship with standalone tribe. Hosts that have it point `TRIBE_LLM_DIR` at
  * that plugin's `src` directory (e.g. `~/Code/bearly/plugins/llm/src`).
  *
- * Without it, every LLM-optional feature (synthesis, planner, session
- * summaries, race benchmarks) degrades to its documented no-LLM path and says
+ * Without it, every LLM-optional feature (synthesis, planner,
+ * race benchmarks) degrades to its documented no-LLM path and says
  * so loudly ONCE on stderr — an enabled-but-impossible feature is a
  * misconfiguration, never a silent no-op. Features that REQUIRE the backend
  * call `requireLlm()` and throw.
@@ -127,7 +127,6 @@ export type LlmBackend = {
   ) => { kind: "local" | "subscription" | "metered" }
   queryModel: (opts: LlmQueryOpts) => Promise<LlmQueryResult>
   getModel: (idOrName: string) => LlmModel | undefined
-  getCheapModel: () => LlmModel | undefined
   getCheapModels: (max?: number) => LlmModel[]
   resolveResponseCost: (response: LlmQueryResult["response"] & { model: LlmModel }) => LlmResolvedCost
   aggregateCosts: (costs: readonly LlmResolvedCost[]) => LlmResolvedCost
@@ -176,8 +175,6 @@ export type LlmBackend = {
   budgetedModelIds?: readonly string[]
 }
 
-export type CheapModelSelectionOrder = "preferred" | "registry"
-
 function unpaidRouteRefusal(llm: LlmBackend, model: LlmModel, allowMetered: boolean): string | undefined {
   if (allowMetered) return undefined
   const route = llm.resolveQueryRoute?.(model)
@@ -205,21 +202,15 @@ export type CheapModelSelection = {
   failure: string | null
 }
 
-export type CheapModelResolution =
-  | { backend: LlmBackend; model: LlmModel; failure: null }
-  | { backend: null; model: null; failure: string }
-
 /**
  * Select live cheap models without letting an unavailable leader hide later
- * candidates. Singular callers retain the existing getCheapModel() preference;
- * race callers retain getCheapModels() registry order. The result limit is
- * applied only after every registered candidate has been availability-checked.
+ * candidates. The result limit is applied only after every registered
+ * candidate has been availability-checked.
  */
 export function selectAvailableCheapModels(
   llm: LlmBackend,
   opts: {
     limit?: number
-    order?: CheapModelSelectionOrder
     candidates?: readonly LlmModel[]
     includeRegistryFallback?: boolean
   } = {},
@@ -229,12 +220,8 @@ export function selectAvailableCheapModels(
     throw new RangeError(`Cheap model selection limit must be a positive integer; received ${limit}`)
   }
 
-  const selectionOrder = opts.order ?? "preferred"
   const includeRegistryFallback = opts.includeRegistryFallback ?? true
-  const baseOrder =
-    selectionOrder === "preferred"
-      ? "getCheapModel() first, then remaining getCheapModels() registry order"
-      : "getCheapModels() registry order"
+  const baseOrder = "getCheapModels() registry order"
   const order = opts.candidates
     ? includeRegistryFallback
       ? `caller candidates first, then ${baseOrder}`
@@ -252,7 +239,6 @@ export function selectAvailableCheapModels(
 
   for (const model of opts.candidates ?? []) add(model)
   if (includeRegistryFallback) {
-    if (selectionOrder === "preferred") add(llm.getCheapModel())
     for (const model of llm.getCheapModels(Number.MAX_SAFE_INTEGER)) add(model)
   }
 
@@ -367,26 +353,7 @@ export function selectBudgetedModels(llm: LlmBackend, caller: keyof typeof BUDGE
     candidates,
     includeRegistryFallback: false,
     limit: Number.MAX_SAFE_INTEGER,
-    order: "registry",
   })
-}
-
-/** Single-model projection shared by session, daily, and weekly summaries. */
-export function resolveAvailableCheapModel(llm: LlmBackend | null): CheapModelResolution {
-  if (!llm) {
-    return {
-      backend: null,
-      model: null,
-      failure: "No LLM backend is configured (TRIBE_LLM_DIR unset or failed to load)",
-    }
-  }
-  const selection = selectAvailableCheapModels(llm)
-  const model = selection.models[0]
-  if (model) return { backend: llm, model, failure: null }
-  if (!selection.failure) {
-    throw new Error("Cheap model selection returned no model without an exhaustive failure report")
-  }
-  return { backend: null, model: null, failure: selection.failure }
 }
 
 type LlmHost = LlmBackend & {
@@ -406,7 +373,6 @@ type LlmBarrelModule = Pick<
   LlmBackend,
   | "queryModel"
   | "getModel"
-  | "getCheapModel"
   | "getCheapModels"
   | "resolveResponseCost"
   | "aggregateCosts"
@@ -438,7 +404,6 @@ const REQUIRED_LLM_BARREL_FUNCTIONS = [
   "queryModel",
   "resolveQueryRoute",
   "getModel",
-  "getCheapModel",
   "getCheapModels",
   "resolveResponseCost",
   "aggregateCosts",
@@ -545,7 +510,6 @@ export async function loadLlm(
             requireApiKey,
           }),
         getModel: bearly.getModel,
-        getCheapModel: bearly.getCheapModel,
         getCheapModels: bearly.getCheapModels,
         resolveResponseCost: bearly.resolveResponseCost,
         aggregateCosts: bearly.aggregateCosts,
