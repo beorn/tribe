@@ -142,6 +142,7 @@ Whatever looks like a key, a token, a password or a private key is replaced by `
 - A password made of words can't be told from other words, and stays.
 - A sign-in cookie is known by the word cookie on its line, by a name ending in `session`, or by curl's `-b`. In code, as in `const session = "…"` or `guestCookie: "…"`, the value counts only with 43 signs, which is how 32 random bytes are written. One that stands alone, in backticks, behind a type (`session: string = "…"`) or under another name (`C="…"`) stays.
 - A private key of more than 64 KiB stays.
+- Rows hidden later, in an index that already held them: SQLite may keep old bytes of them in the unused part of a page. No search reaches those, and a `VACUUM` or a new index takes them out.
 
 ### Query stopwords, all-stopword fallback, and context exclusions
 
