@@ -1422,39 +1422,6 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
     cli: hidden("MCP-only live lifecycle publisher; no one-shot CLI projection is defined in this slice."),
   },
   {
-    id: "tribe.health.publish",
-    title: "Health Publish",
-    description:
-      "Publish an agent recovery (force-settle / restart / rotation) as an ambient `health:recovery` broadcast (km @ag/super/20327 lateral channel). The topic is set SERVER-SIDE - clients cannot set topics via tribe.send. `content` is the human-readable summary; `agent`/`seq` are optional metadata for consumer dedup/ordering.",
-    mcpList: "listed",
-    effect: "write",
-    mcp: {
-      name: "health.publish",
-      description:
-        "Publish an agent recovery (force-settle, restart, rotation) as an ambient health:recovery broadcast.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          content: { type: "string", description: "Human-readable recovery summary (non-empty)." },
-          agent: { type: "string", description: "The recovering agent's seat name." },
-          seq: { type: "number", description: "Per-agent monotonic recovery sequence, for consumer dedup." },
-        },
-        required: ["content"],
-      },
-      outputSchema: OBJ(
-        {
-          published: { type: "boolean" },
-          id: { type: "string", description: "Message id assigned by the daemon." },
-          agent: { type: "string", description: "Echo of agent, when supplied." },
-          seq: { type: "number", description: "Echo of seq, when supplied." },
-          ...ERROR_SHAPE,
-        },
-        "Publish result; { error } when content is missing or empty.",
-      ),
-    },
-    cli: hidden("MCP-only health event publisher; no one-shot CLI projection is defined in this slice."),
-  },
-  {
     id: "tribe.lifecycle",
     title: "Lifecycle",
     description:

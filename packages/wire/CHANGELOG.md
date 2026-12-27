@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Removed
+
+- The `health.publish` MCP tool. Older Silver Code clients lose the recovery broadcast. Recovery notices still appear in the local pane.
+
 ## 0.3.1
 
 ### Changed

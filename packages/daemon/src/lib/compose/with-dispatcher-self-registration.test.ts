@@ -171,25 +171,6 @@ describe("dispatcher self-registration collision handling (@ag/tribe/19594)", ()
     ])
   })
 
-  it.each([false, true])("attributes health reports to their publisher (registered %s)", async (registered) => {
-    const harness = createDispatcherHarness()
-    cleanup = harness.dispose
-    const client = harness.connectClient()
-    const name = registered ? "monitor" : client.name
-    if (registered) await harness.register(client.connId, { name, pid: liveHolderPid, project: "/test" })
-    const { structuredContent } = parseResult<{ structuredContent: { published: boolean; id: string } }>(
-      await harness.dispatcher.handleRequest(
-        { jsonrpc: "2.0", id: "health", method: "tribe.health.publish", params: { content: "recovered" } },
-        client.connId,
-      ),
-    )
-    expect(structuredContent.published).toBe(true)
-    expect(harness.messageProvenance(structuredContent.id)).toMatchObject({ sender: name, sender_authority: "claimed" })
-    expect(
-      harness.db.prepare("SELECT topic, attention_required FROM messages WHERE id = ?").get(structuredContent.id),
-    ).toEqual({ topic: "health:recovery", attention_required: 0 })
-  })
-
   it("attributes a pre-registration send to its socket instead of a claimed sender", async () => {
     const harness = createDispatcherHarness()
     cleanup = harness.dispose
