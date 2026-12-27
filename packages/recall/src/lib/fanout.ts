@@ -151,6 +151,7 @@ export async function fanoutSearch(db: Database, variants: string[], opts: Fanou
           timestamp: Number(r.timestamp),
           snippet: r.snippet || (r.content?.slice(0, 500) ?? ""),
           rank: r.rank,
+          wholeAt: r.whole_at ?? null,
         })
       }
     } catch (error) {
@@ -268,6 +269,7 @@ interface AggregatedDoc {
   sessionId: string
   sessionTitle: string | null
   timestamp: number
+  wholeAt?: string | null
   bestRank: number
   bestSnippet: string
 }
@@ -295,6 +297,7 @@ function rankFanout(docs: Map<string, AggregatedDoc>, hitCounts: Map<string, num
       timestamp: agg.timestamp,
       snippet: agg.bestSnippet,
       rank: finalRank,
+      wholeAt: agg.wholeAt ?? null,
     })
   }
   const coverages = [...hitCounts.values()].sort((a, b) => b - a)
@@ -317,6 +320,7 @@ function updateDoc(
       sessionId: incoming.sessionId,
       sessionTitle: incoming.sessionTitle,
       timestamp: incoming.timestamp,
+      wholeAt: incoming.wholeAt,
       bestRank: incoming.rank,
       bestSnippet: incoming.snippet,
     })

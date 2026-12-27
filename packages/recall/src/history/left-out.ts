@@ -4,6 +4,7 @@ import * as path from "node:path"
 import { getIndexMeta, setIndexMeta } from "./db"
 import type { ProfileRoots } from "./profile-roots.ts"
 import type { LeftOut } from "./recall-shared.ts"
+import { WHOLE_FOR_DAYS } from "./said.ts"
 
 const KEPT_AS = "left_out"
 const ID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/
@@ -13,6 +14,7 @@ const DIFFERS_PER_CONVERSATION = /^\d{4}$|^[-%]|[0-9a-f]{8}-[0-9a-f]{4}-/
 const REMINDER_RUN = '"prompt":"You are a reminder observer for the main agent'
 const NEWER_CODEX_CALLS =
   "what newer Codex agents ran, changed and sent (calls of type custom_tool_call); of them only what they said is searched"
+const REST_OF_OLD_ONES = `commands and output of conversations older than ${WHOLE_FOR_DAYS} days; of them only what was said is searched`
 
 function isReminderRun(file: string): boolean {
   if (path.basename(path.resolve(file, "../..")) !== "subagent") return false
@@ -25,7 +27,10 @@ function isReminderRun(file: string): boolean {
   }
 }
 
-/** Counts, under each program's folder, the conversations changed since `since` that the index doesn't hold. */
+/**
+ * Counts, under each program's folder, the conversations on disk that the index doesn't hold; as `older` those whose
+ * last change lies before `since`, or that are `tooOld` by their last word.
+ */
 export function recordLeftOut(
   db: Database,
   places: { provider: string; root: string; holdsAccounts: boolean }[],
@@ -44,8 +49,9 @@ export function recordLeftOut(
   },
 ): LeftOut {
   const ids = (db.prepare("SELECT id FROM sessions").all() as { id: string }[]).map(({ id }) => id)
-  const accountedFor = new Set([...ids.map((id) => id.slice(id.indexOf(":") + 1)), ...tooOld])
-  const missing = new Map<string, { folder: string; onPurpose: boolean }>()
+  const held = new Set(ids.map((id) => id.slice(id.indexOf(":") + 1)))
+  const oldByLastWord = new Set(tooOld)
+  const missing = new Map<string, { folder: string; onPurpose: boolean; old: boolean }>()
   const unreadable = new Map(
     failures.map(({ provider, reason }) => [provider === "*" ? "all programs" : provider, reason]),
   )
@@ -82,26 +88,40 @@ export function recordLeftOut(
         }
         if (!/\.jsonl(?:\.\w+)?$/.test(entry.name)) return
         const id = (ID.exec(entry.name) ?? ID.exec(path.basename(dir)))?.[0]
-        if (id === undefined || accountedFor.has(id) || missing.get(id)?.onPurpose === false) return
+        if (id === undefined || held.has(id)) return
+        const before = missing.get(id)
+        if (before?.onPurpose === false && !before.old) return
         const file = statSync(at, { throwIfNoEntry: false })
-        if (file === undefined || file.mtimeMs < since || Math.floor(file.birthtimeMs) > begun) return
+        if (file === undefined || Math.floor(file.birthtimeMs) > begun) return
         if (isReminderRun(at)) return
-        missing.set(id, { folder, onPurpose: ignored(at) })
+        const old = file.mtimeMs < since || oldByLastWord.has(id)
+        missing.set(id, {
+          folder,
+          onPurpose: ignored(at) && before?.onPurpose !== false,
+          old: old && before?.old !== false,
+        })
       })
     }
   }
   for (const { provider, root, holdsAccounts } of places) look(root, provider, false, holdsAccounts)
 
-  const found = new Map<string, number>()
-  for (const { folder, onPurpose } of missing.values()) if (!onPurpose) found.set(folder, (found.get(folder) ?? 0) + 1)
+  const byFolder = (wanted: boolean): LeftOut["folders"] => {
+    const found = new Map<string, number>()
+    for (const { folder, onPurpose, old } of missing.values()) {
+      if (!onPurpose && old === wanted) found.set(folder, (found.get(folder) ?? 0) + 1)
+    }
+    return [...found]
+      .map(([folder, conversations]) => ({ folder, conversations }))
+      .toSorted((a, b) => b.conversations - a.conversations)
+  }
   const programs = new Set(ids.flatMap((id) => /^[a-z]+(?=:)/.exec(id) ?? []))
   const named = new Set([...places, ...failures].map(({ provider }) => provider))
-  const folders = [...found].map(([folder, conversations]) => ({ folder, conversations }))
-  const conversations = folders.reduce((sum, one) => sum + one.conversations, 0)
+  const folders = byFolder(false)
   const leftOut: LeftOut = {
-    conversations,
-    folders: folders.toSorted((a, b) => b.conversations - a.conversations),
-    onPurpose: missing.size - conversations,
+    conversations: sumOf(folders),
+    folders,
+    older: byFolder(true),
+    onPurpose: [...missing.values()].filter(({ onPurpose }) => onPurpose).length,
     uncounted: named.has("*") ? [] : [...programs].filter((program) => !named.has(program)),
     unreadable: [...unreadable].map(([folder, reason]) => ({ folder, reason })),
   }
@@ -109,17 +129,26 @@ export function recordLeftOut(
   return leftOut
 }
 
-/** What the last run left out and this question misses, as a field for a verdict; no field when nothing is missing. */
-export function leftOutOf(db: Database, missedByTheQuestion: string[] = []): { leftOut?: LeftOut } {
+function sumOf(folders: LeftOut["folders"]): number {
+  return folders.reduce((sum, one) => sum + one.conversations, 0)
+}
+
+/**
+ * What the last run left out, as a field for a verdict; no field when nothing is missing. What is missing of old
+ * conversations only a question that asks for old ones (`asksForOld`) hears of.
+ */
+export function leftOutOf(db: Database, asksForOld = false): { leftOut?: LeftOut } {
   const holdsCodex = db.prepare("SELECT 1 FROM sessions WHERE id LIKE 'codex:%' LIMIT 1").get() !== null
-  const partsNotRead = [...(holdsCodex ? [NEWER_CODEX_CALLS] : []), ...missedByTheQuestion]
+  const partsNotRead = [...(holdsCodex ? [NEWER_CODEX_CALLS] : []), ...(asksForOld ? [REST_OF_OLD_ONES] : [])]
+  const { older = [], ...recorded } = JSON.parse(getIndexMeta(db, KEPT_AS) ?? "{}") as Partial<LeftOut>
   const leftOut: LeftOut = {
     conversations: 0,
     folders: [],
     onPurpose: 0,
     uncounted: [],
     unreadable: [],
-    ...(JSON.parse(getIndexMeta(db, KEPT_AS) ?? "{}") as Partial<LeftOut>),
+    ...recorded,
+    ...(asksForOld && older.length > 0 ? { older } : {}),
     ...(partsNotRead.length === 0 ? {} : { partsNotRead }),
   }
   return leftOut.conversations === 0 && leftOut.unreadable.length === 0 && partsNotRead.length === 0 ? {} : { leftOut }
@@ -127,15 +156,23 @@ export function leftOutOf(db: Database, missedByTheQuestion: string[] = []): { l
 
 /** The lines that name what was left out, with the `most` biggest folders by name. */
 export function leftOutLines(
-  { conversations, folders, onPurpose, uncounted, unreadable, partsNotRead = [] }: LeftOut,
-  most = folders.length,
+  { conversations, folders, older = [], onPurpose, uncounted, unreadable, partsNotRead = [] }: LeftOut,
+  most = Number.POSITIVE_INFINITY,
 ): string[] {
-  const named = folders.slice(0, most).map((one) => `${one.folder} ${one.conversations}`)
-  if (folders.length > most) named.push(`${folders.length - most} more folders`)
+  const names = (all: LeftOut["folders"]): string => {
+    const named = all.slice(0, most).map((one) => `${one.folder} ${one.conversations}`)
+    if (all.length > most) named.push(`${all.length - most} more folders`)
+    return named.join(", ")
+  }
   return [
     ...(conversations === 0
       ? []
-      : [`left out: ${conversations} conversations that aren't in this index: ${named.join(", ")}`]),
+      : [`left out: ${conversations} conversations that aren't in this index: ${names(folders)}`]),
+    ...(older.length === 0
+      ? []
+      : [
+          `left out: ${sumOf(older)} conversations older than ${WHOLE_FOR_DAYS} days that aren't in this index yet: ${names(older)}`,
+        ]),
     ...unreadable.map(({ folder, reason }) => `left out: ${folder}, not read (${reason})`),
     ...partsNotRead.map((part) => `left out: ${part}`),
     ...(onPurpose === 0 ? [] : [`left out on purpose, by .recall-ignore: ${onPurpose}`]),

@@ -9,7 +9,7 @@
  * `ag transcript roots --json` and never holds a path of its own.
  */
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import * as path from "node:path"
 import { HAB_SESSION_HABITAT_ROOT_ENV } from "tribe-wire/lib/hab-session-env"
 
@@ -157,7 +157,7 @@ export async function profileRootsFromAg(agBin?: string, env: NodeJS.ProcessEnv 
  * strings read the same 5,545 files seven times and repointed `jsonl_path` into whichever name came last. A path
  * that will not resolve (missing, unreadable) is kept literally, so it is still named with its own reason.
  */
-export function canonicalRootPath(dir: string): string {
+function canonicalRootPath(dir: string): string {
   try {
     return realpathSync.native(dir)
   } catch {
@@ -165,14 +165,22 @@ export function canonicalRootPath(dir: string): string {
   }
 }
 
-/** The claude transcript directories to index: each profile home's `projects/`, canonical and deduped. */
-export function claudeProjectDirs(roots: ProfileRoots): string[] {
-  const dirs: string[] = []
+/**
+ * The claude transcript directories to index, canonical and deduped: `own`, each profile home's `projects/`, and those
+ * of the agents taken out, whose homes are kept in `retired-agents` beside `own`.
+ */
+export function claudeProjectDirs(own: string, roots: ProfileRoots): string[] {
+  const dirs = [own]
   for (const one of roots.roots) {
     if (one.provider !== "claude") continue
-    for (const profile of one.profiles) dirs.push(canonicalRootPath(path.join(profile.dir, "projects")))
+    for (const profile of one.profiles) dirs.push(path.join(profile.dir, "projects"))
   }
-  return dirs.filter((dir, at, all) => all.indexOf(dir) === at)
+  const retired = path.join(path.dirname(own), "retired-agents")
+  if (existsSync(retired)) {
+    const theirs = readdirSync(retired).map((name) => path.join(retired, name, "projects"))
+    dirs.push(...theirs.filter((dir) => existsSync(dir)))
+  }
+  return [...new Set(dirs.map(canonicalRootPath))]
 }
 
 /** A seat the habitat's published plan declares, with the provider and account its launch argv names. */

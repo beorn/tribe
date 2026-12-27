@@ -11,6 +11,7 @@ import type { SessionRecord, MessageRecord, ContentType, ContentRecord, SessionI
 import { PROJECTS_DIR } from "./db-schema.ts"
 import { HOOK_CANDIDATE_LIMIT, MESSAGE_RANK_CANDIDATE_LIMIT } from "./recall-budget.ts"
 import { hideKeys } from "../lib/keys.ts"
+import { SAID_ONLY, WHOLE_AT_SQL } from "./said.ts"
 import {
   isStopword,
   type CollapsedCopyLocation,
@@ -104,6 +105,7 @@ export function upsertSession(
   )
 }
 
+/** Records a reading that failed. What the index holds of the conversation stays, and so does `SAID_ONLY`. */
 export function updateSessionStatus(
   db: Database,
   id: string,
@@ -125,7 +127,7 @@ export function updateSessionStatus(
 ): void {
   db.prepare(`
     UPDATE sessions
-    SET status = ?,
+    SET status = CASE WHEN status = ? THEN status ELSE ? END,
         failure_reason = ?,
         failure_time = ?,
         shrink_old_count = ?,
@@ -140,6 +142,7 @@ export function updateSessionStatus(
         tail_fingerprint = COALESCE(?, tail_fingerprint)
     WHERE id = ?
   `).run(
+    SAID_ONLY,
     status,
     details?.failureReason ? hideKeys(details.failureReason) : null,
     details?.failureTime ?? null,
@@ -409,6 +412,7 @@ export type MessageSearchHit = MessageRecord & {
   snippet: string
   project_path: string
   cwd?: string | null
+  whole_at?: string | null
   rank: number
   /** uuid-NULL collapse group size under the current key; uuid-bearing rows omit it (no count on the SQL uuid collapse). Derived as locations.length. */
   collapsedCopyCount?: number
@@ -487,7 +491,7 @@ const MESSAGE_WINDOW_FROM_SQL = `FROM messages_fts f
     JOIN messages m INDEXED BY idx_messages_window ON f.rowid = m.id`
 
 /** The columns a hit carries beside its snippet and rank, for `m` joined to its session `s`. */
-const MESSAGE_HIT_COLUMNS_SQL = `m.*, s.project_path, s.cwd, s.parent_session_id, s.agent_id,
+const MESSAGE_HIT_COLUMNS_SQL = `m.*, s.project_path, s.cwd, s.parent_session_id, s.agent_id, ${WHOLE_AT_SQL},
            (SELECT d.line FROM messages d WHERE d.session_id = m.session_id AND d.duplicate_of = m.line LIMIT 1) as duplicate_line`
 
 function sha256Hex(content: string): string {

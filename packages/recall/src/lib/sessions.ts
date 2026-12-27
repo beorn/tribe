@@ -7,7 +7,8 @@ import * as path from "path"
 import * as fs from "fs"
 import * as readline from "readline"
 import { getDb, closeDb, PROJECTS_DIR, getAllSessionTitles, getSessionTitle, getSession } from "../history/db"
-import { rebuildIndex, findSessionFiles, INDEX_WINDOW_DAYS } from "../history/indexer"
+import { rebuildIndex, findSessionFiles } from "../history/indexer"
+import { WHOLE_FOR_DAYS, type OldSessions } from "../history/said.ts"
 import type { JsonlRecord } from "../history/types"
 import { THIRTY_DAYS_MS, formatBytes, displayProjectPath, matchProjectGlob } from "./format"
 import { findSessionTranscriptById } from "./session-discovery"
@@ -22,8 +23,6 @@ import { indexRootsReport } from "./index-roots-report.ts"
 
 /** Index writer already active: the scheduled index tick has nothing to do. */
 export const RECALL_INDEX_BUSY_EXIT = 4
-/** The incremental share-cap prune was refused: report the incomplete provenance (25462). */
-export const RECALL_INDEX_PRUNE_REFUSED_EXIT = 5
 /** Vault embed phase: cooperative budget measured from embed-pass entry, not from index start. */
 export const RECALL_VAULT_EMBED_STOP_MS = 240_000
 /** Default polling interval while a budgeted index waits for an active writer lock to clear (#41637). */
@@ -47,11 +46,25 @@ async function acquireIndexWriterWithinBudget(
   }
 }
 
+function oldSessionLines(old: OldSessions = { thinned: 0, rows: 0, whole: [] }): string[] {
+  const lines: string[] = []
+  if (old.thinned > 0) {
+    lines.push(
+      `  (${old.thinned} sessions got older than ${WHOLE_FOR_DAYS} days: the index keeps what was said in them; ${old.rows.toLocaleString()} rows of commands, output and program texts went)`,
+    )
+  }
+  if (old.whole.length > 0) {
+    lines.push(`  (${old.whole.length} older ones stay whole, because the index may hold the only copy):`)
+    for (const { id, reason } of old.whole.slice(0, 5)) lines.push(`    - ${id}: ${reason}`)
+    if (old.whole.length > 5) lines.push(`    ... and ${old.whole.length - 5} more`)
+  }
+  return lines
+}
+
 export async function cmdIndex(opts: {
   incremental?: boolean
   projectRoot?: string
   full?: boolean
-  allowLargePrune?: boolean
   force?: boolean
   path?: string
   migrate?: boolean
@@ -88,14 +101,13 @@ export async function cmdIndex(opts: {
     }
 
     console.log(opts.incremental ? "Updating session index..." : "Building session index...")
-    console.log(`(indexing sessions from the last ${INDEX_WINDOW_DAYS} days)\n`)
+    console.log(`(indexing ${opts.full ? "all sessions" : `sessions from the last ${WHOLE_FOR_DAYS} days`})\n`)
 
     let lastProgressUpdate = 0
     const result = await rebuildIndex(db, {
       incremental: opts.incremental,
       projectRoot: opts.projectRoot,
       full: opts.full,
-      allowLargePrune: opts.allowLargePrune,
       force: opts.force,
       path: opts.path,
       runDeadlineMs: runDeadline ?? undefined,
@@ -182,8 +194,9 @@ export async function cmdIndex(opts: {
       )
     }
     if (result.skippedOld > 0) {
-      console.log(`  (skipped ${result.skippedOld} sessions older than ${INDEX_WINDOW_DAYS} days)`)
+      console.log(`  (skipped ${result.skippedOld} sessions older than ${WHOLE_FOR_DAYS} days)`)
     }
+    for (const line of oldSessionLines(result.old)) console.log(line)
     if (result.claudeSkipped !== undefined && result.claudeSkipped > 0) {
       console.log(`  (skipped ${result.claudeSkipped} unchanged Claude sessions)`)
     }
@@ -260,15 +273,8 @@ export async function cmdIndex(opts: {
       )
     }
 
-    // 25462: a refused incremental share-cap prune stays a non-zero REPORT (never a failure)
-    // so the unattended recall-index service still sees the incomplete provenance.
-    // 27458 (@cto 842ca9df): every other outcome of a COMPLETED index — one that committed,
-    // even with ledgered skips — exits 0. Those skips are already a durable ledger (the
-    // counts and per-file lines printed above, plus the persisted failed-session status),
-    // so the exit code stops carrying the provenance and a timer whose only signal was
-    // "skips fired" can no longer read as a fire with no PASS. The busy lock
-    // (RECALL_INDEX_BUSY_EXIT) below still reports non-zero, because the index did not run.
-    process.exitCode = result.pruneRefused !== undefined ? RECALL_INDEX_PRUNE_REFUSED_EXIT : 0
+    // What a finished run skipped stands in the lines above and in the failed-session status, not in the exit code.
+    process.exitCode = 0
   } catch (error) {
     if (error instanceof IndexWriterBusyError) {
       console.error(`skipped-because-busy: ${error.message}`)

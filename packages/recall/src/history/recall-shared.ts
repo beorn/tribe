@@ -97,6 +97,8 @@ export interface IndexRefreshScope {
 export interface LeftOut {
   conversations: number
   folders: { folder: string; conversations: number }[]
+  /** Old ones that no run has read yet; only a full run reads those. */
+  older?: { folder: string; conversations: number }[]
   /** Left out by `.recall-ignore`. */
   onPurpose: number
   /** Programs the index holds conversations of, and nobody names a folder to count in. */
@@ -263,6 +265,8 @@ export interface RecallSearchResult {
   collapsedCopyCount?: number | null
   /** uuid-NULL copies this survivor stands for, survivor first then rank order (29981). */
   collapsedCopyLocations?: CollapsedCopyLocation[] | null
+  /** Where the whole conversation lies, if the index holds only what was said in it. */
+  wholeAt?: string | null
 }
 
 // ============================================================================
