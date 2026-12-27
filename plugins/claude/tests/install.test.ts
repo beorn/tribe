@@ -16,7 +16,17 @@
 
 import { describe, test, expect, beforeEach, afterEach } from "vitest"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs"
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  symlinkSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { resolve } from "node:path"
 import {
@@ -183,7 +193,12 @@ describe("install CLI", () => {
     expect(readFileSync(autostartPath, "utf8")).toBe(autostart)
   })
 
-  test("plain install still writes hooks and autostart configuration", () => {
+  test.each([".bun", ".nix-profile", "unrelated"])("install selects the matching Bun launcher (%s)", (profile) => {
+    const bin = resolve(home, profile === "unrelated" ? ".bun" : profile, "bin")
+    mkdirSync(bin, { recursive: true })
+    const launcher = resolve(bin, "bun")
+    const current = resolve(process.execPath, "../bun")
+    symlinkSync(profile === "unrelated" ? import.meta.filename : current, launcher)
     const result = runCli("install")
     expect(result.error).toBeUndefined()
     expect(result.status, result.stderr).toBe(0)
@@ -191,7 +206,9 @@ describe("install CLI", () => {
       hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>>
     }
     for (const { claudeName, tribeArg } of TRIBE_HOOK_EVENTS) {
-      expect(settings.hooks[claudeName]![0]!.hooks[0]!.command).toContain(`hook ${tribeArg}`)
+      const command = settings.hooks[claudeName]![0]!.hooks[0]!.command
+      expect(command).toContain(profile === "unrelated" ? process.execPath : launcher)
+      expect(command).toContain(`hook ${tribeArg}`)
     }
     expect(readTribeConfig(resolve(home, ".claude/tribe/config.json")).autostart).toBe("daemon")
   })
