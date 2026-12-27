@@ -247,10 +247,9 @@ export function boostedRank(rank: number, timestamp: number): number {
 
 /**
  * Recall's one merge: sort by recency-boosted rank (lower is better), keep the best result per session and type, and
- * cut at `limit`. recall() merges its phases with it, and the prompt hook joins its two calls with it, so the join
- * never re-ranks (@ag/recall/three-dark-search-paths Phase 3, @cto 7f55e4f2).
+ * cut at `limit`.
  */
-export function mergeRecallResults(results: readonly RecallSearchResult[], limit: number): RecallSearchResult[] {
+function mergeRecallResults(results: readonly RecallSearchResult[], limit: number): RecallSearchResult[] {
   const sorted = [...results].sort((a, b) => boostedRank(a.rank, a.timestamp) - boostedRank(b.rank, b.timestamp))
   const seen = new Set<string>()
   const merged: RecallSearchResult[] = []

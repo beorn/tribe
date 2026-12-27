@@ -6,7 +6,7 @@
  *   - search.ts: FTS5 search logic, query building, result scoring
  *   - synthesize.ts: LLM synthesis, model racing, lesson extraction
  *   - project-sources.ts: Project source indexing (beads, memory, docs)
- *   - scanner.ts: Session file scanning, hook handling, diagnostics
+ *   - scanner.ts: Session file scanning, diagnostics
  */
 
 // search.ts — core search function, query building, result scoring
@@ -49,11 +49,5 @@ export {
 // project-sources.ts — project source indexing
 export { ensureProjectSourcesIndexed } from "./project-sources.ts"
 
-// scanner.ts — session file scanning, hook handling, diagnostics
-export {
-  extractTranscriptMessages,
-  hookRecall,
-  reviewMemorySystem,
-  type HookResult,
-  type ReviewResult,
-} from "./scanner.ts"
+// scanner.ts — session file scanning, diagnostics
+export { extractTranscriptMessages, reviewMemorySystem, type ReviewResult } from "./scanner.ts"

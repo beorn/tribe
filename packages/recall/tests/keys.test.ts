@@ -34,7 +34,6 @@ import { extractTranscriptMessages } from "../src/history/scanner.ts"
 import { searchLiveSession } from "../src/history/search.ts"
 import { openPromises } from "../src/lib/compact-note.ts"
 import { scanSessionTranscript } from "../src/lib/extract.ts"
-import { createMemorySeenStore, runInjectDelta } from "../src/lib/inject-core.ts"
 import { hideKeys } from "../src/lib/keys.ts"
 import { loadLlm } from "../src/lib/llm-backend.ts"
 import { getCurrentSessionContextWithDiagnostics } from "../src/lib/session-context.ts"
@@ -471,25 +470,6 @@ describe("what is handed on", () => {
     expect(answer?.response.content).toBe("system «REDACTED:google-oauth» question «REDACTED:google-oauth»")
   })
 
-  test("the search before a prompt is asked without the key, and hands none to the agent", async () => {
-    const asked: string[] = []
-    const row = { type: "message", sessionId: "b", sessionTitle: null, timestamp: 0, rank: -20 }
-    const recall = async (query: string) => {
-      asked.push(query)
-      return { results: [{ ...row, snippet: `the words before it ${made("row")} and after it` }] }
-    }
-
-    const answer = await runInjectDelta(
-      `why does src/lib/keys.ts show ${made("prompt")} tonight?`,
-      createMemorySeenStore(),
-      { vaultDb: null, deps: { recall: recall as never, deriveVaultAnchor: () => null } },
-    )
-
-    expect(asked).toEqual(["why does src/lib/keys.ts show «REDACTED:google-oauth» tonight?"])
-    const given = answer.skipped ? "" : answer.additionalContext
-    expect([given.includes("the words before it"), shows(given, made("row"))]).toEqual([true, false])
-  })
-
   const call = (file: string, what: string, input = "", env: NodeJS.ProcessEnv = {}): string => {
     const from = JSON.stringify(fileURLToPath(new URL(`../src/lib/${file}`, import.meta.url)))
     const child = spawnSync(process.execPath, ["-e", `const at = await import(${from}); ${what}`], {
@@ -509,17 +489,4 @@ describe("what is handed on", () => {
     const written = readdirSync(folder).map((name) => readFileSync(join(folder, name), "utf8"))
     expect(written.map((text) => [text.includes("why does"), shows(text, made("trace"))])).toEqual([[true, false]])
   })
-
-  test("the prompt hook writes no key, neither into its log nor to its caller", () => {
-    openIndex().close()
-    const log = join(root, "hook.jsonl")
-    const prompt = `why does src/lib/keys.ts show ${made("hook")}`
-    const said = [JSON.stringify({ prompt, session_id: "a", cwd: root }), `no JSON ${made("hook")}`].map((input) =>
-      call("hooks.ts", "at.cmdHook()", input, { INJECTION_DEBUG_LOG: log, LOG_LEVEL: "info" }),
-    )
-
-    const written = readFileSync(log, "utf8")
-    expect([written.includes("why does"), said[1]?.includes("no JSON")]).toEqual([true, true])
-    expect([written, ...said].map((text) => shows(text, made("hook")))).toEqual([false, false, false])
-  }, 20_000)
 })

@@ -1,6 +1,6 @@
 import { assertSingleStatement } from "@bearly/sqlite"
 /**
- * @failure  Incremental recall index rewrites every session or blocks prompt hooks on writer lock
+ * @failure  Incremental recall index rewrites every session or blocks a search on writer lock
  * @level    l2
  * @consumer @i/20-search-and-memory/25158-recall-index-runs-back-to-back-and-rewrites-every-run
  * @testonly none
@@ -29,8 +29,7 @@ import { getSession, ftsSearchWithSnippet, getIndexMeta, setIndexMeta } from "..
 import { closeDb, acquireIndexWriter } from "../../src/history/db.ts"
 import { rebuildIndex, discoverProjectCwds, indexSessionFile } from "../../src/history/indexer.ts"
 import { indexCodexTranscripts } from "../../src/history/codex-indexer.ts"
-import { runInjectDelta, createMemorySeenStore } from "../../src/lib/inject-core.ts"
-import { makeKmVault } from "../helpers/km-vault.ts"
+import { recall } from "../../src/history/search.ts"
 
 describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", () => {
   let tempDir: string
@@ -427,7 +426,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
   // B3: Project sources off the hook & exact cwd discovery
   // --------------------------------------------------------------------------
 
-  test("B3.1: Prompt hook only reads and succeeds while index writer lock is held", async () => {
+  test("B3.1: A search answers while index writer lock is held", async () => {
     // Populate DB with a session and content
     const sessFile = join(projectsDir, "-test-proj", "sess-b3-1.jsonl")
     mkdirSync(join(projectsDir, "-test-proj"), { recursive: true })
@@ -437,11 +436,8 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
         type: "user",
         uuid: "u1",
         cwd: "/test/proj",
-        timestamp: "2026-12-17T10:00:00.000Z",
-        message: {
-          content:
-            "why does packages/recall/src/history/indexer.ts mention architectural invariants? Here is the discussion of architectural invariants.",
-        },
+        timestamp: new Date().toISOString(),
+        message: { content: "Here is the discussion of architectural invariants." },
       }) + "\n",
       "utf8",
     )
@@ -450,15 +446,9 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
     // Acquire writer lock
     using _lock = acquireIndexWriter(db)
 
-    // runInjectDelta should succeed without error or contention skip because hook only reads
-    const result = await runInjectDelta(
-      "why does packages/recall/src/history/indexer.ts mention architectural invariants?",
-      createMemorySeenStore(),
-      // A real, empty vault: the call opens what it names, and this row is about the index writer lock.
-      { minRank: 0, vaultDb: await makeKmVault(tempDir, []) },
-    )
+    const { results } = await recall("architectural invariants", { raw: true })
 
-    expect(result.skipped).toBe(false)
+    expect(results.map((hit) => hit.sessionId)).toEqual(["sess-b3-1"])
   })
 
   test("B3.2: rebuildIndex sets run_started_at and never blanks last_rebuild during run", async () => {

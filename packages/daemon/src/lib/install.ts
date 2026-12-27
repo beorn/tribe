@@ -43,6 +43,12 @@ function isTribeHookCommand(command: string, tribeArg: string): boolean {
   return markers.some((marker) => command.includes(marker)) && command.trimEnd().endsWith(` ${tribeArg}`)
 }
 
+/** Any spelling of a retired hook's line, its options included. A line that also runs something else is not only ours. */
+function isRetiredHookCommand(command: string, tribeArg: string): boolean {
+  const call = new RegExp(`(?:^|[\\s/"'])(?:tribe[\\w.-]*|daemon\\.ts)["']?\\s+hook\\s+${tribeArg}(?:\\s|$)`, "u")
+  return call.test(command) && !/[;&|\n]/u.test(command)
+}
+
 /** Claude Code hook events we install handlers for. */
 export const TRIBE_HOOK_EVENTS = [
   { claudeName: "SessionStart", tribeArg: "session-start" },
@@ -51,9 +57,9 @@ export const TRIBE_HOOK_EVENTS = [
 ] as const
 
 /**
- * Hook events we no longer install but still strip on uninstall, so an
- * existing settings.json sheds them. The per-prompt hook ran the automatic
- * recall search before every message and was retired in #45128 step 1.
+ * Hook events we no longer install but still take out, on install and on
+ * uninstall, so an existing settings.json sheds them. The per-prompt hook ran
+ * the automatic recall search before every message.
  */
 export const RETIRED_TRIBE_HOOK_EVENTS = [{ claudeName: "UserPromptSubmit", tribeArg: "prompt" }] as const
 
@@ -127,7 +133,7 @@ function writeJson(path: string, data: unknown): void {
 
 export interface HookChange {
   event: string
-  action: "add" | "update" | "unchanged"
+  action: "add" | "update" | "unchanged" | "remove"
   command: string
   previousCommand?: string
 }
@@ -176,6 +182,24 @@ function findTribeIndex(matchers: HookMatcher[], tribeArg: string): { mi: number
   return null
 }
 
+/** Takes every matching line out of one event, and the event with its last line. Answers the first line it took. */
+function takeHookOut(
+  hooks: Record<string, HookMatcher[]>,
+  claudeName: string,
+  matches: (command: string) => boolean,
+): string | undefined {
+  const isOurs = (hook: HookEntry): boolean => typeof hook.command === "string" && matches(hook.command)
+  const matchers = hooks[claudeName] ?? []
+  const first = matchers.flatMap((matcher) => matcher.hooks).find(isOurs)
+  if (first === undefined) return undefined
+  const left = matchers
+    .map((matcher) => ({ ...matcher, hooks: matcher.hooks.filter((hook) => !isOurs(hook)) }))
+    .filter((matcher) => matcher.hooks.length > 0)
+  if (left.length === 0) delete hooks[claudeName]
+  else hooks[claudeName] = left
+  return first.command
+}
+
 export function planInstall(env: InstallEnv, opts: { autostart?: TribeAutostart } = {}): InstallPlan {
   const requestedAutostart: TribeAutostart = opts.autostart ?? DEFAULT_AUTOSTART
   const settings = readJsonOrEmpty(env.claudeSettingsPath)
@@ -219,6 +243,10 @@ export function planInstall(env: InstallEnv, opts: { autostart?: TribeAutostart 
       matchers.push({ matcher: "", hooks: [{ type: "command", command: desiredCommand }] })
     }
   }
+  for (const { claudeName, tribeArg } of RETIRED_TRIBE_HOOK_EVENTS) {
+    const command = takeHookOut(nextHooks, claudeName, (line) => isRetiredHookCommand(line, tribeArg))
+    if (command !== undefined) hookChanges.push({ event: claudeName, action: "remove", command })
+  }
 
   const nextSettings: Record<string, unknown> = { ...settings, hooks: nextHooks }
 
@@ -257,7 +285,7 @@ export function formatInstallPlan(plan: InstallPlan, dryRun: boolean): string {
   lines.push(`${dryRun ? "[dry-run] " : ""}tribe install`)
   lines.push(`  settings: ${plan.env.claudeSettingsPath}${plan.settingsExists ? "" : " (will create)"}`)
   for (const h of plan.hooks) {
-    const tag = h.action === "unchanged" ? "  ok" : h.action === "add" ? " add" : " upd"
+    const tag = { unchanged: "  ok", add: " add", update: " upd", remove: " rm " }[h.action]
     lines.push(`    [${tag}] ${h.event}: ${h.command}`)
     if (h.action === "update" && h.previousCommand) {
       lines.push(`          was: ${h.previousCommand}`)
@@ -296,26 +324,17 @@ export function planUninstall(env: InstallEnv): UninstallPlan {
     nextHooks[k] = Array.isArray(v) ? v.map((m) => ({ ...m, hooks: [...(m.hooks ?? [])] })) : []
   }
   const hookChanges: UninstallPlan["hooks"] = []
-  for (const { claudeName, tribeArg } of [...TRIBE_HOOK_EVENTS, ...RETIRED_TRIBE_HOOK_EVENTS]) {
-    const matchers = nextHooks[claudeName] ?? []
-    let removed: string | undefined
-    for (let mi = matchers.length - 1; mi >= 0; mi--) {
-      const m = matchers[mi]
-      if (!m || !Array.isArray(m.hooks)) continue
-      for (let hi = m.hooks.length - 1; hi >= 0; hi--) {
-        const h = m.hooks[hi]
-        if (h && typeof h.command === "string" && isTribeHookCommand(h.command, tribeArg)) {
-          removed = h.command
-          m.hooks.splice(hi, 1)
-        }
-      }
-      if (m.hooks.length === 0) matchers.splice(mi, 1)
-    }
-    if (matchers.length === 0) delete nextHooks[claudeName]
-    else nextHooks[claudeName] = matchers
+  const takeOut = (claudeName: string, matches: (command: string) => boolean): void => {
+    const command = takeHookOut(nextHooks, claudeName, matches)
     hookChanges.push(
-      removed ? { event: claudeName, action: "remove", command: removed } : { event: claudeName, action: "none" },
+      command === undefined ? { event: claudeName, action: "none" } : { event: claudeName, action: "remove", command },
     )
+  }
+  for (const { claudeName, tribeArg } of TRIBE_HOOK_EVENTS) {
+    takeOut(claudeName, (line) => isTribeHookCommand(line, tribeArg))
+  }
+  for (const { claudeName, tribeArg } of RETIRED_TRIBE_HOOK_EVENTS) {
+    takeOut(claudeName, (line) => isRetiredHookCommand(line, tribeArg))
   }
 
   const nextSettings: Record<string, unknown> = { ...settings, hooks: nextHooks }

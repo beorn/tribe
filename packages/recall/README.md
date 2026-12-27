@@ -3,7 +3,7 @@
 Search over issues, documents and past Claude Code sessions: FTS5-indexed, with LLM synthesis for conversations, and file recovery.
 
 Ships with the tribe repository (`packages/recall`); the daemon lazy-loads it
-for the memory verbs (`tribe.ask`, `tribe.brief`, delta injection) and the
+for the memory verbs (`tribe.ask`, `tribe.brief`) and the
 `tribe hook` handlers index sessions through it. LLM-backed features (synthesis,
 planner, summaries) need `TRIBE_LLM_DIR` pointed at an external backend (see the
 repo README); FTS search and file recovery work without one.

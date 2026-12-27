@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-26)
+
+### Removed — the automatic search before each prompt
+
+- `tribe hook prompt` no longer searches and no longer adds anything to what the agent reads. It wasn't installed any more; an old line in Claude Code's settings lets the prompt through and tells the person, not the agent, that it is retired. `tribe install` takes that line out.
+- With it go `tribe-recall/prompt-filter`, `tribe-recall/lib/inject-core`, `hookRecall`, `HookResult`, `cmdHook` and the daemon's alarm on that hook's duration. The `session-start`, `session-end` and `pre-compact` hooks are unchanged.
 
 ### BREAKING — `KM_VAULT_DB` no longer binds the vault (25149 row 35)
 
@@ -17,7 +22,6 @@
 
 - `recall --vault-db <path> <command|query…>` binds the km vault database for the whole call and outranks `KM_VAULT_DB`. It is a leading global option, so every command reads the same binding (`recall --vault-db X summarize`, `recall --vault-db X "some query"`, `recall --vault-db X --agent q`). `search` takes no `--vault-db` of its own. The flag refuses with exit 2 (a usage error), naming the fault, when it has no value, has an empty value (a failed `$(…)` substitution), or names a missing file. The `tribe hook` lines apply the same rule and exit 1. The tribe daemon, the bus, refuses an empty flag at startup, but a missing file boots with the vault REFUSED: its boot line and `tribe health` say so, `tribe.ask`, `tribe.plan` and `tribe.inject_delta` refuse naming the path, and one incident page goes to @chief until a restart finds the file.
 - Recall no longer walks up from the cwd looking for `.km/state.db`. With nothing bound, search prints `vault: not bound (pass --vault-db)` on stderr instead of silently searching no vault.
-- Prompt injection (the hook and the tribe daemon's `inject_delta`) says the same once per session: with no vault bound, the session's first injection carries `recall: vault: not bound (pass --vault-db); vault notes were not searched`, framed inside the recall `<injected_context>` envelope (as `<vault-notice>`, `mode="notice"` when there are no snippets) and followed by the protocol footer.
 
 ## 0.2.0 (2026-04-27)
 

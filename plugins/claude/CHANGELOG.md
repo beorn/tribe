@@ -7,6 +7,11 @@ and this package adheres to [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+### Removed
+
+- The automatic search before each prompt (`tribe hook prompt`). An old line in your settings only says that it is
+  retired; run `tribe install` to take it out.
+
 ## 0.1.1 (Claude marketplace)
 
 ### Fixed

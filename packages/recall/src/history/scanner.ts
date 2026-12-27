@@ -1,12 +1,11 @@
 /**
- * scanner.ts - Session file scanning, hook handling, and diagnostics
+ * scanner.ts - Session file scanning and diagnostics
  *
- * Reads session JSONL files, parses messages, manages hook dedup state,
+ * Reads session JSONL files, parses messages,
  * and runs memory system diagnostics/benchmarks.
  */
 
 import * as fs from "fs"
-import * as os from "os"
 import * as path from "path"
 import {
   getDb,
@@ -24,12 +23,8 @@ import { hideKeys } from "../lib/keys.ts"
 import { log, THIRTY_DAYS_MS } from "./recall-shared.ts"
 import { describeFreshness, judgeIndexFreshness, type IndexFreshness } from "../lib/staleness.ts"
 import type { RecallSearchResult } from "./recall-shared.ts"
-import { runInjectDelta, createTmpfileSeenStore, timeStep, type RunInjectDeltaResult } from "../lib/inject-core.ts"
 import { recall, parseTimeToMs } from "./search.ts"
-import { getVaultDbPath } from "./vault-fts.ts"
 import { SYNTHESIS_PROMPT, raceLlmModels, formatResultsForLlm, type LlmRaceModelResult } from "./synthesize.ts"
-import { CLAUDE_SESSION_ID_ENV } from "tribe-wire/lib/session-identity-env"
-import type { DeadlineRecall } from "../lib/recall-deadline.ts"
 
 // ============================================================================
 // Transcript extraction
@@ -83,73 +78,6 @@ export function extractTranscriptMessages(transcriptPath: string): string | null
   // Limit to ~12KB
   const joined = messages.join("\n")
   return joined.length > 12000 ? joined.slice(-12000) : joined
-}
-
-// ============================================================================
-// Hook subcommand: search + return additionalContext JSON
-// ============================================================================
-
-export interface HookResult {
-  skipped: boolean
-  reason?: import("../lib/prompt-filter.ts").InjectSkipReason
-  /** Each step skipped rather than waited on, and why (@ag/tribe/25071). Absent when nothing was skipped. */
-  skippedSteps?: Record<string, string>
-  /** Why nothing was injected after a search, and what was searched in how long (29480). */
-  emptyReason?: Extract<import("../lib/prompt-filter.ts").InjectSkipReason, "no_results" | "all_seen" | "low_quality">
-  searched?: string
-  /** How the vault was searched, when it was: the hook's log row carries it (29487). */
-  vaultQuery?: import("./vault-fts.ts").VaultQuery
-  hookOutput?: {
-    hookSpecificOutput: {
-      hookEventName: "UserPromptSubmit"
-      additionalContext: string
-    }
-  }
-}
-
-/**
- * Run recall for a hook context: search + synthesize, return hook-formatted output.
- * Returns { skipped: true } for trivial prompts, { hookOutput } for results.
- * Throws on actual errors (fail loud).
- */
-export async function hookRecall(
-  prompt: string,
-  opts: { steps?: Record<string, number>; recall?: typeof recall | DeadlineRecall } = {},
-): Promise<HookResult> {
-  const claudeSessionId = process.env[CLAUDE_SESSION_ID_ENV]
-  const seenFile = claudeSessionId ? path.join(os.tmpdir(), `recall-hook-seen-${claudeSessionId}.json`) : null
-  const store = timeStep(opts.steps, "seen_store", () => createTmpfileSeenStore(seenFile))
-  const core = await runInjectDelta(prompt, store, {
-    steps: opts.steps,
-    // The hook line's --vault-db, resolved here at the hook's boundary and handed to every recall call: its recall
-    // runs in a Worker the binding never reached (@cto 456e6e77).
-    vaultDb: getVaultDbPath(),
-    ...(opts.recall === undefined
-      ? {}
-      : {
-          deps: {
-            recall: opts.recall,
-            ...("deriveVaultAnchor" in opts.recall ? { deriveVaultAnchor: opts.recall.deriveVaultAnchor } : {}),
-          },
-        }),
-  })
-  return hookResultFromCore(core)
-}
-
-/** The hook's result from one injection decision, carrying what its own log row says about it (29480). */
-export function hookResultFromCore(core: RunInjectDeltaResult): HookResult {
-  const skipped = core.skippedSteps ? { skippedSteps: core.skippedSteps } : {}
-  if (core.skipped) return { skipped: true, reason: core.reason, ...skipped }
-  return {
-    skipped: false,
-    ...skipped,
-    ...(core.emptyRecallReason === undefined ? {} : { emptyReason: core.emptyRecallReason }),
-    ...(core.searched === undefined ? {} : { searched: core.searched }),
-    ...(core.vaultQuery === undefined ? {} : { vaultQuery: core.vaultQuery }),
-    hookOutput: {
-      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: core.additionalContext },
-    },
-  }
 }
 
 // ============================================================================

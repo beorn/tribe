@@ -1,41 +1,21 @@
 /**
- * Hook handlers for UserPromptSubmit and SessionEnd.
+ * Hook handlers for SessionStart, SessionEnd and PreCompact.
  * Called by Claude Code hooks, not directly by users.
  *
- * Diagnostic output goes through loggily — never `console.error` /
- * `process.stderr.write`. Hook stdout/stderr is captured by Claude Code
- * and surfaced to the model as `<system-reminder>UserPromptSubmit hook
- * success: <captured></system-reminder>`, and transcript-shaped captured
- * text triggers an autocatalytic role-prefix hallucination
- * (`Human: <system-reminder>…`). The hook entry point in
- * `tools/lib/tribe/hook-dispatch.ts` calls `setSuppressConsole(true)` and
- * installs a JSONL writer for `injection:*`, plus a generic writer for
- * `recall:*` here. See that file's docstring for the full mitigation.
+ * Diagnostic output goes through loggily, never `console.error` or `process.stderr.write`: Claude Code captures a
+ * hook's output and can hand it to the model, where transcript-shaped text has made the model go on in the user's
+ * role. The hook entry point in `packages/daemon/src/lib/hook-dispatch.ts` calls `setSuppressConsole(true)` and
+ * installs a JSONL writer. See that file's docstring for the full mitigation.
  *
- * `console.log` is the *only* sanctioned stdout writer in this file —
- * it's the hook's JSON response channel, read by Claude Code via
- * `hookSpecificOutput`.
- *
- * The one exception to the stderr ban is `reportHookFailure`, called only
- * on a nonzero exit. Nothing is captured into the next turn when the hook
- * fails; Claude Code shows that stderr to the operator instead, and an
- * empty one reads as `Failed with non-blocking status code: No stderr
- * output`. See its docstring.
+ * `console.log` is the only sanctioned stdout writer in this file: the pre-compact note, which the model is meant to
+ * read, and `--json` answers of the manual command.
  */
 
 import * as path from "path"
 import * as os from "os"
 import * as fs from "fs"
 import { createLogger, drainOutput } from "loggily"
-import { hookRecall, type HookResult } from "../history/recall"
 import { summarizeUnprocessedDays } from "./summarize-daily"
-import { roundSteps, timeStepAsync } from "./inject-core"
-import { hideKeys } from "./keys.ts"
-import { createDeadlineRecall } from "./recall-deadline.ts"
-// Route every UserPromptSubmit emission through the envelope so the unified
-// activity log catches it (km-tribe.activity-log phase 2).
-import { emitHookJson as envelopeEmitHookJson } from "../../../injection-envelope/src/emit.ts"
-import { flushInjectionFileWriters } from "../../../injection-envelope/src/debug.ts"
 import { withDaemonCall, resolveSocketPath } from "tribe-wire/client"
 import { mcpJsonContent } from "tribe-wire/cli/mcp-json-content"
 import { readIdentityTokenFromEnvironment } from "tribe-wire/lib/identity-token"
@@ -51,37 +31,8 @@ export { bindVaultDb } from "../history/vault-fts.ts"
 // namespace in the JSONL and attribute lines to the right hook event.
 const sessionStartLog = createLogger("recall:hook:session-start")
 const sessionEndLog = createLogger("recall:hook:session-end")
-const hookLog = createLogger("recall:hook:prompt")
 const rememberLog = createLogger("recall:hook:remember")
 const preCompactLog = createLogger("recall:hook:pre-compact")
-
-/**
- * The one sanctioned stderr writer in this file, for FAILING exits only.
- *
- * The muzzle described in the module docstring silences loggily's console
- * sink for the whole hook process, so a `hookLog.error` before a nonzero
- * exit reaches nobody: Claude Code reports the hook as
- * `UserPromptSubmit hook error — Failed with non-blocking status code: No
- * stderr output` and the reason is lost. NO SILENT ERRORS — name the hook
- * and the reason on the way out.
- *
- * Only the nonzero paths call this. On exit 0 the harness folds captured
- * hook output into the next turn as
- * `<system-reminder>UserPromptSubmit hook success: …</system-reminder>`,
- * which is the hallucination the muzzle exists to prevent; successful
- * skips stay on the loggily rail with the other skip reasons.
- *
- * `writeSync` rather than `process.stderr.write`: the caller exits as soon
- * as `drainOutput()` settles, and a queued async write can be discarded.
- */
-function reportHookFailure(event: string, reason: unknown): void {
-  const text = reason instanceof Error ? reason.message : String(reason)
-  try {
-    fs.writeSync(2, `tribe hook ${event}: ${text}\n`)
-  } catch {
-    // stderr is gone (closed pipe) — the exit status still carries the failure.
-  }
-}
 
 // ============================================================================
 // Session sentinel (written by hook, read by `bun recall` subprocesses)
@@ -233,192 +184,6 @@ export async function readStdin(): Promise<string> {
     chunks.push(chunk as Buffer)
   }
   return Buffer.concat(chunks).toString("utf8")
-}
-
-// ============================================================================
-// Hook command — UserPromptSubmit
-// ============================================================================
-
-/**
- * A step skipped rather than waited on is said out loud, never silent (@ag/tribe/25071): today the project-source
- * refresh, when the index writer or SQLite's write lock is held. Recall ran on the library path.
- */
-/** The anchor and the two searches that share the prompt hook's wall budget. */
-const WALL_CUT_STEPS = ["anchor", "recall_vault", "recall"] as const
-
-// Leave time to format and report the result. In the #39760 cohort the largest gap between reported
-// elapsed time and the timed steps was 40 ms.
-const PROMPT_HOOK_OUTPUT_RESERVE_MS = 50
-
-/**
- * What the hook's own row says about one decision (29480): why nothing was injected, what was searched in how long,
- * and which recall call the wall cut. This timed recall:hook:prompt row is the authoritative one; the envelope's
- * injection:skip event is its debug stream, untimed.
- */
-export function hookDecisionFields(result: HookResult): Record<string, unknown> {
-  const skippedSteps = result.skippedSteps ?? {}
-  const wallCut = WALL_CUT_STEPS.filter((step) => skippedSteps[step] !== undefined)
-  return {
-    ...(result.emptyReason === undefined ? {} : { empty_reason: result.emptyReason }),
-    ...(result.searched === undefined ? {} : { searched: result.searched }),
-    ...(wallCut.length === 0 ? {} : { wall_cut: wallCut }),
-    ...(Object.keys(skippedSteps).length === 0 ? {} : { skipped_steps: skippedSteps }),
-  }
-}
-
-function warnSkippedSteps(
-  skippedSteps: Record<string, string> | undefined,
-  path: "library",
-  startTime: number,
-  steps: Record<string, number>,
-): void {
-  if (!skippedSteps || Object.keys(skippedSteps).length === 0) return
-  hookLog.warn?.("step skipped rather than waited on", {
-    path,
-    skipped_steps: skippedSteps,
-    elapsed_ms: Date.now() - startTime,
-    steps: roundSteps(steps),
-  })
-}
-
-export async function cmdHook(): Promise<void> {
-  // Return drain promises so failures bypass the hook catch and remain nonzero.
-  const startedAt = performance.now()
-  const startTime = Date.now()
-  // Each step's wall time, carried on every row below, so a slow run names its slow step (@ag/tribe/25071 row 1).
-  const steps: Record<string, number> = {}
-  let sessionId: string | undefined
-  try {
-    const stdin = await timeStepAsync(steps, "stdin", () => readStdin())
-    let input: {
-      prompt?: string
-      session_id?: string
-      transcript_path?: string
-      cwd?: string
-      hook_event_name?: string
-    }
-    try {
-      input = JSON.parse(stdin) as {
-        prompt?: string
-        session_id?: string
-        transcript_path?: string
-        cwd?: string
-        hook_event_name?: string
-      }
-    } catch (e) {
-      hookLog.error?.(e instanceof Error ? e : new Error(String(e)), "FATAL: invalid JSON on stdin", {
-        elapsed_ms: Date.now() - startTime,
-        steps: roundSteps(steps),
-        stdin_preview: hideKeys(stdin).slice(0, 200),
-      })
-      reportHookFailure("prompt", `invalid JSON on stdin: ${e instanceof Error ? e.message : String(e)}`)
-      // oxlint-disable-next-line typescript/return-await -- drain failure must bypass this catch
-      return drainOutput().then(() => process.exit(1))
-    }
-
-    sessionId = input.session_id
-
-    // Log start immediately so that if Claude Code kills this hook at 30s timeout,
-    // the run appears in the log as started and never finished (25304).
-    hookLog.info?.("start", {
-      session: sessionId,
-      start_time: startTime,
-    })
-    flushInjectionFileWriters()
-
-    // Write a sentinel file keyed by the parent Claude Code PID so that
-    // subsequent `bun recall` invocations (from the same session) can look
-    // up the current session_id reliably — without depending on env vars
-    // Claude Code doesn't set, or mtime heuristics that break under
-    // parallel sessions. Hook runs as a direct child of claude, so
-    // process.ppid = claude PID.
-    if (input.session_id && input.cwd) {
-      writeSessionSentinel({
-        claudePid: process.ppid,
-        sessionId: input.session_id,
-        transcriptPath: input.transcript_path,
-        cwd: input.cwd,
-      })
-    }
-
-    const prompt = input.prompt && hideKeys(input.prompt)
-    if (!prompt) {
-      // A hook must not block a user's prompt over its own input shape, so the exit stays 0 — but it is never a
-      // silent exit 0 of nothing: the event the payload named is written to the daemon's log (@cto, 22967).
-      hookLog.warn?.("cmdHook: no prompt in stdin — naming the event rather than exiting 0 silently", {
-        event: input.hook_event_name ?? "unknown",
-        session: sessionId,
-        elapsed_ms: Date.now() - startTime,
-        steps: roundSteps(steps),
-      })
-      // oxlint-disable-next-line typescript/return-await -- drain failure must bypass this catch
-      return drainOutput().then(() => {
-        // The diagnostic precedes drain and cannot close a started run (25304).
-        hookLog.info?.("no prompt in stdin", {
-          event: input.hook_event_name ?? "unknown",
-          session: sessionId,
-          elapsed_ms: Date.now() - startTime,
-          steps: roundSteps(steps),
-        })
-        flushInjectionFileWriters()
-        process.exit(0)
-      })
-    }
-
-    // 25298: No daemon serves prompt hooks — a persistent wire loop must not
-    // run synchronous bun:sqlite FTS, which would block the entire fleet's
-    // message bus. Recall runs directly via the in-process Worker under
-    // createDeadlineRecall below.
-
-    // A hard wall clock on recall, run in a Worker this process leaves behind when it exits (@ag/tribe/25071 stopgap).
-    const deadlineRecall = createDeadlineRecall({ startedAt, outputReserveMs: PROMPT_HOOK_OUTPUT_RESERVE_MS })
-    let result: Awaited<ReturnType<typeof hookRecall>>
-    try {
-      result = await hookRecall(prompt, { steps, recall: deadlineRecall })
-    } finally {
-      deadlineRecall.close()
-    }
-    const elapsed = Date.now() - startTime
-    warnSkippedSteps(result.skippedSteps, "library", startTime, steps)
-    if (result.skipped) {
-      hookLog.info?.("library skipped", {
-        session: sessionId,
-        reason: result.reason,
-        ...hookDecisionFields(result),
-        elapsed_ms: elapsed,
-        steps: roundSteps(steps),
-        prompt_preview: prompt.slice(0, 60),
-      })
-      // oxlint-disable-next-line typescript/return-await -- drain failure must bypass this catch
-      return drainOutput().then(() => process.exit(0))
-    }
-    const additionalContext = result.hookOutput?.hookSpecificOutput.additionalContext ?? ""
-    hookLog.info?.("library ok", {
-      session: sessionId,
-      context_len: additionalContext.length,
-      ...hookDecisionFields(result),
-      ...(result.vaultQuery === undefined ? {} : { vault_query: result.vaultQuery }),
-      elapsed_ms: elapsed,
-      steps: roundSteps(steps),
-      prompt_preview: prompt.slice(0, 60),
-    })
-    // The hook's JSON response: console.log is the sanctioned channel.
-    console.log(envelopeEmitHookJson("UserPromptSubmit", additionalContext, prompt))
-    // Exit, never wait for the loop to drain: a recall Worker left behind at its deadline can sit in one native SQLite
-    // call and would hold this process open past Claude Code's kill (@ag/tribe/25071 stopgap).
-    // oxlint-disable-next-line typescript/return-await -- drain failure must bypass this catch
-    return drainOutput().then(() => process.exit(0))
-  } catch (e) {
-    const elapsed = Date.now() - startTime
-    hookLog.error?.(e instanceof Error ? e : new Error(String(e)), "FATAL: unhandled error", {
-      session: sessionId,
-      elapsed_ms: elapsed,
-      steps: roundSteps(steps),
-    })
-    reportHookFailure("prompt", e)
-    // oxlint-disable-next-line typescript/return-await -- drain failure must bypass this catch
-    return drainOutput().then(() => process.exit(1))
-  }
 }
 
 // ============================================================================

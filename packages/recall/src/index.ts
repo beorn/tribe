@@ -8,17 +8,6 @@
  * (the memory daemon that adds focus cache, summaries, and dedup on top).
  */
 
-export {
-  classifyPromptSkip,
-  cleanSnippet,
-  containsRejectedSignal,
-  hasSalience,
-  LONG_PROMPT_BYPASS_LENGTH,
-  MIN_RANK_THRESHOLD,
-  TRIVIAL_PROMPTS,
-} from "./lib/prompt-filter.ts"
-export type { InjectSkipReason } from "./lib/prompt-filter.ts"
-
 export { recallAgent } from "./lib/agent.ts"
 export { planQuery, planVariants } from "./lib/plan.ts"
 export { fanoutSearch, mergeFanouts } from "./lib/fanout.ts"
@@ -56,7 +45,7 @@ export {
   SYNTHESIS_PROMPT,
   formatResultsForLlm,
 } from "./history/synthesize.ts"
-export { hookRecall, extractTranscriptMessages, reviewMemorySystem } from "./history/scanner.ts"
+export { extractTranscriptMessages, reviewMemorySystem } from "./history/scanner.ts"
 export { ensureProjectSourcesIndexed } from "./history/project-sources.ts"
 export { RECALL_INDEX_BUSY_EXIT, RECALL_INDEX_PRUNE_REFUSED_EXIT } from "./lib/sessions.ts"
 
@@ -76,7 +65,7 @@ export type {
   RememberOptions,
   RememberResult,
 } from "./history/synthesize.ts"
-export type { HookResult, ReviewResult, ReviewOptions } from "./history/scanner.ts"
+export type { ReviewResult, ReviewOptions } from "./history/scanner.ts"
 export type { QueryContext } from "./lib/context.ts"
 export type { PlanCall, QueryPlan } from "./lib/plan.ts"
 export type { FanoutResult } from "./lib/fanout.ts"

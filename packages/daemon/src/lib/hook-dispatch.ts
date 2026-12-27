@@ -3,19 +3,17 @@
  *
  * `tribe hook <event>` is the unified entry point for Claude Code hooks.
  * It replaces the scattered `recall session-start` / `recall session-end` /
- * `recall hook` commands while calling through to the same functions so that
- * behavior (sentinel files, daemon registration, incremental indexing, delta
- * injection) is preserved byte-for-byte.
+ * `recall hook` commands and calls through to recall's own functions.
  *
  * Events:
  *   session-start — SessionStart hook (reads stdin JSON: session_id, cwd, ...)
- *   prompt        — UserPromptSubmit hook (reads stdin JSON: prompt, ...)
  *   session-end   — SessionEnd hook
  *   pre-compact   — PreCompact hook (its own handler, cmdPreCompact: prints what a summary must carry over the cut; @cto 22967)
+ *   prompt        — retired: it only tells the person so (answerRetiredHook below)
  *
  * Options, after the event:
- *   --vault-db <path> — the km vault the in-process recall searches, bound through recall's bindVaultDb
- *                       (25149 a3). A prompt the daemon answers searches the daemon's own `--vault-db`.
+ *   --vault-db <path> — the km vault whose open issues the pre-compact note lists, bound through recall's
+ *                       bindVaultDb (25149 a3).
  *
  * The engine's surface is its lib files. A host loads the engine by its directory and reaches it only through
  * lib/ (here lib/hooks.ts; the daemon uses lib/search.ts), never its internals under history/, which may move
@@ -27,11 +25,7 @@
  * Before forwarding, we consult the autostart config and (if configured)
  * ensure the unified tribe daemon is running. The stable standalone owner is
  * detached + unref'd while the daemon remains its child, and that check has
- * its own 300 ms budget (autostart.ts). The prompt hook as a whole is bounded
- * by its recall: a 1.0 s target and a 1.5 s wall, both stated in
- * tribe-recall's history/recall-budget.ts with their measurements
- * (@ag/tribe/25071 row 2; the prompt hook measured 2 to 4 s against a 300 ms
- * figure once written here).
+ * its own 300 ms budget (autostart.ts).
  *
  * km-bear.unified-daemon Phase 5d: collapsed from two parallel probes
  * (lore + tribe) to one — the unified daemon hosts both surfaces.
@@ -39,6 +33,7 @@
 
 import { createLogger, setSuppressConsole } from "loggily"
 import { ensureTribeDaemonIfConfigured } from "./autostart.ts"
+import { once } from "node:events"
 import { existsSync } from "node:fs"
 import { resolveVaultDbFlag } from "../../../recall/src/lib/vault-db.ts"
 import { homedir } from "node:os"
@@ -46,15 +41,14 @@ import { join } from "node:path"
 import { parseArgs } from "node:util"
 import { fileURLToPath } from "node:url"
 
-export type HookEvent = "session-start" | "prompt" | "session-end" | "pre-compact"
+export type HookEvent = "session-start" | "session-end" | "pre-compact"
 
 // ---------------------------------------------------------------------------
 // Hook engine — in-repo since the 19273 move (packages/recall +
 // packages/injection-envelope)
 // ---------------------------------------------------------------------------
 //
-// The hook handlers (session indexing, delta injection) and the injection
-// debug recorder ship with this repo. They still load lazily so the hook
+// The hook handlers and the injection debug recorder ship with this repo. They still load lazily so the hook
 // process stays light, and `TRIBE_RECALL_ENGINE_DIR` /
 // `TRIBE_INJECTION_DEBUG_DIR` remain override seams for forks. A load
 // failure is a real error, reported on the loggily rail (NEVER stdout —
@@ -76,7 +70,6 @@ const log = createLogger("tribe:hook-dispatch")
 type HookEngine = {
   cmdSessionStart: (typeof import("../../../recall/src/lib/hooks.ts"))["cmdSessionStart"]
   cmdSessionEnd: (typeof import("../../../recall/src/lib/hooks.ts"))["cmdSessionEnd"]
-  cmdHook: (typeof import("../../../recall/src/lib/hooks.ts"))["cmdHook"]
   cmdPreCompact: (typeof import("../../../recall/src/lib/hooks.ts"))["cmdPreCompact"]
   bindVaultDb: (typeof import("../../../recall/src/lib/hooks.ts"))["bindVaultDb"]
 }
@@ -101,7 +94,6 @@ async function loadHookEngine(): Promise<HookEngine | null> {
       return {
         cmdSessionStart: hooks.cmdSessionStart,
         cmdSessionEnd: hooks.cmdSessionEnd,
-        cmdHook: hooks.cmdHook,
         cmdPreCompact: hooks.cmdPreCompact,
         bindVaultDb: hooks.bindVaultDb,
       }
@@ -167,8 +159,7 @@ async function loadInjectionDebug(): Promise<InjectionDebug | null> {
  * loggily logger for diagnostic output, never raw `console.error` or
  * `process.stderr.write`. Layer 1 only catches loggily-routed traffic;
  * stragglers leak. The only sanctioned `console.log` call in this code
- * path is the hook's JSON response written by `cmdHook` /
- * `cmdSessionStart` / `cmdSessionEnd`. If you find a raw `console.*` in
+ * path is the note `cmdPreCompact` prints. If you find a raw `console.*` in
  * a hook code path, route it through loggily — don't intercept here.
  */
 let _muzzled = false
@@ -204,7 +195,7 @@ export async function muzzleHookProcess(): Promise<void> {
 
 /** The options a hook line carries after its event. */
 export interface HookArgs {
-  /** `--vault-db <path>`: the vault the prompt hook's in-process recall searches (25149 a3). */
+  /** `--vault-db <path>`: the vault whose open issues the pre-compact note lists (25149 a3). */
   readonly vaultDb?: string
 }
 
@@ -234,6 +225,17 @@ export function parseHookArgs(
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
   }
+}
+
+/**
+ * What an old settings line still gets when it calls a retired hook: a sentence for the person. `systemMessage` is
+ * shown to them; plain text on stdout would reach the agent before every prompt. The event's input is read to its end
+ * first, so Claude Code never writes a long prompt into a closed pipe.
+ */
+export async function answerRetiredHook(): Promise<void> {
+  if (!process.stdin.isTTY) await once(process.stdin.resume(), "end")
+  const systemMessage = "This Tribe hook is retired. Run tribe install to remove it."
+  process.stdout.write(`${JSON.stringify({ systemMessage })}\n`)
 }
 
 export async function dispatchHook(event: HookEvent, args: HookArgs = {}): Promise<void> {
@@ -274,13 +276,9 @@ export async function dispatchHook(event: HookEvent, args: HookArgs = {}): Promi
     case "session-end":
       await engine.cmdSessionEnd()
       return
-    case "prompt":
-      await engine.cmdHook()
-      return
     case "pre-compact":
       // The event the CLI line names routes this payload to its OWN handler. It is never sniffed from stdin
-      // (@cto, 22967): the old shared case sent a PreCompact payload to the prompt handler, which needs `prompt`,
-      // so it logged "no prompt in stdin" and emitted nothing.
+      // (@cto, 22967).
       await engine.cmdPreCompact()
       return
   }

@@ -37,7 +37,7 @@ export function bindVaultDb(path: string): void {
  * The vault index at `path`, opened read-only (`follow: false`) and kept while the same file (`path`, `dev`, `ino`)
  * remains in place. When `km2-vault` atomically replaces `index.db` via rename-over-swap after a rebuild, the
  * changed `(dev, ino)` transparently drops the stale unlinked handle and opens the new file.
- * `recall()` and the vault anchor name their vault on each call (`RecallOptions.vaultDb`, @cto 456e6e77).
+ * `recall()` names its vault on each call (`RecallOptions.vaultDb`, @cto 456e6e77).
  */
 export async function openVaultIndex(path: string): Promise<ItemIndex> {
   let st: { readonly dev: number; readonly ino: number }
@@ -154,8 +154,7 @@ export interface PromptWord {
 
 /**
  * The vault's tokenizer: a prompt's words, split at anything but letters, digits and `_@/.-`, edge dots, slashes and
- * dashes trimmed, so an @ref, a path or a kebab-case name stays one word. The anchor (vault-glossary.ts) and the
- * vault query read their words here.
+ * dashes trimmed, so an @ref, a path or a kebab-case name stays one word.
  */
 export function promptWords(prompt: string): PromptWord[] {
   const words: PromptWord[] = []
@@ -170,17 +169,8 @@ export function promptWords(prompt: string): PromptWord[] {
 }
 
 /**
- * Whether a prompt token is a content word: four characters or more, not a stopword, not a bare number. The vault
- * anchor (vault-glossary.ts deriveVaultAnchor) builds its query from these when the prompt names no identifier.
- */
-export function isContentWord(token: string): boolean {
-  return token.length >= 4 && !isStopword(token) && !/^\d+$/.test(token)
-}
-
-/**
  * The vault query's terms: the query's words less the vault's stopwords, each once, in order. Short words stay (an
- * identifier such as `Jev`, `yrd` or a bead number is short), so the anchor's own words survive whole; the content-word
- * length cut is the anchor's, not this one's (@cto 7c3f702c).
+ * identifier such as `Jev`, `yrd` or a bead number is short) (@cto 7c3f702c).
  */
 export function vaultTerms(query: string): string[] {
   const seen = new Set<string>()
