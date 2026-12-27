@@ -2,6 +2,12 @@
 
 ## 0.4.0 (2026-12-26)
 
+### Fixed — a question inside one conversation read every match of all the others
+
+- `recall --session <id>` looked whose each match is by reading its message: 22 s for a common word, up to a minute with a cold disk. It now asks for the conversation's own row numbers first; the same questions take 1 to 7 s. The option that added a conversation's helpers had no user and is gone.
+- With `--question`, `--response` or `-p` an index without SQLite's statistics looked the words up again for every message. They are looked up once now.
+- `recall sessions <id>` counted a message with the sign U+2028 or U+2029 in it as broken.
+
 ### Fixed — a search no longer reads waiting agents' transcripts again
 
 - A waiting Claude session renews its transcript's date every hour. The search took that for new content, read the whole file again and ran into its 10-second limit before it reached what was new. A transcript that didn't grow is now left to the index run.

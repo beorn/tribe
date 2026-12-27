@@ -5,9 +5,8 @@
 import { assertSingleStatement } from "@bearly/sqlite"
 import * as path from "path"
 import * as fs from "fs"
-import * as readline from "readline"
 import { getDb, closeDb, PROJECTS_DIR, getAllSessionTitles, getSessionTitle, getSession } from "../history/db"
-import { rebuildIndex, findSessionFiles } from "../history/indexer"
+import { completeLines, rebuildIndex, findSessionFiles } from "../history/indexer"
 import { WHOLE_FOR_DAYS, type OldSessions } from "../history/said.ts"
 import type { JsonlRecord } from "../history/types"
 import { THIRTY_DAYS_MS, formatBytes, displayProjectPath, matchProjectGlob } from "./format"
@@ -443,13 +442,7 @@ async function showSession(sessionIdOrFile: string): Promise<void> {
   let firstTimestamp: string | undefined
   let lastTimestamp: string | undefined
 
-  const fileStream = fs.createReadStream(sessionFile)
-  const rl = readline.createInterface({
-    input: fileStream,
-    crlfDelay: Infinity,
-  })
-
-  for await (const line of rl) {
+  for await (const line of completeLines(fs.createReadStream(sessionFile))) {
     if (!line.trim()) continue
     try {
       const record = JSON.parse(line) as JsonlRecord & {
