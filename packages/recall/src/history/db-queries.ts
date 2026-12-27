@@ -1040,20 +1040,6 @@ export function containerRootKey(projectPath: string): string {
 }
 
 // ============================================================================
-// Clear tables for rebuild
-// ============================================================================
-
-export function clearTables(db: Database, tables: ("writes" | "sessions" | "messages")[]): void {
-  for (const table of tables) {
-    db.prepare(assertSingleStatement(`DELETE FROM ${table}`)).run()
-  }
-  if (tables.includes("messages")) {
-    // Rebuild FTS index
-    db.prepare("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')").run()
-  }
-}
-
-// ============================================================================
 // Session titles from sessions-index.json
 // ============================================================================
 
@@ -1208,21 +1194,6 @@ export function upsertContent(
   `).run(contentType, sourceId, projectPath, title && hideKeys(title), hideKeys(content), timestamp)
 }
 
-/**
- * Clear content table (for rebuild)
- */
-export function clearContent(db: Database): void {
-  db.prepare("DELETE FROM content").run()
-  db.prepare("INSERT INTO content_fts(content_fts) VALUES('rebuild')").run()
-}
-
-/**
- * Clear content by type (for selective rebuild)
- */
-export function clearContentByType(db: Database, contentType: ContentType): void {
-  db.prepare("DELETE FROM content WHERE content_type = ?").run(contentType)
-}
-
 export interface ContentSearchOptions {
   limit?: number
   offset?: number
@@ -1367,7 +1338,13 @@ function supersededInItsOwnWords(top: string): string | undefined {
     return /^(?:status\W+superseded|superseded[-_]by)\b/i.test(line) || (opensParagraph && /^superseded\b/i.test(line))
   })
   const words = said.map((line) => line.replace(/^status\W+/i, "").replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, "$1 ($2)"))
-  return words.join(" · ").replace(/[*`"]+/g, "").slice(0, 160).trim() || undefined
+  return (
+    words
+      .join(" · ")
+      .replace(/[*`"]+/g, "")
+      .slice(0, 160)
+      .trim() || undefined
+  )
 }
 
 function dateNamedBy(file: string, top: string): string | undefined {
@@ -1419,9 +1396,7 @@ function contentSearch(
   if (projectFilter) {
     const containerRoot = getIndexMeta(db, containerRootKey(projectFilter))
     projectClause =
-      containerRoot === undefined
-        ? ` AND c.project_path LIKE ?`
-        : ` AND (c.project_path LIKE ? OR c.project_path = ?)`
+      containerRoot === undefined ? ` AND c.project_path LIKE ?` : ` AND (c.project_path LIKE ? OR c.project_path = ?)`
     params.push(`%${projectFilter}%`, ...(containerRoot === undefined ? [] : [containerRoot]))
   }
 

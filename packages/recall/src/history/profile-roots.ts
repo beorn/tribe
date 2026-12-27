@@ -127,15 +127,10 @@ let cached: Promise<ProfileRoots> | undefined
 
 /**
  * The same answer, once per process: a search asks the roots question at most once, and an index run reuses it.
- * A caller that needs a fresh answer (a host restart changed the profiles) clears the cache with `forgetProfileRoots`.
  */
 export function cachedProfileRoots(agBin: string): Promise<ProfileRoots> {
   cached ??= readProfileRoots(agBin)
   return cached
-}
-
-export function forgetProfileRoots(): void {
-  cached = undefined
 }
 
 /**

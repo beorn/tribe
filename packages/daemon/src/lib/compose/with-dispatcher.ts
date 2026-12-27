@@ -10,7 +10,7 @@
  *     `discover`, `set_state` / `get_state`, `subscribe`, plus the lore
  *     fallthrough in `default`.
  *   - The session-name resolution helpers (`adoptIdentity`,
- *     `adoptByProjectAndRole`, `resolveName`, `deduplicateName`,
+ *     `resolveName`, `deduplicateName`,
  *     `applyClient`, `resetOffsetsToTail`, `announceJoin`).
  *
  * Runtime hooks injected via `withDispatcher({...})`:

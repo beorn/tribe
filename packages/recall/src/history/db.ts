@@ -209,8 +209,6 @@ export {
   // Index metadata
   setIndexMeta,
   getIndexMeta,
-  // Clear tables
-  clearTables,
   // Session titles
   findSessionsIndexFiles,
   readSessionTitles,
@@ -219,8 +217,6 @@ export {
   getSessionTitle,
   // Unified content
   upsertContent,
-  clearContent,
-  clearContentByType,
   searchAll,
   // Session context
   getSessionContext,
