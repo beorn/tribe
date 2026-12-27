@@ -43,10 +43,15 @@ function isTribeHookCommand(command: string, tribeArg: string): boolean {
   return markers.some((marker) => command.includes(marker)) && command.trimEnd().endsWith(` ${tribeArg}`)
 }
 
-/** Any spelling of a retired hook's line, its options included. A line that also runs something else is not only ours. */
+/** Any spelling of a call to one of our hooks, its options included, alone in its line or not. */
+function callsTribeHook(command: string, tribeArg: string): boolean {
+  const call = `(?:^|[\\s/"'])(?:tribe[\\w.-]*|daemon\\.ts)["']?\\s+hook\\s+${tribeArg}(?=[\\s"']|$)`
+  return new RegExp(call, "u").test(command)
+}
+
+/** A line that also runs something else is not only ours. */
 function isRetiredHookCommand(command: string, tribeArg: string): boolean {
-  const call = new RegExp(`(?:^|[\\s/"'])(?:tribe[\\w.-]*|daemon\\.ts)["']?\\s+hook\\s+${tribeArg}(?:\\s|$)`, "u")
-  return call.test(command) && !/[;&|\n]/u.test(command)
+  return callsTribeHook(command, tribeArg) && !/[;&|\n]/u.test(command)
 }
 
 /** Claude Code hook events we install handlers for. */
@@ -133,7 +138,7 @@ function writeJson(path: string, data: unknown): void {
 
 export interface HookChange {
   event: string
-  action: "add" | "update" | "unchanged" | "remove"
+  action: "add" | "update" | "unchanged" | "remove" | "keep"
   command: string
   previousCommand?: string
 }
@@ -246,6 +251,10 @@ export function planInstall(env: InstallEnv, opts: { autostart?: TribeAutostart 
   for (const { claudeName, tribeArg } of RETIRED_TRIBE_HOOK_EVENTS) {
     const command = takeHookOut(nextHooks, claudeName, (line) => isRetiredHookCommand(line, tribeArg))
     if (command !== undefined) hookChanges.push({ event: claudeName, action: "remove", command })
+    for (const hook of (nextHooks[claudeName] ?? []).flatMap((matcher) => matcher.hooks)) {
+      if (typeof hook.command !== "string" || !callsTribeHook(hook.command, tribeArg)) continue
+      hookChanges.push({ event: claudeName, action: "keep", command: hook.command })
+    }
   }
 
   const nextSettings: Record<string, unknown> = { ...settings, hooks: nextHooks }
@@ -285,10 +294,13 @@ export function formatInstallPlan(plan: InstallPlan, dryRun: boolean): string {
   lines.push(`${dryRun ? "[dry-run] " : ""}tribe install`)
   lines.push(`  settings: ${plan.env.claudeSettingsPath}${plan.settingsExists ? "" : " (will create)"}`)
   for (const h of plan.hooks) {
-    const tag = { unchanged: "  ok", add: " add", update: " upd", remove: " rm " }[h.action]
+    const tag = { unchanged: "  ok", add: " add", update: " upd", remove: " rm ", keep: "keep" }[h.action]
     lines.push(`    [${tag}] ${h.event}: ${h.command}`)
     if (h.action === "update" && h.previousCommand) {
       lines.push(`          was: ${h.previousCommand}`)
+    }
+    if (h.action === "keep") {
+      lines.push("          left as it is. This Tribe hook is retired: please take its call out of the line by hand")
     }
   }
   lines.push(`  autostart: ${plan.env.autostartConfigPath}`)

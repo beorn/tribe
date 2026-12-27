@@ -3,7 +3,7 @@
  *
  * When RECALL_SESSIONS_DIR and RECALL_REJECTED_DIR are explicitly set,
  * exports Claude Code session JSONLs as plain markdown for qmd collections.
- * Interactive search, indexing, status, and prompt hooks belong to the
+ * Interactive search, indexing, status, and session hooks belong to the
  * canonical FTS-backed CLI and `tribe hook`; this module must not grow a
  * second dispatcher for them.
  *

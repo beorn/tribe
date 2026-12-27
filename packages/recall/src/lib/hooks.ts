@@ -80,8 +80,7 @@ export function writeSessionSentinel(sentinel: Omit<SessionSentinel, "ts">): voi
 /**
  * Claude Code fires SessionStart once when a session begins, with stdin JSON
  * including session_id, transcript_path, and cwd. We use it to write the
- * sentinel file that `bun recall` will read later, without needing to
- * piggyback on every UserPromptSubmit hook call.
+ * sentinel file that `bun recall` will read later.
  *
  * Install in .claude/settings.json:
  *   {

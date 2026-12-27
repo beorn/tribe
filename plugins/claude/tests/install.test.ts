@@ -327,6 +327,7 @@ describe("planInstall", () => {
       `${env.bunPath} "${env.tribeCliPath}" hook prompt --vault-db /gone/index.db`,
       "/old/bun /old/tribe-cli.ts hook prompt",
       "tribe hook prompt",
+      "sh -c 'tribe hook prompt'",
     ]
     writeJson(env.claudeSettingsPath, { hooks: { UserPromptSubmit: [...retired, ...own].map(line) } })
 
@@ -334,9 +335,10 @@ describe("planInstall", () => {
     applyInstall(plan)
 
     expect(formatInstallPlan(plan, true)).toContain(`[ rm ] UserPromptSubmit: ${retired[0]}`)
+    expect(formatInstallPlan(plan, true).match(/\[keep\].*/gu)).toEqual([`[keep] UserPromptSubmit: ${own[3]}`])
     const written = JSON.parse(readFileSync(env.claudeSettingsPath, "utf-8")) as { hooks: Record<string, unknown> }
     expect(written.hooks.UserPromptSubmit).toEqual(own.map(line))
-    expect(planInstall(env).hooks.map((h) => h.action)).toEqual(TRIBE_HOOK_EVENTS.map(() => "unchanged"))
+    expect(planInstall(env).hooks.map((h) => h.action)).toEqual([...TRIBE_HOOK_EVENTS.map(() => "unchanged"), "keep"])
   })
 
   test("refuses malformed settings.json instead of planning an overwrite", () => {

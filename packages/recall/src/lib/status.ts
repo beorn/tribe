@@ -346,9 +346,7 @@ export async function cmdStatus(opts: { json?: boolean; bench?: boolean; allowMe
     console.log(`  ${DIM}  checked: ${hk.localConfigPath}${RESET}`)
     console.log(`  ${DIM}  ag/profile hooks may be configured elsewhere; run from the live repo root to check.${RESET}`)
   } else {
-    console.log(`  ${hk.userPromptSubmitConfigured ? CHECK : CROSS} UserPromptSubmit hook configured`)
     console.log(`  ${hk.sessionEndConfigured ? CHECK : CROSS} SessionEnd hook configured`)
-    console.log(`  ${hk.recallHookConfigured ? CHECK : CROSS} recall.ts hook command`)
     console.log(`  ${hk.rememberHookConfigured ? CHECK : CROSS} recall.ts remember command`)
   }
   console.log(

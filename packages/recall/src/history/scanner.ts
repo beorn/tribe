@@ -112,9 +112,7 @@ export interface ReviewResult {
     blockedRebuild?: BlockedRebuildInfo | null
   }
   hookConfig: {
-    userPromptSubmitConfigured: boolean
     sessionEndConfigured: boolean
-    recallHookConfigured: boolean
     rememberHookConfigured: boolean
     sessionMemoryFiles: number
     /**
@@ -616,7 +614,6 @@ function percentile(sorted: number[], pct: number): number {
 export function checkHookConfig(projectRoot: string, recommendations: string[]): ReviewResult["hookConfig"] {
   const settingsPath = path.join(projectRoot, ".claude", "settings.json")
   const localConfigPresent = fs.existsSync(settingsPath)
-  let userPromptSubmitConfigured = false
   let sessionEndConfigured = false
 
   try {
@@ -624,10 +621,7 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
     const settings = JSON.parse(raw) as {
       hooks?: Record<string, unknown[]>
     }
-    if (settings.hooks) {
-      userPromptSubmitConfigured = "UserPromptSubmit" in settings.hooks
-      sessionEndConfigured = "SessionEnd" in settings.hooks
-    }
+    if (settings.hooks) sessionEndConfigured = "SessionEnd" in settings.hooks
   } catch {
     // Distinguish "no local config at this root" (the clean/temp-root shape —
     // unknown, not absent: profile hooks may live elsewhere) from a present but
@@ -642,15 +636,11 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
 
   // Only flag "not configured" when there IS a local config to judge against —
   // otherwise the booleans are unknown-not-absent (see localConfigPresent).
-  if (localConfigPresent && !userPromptSubmitConfigured) {
-    recommendations.push("UserPromptSubmit hook not configured — auto-recall is disabled")
-  }
   if (localConfigPresent && !sessionEndConfigured) {
     recommendations.push("SessionEnd hook not configured — session lessons won't be saved")
   }
 
   // Check hook commands point to recall.ts
-  let recallHookConfigured = false
   let rememberHookConfigured = false
   try {
     const raw = fs.readFileSync(settingsPath, "utf8")
@@ -658,11 +648,6 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
       hooks?: Record<string, { hooks?: { command?: string }[] }[]>
     }
     const hookEntries = settings.hooks ?? {}
-    for (const entry of hookEntries.UserPromptSubmit ?? []) {
-      for (const h of entry.hooks ?? []) {
-        if (h.command?.includes("recall.ts hook")) recallHookConfigured = true
-      }
-    }
     for (const entry of hookEntries.SessionEnd ?? []) {
       for (const h of entry.hooks ?? []) {
         if (h.command?.includes("recall.ts remember")) rememberHookConfigured = true
@@ -673,8 +658,8 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
   }
 
   // Also check shell-based hooks (e.g., .claude/hooks/session-start.sh)
-  // that run recall.ts index/summarize as an alternative to JSON hooks
-  if (!recallHookConfigured || !rememberHookConfigured) {
+  // that run recall.ts summarize as an alternative to JSON hooks
+  if (!rememberHookConfigured) {
     const hooksDir = path.join(projectRoot, ".claude", "hooks")
     try {
       if (fs.existsSync(hooksDir)) {
@@ -682,7 +667,6 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
           const hookPath = path.join(hooksDir, entry)
           try {
             const content = fs.readFileSync(hookPath, "utf8")
-            if (content.includes("recall.ts index")) recallHookConfigured = true
             if (content.includes("recall.ts summarize")) rememberHookConfigured = true
           } catch {
             // Skip unreadable files
@@ -694,9 +678,6 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
     }
   }
 
-  if (userPromptSubmitConfigured && !recallHookConfigured) {
-    recommendations.push("UserPromptSubmit hook exists but doesn't call recall.ts hook")
-  }
   // NOT a defect, and NOT a recommendation: `cmdRemember` is manual-only BY DESIGN.
   // `dispatchHook` deliberately never calls it (c954ecba4, 2026-07-17) because it runs
   // an untimed LLM call, a git spawn, and retro-bead creation with NO per-day lock —
@@ -743,9 +724,7 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
   }
 
   return {
-    userPromptSubmitConfigured,
     sessionEndConfigured,
-    recallHookConfigured,
     rememberHookConfigured,
     sessionMemoryFiles,
     localConfigPresent,

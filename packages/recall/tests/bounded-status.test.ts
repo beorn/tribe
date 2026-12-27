@@ -23,11 +23,13 @@ let home: string
 function runStatus(
   args: string[],
   extraEnv: NodeJS.ProcessEnv = {},
+  cwd?: string,
 ): { status: number | null; stdout: string; stderr: string; elapsedMs: number } {
   const start = Date.now()
   const res = spawnSync(process.execPath, [CLI, "status", ...args], {
     encoding: "utf8",
     timeout: 60_000,
+    cwd,
     env: { ...process.env, HOME: home, TRIBE_LLM_DIR: "", ...extraEnv },
   })
   return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "", elapsedMs: Date.now() - start }
@@ -229,6 +231,23 @@ describe("recall status (bounded by default)", () => {
     const { status, elapsedMs } = runStatus(["--json"])
     expect(status).toBe(0)
     expect(elapsedMs).toBeLessThan(30_000)
+  })
+
+  test("asks nobody for the retired per-prompt hook, and still for a missing session end", () => {
+    const statusWith = (...events: string[]): string => {
+      const hooks = Object.fromEntries(events.map((event) => [event, []]))
+      writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ hooks }))
+      const { status, stdout, stderr } = runStatus([], {}, home)
+      expect(status, stderr).toBe(0)
+      return stdout
+    }
+    mkdirSync(join(home, ".claude"))
+
+    const installed = statusWith("SessionStart", "SessionEnd", "PreCompact")
+    const ownPromptHook = statusWith("UserPromptSubmit")
+    expect(installed).not.toMatch(/UserPromptSubmit|recall\.ts hook|SessionEnd hook not configured/)
+    expect(ownPromptHook).not.toMatch(/UserPromptSubmit|recall\.ts hook/)
+    expect(ownPromptHook).toContain("SessionEnd hook not configured")
   })
 
   test("status on unmigrated database exits non-zero and names schema version and migrate command", () => {

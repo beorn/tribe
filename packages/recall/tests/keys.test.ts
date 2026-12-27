@@ -5,7 +5,7 @@
  *           as it was, and the agent that had searched kept it in its own record.
  * @level    l2 — the real command in its own process, a temp home, temp indexes on disk, a temp git repository. Every
  *           key is made up, and put together only while the test runs.
- * @consumer every `recall` search, index run, export, summary, session brief and prompt hook.
+ * @consumer every `recall` search, index run, export, summary and session brief.
  * @reach    fs-walk <fixture-only: lists only this test's mkdtempSync folder>
  * @testonly none
  */
