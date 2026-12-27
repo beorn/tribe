@@ -155,7 +155,13 @@ Whatever looks like a key, a token, a password or a private key is replaced by `
 
 ### How far back the index reaches
 
-The index drops a conversation 42 days after its last word; the transcript itself stays on disk. An answer to a question that reaches further back (`--since 90d`, `--since all`) says so, in `--json` as `provenanceDetail.leftOut.partsNotRead`. Documents and issues have no such limit.
+A conversation is indexed whole until 42 days after its last word. From then on the index keeps what was said in it: what people and agents wrote, the messages that came in while an agent worked, the last summary, and each goal once. Every call of a tool goes with its output: commands, and also messages an agent sent or fetched by a tool. So do the texts that programs write in a person's place (a skill's text, a wake line, project instructions); `src/history/said.ts` lists them. When the conversation goes on, the next index run reads it whole again.
+
+A hit in such a conversation names the transcript that holds the rest, in `--json` as `wholeAt`. An answer to a question that reaches further back than 42 days (`--since 90d`, `--since all`) also says that only what was said is searched there, in `--json` as `provenanceDetail.leftOut.partsNotRead`.
+
+While no file is known to hold the rest, a conversation stays whole in the index: its transcript is gone, can't be read or got shorter, or `ag` shortened it and a whole copy laid beside it is missing. `recall index` names these. Apart from that, a conversation leaves the index only if `~/.claude/.recall-ignore` names it.
+
+`recall index --incremental` doesn't read a transcript older than 42 days that the index lacks; `recall index --full` does, but neither reads a thinned one again before it changes. Transcripts of agents that were taken out are read in `~/.claude/retired-agents`. Documents and issues have no age limit.
 
 ### Live index freshness — `RECALL_STALE_THRESHOLD`
 

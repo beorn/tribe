@@ -29,7 +29,7 @@ import { bindVaultDb } from "./history/vault-fts"
 import { bindGitLogs } from "./history/commits.ts"
 import { bindSnapshot, getSnapshotPath } from "./history/db.ts"
 import { cmdStatus } from "./lib/status"
-import { cmdSessions, cmdIndex, RECALL_INDEX_BUSY_EXIT, RECALL_INDEX_PRUNE_REFUSED_EXIT } from "./lib/sessions"
+import { cmdSessions, cmdIndex, RECALL_INDEX_BUSY_EXIT } from "./lib/sessions"
 import { cmdFiles } from "./lib/files"
 import { hideKeysInOutput } from "./lib/keys.ts"
 import { cmdExport } from "./qmd-export"
@@ -85,9 +85,7 @@ program
       `     partial refresh that found nothing, or LLM synthesis failed. Positive\n` +
       `     hits from a stale index still print; degraded empty JSON is\n` +
       `     discriminated with results:null and total:null, never []/0.\n` +
-      `  ${RECALL_INDEX_BUSY_EXIT}  busy — index writer lock is held by another process\n` +
-      `  ${RECALL_INDEX_PRUNE_REFUSED_EXIT}  refused — an incremental share-cap prune was refused\n` +
-      `     because it would remove too many sessions; the index itself committed\n`,
+      `  ${RECALL_INDEX_BUSY_EXIT}  busy — index writer lock is held by another process\n`,
   )
 
 // ── Default: search ─────────────────────────────────────────────────────
@@ -134,7 +132,6 @@ program
   .option("--incremental", "Only index new sessions")
   .option("--full", "Full re-index of all sessions including codex transcripts")
   .option("--rebuild", "Full re-index of all sessions including codex transcripts (alias for --full)")
-  .option("--allow-large-prune", "Allow pruning more than 20% of sessions during incremental pruning")
   .option("--force", "Force commit even if session rows shrunk")
   .option("--path <file>", "Index specific transcript file")
   .option("--project-root <path>", "Project root for indexing project sources (beads, docs, memory)")
@@ -158,7 +155,6 @@ program
       incremental?: boolean
       full?: boolean
       rebuild?: boolean
-      allowLargePrune?: boolean
       force?: boolean
       path?: string
       projectRoot?: string

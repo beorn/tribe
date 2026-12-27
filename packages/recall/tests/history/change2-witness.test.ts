@@ -225,88 +225,6 @@ describe("Change 2 Witness Tests (A7 & A8 — CTO Ruling 2026-09-22)", () => {
   })
 
   // --------------------------------------------------------------------------
-  // A8: Safe two-miss pruning of vanished files
-  // --------------------------------------------------------------------------
-
-  test("A8: vanished file is marked stale-missing on miss 1, remains searchable; deleted on miss 2 with printed count", async () => {
-    const projDir = join(projectsDir, "p1")
-    mkdirSync(projDir, { recursive: true })
-
-    const file = join(projDir, "transient-sess.jsonl")
-    writeFileSync(
-      file,
-      JSON.stringify({ type: "user", message: { uuid: "trans-1", content: "ephemeral message queryable" } }) + "\n",
-      "utf8",
-    )
-
-    // Initial indexing
-    await rebuildIndex(db, { incremental: true, skipCodex: true })
-
-    const sessInitial = getSession(db, "transient-sess")
-    expect(sessInitial).toBeDefined()
-    expect(sessInitial?.status).toBe("complete")
-    expect(getMessageCount(db, "transient-sess")).toBe(1)
-
-    // Now delete the file from disk (simulate vanished file)
-    unlinkSync(file)
-    expect(existsSync(file)).toBe(false)
-
-    const logs: string[] = []
-    vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
-      logs.push(args.join(" "))
-    })
-
-    // Run 1: First miss!
-    await rebuildIndex(db, { incremental: true, skipCodex: true })
-
-    const sessMiss1 = getSession(db, "transient-sess")
-    expect(sessMiss1).toBeDefined()
-    expect(sessMiss1?.status).toBe("stale-missing")
-    // Messages MUST still exist and be searchable on miss 1
-    expect(getMessageCount(db, "transient-sess")).toBe(1)
-    expect(logs.some((l) => l.includes("pruned: 1"))).toBe(false)
-
-    // Run 2: Second miss!
-    await rebuildIndex(db, { incremental: true, skipCodex: true })
-
-    const sessMiss2 = getSession(db, "transient-sess")
-    // Completely pruned on miss 2
-    expect(sessMiss2).toBeFalsy()
-    expect(getMessageCount(db, "transient-sess")).toBe(0)
-    expect(logs.some((l) => l.includes("pruned: 1"))).toBe(true)
-  })
-
-  test("A8: vanished file that reappears before miss 2 is un-marked and restored to complete", async () => {
-    const projDir = join(projectsDir, "p1")
-    mkdirSync(projDir, { recursive: true })
-
-    const file = join(projDir, "reappearing-sess.jsonl")
-    const content =
-      JSON.stringify({ type: "user", message: { uuid: "reappear-1", text: "I will vanish then return" } }) + "\n"
-    writeFileSync(file, content, "utf8")
-
-    // Initial index
-    await rebuildIndex(db, { incremental: true, skipCodex: true })
-    expect(getSession(db, "reappearing-sess")?.status).toBe("complete")
-
-    // Vanish
-    unlinkSync(file)
-
-    // Run 1: Miss 1
-    await rebuildIndex(db, { incremental: true, skipCodex: true })
-    expect(getSession(db, "reappearing-sess")?.status).toBe("stale-missing")
-
-    // File reappears before Run 2!
-    writeFileSync(file, content, "utf8")
-
-    // Run 2: Reappeared!
-    await rebuildIndex(db, { incremental: true, skipCodex: true })
-    const restored = getSession(db, "reappearing-sess")
-    expect(restored).toBeDefined()
-    expect(restored?.status).toBe("complete")
-  })
-
-  // --------------------------------------------------------------------------
   // CTO Ruling 2026-09-23: A8 wrong-root pruning prevention & migration
   // --------------------------------------------------------------------------
 
@@ -335,10 +253,9 @@ describe("Change 2 Witness Tests (A7 & A8 — CTO Ruling 2026-09-22)", () => {
 
       process.env.CLAUDE_DIR = b
       for (const _n of [1, 2]) {
-        const r = await rebuildIndex(probeDb, { incremental: true, skipCodex: true })
+        await rebuildIndex(probeDb, { incremental: true, skipCodex: true })
         expect(getSession(probeDb, id)?.status).toBe("complete")
         expect(getMessageCount(probeDb, id)).toBe(1)
-        expect(r.pruned).toBe(0)
       }
       expect(existsSync(file)).toBe(true)
     } finally {
@@ -385,115 +302,6 @@ describe("Change 2 Witness Tests (A7 & A8 — CTO Ruling 2026-09-22)", () => {
       const session = getSession(probeDb, id)
       expect(session?.jsonl_path).toBe(file)
       expect(session?.status).toBe("complete")
-    } finally {
-      if (savedEnv !== undefined) process.env.CLAUDE_DIR = savedEnv
-      else delete process.env.CLAUDE_DIR
-      probeDb.close()
-      safeRemoveSync(root, { within: tmpdir() })
-    }
-  })
-
-  test("CTO Ruling 4.3: a row missing twice at its own absolute path is pruned", async () => {
-    const root = mkdtempSync(join(tmpdir(), "cto-abs-prune-"))
-    const claudeDir = join(root, "claude")
-    const projDir = join(claudeDir, "projects", "-p1")
-    mkdirSync(projDir, { recursive: true })
-    const file = join(projDir, "33333333-3333-4333-8333-333333333333.jsonl")
-    writeFileSync(
-      file,
-      JSON.stringify({ type: "user", uuid: "m3", message: { role: "user", content: "will vanish" } }) + "\n",
-      "utf8",
-    )
-
-    const probeDb = new Database(join(root, "test.db"))
-    initSchema(probeDb)
-
-    const savedEnv = process.env.CLAUDE_DIR
-    try {
-      process.env.CLAUDE_DIR = claudeDir
-      await rebuildIndex(probeDb, { incremental: true, skipCodex: true })
-      const id = "33333333-3333-4333-8333-333333333333"
-      expect(getSession(probeDb, id)?.jsonl_path).toBe(file)
-      expect(getSession(probeDb, id)?.status).toBe("complete")
-
-      // Delete the file at its absolute path
-      unlinkSync(file)
-
-      // Miss 1: marked stale-missing
-      await rebuildIndex(probeDb, { incremental: true, skipCodex: true })
-      expect(getSession(probeDb, id)?.status).toBe("stale-missing")
-
-      // Miss 2: pruned, and the count is printed
-      const log = vi.spyOn(console, "log").mockImplementation(() => {})
-      const r2 = await rebuildIndex(probeDb, { incremental: true, skipCodex: true })
-      expect(getSession(probeDb, id)).toBeFalsy()
-      expect(r2.pruned).toBe(1)
-      expect(log).toHaveBeenCalledWith("pruned: 1")
-    } finally {
-      if (savedEnv !== undefined) process.env.CLAUDE_DIR = savedEnv
-      else delete process.env.CLAUDE_DIR
-      probeDb.close()
-      safeRemoveSync(root, { within: tmpdir() })
-    }
-  })
-
-  test("CTO Ruling 4.4: a run above max prune share refuses loudly with the count", async () => {
-    const root = mkdtempSync(join(tmpdir(), "cto-share-refuse-"))
-    const claudeDir = join(root, "claude")
-    const projDir = join(claudeDir, "projects", "-p1")
-    mkdirSync(projDir, { recursive: true })
-
-    const probeDb = new Database(join(root, "test.db"))
-    initSchema(probeDb)
-
-    // Create 5 sessions
-    const files: string[] = []
-    for (let i = 1; i <= 5; i++) {
-      const f = join(projDir, `sess-00${i}.jsonl`)
-      writeFileSync(
-        f,
-        JSON.stringify({ type: "user", uuid: `u-${i}`, message: { role: "user", content: `msg ${i}` } }) + "\n",
-        "utf8",
-      )
-      files.push(f)
-    }
-
-    const savedEnv = process.env.CLAUDE_DIR
-    try {
-      process.env.CLAUDE_DIR = claudeDir
-      await rebuildIndex(probeDb, { incremental: true, skipCodex: true })
-      expect(probeDb.prepare("SELECT count(*) as c FROM sessions").get()).toEqual({ c: 5 })
-
-      // Delete 2 of 5 files (40% > 20% max prune share)
-      unlinkSync(files[0]!)
-      unlinkSync(files[1]!)
-
-      // Miss 1
-      await rebuildIndex(probeDb, { incremental: true, skipCodex: true })
-
-      const warnings: string[] = []
-      vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
-        warnings.push(args.join(" "))
-      })
-      const log = vi.spyOn(console, "log").mockImplementation(() => {})
-
-      // Miss 2: would prune 2 sessions (40% > 20%), so belt refuses loudly and prunes 0
-      const r2 = await rebuildIndex(probeDb, { incremental: true, skipCodex: true })
-      expect(r2.pruned).toBe(0)
-      expect(r2.pruneRefused).toEqual({ count: 2, total: 5 })
-      expect(probeDb.prepare("SELECT count(*) as c FROM sessions").get()).toEqual({ c: 5 })
-      expect(warnings.some((w) => w.includes("2 of 5 sessions") && w.includes("exceed max prune share"))).toBe(true)
-
-      // Now run with allowLargePrune: true — prunes the 2 sessions
-      const r3 = await rebuildIndex(probeDb, {
-        incremental: true,
-        skipCodex: true,
-        allowLargePrune: true,
-      })
-      expect(r3.pruned).toBe(2)
-      expect(r3.pruneRefused).toBeUndefined()
-      expect(probeDb.prepare("SELECT count(*) as c FROM sessions").get()).toEqual({ c: 3 })
-      expect(log).toHaveBeenCalledWith("pruned: 2")
     } finally {
       if (savedEnv !== undefined) process.env.CLAUDE_DIR = savedEnv
       else delete process.env.CLAUDE_DIR

@@ -14,6 +14,7 @@ import * as path from "path"
 import * as fs from "fs"
 import { hideKeys } from "../lib/keys.ts"
 import { getSession, upsertSession, insertMessage, updateSessionStatus } from "./db-queries.ts"
+import { keepOnlyWhatWasSaid, SAID_ONLY } from "./said.ts"
 import type { SessionRecord } from "./types.ts"
 
 const HEAD_SCAN_MAX_BYTES = 256 * 1024
@@ -163,11 +164,58 @@ function leavesLongOneForLater(
   const longCopy = wholeCopies.some((copy) => copy.sizeBytes > LONG_TRANSCRIPT_BYTES)
   if (rereadLongAfterMs === undefined || (!longCopy && sizeBytes <= LONG_TRANSCRIPT_BYTES)) return false
   if (longCopy && rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
-  if (stored?.status !== "complete" && stored?.status !== "incomplete-tail") return false
+  if (stored?.status !== "complete" && stored?.status !== "incomplete-tail" && stored?.status !== SAID_ONLY)
+    return false
   if (rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
   const everRewritten = stored.tail_fingerprint != null
   if (everRewritten || stored.size_bytes == null || sizeBytes <= stored.size_bytes) return false
   return stored.mtime_ms != null && Date.now() - stored.mtime_ms < rereadLongAfterMs
+}
+
+function isUnchangedStoredCopy(
+  stored: SessionRecord | null | undefined,
+  path: string,
+  c: { sizeBytes: number; mtimeMs: number; lastEventAtMs: number | null },
+): boolean {
+  if (!stored) return false
+  const skippable =
+    stored.status === "complete" ||
+    stored.status === "incomplete-tail" ||
+    stored.status === SAID_ONLY ||
+    stored.status === "bad-header" ||
+    stored.status === "unreadable" ||
+    stored.status === "stale-bad-header" ||
+    stored.status === "stale-unreadable" ||
+    (stored.status === "shrunk" &&
+      stored.head_fingerprint != null &&
+      stored.head_fingerprint === computeTranscriptHeadFingerprint(path))
+  if (!skippable) return false
+  if (stored.jsonl_path !== path) return false
+  if (stored.size_bytes !== c.sizeBytes) return false
+  if (stored.mtime_ms == null || Math.abs(stored.mtime_ms - c.mtimeMs) >= 1) return false
+  if (c.lastEventAtMs != null && stored.last_event_at_ms != null && stored.last_event_at_ms !== c.lastEventAtMs) {
+    return false
+  }
+  return true
+}
+
+function keyOf(session: TranscriptCatalogSession): string {
+  return session.key ?? session.sessionKey ?? `${session.provider}:${session.nativeId}`
+}
+
+/** The files laid aside of each conversation ag ever shortened, by the conversation's key. */
+export function wholeCopiesByKey(sessions: readonly TranscriptCatalogSession[]): Map<string, string[]> {
+  const byKey = new Map<string, string[]>()
+  for (const session of sessions) {
+    const laidAside = wholeCopiesSince(undefined, session.copies)
+    if (laidAside.length > 0) {
+      byKey.set(
+        keyOf(session),
+        laidAside.map((copy) => copy.path),
+      )
+    }
+  }
+  return byKey
 }
 
 // Before ag shortens a transcript it lays the whole file beside it: `archive-rollout-….jsonl`, dated then.
@@ -175,9 +223,11 @@ function wholeCopiesSince(
   stored: SessionRecord | null | undefined,
   copies: TranscriptCatalogSession["copies"],
 ): TranscriptCatalogSession["copies"] {
+  // Once only what was said is left of it, a conversation that goes on needs all its files again.
+  const last = stored?.status === SAID_ONLY ? undefined : stored
   return copies
-    .filter((copy) => copy.kind === "archived-prefix" && copy.sizeBytes !== stored?.size_bytes)
-    .filter((copy) => stored?.mtime_ms == null || copy.mtimeMs > stored.mtime_ms)
+    .filter((copy) => copy.kind === "archived-prefix" && copy.sizeBytes !== last?.size_bytes)
+    .filter((copy) => last?.mtime_ms == null || copy.mtimeMs > last.mtime_ms)
     .toSorted((a, b) => a.mtimeMs - b.mtimeMs)
 }
 
@@ -583,6 +633,7 @@ export async function indexCodexTranscripts(
   const agBin = resolveAgBin(options.agBin)
 
   let catalogSessions: TranscriptCatalogSession[] = []
+  let byLiveFile = new Map<string | null | undefined, TranscriptCatalogSession>()
   let discovered = 0
   let canonical = 0
   let ambiguous = 0
@@ -594,6 +645,7 @@ export async function indexCodexTranscripts(
   {
     const catalog = options.catalog ?? (await fetchCodexCatalog(agBin))
     catalogSessions = catalog.sessions.filter((session) => !excludedProviders.has(session.provider))
+    byLiveFile = new Map(catalogSessions.map((session) => [session.canonicalPath, session]))
     failedProviders = catalog.failedProviders ?? (catalog.failures.length ? ["codex", "grok", "agy"] : [])
     discovered = catalog.discovered
     canonical = catalog.canonical
@@ -664,8 +716,15 @@ export async function indexCodexTranscripts(
             if (copy.path) paths.push(copy.path)
           }
         } else if (session.canonicalPath) {
-          const key = session.key ?? session.sessionKey ?? `${session.provider}:${session.nativeId}`
-          exportInOrder(wholeCopiesSince(getSession(db, key), session.copies), [session.canonicalPath])
+          const stored = getSession(db, keyOf(session))
+          const live = session.copies.find((one) => one.path === session.canonicalPath)
+          // Reading all its files again, up to 34 of them, would leave the same rows.
+          if (stored?.status === SAID_ONLY && live !== undefined && isUnchangedStoredCopy(stored, live.path, live)) {
+            skipped++
+            skippedSessionIds.push(stored.id)
+            continue
+          }
+          exportInOrder(wholeCopiesSince(stored, session.copies), [session.canonicalPath])
         } else if (session.copies[0]?.path) {
           paths.push(session.copies[0].path)
         }
@@ -697,32 +756,6 @@ export async function indexCodexTranscripts(
         }
       }
 
-      const isUnchangedStoredCopy = (
-        stored: ReturnType<typeof getSession>,
-        path: string,
-        c: { sizeBytes: number; mtimeMs: number; lastEventAtMs: number | null },
-      ): boolean => {
-        if (!stored) return false
-        const skippable =
-          stored.status === "complete" ||
-          stored.status === "incomplete-tail" ||
-          stored.status === "bad-header" ||
-          stored.status === "unreadable" ||
-          stored.status === "stale-bad-header" ||
-          stored.status === "stale-unreadable" ||
-          (stored.status === "shrunk" &&
-            stored.head_fingerprint != null &&
-            stored.head_fingerprint === computeTranscriptHeadFingerprint(path))
-        if (!skippable) return false
-        if (stored.jsonl_path !== path) return false
-        if (stored.size_bytes !== c.sizeBytes) return false
-        if (stored.mtime_ms == null || Math.abs(stored.mtime_ms - c.mtimeMs) >= 1) return false
-        if (c.lastEventAtMs != null && stored.last_event_at_ms != null && stored.last_event_at_ms !== c.lastEventAtMs) {
-          return false
-        }
-        return true
-      }
-
       // Check skip key using real copy metadata and copy keys
       if (session.status === "ambiguous") {
         let allCopiesSkipped = true
@@ -744,7 +777,7 @@ export async function indexCodexTranscripts(
         }
       } else {
         const targetPath = session.canonicalPath ?? copy.path
-        const copyKey = session.key ?? session.sessionKey ?? `${session.provider}:${session.nativeId}`
+        const copyKey = keyOf(session)
         const stored = options.incremental ? storedCodexMap.get(copyKey) : getSession(db, copyKey)
         if (targetPath && isUnchangedStoredCopy(stored, targetPath, copy)) {
           skipped++
@@ -959,7 +992,9 @@ export async function indexCodexTranscripts(
                   : Number.NaN
               const hasPriorCompacted = Number.isFinite(priorCompacted)
               const baselineCount = hasPriorCompacted ? priorCompacted : existing.message_count
-              currentBaselineCounts.set(key, baselineCount)
+              // Once thinned it is read from its first copy laid aside on; the live file's count says nothing about that.
+              const startsOver = hasPriorCompacted && existing.status === SAID_ONLY
+              currentBaselineCounts.set(key, startsOver ? 0 : baselineCount)
               const headChanged =
                 existing.head_fingerprint != null
                   ? headFp !== null && headFp !== existing.head_fingerprint
@@ -1354,6 +1389,12 @@ export async function indexCodexTranscripts(
                     headFingerprint: headFp,
                     tailFingerprint: tailFp,
                   })
+                }
+                // The files laid aside come before the live one, and only its date says how old the conversation is.
+                const listed = byLiveFile.get(session.path)
+                if (listed !== undefined) {
+                  const laidAside = wholeCopiesSince(undefined, listed.copies).map((copy) => copy.path)
+                  for (const key of keys) keepOnlyWhatWasSaid(db, key, laidAside)
                 }
 
                 db.run("COMMIT")

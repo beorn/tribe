@@ -33,7 +33,8 @@ process.env.RECALL_DB_PATH = ":memory:"
 const { refreshIndexForQuery, reportQueryRefresh } = await import("../../src/history/query-refresh.ts")
 const { claudeProjectDirs, readDeclaredSeats, checkDeclaredSeats } = await import("../../src/history/profile-roots.ts")
 const { initSchema, setIndexMeta } = await import("../../src/history/db.ts")
-const { INDEX_WINDOW_MS, rebuildIndex } = await import("../../src/history/indexer.ts")
+const { rebuildIndex } = await import("../../src/history/indexer.ts")
+const { WHOLE_FOR_MS } = await import("../../src/history/said.ts")
 const { leftOutLines, leftOutOf, recordLeftOut } = await import("../../src/history/left-out.ts")
 const { indexRootsReport } = await import("../../src/lib/index-roots-report.ts")
 
@@ -154,7 +155,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
 
   test("a search leaves out a transcript older than the index window, unless that session is asked for", async () => {
     const old = transcript(join(claudeDir, "projects"), "-hh", "old-session", "from before the window")
-    const past = new Date(Date.now() - INDEX_WINDOW_MS - 60_000)
+    const past = new Date(Date.now() - WHOLE_FOR_MS - 60_000)
     utimesSync(old, past, past)
     transcript(join(claudeDir, "projects"), "-hh", "new-session", "from today")
     const refresh = (session?: string) => refreshIndexForQuery(db, { capMs: 10_000, profileRoots: rootsOf(), session })
@@ -202,7 +203,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
   })
 
   test("claudeProjectDirs maps every claude profile home to its projects dir and nothing else", () => {
-    const dirs = claudeProjectDirs({
+    const dirs = claudeProjectDirs("/r/own/projects", {
       roots: [
         {
           provider: "claude",
@@ -219,7 +220,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
       ],
       failures: [],
     })
-    expect(dirs).toEqual([join("/r/claude/a", "projects")])
+    expect(dirs).toEqual(["/r/own/projects", join("/r/claude/a", "projects")])
   })
 
   test("profile homes that link one projects store are read once and reported as one root", async () => {
@@ -232,12 +233,31 @@ describe("ag profile roots are transcript roots (38420)", () => {
     symlinkSync(shared, join(one, "projects"))
     symlinkSync(shared, join(two, "projects"))
 
-    expect(claudeProjectDirs(rootsOf(one, two))).toEqual([realpathSync.native(shared)])
+    expect(claudeProjectDirs(shared, rootsOf(one, two))).toEqual([realpathSync.native(shared)])
 
     const receipt = await refreshIndexForQuery(db, { capMs: 5_000, profileRoots: rootsOf(one, two) })
     expect((receipt.roots ?? []).map((entry) => entry.root)).toEqual([realpathSync.native(shared)])
     expect(receipt.indexed).toBe(1)
     expect(found()).toBe(1)
+  })
+
+  test("an agent that was taken out is searched where its home is kept, under its own project", async () => {
+    const kept = join(claudeDir, "retired-agents", "dev-9-2026-12-26T19-58-00.000Z", "projects")
+    transcript(kept, "-hh-hub", "taken-out", "said before it was taken out")
+    mkdirSync(join(claudeDir, "retired-agents", "dev-8-without-a-conversation"))
+    const held = () => db.prepare("SELECT id, project_path FROM sessions").all()
+
+    const { roots } = await refreshIndexForQuery(db, { capMs: 5_000, profileRoots: rootsOf() })
+
+    expect(roots?.map(({ root: read, readable }) => [read, readable])).toEqual([
+      [join(claudeDir, "projects"), true],
+      [kept, true],
+    ])
+    expect(held()).toEqual([{ id: "taken-out", project_path: "/hh/hub" }])
+    db.run("DELETE FROM sessions")
+    const { leftOut } = await rebuildIndex(db, { incremental: true, profileRoots: rootsOf() })
+    expect(held()).toEqual([{ id: "taken-out", project_path: "/hh/hub" }])
+    expect(leftOut).toMatchObject({ conversations: 0, older: [] })
   })
 
   test("conversations in a folder no list names are counted by the run and named in every answer", async () => {
@@ -257,7 +277,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
     rollout("hosts/dev-9/chats", born(2))
     rollout("hosts/dev-4/chats", born(3))
     rollout("hosts/dev-9/chats", born(2), { day: "26" })
-    rollout("hosts/dev-4/chats", born(4), { changed: new Date(Date.now() - INDEX_WINDOW_MS - 60_000) })
+    rollout("hosts/dev-4/chats", born(4), { changed: new Date(Date.now() - WHOLE_FOR_MS - 60_000) })
     rollout("plugins", born(5))
     rollout("sessions", born(6))
     holds(`codex:${born(6)}`)
@@ -295,6 +315,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
         { folder: "codex/*/hosts/dev-9/chats", conversations: 2 },
         { folder: "codex/*/hosts/dev-4/chats", conversations: 1 },
       ],
+      older: [{ folder: "codex/*/hosts/dev-4/chats", conversations: 1 }],
       onPurpose: 1,
       uncounted: ["agy"],
       unreadable: expect.arrayContaining([
@@ -314,7 +335,9 @@ describe("ag profile roots are transcript roots (38420)", () => {
       "left out on purpose, by .recall-ignore: 1",
       "not counted: agy, ag names no folder for it",
     ]
-    expect(indexRootsReport(run).map((line) => line.trim())).toEqual(expect.arrayContaining(lines))
+    const olderLine =
+      "left out: 1 conversations older than 42 days that aren't in this index yet: codex/*/hosts/dev-4/chats 1"
+    expect(indexRootsReport(run).map((line) => line.trim())).toEqual(expect.arrayContaining([...lines, olderLine]))
 
     chmodSync(join(root, "index.db"), 0o600)
     const answer = async (...asked: string[]) => {
@@ -333,10 +356,13 @@ describe("ag profile roots are transcript roots (38420)", () => {
     for (const word of [TOKEN, "nothing_holds_this_word"]) {
       const text = await answer(word)
       for (const line of [...lines, NEWER_CODEX]) expect(text).toContain(line)
+      expect(text).not.toContain("42 days")
     }
+    expect(await answer(TOKEN, "--since", "400d")).toContain(olderLine)
     const { provenanceDetail } = JSON.parse(await answer(TOKEN, "--json")) as { provenanceDetail: unknown }
+    const { older: _onlyWhenAskedFor, ...recent } = run.leftOut!
     expect(provenanceDetail).toMatchObject({
-      leftOut: { ...run.leftOut, partsNotRead: [NEWER_CODEX.replace("left out: ", "")] },
+      leftOut: { ...recent, partsNotRead: [NEWER_CODEX.replace("left out: ", "")] },
     })
 
     const beforeTheyWereBorn = Date.now() - 60_000
@@ -440,7 +466,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
     expect(conversations).toBe(2)
   })
 
-  test("an old conversation that was only touched isn't called left out when the list says how old it is", async () => {
+  test("an old conversation that was only touched is counted among the old ones when the list says how old it is", async () => {
     vi.stubEnv("RECALL_SKIP_PROVIDER_TRANSCRIPTS", "")
     const [listed, unlisted] = [born(0), born(1)] as const
     const account = join(root, "profiles", "codex", "seat@example.org")
@@ -451,7 +477,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
       path: touched,
       sizeBytes: 1,
       mtimeMs: Date.now(),
-      lastEventAtMs: Date.now() - INDEX_WINDOW_MS - 60_000,
+      lastEventAtMs: Date.now() - WHOLE_FOR_MS - 60_000,
     }
     const list = [
       { kind: "schema", version: 1 },
@@ -480,7 +506,10 @@ describe("ag profile roots are transcript roots (38420)", () => {
       },
     })
 
-    expect(run.leftOut?.folders).toEqual([{ folder: "codex/*/chats", conversations: 1 }])
+    expect(run.leftOut).toMatchObject({
+      folders: [{ folder: "codex/*/chats", conversations: 1 }],
+      older: [{ folder: "codex/*/sessions", conversations: 1 }],
+    })
   })
 
   test("a declared seat with no readable profile is named, with the reason it cannot be read", () => {

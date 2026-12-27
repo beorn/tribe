@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   chmodSync,
   mkdirSync,
+  renameSync,
   utimesSync,
   existsSync,
   statSync,
@@ -39,13 +40,11 @@ import {
 // re-reads on mtime change.
 import type * as Indexer from "../../src/history/indexer.ts"
 let rebuildIndex: typeof Indexer.rebuildIndex
-let INDEX_WINDOW_DAYS: typeof Indexer.INDEX_WINDOW_DAYS
-let INDEX_WINDOW_MS: typeof Indexer.INDEX_WINDOW_MS
-let pruneOldSessions: typeof Indexer.pruneOldSessions
 let isRecallIgnored: typeof Indexer.isRecallIgnored
 import { getPersistedFailedSessions } from "../../src/lib/status.ts"
 import { cmdIndex } from "../../src/lib/sessions.ts"
 import { refreshIndexForQuery, reportQueryRefresh } from "../../src/history/query-refresh.ts"
+import { SAID_ONLY, WHOLE_FOR_MS } from "../../src/history/said.ts"
 
 const runReal = Boolean(
   process.env.TEST_REAL_PRODUCER === "1" ||
@@ -69,8 +68,7 @@ describe("Codex Transcript Indexer", () => {
 
   beforeEach(async () => {
     vi.resetModules()
-    ;({ rebuildIndex, INDEX_WINDOW_DAYS, INDEX_WINDOW_MS, pruneOldSessions, isRecallIgnored } =
-      await import("../../src/history/indexer.ts"))
+    ;({ rebuildIndex, isRecallIgnored } = await import("../../src/history/indexer.ts"))
     tempDir = mkdtempSync(join(tmpdir(), "recall-codex-test-"))
     origClaudeDir = process.env.CLAUDE_DIR
     const testClaudeDir = join(tempDir, "isolated-claude")
@@ -1975,6 +1973,10 @@ say({ kind: "done", discovered: files.length, canonical: files.length, sessions:
       expect(lines.filter((line) => line.includes("partial"))).toEqual([
         "[recall] codex transcript refresh partial (long conversations left to the index run: 1). --session <id> reads one now.\n",
       ])
+      queryDb.run("UPDATE sessions SET status = ? WHERE id = 'codex:long'", [SAID_ONLY])
+      now({ long: 60_000_002, short: 1_001 }, 1)
+      await search()
+      expect(read(), "also when it was old and goes on").toBe("short")
       queryDb.run("UPDATE sessions SET tail_fingerprint = 'compacted:1' WHERE id = 'codex:long'")
       now({ long: 60_000_000, short: 1_001 }, 1)
       await search()
@@ -2475,22 +2477,6 @@ if (args.includes("list")) {
       const pass2 = await indexCodexTranscripts(db, { agBin: mock })
       expect(pass2.skipped).toBe(1)
       expect(pass2.sessions).toBe(0)
-    })
-  })
-
-  describe("Chief Review Correction 3: 42-Day Index Window", () => {
-    test("sessions inside the 42-day window survive incremental prune; older ones are pruned", () => {
-      const thirtyFiveDaysAgo = Date.now() - 35 * 24 * 60 * 60 * 1000
-      const sixtyDaysAgo = Date.now() - 60 * 24 * 60 * 60 * 1000
-
-      upsertSession(db, "codex:sess-35d", "/p", "/sess-35d.jsonl", thirtyFiveDaysAgo, thirtyFiveDaysAgo, 1)
-      upsertSession(db, "codex:sess-60d", "/p", "/sess-60d.jsonl", sixtyDaysAgo, sixtyDaysAgo, 1)
-
-      const cutoffTime = Date.now() - INDEX_WINDOW_MS
-      pruneOldSessions(db, cutoffTime)
-
-      expect(getSession(db, "codex:sess-35d")).not.toBeNull()
-      expect(getSession(db, "codex:sess-60d")).toBeNull()
     })
   })
 
@@ -3042,7 +3028,7 @@ if (args.includes("list")) {
       expect(defaultSearch.results).toHaveLength(0)
 
       // Extended search window (cutoffTime / 42 days) finds both
-      const cutoffTime = now - INDEX_WINDOW_MS
+      const cutoffTime = now - WHOLE_FOR_MS
       const extendedSearch = ftsSearchWithSnippet(db, "thirty-five", { sinceTime: cutoffTime })
       expect(extendedSearch.results.length).toBeGreaterThanOrEqual(2)
 
@@ -4145,6 +4131,9 @@ if (args.includes("list")) {
     const cut = (second: number) => line(second, "compacted", { message: "", replacement_history: [] })
     const said = (second: number, message = `said ${second}`) =>
       line(second, "event_msg", { type: "user_message", message })
+    const output = (second: number) =>
+      line(second, "response_item", { type: "message", role: "tool_result", content: `output ${second}` })
+    const longAgo = Date.now() - WHOLE_FOR_MS - 3_600_000
 
     function conversation() {
       const home = join(tempDir, "shortened")
@@ -4154,10 +4143,12 @@ if (args.includes("list")) {
       let written = began
       return {
         agBin,
+        from: (time: number) => (written = time),
         write: (name: string, ...lines: object[]) => {
           writeFileSync(join(dir, name), lines.map((one) => JSON.stringify(one)).join("\n") + "\n")
           written += 60_000
           utimesSync(join(dir, name), new Date(written), new Date(written))
+          return join(dir, name)
         },
         filesRead: async (how: { incremental: true } | { full: true } = { incremental: true }) =>
           (await rebuildIndex(db, { ...how, agBin })).codexSessions,
@@ -4204,6 +4195,85 @@ if (args.includes("list")) {
         expect(stored()).toEqual([1, 2, 3, 4].map((n) => `said ${n}`))
       },
     )
+
+    test.each([{ incremental: true }, { full: true }] as const)(
+      "42 days after its last word only what was said stays, and all its files are read again when it goes on: %o",
+      async (next) => {
+        const { agBin, from, write, filesRead, stored } = conversation()
+        from(longAgo)
+        write(`archive-${live}`, head, turn, said(1), output(2))
+        write(`archive-2-${live}`, head, cut(2), output(2), said(3), output(4))
+        const inTheLiveFile = [head, turn, output(4), said(5), output(6), said(7)]
+        write(live, ...inTheLiveFile)
+
+        expect(await filesRead(), "an old one waits for a full run").toBe(0)
+        expect((await indexCodexTranscripts(db, { full: true, agBin })).sessions).toBe(3)
+        expect(stored()).toEqual(["said 1", "said 3", "said 5", "said 7"])
+        expect(getSession(db, `codex:${nativeId}`)?.status).toBe(SAID_ONLY)
+        for (const how of [{ incremental: true }, { full: true }]) {
+          const { sessions, skipped } = await indexCodexTranscripts(db, { ...how, agBin })
+          expect({ ...how, sessions, skipped }, "unchanged, so none of its files is read").toEqual({
+            ...how,
+            sessions: 0,
+            skipped: 1,
+          })
+        }
+
+        from(began)
+        write(live, ...inTheLiveFile, said(8))
+        expect(await filesRead(next), "its first file has fewer rows than the live one had, and the same head").toBe(3)
+        const all = ["said 1", "output 2", "said 3", "output 4", "said 5", "output 6", "said 7", "said 8"]
+        expect(stored()).toEqual(all)
+        expect(getSession(db, `codex:${nativeId}`)?.status).toBe("complete")
+      },
+    )
+
+    test("one that goes on stays whole, however old its first copy laid aside is", async () => {
+      const { from, write, filesRead, stored } = conversation()
+      from(longAgo)
+      write(`archive-${live}`, head, turn, said(1), output(2))
+      from(began)
+      write(live, head, cut(2), said(3), output(4))
+
+      expect(await filesRead()).toBe(2)
+
+      expect(stored()).toEqual(["said 1", "output 2", "said 3", "output 4"])
+    })
+
+    test("one that was shortened is thinned only while the list names a whole copy that is there", async () => {
+      const { write, filesRead, stored } = conversation()
+      const whole = write(`archive-${live}`, head, turn, said(1), output(2))
+      write(live, head, cut(2), said(3), output(4))
+      await filesRead()
+      db.run("UPDATE sessions SET updated_at = ?", [longAgo])
+      const aside = `${whole}.aside`
+      renameSync(whole, aside)
+
+      await filesRead()
+      expect(stored()).toEqual(["said 1", "output 2", "said 3", "output 4"])
+
+      renameSync(aside, whole)
+      await filesRead()
+      expect(stored()).toEqual(["said 1", "said 3"])
+    })
+
+    test("a file with fewer rows than were read before is still refused after the thinning", async () => {
+      const { from, write, filesRead, stored } = conversation()
+      from(longAgo)
+      write(live, head, turn, said(1), output(2), said(3))
+      await filesRead({ full: true })
+      from(began)
+      write(live, head, turn, said(1), said(4))
+
+      await filesRead()
+
+      expect(stored()).toEqual(["said 1", "said 3"])
+      const { status, failure_reason } = getSession(db, `codex:${nativeId}`)!
+      expect({ status, failure_reason }).toEqual({
+        status: SAID_ONLY,
+        failure_reason: "shrunk: prior count 3 > new count 2",
+      })
+    })
 
     test("a copy laid aside that holds nothing new isn't read again", async () => {
       const { write, filesRead, stored } = conversation()

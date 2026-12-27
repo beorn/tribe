@@ -27,7 +27,7 @@ import {
 import type { AgentRecallOptions, AgentRecallResult } from "./agent.ts"
 import type { QueryPlan } from "./plan.ts"
 import {
-  olderThanTheIndex,
+  asksForOld,
   refreshIndexBeforeRead,
   resolveSearchWindow,
   retrieveCandidates,
@@ -37,6 +37,7 @@ import { refreshScope } from "../history/query-refresh"
 import { bindVaultDb, getVaultDbPath, searchVault, vaultRootOf, type VaultMatch } from "../history/vault-fts.ts"
 import { documentSearch, ftsPhrase, type DocumentHit } from "../history/db-queries.ts"
 import { getGitLogs, searchCommits, type CommitSearch } from "../history/commits.ts"
+import { WHOLE_AT_SQL } from "../history/said.ts"
 import type { VaultSemanticSpans } from "../history/vault-semantic.ts"
 import { findSessionFiles, extractTextContent, parseSessionPath } from "../history/indexer"
 import type { ContentType, ContentRecord, MessageRecord, JsonlRecord } from "../history/types"
@@ -150,14 +151,14 @@ export function readIndexFreshness(options: { refresh?: boolean; since?: string 
       refresh: null,
     }
   }
-  const tooOld = olderThanTheIndex(resolveSearchWindow(options.since))
+  const old = asksForOld(resolveSearchWindow(options.since))
   if (options.refresh === false) {
     // --no-refresh: this run deliberately did not classify the index, so there is
     // no window verdict to name. provenance stays "unknown" (unchanged contract).
-    return { ...judgeIndexFreshness(null), ...leftOutOf(getDb(), tooOld), provenance: "unknown", refresh: null }
+    return { ...judgeIndexFreshness(null), ...leftOutOf(getDb(), old), provenance: "unknown", refresh: null }
   }
   try {
-    return { ...judgeIndexFreshness(readLastRebuild()), ...leftOutOf(getDb(), tooOld), refresh: null }
+    return { ...judgeIndexFreshness(readLastRebuild()), ...leftOutOf(getDb(), old), refresh: null }
   } catch {
     return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
   }
@@ -883,8 +884,13 @@ function printResultEntries(results: RecallSearchResult[]): void {
       .map((line) => `  ${line}`)
       .join("\n")
     console.log(indented)
+    if (r.wholeAt) console.log(`  ${DIM}${onlyWhatWasSaid(r.wholeAt)}${RESET}`)
     console.log()
   }
+}
+
+function onlyWhatWasSaid(wholeAt: string): string {
+  return `an old conversation: only what was said in it is searched; the whole lies in ${wholeAt}`
 }
 
 function formatRawRecallResults(result: RecallResult): void {
@@ -1226,6 +1232,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
       snippet: string
       project_path: string
       cwd?: string | null
+      whole_at?: string | null
       rank: number
       collapsedCopyCount?: number
       collapsedCopyLocations?: { session_id: string; line: number | null }[]
@@ -1245,7 +1252,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
              (SELECT d.line FROM messages d WHERE d.session_id = top.session_id AND d.duplicate_of = top.line LIMIT 1) as duplicate_line,
              '' as snippet, 0 as rank
       FROM (
-        SELECT m.*, s.project_path, s.cwd
+        SELECT m.*, s.project_path, s.cwd, ${WHOLE_AT_SQL}
         FROM messages m
         JOIN sessions s ON m.session_id = s.id
         WHERE 1=1
@@ -1347,6 +1354,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
         duplicateLine: (r as { duplicate_line?: number | null }).duplicate_line ?? null,
         collapsedCopyCount: r.collapsedCopyLocations?.length ?? r.collapsedCopyCount ?? null,
         collapsedCopyLocations: r.collapsedCopyLocations ?? null,
+        wholeAt: r.whole_at ?? null,
       })),
       ...contentResults.results.map((r) => ({
         contentType: r.content_type,
@@ -1493,6 +1501,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
       if (sessionResults.length > 3) {
         console.log(`\n  ... and ${sessionResults.length - 3} more matches in this session`)
       }
+      if (first.whole_at) console.log(`\n  ${onlyWhatWasSaid(first.whole_at)}`)
       console.log()
     }
   }

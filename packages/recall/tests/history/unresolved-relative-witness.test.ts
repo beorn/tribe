@@ -42,8 +42,7 @@ test("review2: a legacy relative row another profile's root holds survives two r
     process.env.CLAUDE_DIR = here
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     for (const _run of [1, 2, 3]) {
-      const result = await rebuildIndex(db, { incremental: true, skipCodex: true })
-      expect(result.pruned).toBe(0)
+      await rebuildIndex(db, { incremental: true, skipCodex: true })
       expect(getSession(db, id)?.status).toBe("complete")
       expect(getSession(db, id)?.jsonl_path).toBe(relative)
       expect(getMessageCount(db, id)).toBe(1)

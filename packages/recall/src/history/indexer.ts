@@ -20,11 +20,11 @@ import {
   validateAgReadiness,
   type CodexFailureRecord,
   type CodexCatalog,
+  wholeCopiesByKey,
 } from "./codex-indexer.ts"
 import {
   profileRootsFromAg,
   claudeProjectDirs,
-  canonicalRootPath,
   readDeclaredSeats,
   checkDeclaredSeats,
   type DeclaredSeatCheck,
@@ -33,6 +33,7 @@ import {
   type SeatWithoutProfile,
 } from "./profile-roots.ts"
 import { recordLeftOut } from "./left-out.ts"
+import { keepOnlyWhatWasSaid, SAID_ONLY, thinOldSessions, WHOLE_FOR_MS, type OldSessions } from "./said.ts"
 import type { LeftOut } from "./recall-shared.ts"
 import {
   PROJECTS_DIR,
@@ -50,6 +51,7 @@ import {
   containerRootKey,
 } from "./db"
 import { DOCUMENT_FOLDERS, OPERATOR_ANSWER_FOLDERS } from "./db-queries"
+import { assertFtsDeleteMaintenance } from "./db-schema.ts"
 import type { BeadRecord, JsonlRecord, ToolUse, ClaudeFailureRecord } from "./types"
 import { formatBead, extractMarkdownTitle } from "./formatters"
 
@@ -59,11 +61,6 @@ export interface IndexProgress {
   writesIndexed: number
   currentFile: string
 }
-
-/** Retention cap for session history: older sessions are not indexed, and the store prunes them whole. */
-export const SESSION_RETENTION_DAYS = 42
-export const INDEX_WINDOW_DAYS = SESSION_RETENTION_DAYS
-export const INDEX_WINDOW_MS = INDEX_WINDOW_DAYS * 24 * 60 * 60 * 1000
 
 // .recall-ignore — quarantine list for the session indexer.
 //
@@ -124,15 +121,6 @@ export function isRecallIgnored(filePath: string): boolean {
   return false
 }
 
-/**
- * Maximum fraction of sessions allowed to be pruned in a single incremental pass
- * without explicit override (--allow-large-prune or RECALL_ALLOW_LARGE_PRUNE=1).
- *
- * Belt-and-suspenders guard against cross-profile transcript data loss or
- * accidental wiping when run against an unexpected directory structure.
- */
-export const MAX_PRUNE_SHARE = 0.2
-
 export interface IndexOptions {
   incremental?: boolean // Only index new/updated sessions
   messagesOnly?: boolean // Skip writes table (faster)
@@ -145,7 +133,6 @@ export interface IndexOptions {
   profileRoots?: ProfileRoots
   skipCodex?: boolean
   chunkSize?: number // Number of files per commit chunk (default 50)
-  allowLargePrune?: boolean
   windowMs?: number
   /** #41637: wall-clock deadline (Date.now() ms) bounding the transcript indexing phase. */
   runDeadlineMs?: number
@@ -397,7 +384,7 @@ export async function indexSessionFile(
   existingStats?: fs.Stats,
 ): Promise<{ messages: number; writes: number; issue?: string }> {
   const relativePath = path.relative(currentProjectsDir(), filePath)
-  const projectPath = projectPathFromRelative(relativePath)
+  const projectPath = projectPathFromRelative(filePath.replace(/^.*\/projects\//, ""))
   let stats: fs.Stats
   if (existingStats) {
     stats = existingStats
@@ -427,6 +414,7 @@ export async function indexSessionFile(
       existing &&
       (existing.status == null ||
         existing.status === "complete" ||
+        existing.status === SAID_ONLY ||
         existing.status === "stale-unreadable" ||
         existing.status === "unreadable") &&
       existing.mtime_ms != null &&
@@ -817,6 +805,7 @@ export async function indexSessionFile(
       // A source with no valid record at all is not salvaged either.
       const holdsCleanGeneration =
         existing != null &&
+        existing.status !== SAID_ONLY &&
         existing.message_count > 0 &&
         !((existing.status == null || existing.status === "complete") && existing.failure_reason != null)
       if (skipped > 0 && (parsed === 0 || holdsCleanGeneration)) {
@@ -853,6 +842,7 @@ export async function indexSessionFile(
           failureTime: issue === undefined ? null : Date.now(),
         },
       )
+      keepOnlyWhatWasSaid(db, sessionId)
       db.run(assertSingleStatement(`RELEASE SAVEPOINT ${spId}`))
       return { messages: messageCount, writes: writeCount, ...(issue === undefined ? {} : { issue }) }
     } catch (err) {
@@ -922,64 +912,13 @@ export interface IndexResult {
   claudeSkipped?: number
   claudeVanished?: number
   claudeFailures?: ClaudeFailureRecord[]
-  pruned?: number
-  /** Set when the incremental pass refused to prune because it would exceed the max prune share. */
-  pruneRefused?: { count: number; total: number }
+  old?: OldSessions
   /** #41637: set when transcript indexing stopped cleanly at `runDeadlineMs` so the next run resumes. */
   stoppedAtBudget?: {
     readonly phase: "claude" | "provider"
     readonly filesIndexed: number
     readonly messagesIndexed: number
     readonly filesRemaining: number
-  }
-}
-
-/**
- * Prune sessions and related data older than the cutoff time
- */
-export function pruneOldSessions(
-  db: Database,
-  cutoffTime: number,
-  protectedSessionIds: ReadonlySet<string> = new Set(),
-): { sessions: number; messages: number; writes: number } {
-  // Get sessions to prune
-  const oldSessions = db
-    .prepare(`
-    SELECT id FROM sessions WHERE updated_at < ?
-  `)
-    .all(cutoffTime) as { id: string }[]
-
-  if (oldSessions.length === 0) {
-    return { sessions: 0, messages: 0, writes: 0 }
-  }
-
-  const sessionIds = oldSessions.map((s) => s.id).filter((id) => !protectedSessionIds.has(id))
-  if (sessionIds.length === 0) return { sessions: 0, messages: 0, writes: 0 }
-
-  return deleteSessions(db, sessionIds)
-}
-
-/**
- * The messages_ad trigger issues the FTS5 `delete` command that keeps the external-content
- * index exact when a row goes away. A schema without it (an index older than the trigger, or a
- * hand-built fixture) would leave stale rows in messages_fts, so the targeted prune refuses
- * before deleting anything rather than paying a whole-index rebuild to repair drift (40965).
- */
-function assertFtsDeleteMaintenance(db: Database): void {
-  const trigger = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_ad'").get() as
-    | { sql: string | null }
-    | undefined
-  const fts = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'").get() as
-    | { sql: string | null }
-    | undefined
-  const triggerSql = trigger?.sql ?? ""
-  if (!trigger || !/messages_fts/.test(triggerSql) || !/'delete'/.test(triggerSql)) {
-    throw new Error(
-      "recall prune refused: the messages_ad trigger does not maintain messages_fts; drop that trigger, the next recall command puts the right one back",
-    )
-  }
-  if (!fts || !/USING fts5/i.test(fts.sql ?? "")) {
-    throw new Error("recall prune refused: messages_fts is not an FTS5 table")
   }
 }
 
@@ -1144,7 +1083,7 @@ export function discoverProjectCwds(
 
 export async function rebuildIndex(db: Database, options: IndexOptions = {}): Promise<IndexResult> {
   const startTime = Date.now()
-  const cutoffTime = options.full ? undefined : Date.now() - INDEX_WINDOW_MS
+  const cutoffTime = options.full ? undefined : Date.now() - WHOLE_FOR_MS
 
   // A7: Configure connection PRAGMAs for index throughput
   db.run("PRAGMA synchronous = NORMAL;")
@@ -1164,7 +1103,6 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
   }
 
   const excludedProviders = excludedTranscriptProviders(options.skipCodex)
-  const seenSessionIds = new Set<string>()
   const protectedProviderSessionIds = new Set<string>()
 
   let isClaudeTarget = false
@@ -1196,7 +1134,6 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
               failureReason: (err as Error).message,
               failureTime: Date.now(),
             })
-            seenSessionIds.add(baseSessionId)
             isClaudeTarget = true
           } else {
             throw new Error(`Failed to read path ${absPath}: ${(err as Error).message}`, { cause: err })
@@ -1221,8 +1158,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
   let skippedOld = 0
   let claudeSkipped = 0
   let claudeVanished = 0
-  let prunedCount = 0
-  let pruneRefused: IndexResult["pruneRefused"]
+  let old: OldSessions | undefined
   let stoppedAtBudget: IndexResult["stoppedAtBudget"]
   const claudeFailures: ClaudeFailureRecord[] = []
   /** Every claude root this run considered, and what it gave; the caller prints it so a thin result names its roots. */
@@ -1254,7 +1190,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
 
     if (unresolvedRelativeCount > 0) {
       console.warn(
-        `[recall] Warning: ${unresolvedRelativeCount} legacy session(s) have relative paths that could not be resolved against ${pdir}. They will remain relative and exempt from incremental pruning. Run with --rebuild or from their original CLAUDE_DIR to resolve.`,
+        `[recall] Warning: ${unresolvedRelativeCount} legacy session(s) have relative paths that could not be resolved against ${pdir}. They will remain relative. Run with --rebuild or from their original CLAUDE_DIR to resolve.`,
       )
     }
 
@@ -1262,18 +1198,19 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
       string,
       { status: string | null; mtime_ms: number | null; size_bytes: number | null }
     >()
-    if (options.incremental) {
-      const rows = db
-        .prepare("SELECT jsonl_path, status, mtime_ms, size_bytes FROM sessions WHERE jsonl_path IS NOT NULL")
-        .all() as Array<{
-        jsonl_path: string
-        status: string | null
-        mtime_ms: number | null
-        size_bytes: number | null
-      }>
-      for (const r of rows) {
-        existingSessionMap.set(r.jsonl_path, r)
-      }
+    // Unchanged ones are left alone: by an incremental run all, by a full run those that were thinned already.
+    const rows = db
+      .prepare(
+        "SELECT jsonl_path, status, mtime_ms, size_bytes FROM sessions WHERE jsonl_path IS NOT NULL AND (? OR status = ?)",
+      )
+      .all(options.incremental === true, SAID_ONLY) as Array<{
+      jsonl_path: string
+      status: string | null
+      mtime_ms: number | null
+      size_bytes: number | null
+    }>
+    for (const r of rows) {
+      existingSessionMap.set(r.jsonl_path, r)
     }
 
     const chunkSize = options.chunkSize ?? 50
@@ -1287,10 +1224,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     // so name it in the same run instead of returning a thin answer with no explanation.
     declaredSeats = readDeclaredSeats()
     seatCheck = checkDeclaredSeats(declaredSeats.seats, profileRoots)
-    // #38420: profile homes link their `projects/` at one store, so dedupe on the canonical path, never the name.
-    const claudeRoots = [canonicalRootPath(pdir), ...claudeProjectDirs(profileRoots)].filter(
-      (dir, at, all) => all.indexOf(dir) === at,
-    )
+    const claudeRoots = claudeProjectDirs(pdir, profileRoots)
     for (const root of claudeRoots) {
       let readable = false
       let reason: string | undefined
@@ -1347,7 +1281,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
         }
         const { file: sessionFile, projectsDir } = claudeCandidates[candidateIndex]!
         const rootReport = claudeRootReports.get(projectsDir)
-        // Skip sessions older than the retention cap
+        // Of an older one only a full run reads what the index lacks.
         let stats: fs.Stats
         try {
           stats = fs.statSync(sessionFile)
@@ -1369,25 +1303,23 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
         if (rootReport !== undefined) rootReport.files++
         const relativePath = path.relative(projectsDir, sessionFile)
         const sessionInfo = parseSessionPath(relativePath, sessionFile)
-        seenSessionIds.add(sessionInfo.id)
 
-        if (options.incremental) {
-          const existing = existingSessionMap.get(sessionFile) ?? existingSessionMap.get(relativePath)
-          if (
-            existing &&
-            (existing.status == null ||
-              existing.status === "complete" ||
-              existing.status === "stale-unreadable" ||
-              existing.status === "unreadable") &&
-            existing.mtime_ms != null &&
-            existing.size_bytes != null &&
-            existing.mtime_ms === stats.mtime.getTime() &&
-            existing.size_bytes === stats.size
-          ) {
-            claudeSkipped++
-            if (rootReport !== undefined) rootReport.skippedUnchanged++
-            continue
-          }
+        const existing = existingSessionMap.get(sessionFile) ?? existingSessionMap.get(relativePath)
+        if (
+          existing &&
+          (existing.status == null ||
+            existing.status === "complete" ||
+            existing.status === SAID_ONLY ||
+            existing.status === "stale-unreadable" ||
+            existing.status === "unreadable") &&
+          existing.mtime_ms != null &&
+          existing.size_bytes != null &&
+          existing.mtime_ms === stats.mtime.getTime() &&
+          existing.size_bytes === stats.size
+        ) {
+          claudeSkipped++
+          if (rootReport !== undefined) rootReport.skippedUnchanged++
+          continue
         }
 
         options.onProgress?.({
@@ -1416,7 +1348,6 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
             },
             stats,
           )
-          seenSessionIds.add(sessionInfo.id)
           claudeFailures.push({
             id: sessionInfo.id,
             file: relativePath,
@@ -1444,7 +1375,6 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     const absPath = path.resolve(options.path)
     const relativePath = path.relative(currentProjectsDir(), absPath)
     const sessionInfo = parseSessionPath(relativePath, absPath)
-    seenSessionIds.add(sessionInfo.id)
     options.onProgress?.({
       filesProcessed: totalFiles,
       messagesIndexed: totalMessages,
@@ -1465,7 +1395,6 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
         parentSessionId: sessionInfo.parentSessionId,
         agentId: sessionInfo.agentId,
       })
-      seenSessionIds.add(sessionInfo.id)
       claudeFailures.push({
         id: sessionInfo.id,
         file: relativePath,
@@ -1523,17 +1452,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     tooOld = codexResult.tooOld ?? []
     totalFiles += codexSessions
     totalMessages += codexMessages
-    if (codexResult.indexedSessionIds) {
-      for (const sid of codexResult.indexedSessionIds) {
-        seenSessionIds.add(sid)
-      }
-    }
-    if (codexResult.retainedSessionIds) {
-      for (const sid of codexResult.retainedSessionIds) {
-        protectedProviderSessionIds.add(sid)
-        seenSessionIds.add(sid)
-      }
-    }
+    for (const sid of codexResult.retainedSessionIds ?? []) protectedProviderSessionIds.add(sid)
     if (codexResult.stoppedAtBudget !== undefined) {
       stoppedAtBudget = {
         phase: "provider",
@@ -1585,86 +1504,9 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     // its rows; drop docs whose project path no longer exists here, once per complete project pass.
     projectSourceResult.removedProjectDocs = pruneRemovedProjectDocs(db)
 
-    // Prune unreferenced sessions after all sources (Claude + Codex) have been indexed
-    if (!options.incremental && !options.path) {
-      const allDbSessions = db.prepare("SELECT id FROM sessions").all() as { id: string }[]
-      let unreferencedIds = allDbSessions.map((s) => s.id).filter((id) => !seenSessionIds.has(id))
-      unreferencedIds = unreferencedIds.filter((id) => !excludedProviders.has(id.split(":")[0] ?? ""))
-      if (unreferencedIds.length > 0) deleteSessions(db, unreferencedIds)
-      pruneIgnoredSessions(db, protectedProviderSessionIds)
-    } else if (!options.path) {
-      if (cutoffTime !== undefined) {
-        pruneOldSessions(db, cutoffTime, protectedProviderSessionIds)
-      }
-      pruneIgnoredSessions(db, protectedProviderSessionIds)
-
-      // A8: Safe two-miss pruning of vanished files in incremental mode
-      if (options.incremental) {
-        const dbSessions = db
-          .prepare("SELECT id, jsonl_path, status FROM sessions WHERE jsonl_path IS NOT NULL")
-          .all() as Array<{ id: string; jsonl_path: string; status: string | null }>
-
-        const toPrune: Array<{ id: string; jsonl_path: string }> = []
-
-        for (const s of dbSessions) {
-          if (protectedProviderSessionIds.has(s.id)) continue
-          if (seenSessionIds.has(s.id)) {
-            if (s.status === "stale-missing") {
-              updateSessionStatus(db, s.id, "complete")
-            }
-            continue
-          }
-          if (excludedProviders.has(s.id.split(":")[0] ?? "")) {
-            continue
-          }
-
-          // A8: Rows with relative jsonl_path that could not be resolved are exempt from incremental pruning
-          if (!path.isAbsolute(s.jsonl_path)) {
-            continue
-          }
-
-          if (!fs.existsSync(s.jsonl_path)) {
-            if (s.status !== "stale-missing") {
-              // Miss 1: mark stale-missing, remains searchable
-              updateSessionStatus(db, s.id, "stale-missing")
-            } else {
-              // Miss 2: candidate for pruning
-              toPrune.push(s)
-            }
-          } else {
-            // File exists on disk at its absolute path; un-mark if previously marked stale-missing
-            if (s.status === "stale-missing") {
-              updateSessionStatus(db, s.id, "complete")
-            }
-          }
-        }
-
-        const totalSessions = dbSessions.length
-        const pruneShare = totalSessions > 0 ? toPrune.length / totalSessions : 0
-        const allowLarge = options.allowLargePrune || process.env.RECALL_ALLOW_LARGE_PRUNE === "1"
-
-        if (toPrune.length > 1 && pruneShare > MAX_PRUNE_SHARE && !allowLarge) {
-          pruneRefused = { count: toPrune.length, total: totalSessions }
-          console.warn(
-            `[recall] Refusing to prune ${toPrune.length} of ${totalSessions} sessions (${Math.round(pruneShare * 100)}%): would exceed max prune share of ${Math.round(MAX_PRUNE_SHARE * 100)}%. First paths to prune:\n${toPrune
-              .slice(0, 5)
-              .map((p) => `  ${p.jsonl_path}`)
-              .join("\n")}\nPass --allow-large-prune or set RECALL_ALLOW_LARGE_PRUNE=1 to override.`,
-          )
-        } else {
-          for (const s of toPrune) {
-            db.prepare("DELETE FROM messages WHERE session_id = ?").run(s.id)
-            db.prepare("DELETE FROM writes WHERE session_id = ?").run(s.id)
-            db.prepare("DELETE FROM sessions WHERE id = ?").run(s.id)
-            prunedCount++
-          }
-        }
-
-        if (prunedCount > 0) {
-          console.log(`pruned: ${prunedCount}`)
-        }
-      }
-    }
+    // Only `.recall-ignore` takes a conversation out of the index.
+    pruneIgnoredSessions(db, protectedProviderSessionIds)
+    old = thinOldSessions(db, wholeCopiesByKey(preloadedCatalog?.sessions ?? []))
 
     // Store metadata
     const duration = Date.now() - startTime
@@ -1677,9 +1519,6 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     setIndexMeta(db, "total_docs", String(projectSourceResult.docs))
     setIndexMeta(db, "total_claude_md", String(projectSourceResult.claudeMd))
     setIndexMeta(db, "total_research", String(projectSourceResult.research))
-    if (prunedCount > 0) {
-      setIndexMeta(db, "total_pruned", String(prunedCount))
-    }
   }
 
   const leftOut = options.path
@@ -1733,8 +1572,7 @@ export async function rebuildIndex(db: Database, options: IndexOptions = {}): Pr
     claudeSkipped,
     claudeVanished,
     claudeFailures,
-    pruned: prunedCount,
-    pruneRefused,
+    ...(old === undefined ? {} : { old }),
     ...(stoppedAtBudget === undefined ? {} : { stoppedAtBudget }),
     ...projectSourceResult,
   }
