@@ -1,13 +1,5 @@
 /**
- * Parser for the envelope the chokepoint emits (28904).
- *
- * Consumers that need to READ injected context — the chat-UI notification row,
- * the notification classifier, the recall session eval — used to regex the raw
- * string for the old `<recall-memory>` / `<snippet>` markup by hand. That left
- * each of them coupled to the exact wrapper spelling: when recall's hook path
- * moved onto `wrapInjectedContext`, every one of them silently matched nothing.
- *
- * This is the ONE reader. It parses whatever the chokepoint emits —
+ * The ONE reader of the notes hooks put into old conversations:
  * `<injected_context source="…" mode="…" …>` wrapping zero or more
  * `<item …>body</item>` units — and a consumer keys on `source` / `mode` /
  * item attributes instead of the tag spelling.
@@ -25,7 +17,7 @@
  *     notification row keeps rendering instead of showing raw markup.
  */
 
-import { INJECTION_ENVELOPE_TAG, INJECTION_ITEM_TAG } from "./tags.ts"
+import { INJECTION_ENVELOPE_TAG, INJECTION_ITEM_TAG } from "tribe-wire/lib/defang"
 
 /** One framed unit read back out of an envelope. */
 export interface ParsedInjectedItem {

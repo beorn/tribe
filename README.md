@@ -235,7 +235,7 @@ hook config (or adapt your host's) yourself.
 | Wire client        | `tribe-wire`               | `tribe-wire`   | ✅ published  | Unix-socket JSON-RPC client, reconnecting transport, MCP stdio + HTTP adapters, protocol CLI                                                                                                                       |
 | Daemon             | `tribe-daemon`             | `tribe-daemon` | ships in repo | Broker process: Unix socket server, SQLite state, session registry, message journal, delivery modes, pending-ball tracker, health cadence, daemon plugins (git / github / health / `beads` issue-tracker observer) |
 | Recall engine      | `tribe-recall`             | recall CLI     | ships in repo | FTS5 session-history search, LLM planner/agent, file recovery, summaries, hook handlers                                                                                                                            |
-| Injection envelope | `tribe-injection-envelope` | n/a            | ships in repo | Prompt-injection defense: envelope framing, imperative-mood rewrite, sanitizer, turn-manifest authority gate                                                                                                       |
+| Injection envelope | `tribe-injection-envelope` | n/a            | ships in repo | Reads the notes hooks put into old conversations; keeps the hooks' own log                                                                                                                                         |
 | Claude Code plugin | `plugins/claude`           | n/a            | marketplace   | `tribe@tribe`: MCP registration + host-managed daemon lifecycle                                                                                                                                                    |
 
 Only `tribe-wire` is published to npm — a standalone client should not have to
@@ -399,7 +399,7 @@ packages/
   wire/                 # tribe-wire — npm client + `tribe-wire` CLI + MCP/HTTP adapters
   daemon/               # tribe-daemon — the broker (ships in repo)
   recall/               # tribe-recall — FTS5 search engine + recall CLI
-  injection-envelope/   # tribe-injection-envelope — prompt-injection defense
+  injection-envelope/   # tribe-injection-envelope — reads old conversations' notes
 plugins/
   claude/               # Claude Code marketplace plugin (tribe@tribe)
 ```
@@ -425,8 +425,7 @@ bun run fmt:check   # oxfmt --check
   verifying the daemon.
 - [/hh/docs/reference/tribe/loops.md](/hh/docs/reference/tribe/loops.md) — keeping sessions responsive: message loops
   for Claude Code (push) and Codex / MCP-only hosts (pull).
-- [/hh/docs/reference/tribe/recall.md](/hh/docs/reference/tribe/recall.md) — recall's CLI, index, hooks, and the
-  injection-envelope defense.
+- [/hh/docs/reference/tribe/recall.md](/hh/docs/reference/tribe/recall.md) — recall's CLI, index and hooks.
 - [/hh/docs/reference/tribe/wire-cli.md](/hh/docs/reference/tribe/wire-cli.md) — full `tribe-wire` verb reference.
 - [/hh/docs/reference/tribe/daemon.md](/hh/docs/reference/tribe/daemon.md) — daemon lifecycle: autostart, election,
   hot-reload, troubleshooting.
@@ -435,7 +434,7 @@ bun run fmt:check   # oxfmt --check
 - [packages/recall/README.md](packages/recall/README.md) — recall modes, index
   internals, and freshness behavior.
 - [packages/injection-envelope/README.md](packages/injection-envelope/README.md)
-  — the prompt-injection defense chokepoint.
+  — reading the notes in old conversations, and the hooks' log.
 
 ---
 

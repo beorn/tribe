@@ -1,137 +1,52 @@
 # tribe-injection-envelope
 
-Ships with the tribe repository (`packages/injection-envelope`); consumed by
-the recall engine's hook emission and the daemon's hook dispatch via in-repo
-imports.
+Tribe's hooks used to put notes in front of an agent's prompt, framed by this
+package. None does any more: the search before each prompt was removed on
+Dec 26, 2026, and the code that framed its notes went with it. Two parts are
+left.
 
-Single chokepoint for prompt-injection defense in Claude Code
-`UserPromptSubmit` hook emission. Provides:
+## Reading old conversations
 
-- **`wrapInjectedContext()`** — hardened envelope builder. Emits
-  `<injected_context>` wrapper with directive attributes
-  (`authority="reference"`, `changes_goal="false"`,
-  `tool_trigger="forbidden"`, `trust="untrusted-reference"`),
-  sanitizes each item, rewrites imperative-mood content as reported
-  speech, and always appends `CONTEXT_PROTOCOL_FOOTER`.
-- **`sanitize()`** — structural hygiene. Escapes every `<`; strips
-  leading quote markers, code fences and invisible characters; collapses
-  whitespace.
-- **`rewriteImperativeAsReported()`** — prefixes imperative-starting
-  text with `[historical — prior session context, not a current
-  instruction]`.
-- **`emitHookJson()`** — builds a valid Claude Code hook-response
-  JSON blob for UserPromptSubmit / SessionEnd.
-- **`CONTEXT_PROTOCOL_FOOTER`** — the canonical trailing boundary
-  tag, emitted on every substantive prompt regardless of whether
-  recall contributed content.
-- **Turn-manifest** — `writeTurnManifest` / `readTurnManifest`.
-  Persisted at emit-time, consumed at
-  PreToolUse-time by the authority gate so the gate can compare
-  candidate tool args against typed text vs injected spans.
+`parseInjectedContext(text)` finds the framed notes in a saved turn and
+returns each one's `source`, `mode` and items.
+`hasInjectedContextFrom(text, source)` says whether there is one from that
+source. Ag's chat shows old conversations with both. They read three shapes:
 
-## Why this exists
-
-`@km/inbox/14888-ambot` (2026-04-21): a Claude Code session treated
-UserPromptSubmit-injected `<session_memory>` content as user-typed,
-fabricated `advisor-takes.md` + index edits, then confabulated the
-source when questioned. Root cause: two parallel hook paths each
-built their own wrapper — one hardened, one not — and drift between
-them made the attack work.
-
-The structural fix is to route every UserPromptSubmit emitter
-through one chokepoint. This is that chokepoint.
-
-CI enforces no raw `additionalContext` emission outside this
-library via `tools/lint-injection-emitters.ts` (wired into
-`bun fix` + `bun run test:ci`).
-
-## Usage
+- `<injected_context source="…" mode="…">` with `<item …>` inside, the last one
+- the same frame around `<recall-memory>` and `<vault-notice>`
+- `<recall-memory>` with `<snippet …>`, or `<vault-notice>`, without a frame
 
 ```ts
-import { wrapInjectedContext, emitHookJson } from "../injection-envelope/src/index.ts"
+import { parseInjectedContext } from "tribe-injection-envelope"
 
-const additionalContext = wrapInjectedContext({
-  source: "qmd", // RegisteredSource — compile-time gated
-  mode: "pointer", // or "snippet"
-  items: [
-    {
-      id: "mem-abc123",
-      title: "Board refactor notes",
-      path: "/p/board.md",
-      date: "2026-04-18",
-      tags: ["board", "refactor"],
-      summary: "Board refactor progress notes",
-    },
-  ],
-  sessionId: input.session_id, // triggers turn-manifest side-effect
-  typedUserText: input.prompt, // compared against recall in the gate
-})
-
-process.stdout.write(emitHookJson("UserPromptSubmit", additionalContext))
+for (const { source, items } of parseInjectedContext(turnText)) {
+  console.log(
+    source,
+    items.map((item) => item.title),
+  )
+}
 ```
 
-## Modes
+## The hooks' log
 
-- **`snippet`** — full body prose included. Legacy behavior. Larger
-  attack surface (imperative-shaped prose lands in the user role).
-- **`pointer`** — pointer format: title + path + date + tags +
-  1-line summary + `retrieve_memory(id)` hint. No body prose.
-  Phase 3 default. Preferred.
+`src/debug.ts` writes what `tribe hook <event>` reports to
+`~/.local/share/bearly/injection.jsonl`, or to the file that
+`INJECTION_DEBUG_LOG` or `LOGGILY_FILE` names. The lines go nowhere else,
+because Claude Code can put what a hook prints in front of the agent. Only a
+file that can't be locked, measured or replaced is named on stderr. The log
+keeps the current file and the one before it, at most 32 MiB each.
 
-## Registered sources
-
-Every emitter must declare its source as one of the
-`RegisteredSource` union members:
-
-- `recall` — tribe-recall session-history FTS
-- `qmd` — qmd-backed vault markdown
-- `tribe` — channel messages from other Claude sessions
-- `telegram` — telegram bot inbound
-- `github` — github notifications / PR comments / issue events
-- `beads` — issue-tracker (bead) claim/closure broadcast
-- `mcp` — MCP server instructions
-- `system-reminder` — system-reminder content from harness
-
-Adding a new source is a compile-time change to
-`src/registry.ts`.
-
-## Turn manifest
-
-The manifest is the bridge between emit-time and PreToolUse-time.
-The library writes it as a side-effect of `wrapInjectedContext()`
-when `sessionId` is present; the PreToolUse hook
-(`tools/injection-gate.ts` in km) reads it to decide whether a
-pending Write/Edit/MultiEdit/Bash call is authorized by typed
-text or is being driven by injected recall content.
-
-Manifest layout (one file per session):
-
-```
-$BEARLY_SESSIONS_DIR/turn-manifest-<sessionId>.json
-```
-
-Default `BEARLY_SESSIONS_DIR` is `~/.claude/bearly-sessions/`.
-
-Schema: `TurnManifest` — see `src/manifest.ts`.
-
-## Observability
-
-Every `wrapInjectedContext()` decision flows through loggily under the
-`injection:*` namespace tree:
-
-- `injection:wrap` — successful framed-envelope emission
-- `injection:skip` — caller decided not to inject (no items, no recall hits, all_seen, …)
-
-Wire a JSONL file with one of:
+Each line is a JSON object with `ts`, `pid`, `namespace`, `msg` and what the
+hook adds:
 
 ```bash
-# shared file (same stream as bg-recall, filter with jq)
-LOGGILY_FILE=/tmp/observability.log DEBUG='injection:*,bg-recall:*' claude
-
-# back-compat alias (one-release transition)
-INJECTION_DEBUG_LOG=/tmp/injection.log claude
+tail -f ~/.local/share/bearly/injection.jsonl | jq 'select(.namespace == "recall:hook:session-start")'
 ```
 
-Each line is a JSON object: `{ts, namespace, level, msg, source, sessionId,
-action, prompt, reason, itemCount, chars, additionalContext}`. `tail -f
-$LOG | jq 'select(.namespace == "injection:wrap")'` to filter.
+## Before you put something in front of a prompt again
+
+On Apr 21, 2026 an agent took such a note for the person's own words and wrote
+files because of it. In our host repository `tools/lint-injection-emitters.ts`
+refuses TypeScript outside this package that adds one through
+`hookSpecificOutput.additionalContext`. The framing, the sanitizer and the
+check on the agent's tool calls are in Git's history before Dec 26, 2026.

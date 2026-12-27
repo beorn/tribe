@@ -668,12 +668,10 @@ let daemonDegradedReason: string | null = null
  * Forward a channel notification to Claude Code.
  *
  * The `content` is defanged via `defangModelInput` and then `escapeStructuralTags` before reaching the
- * MCP wire: a sender's words must not open or close the host's own frame. This is the third leg of the autocatalytic-trigger fix
- * (alongside the hook-stdio muzzle in `lib/tribe/hook-dispatch.ts` and
- * the envelope-defang in `injection-envelope/src/emit.ts`):
+ * MCP wire: a sender's words must not open or close the host's own frame. This is the second leg of the autocatalytic-trigger fix
+ * (alongside the hook-stdio muzzle in `lib/tribe/hook-dispatch.ts`):
  *
  *   - Hooks → handled by hook-dispatch muzzle.
- *   - additionalContext payloads → handled by emit.ts defang.
  *   - **Tribe channel notifications** (this path) → handled here.
  *     These travel through the MCP server's notification channel,
  *     which Claude Code wraps as `<system-reminder>A message arrived
