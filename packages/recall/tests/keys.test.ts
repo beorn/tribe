@@ -107,6 +107,7 @@ afterEach(() => {
 })
 
 describe("what counts as a key", () => {
+  const SIGNED = ["eyJ", ".eyJ", "."].map((start) => made(start, start, 60)).join("")
   const KEYS: readonly (readonly [kind: string, key: string, left?: string])[] = [
     ["anthropic", made("a", "sk-ant-", 40)],
     ["openai", made("a", "sk-", 40)],
@@ -114,6 +115,20 @@ describe("what counts as a key", () => {
     ["xai", made("a", "xai-", 40)],
     ["aws-akia", made("a", "AKIA", 16).toUpperCase()],
     ["github-pat", made("a", "ghp_", 36)],
+    ["a fine-grained GitHub token", made("a", "github_pat_", 22) + made("b", "_", 59), "«REDACTED:github-pat»"],
+    ["github-app", `ghs_1234567_${SIGNED}`],
+    ["a signed GitHub token that is cut off", `ghs_1234567_${SIGNED.slice(0, 50)}`, "«REDACTED:github-app»"],
+    ["a signed GitHub token without a number", `ghu_${SIGNED}`, "«REDACTED:github-app»"],
+    [
+      "a signed token broken over lines",
+      `ghs_1234567_${SIGNED}`.replace(/.{80}/g, "$&\n"),
+      "«REDACTED:github-app»«REDACTED:broken-key»",
+    ],
+    [
+      "a key, but not the file's name on the next line",
+      `${made("a", "ghp_", 36)}\nconfig2.example.json`,
+      "«REDACTED:github-pat»\nconfig2.example.json",
+    ],
     ["slack", made("a", "xoxb-", 24)],
     ["google-api", made("a", "AIza", 35)],
     ["openrouter", `sk-or-v1-${digest("a", "hex").slice(0, 64)}`],
@@ -182,6 +197,10 @@ describe("what counts as a key", () => {
     ],
     ["paths", "API_KEY=/run/secrets/app-key.json SIGNING_KEY=../keys/id_ed25519.2026.pub TOKEN_FILE=./token-2026.txt"],
     ["values made of words, and dates", "VIEW_SECRET=a-made-up-secret-for-this-test-1 TOKEN=2026-12-26T09:45:37.000Z"],
+    [
+      "names that begin like a GitHub token",
+      ["gh", "s_installation_token_refresh_interval_ms github", "_pat_permissions_for_all_repositories"].join(""),
+    ],
     ["names alone", "process.env.SOME_API_KEY $SOME_TOKEN SOME_SECRET=${SOME_SECRET} sk-learn GOCSPX «REDACTED:slack»"],
     ["code", "const token = getUserIdForKeyAtIdx(row, 2); apiKey: options.apiKeyFor2026.value, Bearer ${token}"],
     ["keys that say they are made up", `${made("a", "GOCSPX-EXAMPLE-")} ${made("a", "sk-ant-FAKE-")}`],

@@ -62,6 +62,12 @@ export const KEY_SHAPES: readonly KeyShape[] = [
   },
   { name: "xai", re: prefixed(/xai-[A-Za-z0-9]{20,}/), fixtures: [/xai-(FAKE|TEST|EXAMPLE)/i] },
   { name: "aws-akia", re: /AKIA[0-9A-Z]{16}/g, fixtures: [new RegExp(["^AKIA", "IOSFODNN7EXAMPLE$"].join(""))] },
+  {
+    // An app's number, then a signed token: https://github.blog/changelog/2026-04-24-notice-about-upcoming-new-format-for-github-app-installation-tokens/
+    name: "github-app",
+    re: prefixed(/gh[pousr]_(?:[A-Za-z0-9]{1,40}_)?eyJ[A-Za-z0-9_-]{15,}(?:\.[A-Za-z0-9_-]+){0,2}/),
+  },
+  { name: "github-pat", re: prefixed(/github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{20,}/) },
   { name: "github-pat", re: prefixed(/gh[pousr]_[A-Za-z0-9]{36,}/), fixtures: [/^gh[pousr]_(A{4}|a{4}|ABCDEFGH)/] },
   { name: "slack", re: prefixed(/xox[baprs]-[A-Za-z0-9-]{10,}/) },
   { name: "google-api", re: prefixed(/AIza[0-9A-Za-z_-]{35}/) },
@@ -96,7 +102,7 @@ const CUT_OFF = String.raw`(?:…|${BACKSLASHES}u2026)\d+ (?:chars|tokens) trunc
 const LINE_NUMBER = String.raw`\d+(?:[:|→\t-]|${BACKSLASHES}(?:t|u2192))`
 const NEXT_LINE = String.raw`[ \t│|]*${LINE_BREAK}(?:${LINE_NUMBER}|\d+ |[ \t│|>+-]|${BACKSLASHES}t){0,40}`
 const PACKED_LINE = String.raw`${NOT_A_NAME}(?=[a-z0-9_-]*[A-Z])(?=[A-Z0-9_-]*[a-z])[A-Za-z0-9_-]{20,}={0,2}(?=[\s"'\\]|$)`
-const KEY_LINE = String.raw`${NOT_A_NAME}(?=[A-Za-z0-9_-]*[0-9]|[A-Z0-9_-]*[a-z][a-z0-9_-]*[A-Z])[A-Za-z0-9_-]{8,}={0,2}(?=[ \t]*(?:${LINE_BREAK}|${QUOTE}|$))`
+const KEY_LINE = String.raw`${NOT_A_NAME}(?=[A-Za-z0-9_-]*[0-9]|[A-Z0-9_-]*[a-z][a-z0-9_-]*[A-Z])(?:[A-Za-z0-9_-]{8,}|[A-Za-z0-9_.-]{40,})={0,2}(?=[ \t]*(?:${LINE_BREAK}|${QUOTE}|$))`
 
 /** direnv's DIRENV_DIFF packs every variable it changed, so also every key among them. */
 export const PACKED_ENV: KeyShape = {
@@ -236,7 +242,7 @@ const BY_PLACE: readonly KeyShape[] = [
 
 const HIDDEN: readonly KeyShape[] = [...KEY_SHAPES, ...BY_PLACE, PACKED_ENV, BROKEN_KEY]
 const HINT =
-  /sk[-_]|xai-|AKIA|gh[pousr]_|xox|AIza|GOCSPX-|LS0tLS|DIRENV_DIFF|KEY|TOKEN|SECRET|PASS|[Kk]ey|[Tt]oken|[Ss]ecret|[Pp]ass|earer|asic|ookie|ession|\s-b|eyJ|:AA/
+  /sk[-_]|xai-|AKIA|gh[pousr]_|github_pat_|xox|AIza|GOCSPX-|LS0tLS|DIRENV_DIFF|KEY|TOKEN|SECRET|PASS|[Kk]ey|[Tt]oken|[Ss]ecret|[Pp]ass|earer|asic|ookie|ession|\s-b|eyJ|:AA/
 
 /** The text with every key in it replaced by its kind. What goes into the index and what is printed runs through here. */
 export function hideKeys(text: string): string {

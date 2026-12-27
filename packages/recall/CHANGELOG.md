@@ -11,6 +11,7 @@
 ### Changed — keys and tokens stay out of the index and off the screen
 
 - Whatever looks like a key, a token, a password or a private key is replaced by `«REDACTED:<kind>»` before it is indexed, printed, exported or handed to a model (`src/lib/keys.ts`). `files --restore` gives a file back without its keys. Rows indexed earlier still hold theirs until the index is rebuilt.
+- GitHub's newer tokens are among them: the signed ones its apps get since 2026 (`ghs_<number>_<signed token>`) and the fine-grained personal ones (`github_pat_…`).
 
 ### Changed — the vault is bound only explicitly
 
