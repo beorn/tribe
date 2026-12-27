@@ -211,10 +211,9 @@ async function refreshClaudeForQuery(
   })
 
   const rows = db
-    .prepare("SELECT jsonl_path AS p, mtime_ms AS m, size_bytes AS s FROM sessions WHERE jsonl_path IS NOT NULL")
-    .all() as Array<{ p: string; m: number | null; s: number | null }>
-  const known = new Map<string, { m: number | null; s: number | null }>()
-  for (const row of rows) known.set(row.p, { m: row.m, s: row.s })
+    .prepare("SELECT jsonl_path AS p, size_bytes AS s FROM sessions WHERE jsonl_path IS NOT NULL")
+    .all() as Array<{ p: string; s: number | null }>
+  const knownSize = new Map(rows.map((row) => [row.p, row.s]))
 
   // A seat launched through ag runs under a provider profile home, so the stock ~/.claude is only one root (#38420).
   // ag owns that mapping; a root it cannot name is reported, never skipped quietly.
@@ -253,10 +252,11 @@ async function refreshClaudeForQuery(
         if (options.projectRoot !== undefined) {
           if (!matchProjectGlob(projectPathFromRelative(relative), options.projectRoot)) continue
         }
-        const held = known.get(file) ?? known.get(relative)
-        if (held && held.m === stats.mtime.getTime() && held.s === stats.size) continue
+        const held = knownSize.get(file) ?? knownSize.get(relative)
+        // A waiting Claude session renews its transcript's date every hour without writing to it.
+        if (held === stats.size) continue
         entry.newer++
-        const before = held?.s ?? 0
+        const before = held ?? 0
         candidates.push({ file, stats, toRead: stats.size > before ? stats.size - before : stats.size })
       }
     } catch (error) {
