@@ -731,3 +731,27 @@ export function initSchema(db: Database, options?: InitSchemaOptions): void {
     runMigrations(db)
   }
 }
+
+/**
+ * The messages_ad trigger issues the FTS5 `delete` command that keeps the external-content
+ * index exact when a row goes away. A schema without it (an index older than the trigger, or a
+ * hand-built fixture) would leave stale rows in messages_fts, so the targeted prune refuses
+ * before deleting anything rather than paying a whole-index rebuild to repair drift (40965).
+ */
+export function assertFtsDeleteMaintenance(db: Database): void {
+  const trigger = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_ad'").get() as
+    | { sql: string | null }
+    | undefined
+  const fts = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'").get() as
+    | { sql: string | null }
+    | undefined
+  const triggerSql = trigger?.sql ?? ""
+  if (!trigger || !/messages_fts/.test(triggerSql) || !/'delete'/.test(triggerSql)) {
+    throw new Error(
+      "recall prune refused: the messages_ad trigger does not maintain messages_fts; drop that trigger, the next recall command puts the right one back",
+    )
+  }
+  if (!fts || !/USING fts5/i.test(fts.sql ?? "")) {
+    throw new Error("recall prune refused: messages_fts is not an FTS5 table")
+  }
+}

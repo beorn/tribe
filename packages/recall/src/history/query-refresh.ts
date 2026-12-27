@@ -13,14 +13,9 @@ import { excludedTranscriptProviders, fetchCodexCatalog, indexCodexTranscripts, 
 import { getIndexMeta } from "./db-queries.ts"
 import { acquireIndexWriter, getSnapshotPath, IndexWriterBusyError } from "./db.ts"
 import type { IndexRefreshScope } from "./recall-shared.ts"
-import {
-  currentProjectsDir,
-  findSessionFiles,
-  INDEX_WINDOW_MS,
-  indexSessionFile,
-  projectPathFromRelative,
-} from "./indexer.ts"
-import { profileRootsFromAg, claudeProjectDirs, canonicalRootPath, type ProfileRoots } from "./profile-roots.ts"
+import { WHOLE_FOR_MS } from "./said.ts"
+import { currentProjectsDir, findSessionFiles, indexSessionFile, projectPathFromRelative } from "./indexer.ts"
+import { profileRootsFromAg, claudeProjectDirs, type ProfileRoots } from "./profile-roots.ts"
 
 /** @cto a78c4127: the foreground share a query may spend on indexing before it must answer from what it has. */
 export const QUERY_REFRESH_CAP_MS = 10_000
@@ -218,10 +213,7 @@ async function refreshClaudeForQuery(
   // A seat launched through ag runs under a provider profile home, so the stock ~/.claude is only one root (#38420).
   // ag owns that mapping; a root it cannot name is reported, never skipped quietly.
   const profileRoots = options.profileRoots ?? (await profileRootsFromAg(options.agBin))
-  // #38420: profile homes link their `projects/` at one store, so dedupe on the canonical path, never the name.
-  const roots = [canonicalRootPath(currentProjectsDir()), ...claudeProjectDirs(profileRoots)].filter(
-    (dir, at, all) => all.indexOf(dir) === at,
-  )
+  const roots = claudeProjectDirs(currentProjectsDir(), profileRoots)
   const walked: QueryRefreshRoot[] = []
   const candidates: Array<{ file: string; stats: fs.Stats; toRead: number }> = []
   for (const root of roots) {
@@ -245,9 +237,9 @@ async function refreshClaudeForQuery(
           if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
           throw error
         }
-        // The scheduled run drops what is older than its window: loaded back here it would use up the cap every time.
+        // Old ones that the index lacks wait for a full run: there may be thousands.
         const asked = options.session !== undefined && file.includes(options.session)
-        if (!asked && stats.mtime.getTime() < began - INDEX_WINDOW_MS) continue
+        if (!asked && stats.mtime.getTime() < began - WHOLE_FOR_MS) continue
         const relative = path.relative(root, file)
         if (options.projectRoot !== undefined) {
           if (!matchProjectGlob(projectPathFromRelative(relative), options.projectRoot)) continue

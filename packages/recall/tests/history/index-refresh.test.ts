@@ -320,13 +320,22 @@ describe("Recall refresh completion", () => {
   )
 
   test("preserves prior success timestamp and stamps run_started_at on run start (B3)", async () => {
-    db.exec("CREATE TRIGGER refuse_prune BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'prune failed'); END")
-    db.prepare(
-      "INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at, message_count) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run("old", root, "old.jsonl", 1, 1, 1)
+    db.exec(
+      "CREATE TRIGGER refuse BEFORE UPDATE OF status ON sessions BEGIN SELECT RAISE(ABORT, 'thinning failed'); END",
+    )
+    const old = join(root, "old.jsonl")
+    writeFileSync(old, "")
+    for (const [id, file] of [
+      ["relative", "old.jsonl"],
+      ["old", old],
+    ] as const) {
+      db.prepare(
+        "INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at, message_count) VALUES (?, ?, ?, ?, ?, ?)",
+      ).run(id, root, file, 1, 1, 1)
+    }
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
     const prior = getIndexMeta(db, "last_rebuild")
-    await expect(rebuildIndex(db, { incremental: true })).rejects.toThrow("prune failed")
+    await expect(rebuildIndex(db, { incremental: true })).rejects.toThrow("thinning failed")
     // B3: last_rebuild is never blanked during runs (25104, 25158 B3)
     expect(getIndexMeta(db, "last_rebuild")).toBe(prior)
     expect(getIndexMeta(db, "run_started_at")).toBeDefined()
@@ -821,32 +830,6 @@ describe("Recall refresh completion", () => {
     // Total messages must still be 4 (neither parent nor subagent wiped out)
     const totalMessages2 = (db.query("SELECT COUNT(*) as c FROM messages").get() as any).c
     expect(totalMessages2).toBe(4)
-  })
-
-  /** @failure The share-cap refusal was a console.warn with exit 0, so the unattended recall-index service never saw it (25462). */
-  test("an incremental index that refuses a prune over the share cap exits non-zero and says why", async () => {
-    const projectDir = join(corpus.projects, "p1")
-    mkdirSync(projectDir, { recursive: true })
-    const files = [1, 2, 3, 4, 5].map((i) => {
-      const file = join(projectDir, `sess-00${i}.jsonl`)
-      writeFileSync(
-        file,
-        JSON.stringify({ type: "user", uuid: `u-${i}`, message: { role: "user", content: `msg ${i}` } }) + "\n",
-      )
-      return file
-    })
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
-    const err = vi.spyOn(console, "error").mockImplementation(() => {})
-    await cmdIndex({ incremental: true })
-    expect(process.exitCode).toBe(0)
-    unlinkSync(files[0]!)
-    unlinkSync(files[1]!)
-    await cmdIndex({ incremental: true }) // miss 1 marks them stale-missing
-    await cmdIndex({ incremental: true }) // miss 2 would prune 2 of 5 (40% > 20%)
-    expect(process.exitCode).toBe(5)
-    const said = [...warn.mock.calls, ...err.mock.calls].flat().join(" ")
-    expect(said).toContain("Refusing to prune 2 of 5 sessions")
-    expect(said.match(/refus\w* to prune/gi)).toHaveLength(1)
   })
 
   test("a session file that vanishes mid-run (ENOENT on stat) is skipped without killing rebuildIndex", async () => {

@@ -26,7 +26,13 @@
 ### Changed — an answer names what it doesn't search of newer Codex agents
 
 - `ag` doesn't hand over calls of type `custom_tool_call` yet, so what those agents ran, changed and sent isn't in the index. Answers from conversations say so, in `--json` as `provenanceDetail.leftOut.partsNotRead`.
-- The index drops a conversation 42 days after its last word. A question that reaches further back (`--since 90d`, `--since all`) is now told so in the same place.
+
+### Changed — after 42 days the index keeps what was said in a conversation instead of dropping it
+
+- What people and agents wrote stays; commands, their output and the texts that programs write in a person's place go. A hit names the transcript that holds the rest, in `--json` as `wholeAt`. The README has the details under "How far back the index reaches".
+- A conversation whose transcript is gone from the disk stays in the index, whole. Until now two index runs in a row that didn't find the file deleted it. `recall index` names such conversations.
+- Transcripts of agents that were taken out are read in `~/.claude/retired-agents`.
+- With the deletion go `--allow-large-prune`, `RECALL_ALLOW_LARGE_PRUNE`, exit 5 of `recall index` and, from the package's main export, `RECALL_INDEX_PRUNE_REFUSED_EXIT`.
 
 ### Removed — the daily and weekly summaries
 

@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url"
 import { Database } from "bun:sqlite"
 import { safeRemoveSync } from "removely"
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { SAID_ONLY } from "../../src/history/said.ts"
 import { unavailableCostMethods } from "../helpers/llm-mock.ts"
 import { makeKmVault } from "../helpers/km-vault.ts"
 import { runRecallCli } from "../helpers/recall-cli.ts"
@@ -994,7 +995,7 @@ describe("recall search output", () => {
       }
     })
 
-    const OLDER = ["conversations older than 42 days; they aren't searched yet"]
+    const OLDER = ["commands and output of conversations older than 42 days; of them only what was said is searched"]
     test.each([
       [{ include: "m", since: "400d" }, OLDER],
       [{ include: "m", since: "all", refresh: false }, OLDER],
@@ -1003,7 +1004,7 @@ describe("recall search output", () => {
       [{ since: "all", refresh: false }, OLDER],
       [{ since: "41d" }, undefined],
     ])(
-      "an answer says that it lacks the conversations older than 42 days it was asked for, %o",
+      "an answer that reaches back to old conversations says that only what was said in them is searched, %o",
       async (options, lacking) => {
         seedMessage("muneedle said today")
 
@@ -1017,6 +1018,53 @@ describe("recall search output", () => {
         expect(provenanceDetail.leftOut?.partsNotRead).toEqual(lacking)
       },
     )
+
+    const oneOldAndOneNew = () => {
+      seedMessage("nuneedle said in October?", "old")
+      seedMessage("nuneedle said today?", "new")
+      getDb().run("UPDATE sessions SET status = ? WHERE id = 'sess-old'", [SAID_ONLY])
+    }
+
+    test.each([
+      ["nuneedle", { include: "m" }],
+      ["nuneedle", { include: "m", raw: true }],
+      ["nuneedle", { since: "all", refresh: false }],
+      [undefined, { include: "m", question: true }],
+    ])("a hit in an old conversation says where the rest of it lies, %s %o", async (words, how) => {
+      oneOldAndOneNew()
+
+      await cmdSearch(words, how)
+
+      expect(callsText(logSpy).match(/an old conversation: .*\.jsonl/g)).toEqual([
+        "an old conversation: only what was said in it is searched; the whole lies in /tmp/sess-old.jsonl",
+      ])
+    })
+
+    test.each([
+      ["nuneedle", { include: "m" }],
+      ["nuneedle", { include: "m", raw: true }],
+      ["nuneedle", { since: "all", refresh: false }],
+      [undefined, { include: "m", question: true }],
+    ])("so does a hit as a record, %s %o", async (words, how) => {
+      oneOldAndOneNew()
+
+      await cmdSearch(words, { json: true, ...how })
+
+      const { results } = jsonStdout<{ results: { snippet: string; wholeAt: string | null }[] }>(logSpy)
+      expect(results.map(({ wholeAt }) => wholeAt).toSorted()).toEqual(["/tmp/sess-old.jsonl", null])
+    })
+
+    test("so does a hit of a question the planner split up", async () => {
+      const { fanoutSearch } = await import("../../src/lib/fanout.ts")
+      oneOldAndOneNew()
+
+      const { results } = await fanoutSearch(getDb(), ["nuneedle", "October"], { limit: 5 })
+
+      expect(results.map(({ sessionId, wholeAt }) => [sessionId, wholeAt]).toSorted()).toEqual([
+        ["sess-new", null],
+        ["sess-old", "/tmp/sess-old.jsonl"],
+      ])
+    })
 
     test("the excerpt is the passage with the most different words, and a short word isn't found inside a longer one", async () => {
       const filler = "filler ".repeat(60)

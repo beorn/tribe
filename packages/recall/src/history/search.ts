@@ -23,7 +23,7 @@ import {
   type QueryRefreshRoot,
 } from "./query-refresh.ts"
 import { judgeIndexFreshness, provenanceForRefreshCoverage } from "../lib/staleness.ts"
-import { INDEX_WINDOW_DAYS, INDEX_WINDOW_MS } from "./indexer.ts"
+import { WHOLE_FOR_MS } from "./said.ts"
 import { leftOutOf } from "./left-out.ts"
 import { hideKeys } from "../lib/keys.ts"
 import { loadLlm } from "../lib/llm-backend.ts"
@@ -146,10 +146,9 @@ export function resolveSearchWindow(
   return { sinceTime: sinceTime ?? undefined, untilTime: untilTime ?? undefined }
 }
 
-/** What a question misses that reaches further back than the index does; no `sinceTime` means no limit. */
-export function olderThanTheIndex({ sinceTime = 0 }: { sinceTime: number | undefined }): string[] {
-  if (sinceTime >= Date.now() - INDEX_WINDOW_MS) return []
-  return [`conversations older than ${INDEX_WINDOW_DAYS} days; they aren't searched yet`]
+/** Whether a question reaches back to where the index holds only what was said; no `sinceTime` means no limit. */
+export function asksForOld({ sinceTime = 0 }: { sinceTime: number | undefined }): boolean {
+  return sinceTime < Date.now() - WHOLE_FOR_MS
 }
 
 // ============================================================================
@@ -566,7 +565,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
         provenance = lowered
         refreshedDetail = {
           ...judged,
-          ...leftOutOf(db, olderThanTheIndex({ sinceTime })),
+          ...leftOutOf(db, asksForOld({ sinceTime })),
           provenance: lowered,
           refresh: scope,
         }
@@ -825,6 +824,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
         collapsedCopyLocations: r.collapsedCopyLocations ?? null,
         parentSessionId: r.parent_session_id ?? null,
         agentId: r.agent_id ?? null,
+        wholeAt: r.whole_at ?? null,
       }
       hitRows.set(hit, r.id)
       merged.push(hit)

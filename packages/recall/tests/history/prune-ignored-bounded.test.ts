@@ -7,9 +7,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { SCHEMA } from "../../src/history/db-schema"
 
-const { isRecallIgnored, pruneIgnoredSessions, pruneOldSessions } = await import("../../src/history/indexer")
-
-const CUTOFF = 5
+const { isRecallIgnored, pruneIgnoredSessions } = await import("../../src/history/indexer")
 
 const TARGET = "target-session"
 const NEIGHBOR = "neighbor-session"
@@ -19,12 +17,12 @@ const NEIGHBOR_TOKEN = "neighborneedle"
 let root: string
 let db: Database
 
-function seed(sessionId: string, token: string, count: number, dir: string, updatedAt = 1): string {
+function seed(sessionId: string, token: string, count: number, dir: string): string {
   const jsonl = join(dir, `${sessionId}.jsonl`)
   writeFileSync(jsonl, "")
   db.prepare(
     "INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at, message_count) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(sessionId, dir, jsonl, 1, updatedAt, count)
+  ).run(sessionId, dir, jsonl, 1, 1, count)
   for (let i = 0; i < count; i++) {
     db.prepare("INSERT INTO messages (uuid, session_id, type, content, timestamp) VALUES (?, ?, ?, ?, ?)").run(
       `${sessionId}-${i}`,
@@ -52,7 +50,7 @@ beforeEach(() => {
   db = new Database(":memory:")
   for (const sql of SCHEMA) db.run(assertSingleStatement(sql))
   seed(TARGET, TARGET_TOKEN, 7, root)
-  seed(NEIGHBOR, NEIGHBOR_TOKEN, 3, root, CUTOFF)
+  seed(NEIGHBOR, NEIGHBOR_TOKEN, 3, root)
   writeFileSync(join(root, ".recall-ignore"), `${join(root, `${TARGET}.jsonl`)}\n`)
 })
 
@@ -61,10 +59,9 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-describe.each([
-  ["an ignored session", (kept?: Set<string>) => pruneIgnoredSessions(db, kept)],
-  ["an aged session", (kept?: Set<string>) => pruneOldSessions(db, CUTOFF, kept)],
-])("pruning %s", (_what, prune) => {
+describe("pruning an ignored session", () => {
+  const prune = (kept?: Set<string>) => pruneIgnoredSessions(db, kept)
+
   test("deletes exactly that session, keeps the neighbor, and leaves FTS exact", () => {
     expect(matches(TARGET_TOKEN)).toBe(7)
     const result = prune()
@@ -137,23 +134,6 @@ test("an ignore list written at the same moment in another folder isn't taken fo
   vi.stubEnv("CLAUDE_DIR", other)
 
   expect(isRecallIgnored(join(other, "hidden.jsonl"))).toBe(true)
-})
-
-describe("the ordinary index run", () => {
-  test("drops a session older than the window from the search and keeps a recent one", async () => {
-    const { INDEX_WINDOW_MS, rebuildIndex } = await import("../../src/history/indexer")
-    vi.stubEnv("RECALL_SKIP_PROVIDER_TRANSCRIPTS", "1")
-    vi.stubEnv("RECALL_PROFILE_ROOTS", "off")
-    mkdirSync(join(root, "projects"), { recursive: true })
-    seed("just-aged", "agedneedle", 4, root, Date.now() - INDEX_WINDOW_MS - 60_000)
-    seed("recent", "recentneedle", 2, root, Date.now() - INDEX_WINDOW_MS + 60_000)
-
-    await rebuildIndex(db, { incremental: true })
-
-    expect(matches("agedneedle")).toBe(0)
-    expect(matches("recentneedle")).toBe(2)
-    expect(() => ftsIntegrity()).not.toThrow()
-  })
 })
 
 describe("indexer discovery with an exact ignore entry", () => {

@@ -40,7 +40,7 @@ export { scanChats } from "./lib/purge-corrupted.ts"
 export { recall, boostedRank, expandQueryVariants, setRecallLogging, parseTimeToMs } from "./history/search.ts"
 export { synthesizeResults, raceLlmModels, SYNTHESIS_PROMPT, formatResultsForLlm } from "./history/synthesize.ts"
 export { reviewMemorySystem } from "./history/scanner.ts"
-export { RECALL_INDEX_BUSY_EXIT, RECALL_INDEX_PRUNE_REFUSED_EXIT } from "./lib/sessions.ts"
+export { RECALL_INDEX_BUSY_EXIT } from "./lib/sessions.ts"
 
 export type {
   IndexProvenance,
