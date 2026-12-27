@@ -6,6 +6,10 @@
 
 - A waiting Claude session renews its transcript's date every hour. The search took that for new content, read the whole file again and ran into its 10-second limit before it reached what was new. A transcript that didn't grow is now left to the index run.
 
+### Changed — a search no longer starts `ag` once for every changed Codex or Grok conversation
+
+- The conversation asked for (or the newest) still gets its own start, so it's in first. All others share one; only one that `ag` has shortened since takes another.
+
 ### Fixed — a Claude message with the sign U+2028 or U+2029 in it was lost
 
 - The index took such a record for two broken lines and skipped it. A transcript read before gets the message when it's next read whole.

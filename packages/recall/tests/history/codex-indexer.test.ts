@@ -209,6 +209,41 @@ process.exit(await child.exited)
     ])
   })
 
+  test("query refresh reads the newest conversation alone and all others in one Ag call", async () => {
+    const now = Date.now()
+    for (const [at, id] of ["newest", "second", "third", "fourth"].entries()) {
+      const file = join(tempDir, `rollout-${id}.jsonl`)
+      const timestamp = new Date(now - at * 10_000)
+      const rows = [
+        { type: "session_meta", payload: { id, cwd: "/fixture", timestamp: timestamp.toISOString() } },
+        {
+          type: "event_msg",
+          timestamp: timestamp.toISOString(),
+          payload: { type: "user_message", message: `onecallneedle ${id}` },
+        },
+      ]
+      writeFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n")
+      utimesSync(file, timestamp, timestamp)
+    }
+    const calls = join(tempDir, "ag-calls.txt")
+    const fixtureAg = makeFixtureProducer()
+    const agBin = makeMockAg(`
+const args = process.argv.slice(2)
+const named = args.filter((arg) => arg.endsWith(".jsonl")).map((arg) => arg.replace(/^.*rollout-|\\.jsonl$/g, ""))
+if (args.includes("export")) require("node:fs").appendFileSync(${JSON.stringify(calls)}, named.join(" ") + "\\n")
+const child = Bun.spawn([${JSON.stringify(fixtureAg)}, ...args], { stdio: ["ignore", "inherit", "inherit"] })
+process.exit(await child.exited)
+`)
+    using queryDb = privateIndex(join(tempDir, "query-index.db"))
+    initSchema(queryDb)
+
+    const refreshed = await refreshIndexForQuery(queryDb, { agBin, profileRoots: { roots: [], failures: [] } })
+
+    expect(refreshed).toMatchObject({ indexed: 4, providerPartial: [] })
+    expect(ftsSearchWithSnippet(queryDb, "onecallneedle").results).toHaveLength(4)
+    expect(readFileSync(calls, "utf8")).toBe("newest\nsecond third fourth\n")
+  })
+
   function makeFixtureProducer(isolatedHome?: string): string {
     const homeVal = isolatedHome ?? tempDir
     const tsPath = join(tempDir, `fixture-ag-${Math.random().toString(36).slice(2)}.ts`)
