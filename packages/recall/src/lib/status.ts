@@ -347,11 +347,7 @@ export async function cmdStatus(opts: { json?: boolean; bench?: boolean; allowMe
     console.log(`  ${DIM}  ag/profile hooks may be configured elsewhere; run from the live repo root to check.${RESET}`)
   } else {
     console.log(`  ${hk.sessionEndConfigured ? CHECK : CROSS} SessionEnd hook configured`)
-    console.log(`  ${hk.rememberHookConfigured ? CHECK : CROSS} recall.ts remember command`)
   }
-  console.log(
-    `  ${hk.sessionMemoryFiles > 0 ? CHECK : WARN} ${hk.sessionMemoryFiles} session memory file${hk.sessionMemoryFiles !== 1 ? "s" : ""}`,
-  )
   console.log()
 
   // ── Active Session Discovery ────────────────────────────────────────────

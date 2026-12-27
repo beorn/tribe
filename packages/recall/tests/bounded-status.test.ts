@@ -72,7 +72,6 @@ describe("recall status (bounded by default)", () => {
       }
       export const resolveQueryRoute = () => ({ kind: "metered" })
       export const getModel = (id) => models.find(model => model.modelId === id)
-      export const getCheapModel = () => models[0]
       export const getCheapModels = () => models
       export const isProviderAvailable = () => true
       export const createProviderObservationStore = () => ({})

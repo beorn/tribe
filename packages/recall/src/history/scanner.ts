@@ -7,78 +7,15 @@
 
 import * as fs from "fs"
 import * as path from "path"
-import {
-  getDb,
-  closeDb,
-  PROJECTS_DIR,
-  ftsSearchWithSnippet,
-  searchAll,
-  getAllSessionTitles,
-  getIndexMeta,
-} from "./db.ts"
+import { getDb, closeDb, ftsSearchWithSnippet, searchAll, getAllSessionTitles, getIndexMeta } from "./db.ts"
 import { HAB_SESSION_HABITAT_ROOT_ENV } from "tribe-wire/lib/hab-session-env"
 import type { ContentType } from "./types.ts"
 import { loadLlm, selectAvailableCheapModels, type LlmCostFields, type LlmCostCall } from "../lib/llm-backend.ts"
-import { hideKeys } from "../lib/keys.ts"
 import { log, THIRTY_DAYS_MS } from "./recall-shared.ts"
 import { describeFreshness, judgeIndexFreshness, type IndexFreshness } from "../lib/staleness.ts"
 import type { RecallSearchResult } from "./recall-shared.ts"
 import { recall, parseTimeToMs } from "./search.ts"
 import { SYNTHESIS_PROMPT, raceLlmModels, formatResultsForLlm, type LlmRaceModelResult } from "./synthesize.ts"
-
-// ============================================================================
-// Transcript extraction
-// ============================================================================
-
-/**
- * Extract user/assistant messages from a JSONL transcript file.
- * Takes the last 200 lines and extracts text content.
- */
-export function extractTranscriptMessages(transcriptPath: string): string | null {
-  const content = fs.readFileSync(transcriptPath, "utf8")
-  const lines = content.split("\n").filter(Boolean)
-  const lastLines = lines.slice(-200)
-
-  const messages: string[] = []
-
-  for (const line of lastLines) {
-    try {
-      const entry = JSON.parse(line) as {
-        type?: string
-        message?: { content?: Array<{ type?: string; text?: string } | string> }
-        content?: string | unknown[]
-      }
-
-      if (entry.type !== "user" && entry.type !== "assistant") continue
-
-      let text = ""
-      if (entry.message?.content) {
-        text = entry.message.content
-          .map((c) => {
-            if (typeof c === "string") return c
-            if (c && typeof c === "object" && "text" in c) return c.text
-            return ""
-          })
-          .filter(Boolean)
-          .join("\n")
-      } else if (typeof entry.content === "string") {
-        text = entry.content
-      }
-
-      if (text) {
-        messages.push(`[${entry.type}]: ${hideKeys(text)}\n---`)
-      }
-    } catch {
-      // Skip unparseable lines
-    }
-  }
-
-  if (messages.length === 0) return null
-
-  // Limit to ~12KB
-  const joined = messages.join("\n")
-  return joined.length > 12000 ? joined.slice(-12000) : joined
-}
 
 // ============================================================================
 // Review / Diagnostics
@@ -113,8 +50,6 @@ export interface ReviewResult {
   }
   hookConfig: {
     sessionEndConfigured: boolean
-    rememberHookConfigured: boolean
-    sessionMemoryFiles: number
     /**
      * Whether a local `.claude/settings.json` exists at the checked root. When
      * false, the `*Configured` booleans mean UNKNOWN-for-this-root, NOT
@@ -444,7 +379,7 @@ export async function reviewMemorySystem(projectRoot: string, opts: ReviewOption
     log(`review: skipping LLM race benchmark (bounded mode)`)
     recommendations.push("Bounded status: LLM checks skipped — run `recall status --bench` to benchmark providers")
   }
-  const raceSelection = reviewLlm ? selectAvailableCheapModels(reviewLlm, { limit: 2, order: "registry" }) : null
+  const raceSelection = reviewLlm ? selectAvailableCheapModels(reviewLlm, { limit: 2 }) : null
   const raceModels = raceSelection?.models ?? []
   if (!skipLlm && !reviewLlm) {
     recommendations.push("LLM backend unavailable (TRIBE_LLM_DIR unset or failed) — race benchmark skipped")
@@ -637,118 +572,14 @@ export function checkHookConfig(projectRoot: string, recommendations: string[]):
   // Only flag "not configured" when there IS a local config to judge against —
   // otherwise the booleans are unknown-not-absent (see localConfigPresent).
   if (localConfigPresent && !sessionEndConfigured) {
-    recommendations.push("SessionEnd hook not configured — session lessons won't be saved")
-  }
-
-  // Check hook commands point to recall.ts
-  let rememberHookConfigured = false
-  try {
-    const raw = fs.readFileSync(settingsPath, "utf8")
-    const settings = JSON.parse(raw) as {
-      hooks?: Record<string, { hooks?: { command?: string }[] }[]>
-    }
-    const hookEntries = settings.hooks ?? {}
-    for (const entry of hookEntries.SessionEnd ?? []) {
-      for (const h of entry.hooks ?? []) {
-        if (h.command?.includes("recall.ts remember")) rememberHookConfigured = true
-      }
-    }
-  } catch {
-    // Already reported above
-  }
-
-  // Also check shell-based hooks (e.g., .claude/hooks/session-start.sh)
-  // that run recall.ts summarize as an alternative to JSON hooks
-  if (!rememberHookConfigured) {
-    const hooksDir = path.join(projectRoot, ".claude", "hooks")
-    try {
-      if (fs.existsSync(hooksDir)) {
-        for (const entry of fs.readdirSync(hooksDir)) {
-          const hookPath = path.join(hooksDir, entry)
-          try {
-            const content = fs.readFileSync(hookPath, "utf8")
-            if (content.includes("recall.ts summarize")) rememberHookConfigured = true
-          } catch {
-            // Skip unreadable files
-          }
-        }
-      }
-    } catch {
-      // Skip if hooks dir doesn't exist
-    }
-  }
-
-  // NOT a defect, and NOT a recommendation: `cmdRemember` is manual-only BY DESIGN.
-  // `dispatchHook` deliberately never calls it (c954ecba4, 2026-07-17) because it runs
-  // an untimed LLM call, a git spawn, and retro-bead creation with NO per-day lock —
-  // wiring it to SessionEnd would fire all three on every session exit. That commit
-  // also fixed the docstrings that used to claim it was hook-driven, and pinned the
-  // real event->command table with tests, precisely so this stays visible.
-  //
-  // Reporting it as a shortfall costs real time: on 2026-08-01 a chief read this row
-  // plus the "0 session memory files" one below as evidence that recall was broken,
-  // and spent part of a migration investigating a deliberate design decision.
-  // Say what is true — it is off on purpose, and the precondition for turning it on
-  // is cost + locking, not configuration.
-  if (sessionEndConfigured && !rememberHookConfigured) {
-    recommendations.push(
-      "SessionEnd does not call recall.ts remember — MANUAL-ONLY BY DESIGN (c954ecba4: " +
-        "untimed LLM call + git spawn + retro-bead creation, no per-day lock). " +
-        "Rewiring requires addressing cost + locking first. No action needed.",
-    )
-  }
-
-  // Count session memory files
-  let sessionMemoryFiles = 0
-  const memorySessionsDir = findMemorySessionsDir(projectRoot)
-  if (memorySessionsDir) {
-    try {
-      const entries = fs.readdirSync(memorySessionsDir)
-      sessionMemoryFiles = entries.filter((e) => e.endsWith(".md")).length
-    } catch {
-      // ignore
-    }
-  }
-
-  // Zero here is the EXPECTED steady state, not a symptom. Session memory files are
-  // written only by `cmdRemember`, which is manual-only by design (see the note above),
-  // so "SessionEnd hook may not be firing" was a confident wrong diagnosis: the hook
-  // fires, it simply never had this job. Report the fact and its cause together —
-  // a count without its explanation is what sends a reader chasing a non-defect.
-  if (sessionMemoryFiles === 0) {
-    recommendations.push(
-      "0 session memory files — EXPECTED: they are written only by `recall remember`, " +
-        "which is manual-only (c954ecba4). Run it by hand to produce one; the SessionEnd " +
-        "hook is not supposed to.",
-    )
+    recommendations.push("SessionEnd hook not configured — `tribe install` adds it")
   }
 
   return {
     sessionEndConfigured,
-    rememberHookConfigured,
-    sessionMemoryFiles,
     localConfigPresent,
     localConfigPath: settingsPath,
   }
-}
-
-/**
- * Find the memory/sessions/ directory for this project.
- * Claude stores project data in ~/.claude/projects/<encoded-path>/
- */
-function findMemorySessionsDir(projectRoot: string): string | null {
-  // Encode project path the way Claude does it: replace / with -
-  const encodedPath = projectRoot.replace(/\//g, "-")
-  const candidates = [
-    path.join(PROJECTS_DIR, encodedPath, "memory", "sessions"),
-    // Also check directly under the project's .claude dir
-    path.join(projectRoot, ".claude", "memory", "sessions"),
-  ]
-
-  for (const dir of candidates) {
-    if (fs.existsSync(dir)) return dir
-  }
-  return null
 }
 
 /**

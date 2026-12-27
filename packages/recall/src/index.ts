@@ -38,14 +38,8 @@ export type { QualityResult, QualitySignals } from "./lib/quality-gate.ts"
 export { scanChats } from "./lib/purge-corrupted.ts"
 
 export { recall, boostedRank, expandQueryVariants, setRecallLogging, parseTimeToMs } from "./history/search.ts"
-export {
-  synthesizeResults,
-  raceLlmModels,
-  remember,
-  SYNTHESIS_PROMPT,
-  formatResultsForLlm,
-} from "./history/synthesize.ts"
-export { extractTranscriptMessages, reviewMemorySystem } from "./history/scanner.ts"
+export { synthesizeResults, raceLlmModels, SYNTHESIS_PROMPT, formatResultsForLlm } from "./history/synthesize.ts"
+export { reviewMemorySystem } from "./history/scanner.ts"
 export { RECALL_INDEX_BUSY_EXIT, RECALL_INDEX_PRUNE_REFUSED_EXIT } from "./lib/sessions.ts"
 
 export type {
@@ -55,13 +49,7 @@ export type {
   RecallSearchResult,
   RecallSkip,
 } from "./history/recall-shared.ts"
-export type {
-  LlmRaceModelResult,
-  LlmRaceResult,
-  SynthesisResult,
-  RememberOptions,
-  RememberResult,
-} from "./history/synthesize.ts"
+export type { LlmRaceModelResult, LlmRaceResult, SynthesisResult } from "./history/synthesize.ts"
 export type { ReviewResult, ReviewOptions } from "./history/scanner.ts"
 export type { QueryContext } from "./lib/context.ts"
 export type { PlanCall, QueryPlan } from "./lib/plan.ts"

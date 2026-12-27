@@ -1,15 +1,11 @@
 /**
- * synthesize.ts - LLM synthesis: sending search results to LLM for summarization,
- * racing multiple models, and extracting lessons from session transcripts.
+ * synthesize.ts - LLM synthesis: sending search results to LLM for summarization
+ * and racing multiple models.
  */
 
-import * as fs from "fs"
-import * as path from "path"
 import {
-  loadLlm,
   llmCostCall,
   requireLlm,
-  selectAvailableCheapModels,
   selectBudgetedModels,
   type LlmBackend,
   type LlmModel,
@@ -427,111 +423,4 @@ export function formatResultsForLlm(query: string, results: RecallSearchResult[]
   lines.push("Synthesize the above results into concise, actionable bullet points relevant to the query.")
 
   return lines.join("\n")
-}
-
-// ============================================================================
-// Remember: extract lessons from session transcript
-// ============================================================================
-
-export interface RememberOptions {
-  transcriptPath: string
-  sessionId: string
-  memoryDir: string
-}
-
-export interface RememberResult {
-  skipped: boolean
-  reason?: string
-  memoryFile?: string
-  lessonsCount?: number
-}
-
-const REMEMBER_PROMPT = `Extract key lessons, decisions, bugs found, patterns learned, and warnings from this Claude Code session transcript. Output as concise bullet points. Skip routine operations (file reads, test runs, linting). Focus on:
-- Decisions made and WHY
-- Bugs found and their root causes
-- Approaches that failed and why
-- Architectural patterns or conventions discovered
-- Warnings for future sessions
-
-If nothing noteworthy was learned, respond with just: NONE`
-
-/**
- * Extract lessons from a session transcript and append to a dated memory file.
- * Throws on actual errors (fail loud).
- */
-export async function remember(options: RememberOptions): Promise<RememberResult> {
-  const { transcriptPath, sessionId, memoryDir } = options
-  const startTime = Date.now()
-
-  log(`remember session=${sessionId.slice(0, 8)} transcript=${transcriptPath}`)
-
-  if (!fs.existsSync(transcriptPath)) {
-    log(`transcript not found: ${transcriptPath}`)
-    return { skipped: true, reason: "transcript_not_found" }
-  }
-
-  // Extract last user+assistant messages from JSONL transcript
-  const extractStart = Date.now()
-  const { extractTranscriptMessages } = await import("./scanner")
-  const messages = extractTranscriptMessages(transcriptPath)
-  if (!messages) {
-    log(`no user/assistant messages found in transcript (${Date.now() - extractStart}ms)`)
-    return { skipped: true, reason: "no_messages" }
-  }
-  log(`extracted ${messages.length} chars from transcript (${Date.now() - extractStart}ms)`)
-
-  // Check LLM availability
-  const llm = await loadLlm()
-  if (!llm) {
-    log(`no LLM backend (TRIBE_LLM_DIR) — remember skipped`)
-    return { skipped: true, reason: "no_llm_provider" }
-  }
-  const selection = selectAvailableCheapModels(llm)
-  const model = selection.models[0]
-  if (!model) {
-    if (!selection.failure) {
-      throw new Error("Remember model selection returned no model without an exhaustive failure report")
-    }
-    process.stderr.write(`[recall:remember] ${selection.failure}\n`)
-    return { skipped: true, reason: "no_llm_provider" }
-  }
-
-  // Synthesize lessons
-  const fullPrompt = `${REMEMBER_PROMPT}\n\nSession transcript (last messages):\n${messages}`
-  log(`LLM synthesis: model=${model.modelId} provider=${model.provider} prompt=${fullPrompt.length} chars`)
-  const llmStart = Date.now()
-  const result = await llm.queryModel({ question: fullPrompt, model })
-  const synthesis = result.response.content
-  log(`LLM responded in ${Date.now() - llmStart}ms`)
-
-  if (!synthesis || synthesis.trim().length === 0) {
-    log(`empty synthesis from LLM`)
-    return { skipped: true, reason: "empty_synthesis" }
-  }
-
-  if (/^NONE$/im.test(synthesis.trim())) {
-    log(`LLM says nothing noteworthy (${Date.now() - startTime}ms total)`)
-    return { skipped: true, reason: "nothing_noteworthy" }
-  }
-
-  // Ensure memory dir exists
-  fs.mkdirSync(memoryDir, { recursive: true })
-
-  // Append to dated memory file
-  const now = new Date()
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`
-  const memoryFile = path.join(memoryDir, `${today}.md`)
-  const time = new Date().toTimeString().slice(0, 5)
-  const entry = `\n## Session ${sessionId.slice(0, 8)} (${time})\n\n${synthesis}\n`
-
-  fs.appendFileSync(memoryFile, entry)
-
-  const lessonsCount = (synthesis.match(/^[-*]/gm) || []).length
-  log(`saved ${lessonsCount} lessons (${synthesis.length} chars) to ${memoryFile} (${Date.now() - startTime}ms total)`)
-
-  return {
-    skipped: false,
-    memoryFile,
-    lessonsCount,
-  }
 }

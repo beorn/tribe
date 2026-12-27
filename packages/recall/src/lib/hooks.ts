@@ -7,15 +7,14 @@
  * role. The hook entry point in `packages/daemon/src/lib/hook-dispatch.ts` calls `setSuppressConsole(true)` and
  * installs a JSONL writer. See that file's docstring for the full mitigation.
  *
- * `console.log` is the only sanctioned stdout writer in this file: the pre-compact note, which the model is meant to
- * read, and `--json` answers of the manual command.
+ * `console.log` is the only sanctioned stdout writer in this file, for the pre-compact note, which the model is meant
+ * to read.
  */
 
 import * as path from "path"
 import * as os from "os"
 import * as fs from "fs"
 import { createLogger, drainOutput } from "loggily"
-import { summarizeUnprocessedDays } from "./summarize-daily"
 import { withDaemonCall, resolveSocketPath } from "tribe-wire/client"
 import { mcpJsonContent } from "tribe-wire/cli/mcp-json-content"
 import { readIdentityTokenFromEnvironment } from "tribe-wire/lib/identity-token"
@@ -31,7 +30,6 @@ export { bindVaultDb } from "../history/vault-fts.ts"
 // namespace in the JSONL and attribute lines to the right hook event.
 const sessionStartLog = createLogger("recall:hook:session-start")
 const sessionEndLog = createLogger("recall:hook:session-end")
-const rememberLog = createLogger("recall:hook:remember")
 const preCompactLog = createLogger("recall:hook:pre-compact")
 
 // ============================================================================
@@ -249,85 +247,4 @@ export async function cmdPreCompact(): Promise<void> {
   })
   // oxlint-disable-next-line typescript/return-await -- a failing drain must stay visible
   return drainOutput().then(() => process.exit(0))
-}
-
-// ============================================================================
-// Remember command — manual daily summarization (NOT hook-dispatched)
-// ============================================================================
-
-/**
- * Daily summarization for any unprocessed past days (delegates to
- * `summarizeUnprocessedDays`). Despite the hook-shaped name and the
- * stdin-JSON protocol below, this is NOT dispatched by any Claude Code hook
- * today: `packages/daemon/src/lib/hook-dispatch.ts`'s `dispatchHook()`
- * routes `session-end` to `cmdSessionEnd` only (cheap, detached index
- * refresh) — it never references this function, and its `HookEngine` type
- * doesn't even name it.
- *
- * That's deliberate, not an oversight. `summarizeUnprocessedDays` can
- * perform a real synchronous LLM call, a `git log` spawn, and retro-bead
- * creation whenever a day is unprocessed, with no per-day lock — firing it
- * unconditionally on every SessionEnd would risk blocking the hook and
- * racing duplicate summarize/retro-bead work when multiple sessions end near
- * the same day boundary. Manual-only is the fix: reach this via `recall
- * remember` (hidden CLI subcommand — mirrors the SessionEnd stdin-JSON shape
- * for scripted/manual invocation) or the public `recall summarize` verb;
- * both call the same underlying engine. Full rationale + event flow:
- * /hh/docs/reference/tribe/recall.md § "Automatic injection".
- * Dispatch-table pin: `packages/daemon/src/lib/hook-dispatch.test.ts`.
- */
-export async function cmdRemember(opts: { json?: boolean }): Promise<void> {
-  const startTime = Date.now()
-  try {
-    // Read stdin (required by hook protocol, but we only need session_id for logging)
-    const stdin = await readStdin()
-    let sessionId = "unknown"
-    try {
-      const input = JSON.parse(stdin) as { session_id?: string }
-      sessionId = input.session_id?.slice(0, 8) ?? "unknown"
-    } catch {
-      // Best-effort parse
-    }
-
-    // Summarize any unprocessed past days (not today — still in progress)
-    const results = await summarizeUnprocessedDays({ limit: 3, verbose: false })
-    const elapsed = Date.now() - startTime
-
-    const summarized = results.filter((r) => !r.skipped)
-    const skipped = results.filter((r) => r.skipped)
-    if (results.length === 0) {
-      // An empty result set is the ONE signal that no day was eligible.
-      rememberLog.info?.("no unprocessed days", { elapsed_ms: elapsed, session: sessionId })
-    } else {
-      if (summarized.length > 0) {
-        rememberLog.info?.("summarized", {
-          days_count: summarized.length,
-          days: summarized.map((r) => r.date),
-          elapsed_ms: elapsed,
-          session: sessionId,
-        })
-      }
-      if (skipped.length > 0) {
-        // Name the eligible days and their existing reasons: a skip is work the
-        // day selector chose, never "no unprocessed days" (27702 §5).
-        const detail = skipped.map((r) => `${r.date} (${r.reason ?? "skipped"})`).join(", ")
-        rememberLog.info?.(`skipped ${skipped.length} eligible day(s): ${detail}`, {
-          elapsed_ms: elapsed,
-          session: sessionId,
-        })
-      }
-    }
-
-    if (opts.json) {
-      // --json CLI mode: print structured output on stdout for the user.
-      // Not invoked from the hook protocol path; safe to use console.log.
-      console.log(JSON.stringify(results, null, 2))
-    }
-  } catch (e) {
-    const elapsed = Date.now() - startTime
-    rememberLog.error?.(e instanceof Error ? e : new Error(String(e)), "FATAL: unhandled error", {
-      elapsed_ms: elapsed,
-    })
-    process.exit(1)
-  }
 }

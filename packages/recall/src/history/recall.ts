@@ -4,7 +4,7 @@
  * Search + synthesize Claude Code session history.
  * Split into:
  *   - search.ts: FTS5 search logic, query building, result scoring
- *   - synthesize.ts: LLM synthesis, model racing, lesson extraction
+ *   - synthesize.ts: LLM synthesis, model racing
  *   - scanner.ts: Session file scanning, diagnostics
  */
 
@@ -31,19 +31,16 @@ export {
   type SynthesisDiagnostics,
 } from "./recall-shared.ts"
 
-// synthesize.ts — LLM synthesis, model racing, lesson extraction
+// synthesize.ts — LLM synthesis, model racing
 export {
   SYNTHESIS_PROMPT,
   raceLlmModels,
   synthesizeResults,
   formatResultsForLlm,
-  remember,
   type LlmRaceModelResult,
   type LlmRaceResult,
   type SynthesisResult,
-  type RememberOptions,
-  type RememberResult,
 } from "./synthesize.ts"
 
 // scanner.ts — session file scanning, diagnostics
-export { extractTranscriptMessages, reviewMemorySystem, type ReviewResult } from "./scanner.ts"
+export { reviewMemorySystem, type ReviewResult } from "./scanner.ts"

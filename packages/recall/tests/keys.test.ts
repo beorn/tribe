@@ -5,7 +5,7 @@
  *           as it was, and the agent that had searched kept it in its own record.
  * @level    l2 — the real command in its own process, a temp home, temp indexes on disk, a temp git repository. Every
  *           key is made up, and put together only while the test runs.
- * @consumer every `recall` search, index run, export, summary and session brief.
+ * @consumer every `recall` search, index run, export and session brief.
  * @reach    fs-walk <fixture-only: lists only this test's mkdtempSync folder>
  * @testonly none
  */
@@ -30,10 +30,8 @@ import {
   upsertContent,
   upsertSession,
 } from "../src/history/db.ts"
-import { extractTranscriptMessages } from "../src/history/scanner.ts"
 import { searchLiveSession } from "../src/history/search.ts"
 import { openPromises } from "../src/lib/compact-note.ts"
-import { scanSessionTranscript } from "../src/lib/extract.ts"
 import { hideKeys } from "../src/lib/keys.ts"
 import { loadLlm } from "../src/lib/llm-backend.ts"
 import { getCurrentSessionContextWithDiagnostics } from "../src/lib/session-context.ts"
@@ -371,14 +369,6 @@ describe("a text that is cut shows no half of a key", () => {
     return context?.recentMessages ?? ""
   }
   const cuts: Record<string, (key: string) => string | null | undefined> = {
-    "the end of a conversation": (key) => extractTranscriptMessages(claude(`${key}${words(11_980)}`)),
-    "a daily summary": (key) => {
-      const at = file(".claude/projects/-p/a.jsonl", lines(tool("Bash", { command: `${words(100)}${key}` })))
-      const db = openIndex()
-      upsertSession(db, "a", "/p", at, 1, 1, 1)
-      db.close()
-      return scanSessionTranscript("a")?.content
-    },
     "the brief of a Claude session": (key) => {
       claude(`${words(1075)}${key}${words(100)}`)
       return brief()
@@ -411,30 +401,6 @@ describe("a text that is cut shows no half of a key", () => {
 
     expect([text.includes("word word"), shows(text, made(name))]).toEqual([true, false])
   })
-
-  test.each([
-    ["the notes", "MEMORY.md", 5_000],
-    [
-      "an older summary",
-      `session-summaries/${createHash("sha256").update(SESSION).digest("hex").slice(0, 32)}.md`,
-      40_000,
-    ],
-  ])("the day's summary, with %s cut inside a long token", async (_what, name, length) => {
-    const part = made("part", "", 80)
-    file(`.claude/projects/-p/memory/${name}`, `before it eyJ${part}.eyJ${part.repeat(length / 80)}.${part}`)
-    const at = file(`.claude/projects/-p/${SESSION}.jsonl`, lines(user(words(6_000))))
-    const now = new Date()
-    const day = now.toLocaleDateString("sv")
-    const db = openIndex()
-    upsertSession(db, SESSION, "/p", at, 1, now.getTime(), 1)
-    db.close()
-    useEcho()
-
-    const { stderr } = await runRecallCli(["summarize", day], { ...process.env, CLAUDE_PROJECT_DIR: "/p" })
-
-    const summary = readFileSync(join(root, `.claude/projects/-p/memory/sessions/${day}.md`), "utf8")
-    expect([summary.includes("before it"), shows(summary, part)], stderr).toEqual([true, false])
-  })
 })
 
 /** Stands in for the model: it answers with what it was asked. */
@@ -447,7 +413,7 @@ const useEcho = (): void => {
      export const getCheapModels = () => [{ provider: "p", modelId: "m" }]
      export const selectModels = ({ candidates }) => ({ selected: candidates, excluded: [] })
      export {
-       none as getModel, none as getCheapModel, none as resolveResponseCost, none as aggregateCosts, none as averageCost,
+       none as getModel, none as resolveResponseCost, none as aggregateCosts, none as averageCost,
        none as formatCostColumns, none as serializeCost, none as deserializeCost, none as isProviderAvailable,
        none as createProviderObservationStore, none as readProviderAvailability, none as describeDispatchFailure,
      }`,

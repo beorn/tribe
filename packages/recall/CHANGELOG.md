@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 (2026-12-26)
+
+### Removed — the daily and weekly summaries
+
+- `recall summarize`, `weekly`, `show` and `remember` are gone. The four words are plain search words now: `recall summarize` searches for "summarize". Summaries already written stay on disk; recall writes no new ones.
+- With them go `tribe-recall/lib/summarize-session` and, from the package's main export, `remember`, `RememberOptions`, `RememberResult` and `extractTranscriptMessages`.
+- `recall status` no longer reports on daily notes; `hookConfig` in its JSON loses `rememberHookConfigured`.
+- `tribe-recall/lib/llm-backend` loses `resolveAvailableCheapModel`, `CheapModelResolution`, `CheapModelSelectionOrder` and the `order` option of `selectAvailableCheapModels`, which now always takes the registry's order. A backend no longer has to export `getCheapModel`.
+
 ## 0.3.0 (2026-12-26)
 
 ### Removed — the automatic search before each prompt
