@@ -1410,7 +1410,7 @@ describe("registerSendCommands", () => {
       })
       const runSend = (extraArgs: string[] = []) =>
         new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveProc) => {
-          const child = spawn(BUN_BIN, [CLI, "send", "@agent/7", "still", "reachable", ...extraArgs], {
+          const child = spawn(BUN_BIN, [CLI, "send", "ci-reports", "still", "reachable", ...extraArgs], {
             env: {
               ...process.env,
               TRIBE_SOCKET: socketPath,
@@ -1430,12 +1430,13 @@ describe("registerSendCommands", () => {
       expect(refused).toMatchObject({ code: 1, stdout: "" })
       expect(refused.stderr).toContain("launch-id-with-no-stored-session")
       expect(refused.stderr).toMatch(/not sending/i)
+      expect(refused.stderr).toMatch(/mailbox.*managed session.*without --anonymous/i)
       expect(calls.some((c) => c.method === "tribe.send")).toBe(false)
 
       calls.length = 0
       const anonymous = await runSend(["--anonymous"])
       expect(anonymous).toMatchObject({ code: 0 })
-      expect(anonymous.stdout).toContain("Sent message to @agent/7")
+      expect(anonymous.stdout).toContain("Sent message to ci-reports")
       // Explicit anonymity must not fall back to the env name (21717
       // anti-spoof) or perform a launch lookup whose result is irrelevant.
       expect(calls.some((c) => c.method === "register")).toBe(false)
@@ -2118,6 +2119,7 @@ describe("reply and taking convenience commands (25028)", () => {
     }>
     sendAppliedDue?: { request_id: string; previous_expires_at: number | null; expires_at: number }
     sendError?: string
+    sendRpcError?: { code: number; message: string; data: { reason: string; what: string } }
     pendingByOwner?: Record<
       string,
       { rows: NonNullable<MockDaemonOptions["pendingRows"]>; error?: string; rpcError?: string }
@@ -2257,6 +2259,10 @@ describe("reply and taking convenience commands (25028)", () => {
           } else if (request.method === "cli_log") {
             result = { messages: [] }
           } else if (request.method === "tribe.send") {
+            if (opts.sendRpcError) {
+              socket.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, error: opts.sendRpcError }) + "\n")
+              continue
+            }
             sent.push(request.params ?? {})
             const reply = request.params?.reply as string | undefined
             result =
@@ -2711,6 +2717,25 @@ describe("reply and taking convenience commands (25028)", () => {
     expect(pending.code).toBe(0)
     const listed = JSON.parse(pending.stdout) as { pending: Array<{ expires_at?: string }> }
     expect(listed.pending[0]?.expires_at).toBe(expiresAtIso)
+  })
+
+  test.each([false, true])("anonymous seat refusal explains the next step without a stack (json %s)", async (json) => {
+    const result = await runMockDaemon(
+      ["send", "@alice", "done", "--anonymous", "--summary", "done", ...(json ? ["--json"] : [])],
+      {
+        sendRpcError: {
+          code: -32003,
+          message: "Send refused",
+          data: { reason: "unidentified-socket-send-refused", what: "sending notify to the seat @alice" },
+        },
+      },
+    )
+    expect(result.code).toBe(1)
+    expect(result.stderr).toMatch(/mailbox.*managed session.*without --anonymous/i)
+    expect(result.stderr).not.toMatch(/\n\s*at |\d+ \| /)
+    expect(result.stderr).toContain("sending notify to the seat @alice")
+    if (json) expect(JSON.parse(result.stdout)).toEqual({ error: result.stderr.split("\n")[0] })
+    else expect(result.stdout).toBe("")
   })
 
   // @failure send-json-empty-on-anonymous-refusal: --anonymous + tracked type + --json exits 2 with empty stdout

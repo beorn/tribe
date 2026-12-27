@@ -403,6 +403,9 @@ function rejectUnstructuredMessageIntent(input: SendPayloadInput): void {
   process.exit(2)
 }
 
+const SEND_IDENTITY_HINT =
+  "Use --anonymous only for a notification or verdict to one mailbox such as ci-reports. To contact a seat, send from a managed session without --anonymous."
+
 async function resolveSendCaller(reply?: string, anonymous = false): Promise<SendCaller | null> {
   if (anonymous) return null
   let launchId: string | null
@@ -454,7 +457,7 @@ async function resolveSendCaller(reply?: string, anonymous = false): Promise<Sen
     console.error(
       reply
         ? "A tracked reply must be sent by the ball's owner. Inspect with: tribe pending --owner <owner>"
-        : "Restore the managed seat identity, or pass --anonymous for an intentionally unattributed untracked message.",
+        : SEND_IDENTITY_HINT,
     )
     process.exit(1)
   }
@@ -467,9 +470,7 @@ async function resolveSendCaller(reply?: string, anonymous = false): Promise<Sen
   // a running seat is never stolen by a one-shot).
   if (!reply) {
     console.error("tribe.send: delivery refused - no daemon-validated launch identity is available; not sending.")
-    console.error(
-      "Send from a managed Tribe seat, or pass --anonymous for an intentionally unattributed untracked message.",
-    )
+    console.error(SEND_IDENTITY_HINT)
     process.exit(1)
   }
   const owner = replyOwnerFromEnv()
@@ -941,6 +942,13 @@ async function reportSendTimeout(input: SendPayloadInput, messageId: string, tim
   process.exit(1)
 }
 
+async function failSend(input: SendPayloadInput, code: 1 | 2, error: string, detail?: string): Promise<never> {
+  console.error(error)
+  if (typeof detail === "string" && detail.length > 0) console.error(`  detail: ${detail}`)
+  if (input.json) await writeJsonStdout({ error })
+  process.exit(code)
+}
+
 async function cmdSend(input: SendPayloadInput): Promise<void> {
   rejectUnstructuredMessageIntent(input)
   const oversized = oversizedMessageError(input.message)
@@ -958,9 +966,7 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
   if (input.anonymous && anonymousWouldTrack) {
     const error =
       "tribe.send: invalid options - --anonymous is limited to untracked messages; it cannot be combined with reply/request tracking or request, query, or assign types."
-    console.error(error)
-    if (input.json) await writeJsonStdout({ error })
-    process.exit(2)
+    return failSend(input, 2, error)
   }
   const caller = await resolveSendCaller(input.reply, input.anonymous)
   // A new request may mint its own correlation id; it need not exist yet.
@@ -1002,6 +1008,10 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
       !input.anonymous,
     )
   } catch (error) {
+    const data = (error as { data?: { reason?: unknown; what?: string } } | null)?.data
+    if (input.anonymous && data?.reason === "unidentified-socket-send-refused") {
+      return failSend(input, 1, `Nothing sent. ${SEND_IDENTITY_HINT}`, data.what)
+    }
     if (!isDaemonCallTimeoutError(error)) throw error
     if (sendMessageId === undefined) {
       const seconds = `${Number((error.timeoutMs / 1000).toFixed(1))} s`
@@ -1047,12 +1057,7 @@ async function cmdSend(input: SendPayloadInput): Promise<void> {
     not_delivered?: Array<{ recipient: string; reason: string }>
   }
   if (typeof result.error === "string" && result.error.length > 0) {
-    console.error(result.error)
-    if (typeof result.detail === "string" && result.detail.length > 0) {
-      console.error(`  detail: ${result.detail}`)
-    }
-    if (input.json) await writeJsonStdout({ error: result.error })
-    process.exit(1)
+    return failSend(input, 1, result.error, result.detail)
   }
   if (caller) reportBallReference(caller.name, input, result)
   if (result.delivery?.state === "bounced") {
