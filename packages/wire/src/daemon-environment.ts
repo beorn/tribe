@@ -20,6 +20,8 @@ import {
 
 export { HAB_SESSION_HABITAT_ROOT_ENV }
 
+export const TRIBE_BUN_FLAGS = ["--no-env-file", "--config=/dev/null"] as const
+
 /**
  * Variables that prove hab launched this process, WITHOUT proving it is
  * hab-managed. `sanitizeStandaloneDaemonEnvironment` deliberately strips the

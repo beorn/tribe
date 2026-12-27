@@ -11,7 +11,7 @@
  * @reach fs-walk <fixture-only: snapshot the temporary CLI configuration tree>
  *
  * The canonical hook-paths in fixtures look like:
- *   `/bun /tmp/tribe/packages/daemon/src/daemon.ts hook <event>`
+ *   `/bun --no-env-file --config=/dev/null /tmp/tribe/packages/daemon/src/daemon.ts hook <event>`
  */
 
 import { describe, test, expect, beforeEach, afterEach } from "vitest"
@@ -222,12 +222,13 @@ describe("planInstall", () => {
     const hooks = plan.nextSettings.hooks as Record<string, Array<{ hooks: Array<{ command: string }> }>>
     for (const { claudeName, tribeArg } of TRIBE_HOOK_EVENTS) {
       expect(hooks[claudeName]).toBeDefined()
-      expect(hooks[claudeName]![0]!.hooks[0]!.command).toContain(`hook ${tribeArg}`)
+      expect(hooks[claudeName]![0]!.hooks[0]!.command).toBe(
+        `${env.bunPath} --no-env-file --config=/dev/null ${env.tribeCliPath} hook ${tribeArg}`,
+      )
     }
   })
 
-  test("is a no-op when already installed with same paths", () => {
-    // Seed settings.json with the canonical install
+  test("refreshes hooks with the same paths once, then leaves them unchanged", () => {
     writeJson(env.claudeSettingsPath, {
       hooks: Object.fromEntries(
         TRIBE_HOOK_EVENTS.map(({ claudeName, tribeArg }) => [
@@ -242,9 +243,9 @@ describe("planInstall", () => {
       ),
     })
     const plan = planInstall(env)
-    for (const h of plan.hooks) {
-      expect(h.action).toBe("unchanged")
-    }
+    expect(plan.hooks.map((h) => h.action)).toEqual(TRIBE_HOOK_EVENTS.map(() => "update"))
+    applyInstall(plan)
+    expect(planInstall(env).hooks.map((h) => h.action)).toEqual(TRIBE_HOOK_EVENTS.map(() => "unchanged"))
   })
 
   test("updates in place when tribe hook path has changed", () => {

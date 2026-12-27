@@ -16,6 +16,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { readDaemonCodeView } from "tribe-wire/lib/code-identity"
 import { parseTribeArgs } from "tribe-wire/lib/config-light"
+import { TRIBE_BUN_FLAGS } from "tribe-wire/lib/daemon-environment"
 import { resolveSocketPath } from "tribe-wire/lib/socket"
 import { isTribeNameShape } from "tribe-wire/lib/persona-name"
 import {
@@ -312,7 +313,8 @@ async function superviseAdapter(): Promise<void> {
       "inherit",
       "ipc",
     ]
-    active = spawn(process.execPath, [adapterEntryForRoot(codeRoot), ...process.argv.slice(2)], {
+    const args = [...TRIBE_BUN_FLAGS, adapterEntryForRoot(codeRoot), ...process.argv.slice(2)]
+    active = spawn(process.execPath, args, {
       stdio,
       env: {
         ...buildPluginAdapterEnvironment(

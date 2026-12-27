@@ -18,6 +18,7 @@
 import { isAbsolute, join } from "node:path"
 import { existsSync } from "node:fs"
 import { createLogger } from "loggily"
+import { TRIBE_BUN_FLAGS } from "tribe-wire/lib/daemon-environment"
 import { randomUUID } from "node:crypto"
 import {
   runBoundedProcessCommand,
@@ -426,7 +427,7 @@ async function verifierChild(
   let result: BoundedProcessCommandResult
   try {
     result = await runBoundedProcessCommand(
-      [process.execPath, runner, "--module", path],
+      [process.execPath, ...TRIBE_BUN_FLAGS, runner, "--module", path],
       {
         timeoutMs: CHILD_TIMEOUT_MS,
         killGraceMs: CHILD_KILL_GRACE_MS,

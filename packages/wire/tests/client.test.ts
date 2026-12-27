@@ -10,6 +10,7 @@ import {
   connectToDaemon,
   type ConnectToDaemonOpts,
   type DaemonClient,
+  spawnStandaloneDaemonSupervisor,
   waitForSocketAlive,
 } from "../src/client.ts"
 import { createLineParser } from "../src/parser.ts"
@@ -1262,6 +1263,25 @@ describe("connectOrStart (never destroys a live daemon's socket)", () => {
 
   afterEach(() => {
     rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  it("sets Bun options on the standalone supervisor and each daemon start", async () => {
+    const script = join(tmpDir, "daemon.ts")
+    const starts = join(tmpDir, "starts")
+    writeFileSync(
+      script,
+      `import { appendFileSync, existsSync } from "node:fs"
+       const log = ${JSON.stringify(starts)}
+       const first = !existsSync(log)
+       appendFileSync(log, JSON.stringify(process.execArgv) + "\\n")
+       if (first) process.exit(Number(process.env.TRIBE_DAEMON_RELOAD_EXIT_CODE))`,
+    )
+    const owner = spawnStandaloneDaemonSupervisor({ socketPath: join(tmpDir, "d.sock"), daemonScript: script })
+    const code = await new Promise((resolve, reject) => owner.once("error", reject).once("exit", resolve))
+    expect(code).toBe(0)
+    const flags = ["--no-env-file", "--config=/dev/null"]
+    expect(owner.spawnargs.slice(1, 3)).toEqual(flags)
+    expect(readFileSync(starts, "utf8").trim().split("\n")).toEqual([JSON.stringify(flags), JSON.stringify(flags)])
   })
 
   it("retries a transiently-refused LIVE daemon and leaves its socket intact", async () => {

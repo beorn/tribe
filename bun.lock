@@ -60,7 +60,7 @@
     },
     "packages/wire": {
       "name": "tribe-wire",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "bin": {
         "tribe-wire": "./dist/cli.mjs",
       },
@@ -80,7 +80,7 @@
     },
     "plugins/claude": {
       "name": "tribe-claude-plugin",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dependencies": {
         "@bearly/durable-file": "0.2.0",
         "@bearly/pacing": "0.2.0",

@@ -1,6 +1,6 @@
 {
   "name": "tribe-claude-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Claude Code Tribe plugin — MCP registration + host-managed daemon lifecycle (installed as tribe@tribe from this repo's marketplace)",
   "license": "MIT",

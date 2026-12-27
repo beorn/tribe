@@ -36,6 +36,7 @@ import { dirname } from "node:path"
 import { constants as osConstants } from "node:os"
 import {
   sanitizeStandaloneDaemonEnvironment,
+  TRIBE_BUN_FLAGS,
   TRIBE_DAEMON_RELOAD_EXIT_CODE_ENV,
   TRIBE_DAEMON_SUPERVISOR_PID_ENV,
   TRIBE_OPERATOR_CAPABILITY_ENV,
@@ -173,7 +174,7 @@ function spawnGeneration(command: string[], capability: string | null): ChildPro
   env[STANDALONE_SUPERVISOR_PID_ENV] = String(process.pid)
   env[STANDALONE_RELOAD_EXIT_CODE_ENV] = String(STANDALONE_RELOAD_EXIT_CODE)
   if (capability) env[TRIBE_OPERATOR_CAPABILITY_FD_ENV] = "3"
-  const child = spawn(process.execPath, command, {
+  const child = spawn(process.execPath, [...TRIBE_BUN_FLAGS, ...command], {
     detached: false,
     env,
     // stderr is piped, never ignored: it carries the daemon's startup refusal,

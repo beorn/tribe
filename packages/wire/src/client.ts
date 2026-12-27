@@ -29,7 +29,7 @@ import {
   socketOwnerForBinder,
 } from "./lib/spawn-pin-gate.ts"
 import { isNotification, isResponse, makeNotification, makeRequest, type JsonRpcRequest } from "./rpc.ts"
-import { sanitizeStandaloneDaemonEnvironment } from "./daemon-environment.ts"
+import { sanitizeStandaloneDaemonEnvironment, TRIBE_BUN_FLAGS } from "./daemon-environment.ts"
 import { createTimers } from "./timers.ts"
 import { readIoReadBytes, readPeerPid, sampleConnectedDaemon, type StallSample } from "./stall-sample.ts"
 
@@ -649,6 +649,7 @@ export function spawnStandaloneDaemonSupervisor(opts: StandaloneDaemonSupervisor
   delete env.TRIBE_OPERATOR_CAPABILITY
   if (capability) env[OPERATOR_CAPABILITY_FD_ENV] = "3"
   const supervisorArgs = [
+    ...TRIBE_BUN_FLAGS,
     resolveWireCliScript(),
     "__standalone-supervisor",
     ...(opts.waitForPid === undefined ? [] : ["--wait-for-pid", String(opts.waitForPid)]),

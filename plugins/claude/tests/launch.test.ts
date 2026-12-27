@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest"
 
 const PLUGIN_ROOT = resolve(import.meta.dirname, "..")
 const LAUNCH = join(PLUGIN_ROOT, "launch.sh")
+const SERVER_COMMAND = `--no-env-file --config=/dev/null ${join(PLUGIN_ROOT, "server.ts")}`
 
 let dir: string
 let log: string
@@ -70,7 +71,7 @@ describe("plugin launch", () => {
     expect(result.status, result.stderr).toBe(0)
     const calls = readFileSync(log, "utf8").trim().split("\n")
     expect(calls.some((call) => call.startsWith("install"))).toBe(false)
-    expect(calls.at(-1)).toBe(join(PLUGIN_ROOT, "server.ts"))
+    expect(calls.at(-1)).toBe(SERVER_COMMAND)
   })
 
   test("a checkout whose imports do not resolve installs, says so, then starts", () => {
@@ -78,14 +79,14 @@ describe("plugin launch", () => {
     expect(result.status, result.stderr).toBe(0)
     expect(result.stderr).toContain("dependencies do not resolve")
     const calls = readFileSync(log, "utf8").trim().split("\n")
-    expect(calls.map((call) => call.split(" ")[0])).toEqual(["-e", "install", join(PLUGIN_ROOT, "server.ts")])
+    expect(calls).toEqual([expect.stringMatching(/^-e /), "install --no-summary", SERVER_COMMAND])
   })
 
   /** @failure launch.sh changed into the plugin root before exec, so every seat's adapter registered the plugin root as its project. */
   test("the server starts in the caller's directory, not the plugin root", () => {
     const result = launch(fakeBun(1, 0))
     expect(result.status, result.stderr).toBe(0)
-    expect(callDirectories().at(-1)).toEqual([join(PLUGIN_ROOT, "server.ts"), realpathSync(dir)])
+    expect(callDirectories().at(-1)).toEqual(["--no-env-file", realpathSync(dir)])
   })
 
   /**

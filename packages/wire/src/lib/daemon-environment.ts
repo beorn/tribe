@@ -1,2 +1,1 @@
-/** The daemon's ambient environment list, exposed as a single leaf for fixtures. */
-export { tribeAmbientEnvironmentNames } from "../daemon-environment.ts"
+export { TRIBE_BUN_FLAGS, tribeAmbientEnvironmentNames } from "../daemon-environment.ts"

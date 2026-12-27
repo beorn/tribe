@@ -180,10 +180,12 @@ describe("loadIdentityVerifier", () => {
     })
   })
 
-  it("loads a module that speaks interface 1 and passes its verdicts through", async () => {
+  it("starts the interface 1 verifier with explicit Bun options and passes its verdicts through", async () => {
     const path = moduleAt(
       "good.ts",
-      `export const IDENTITY_VERIFIER_INTERFACE = 1
+      `import { deepStrictEqual } from "node:assert"
+       deepStrictEqual(process.execArgv, ["--no-env-file", "--config=/dev/null"])
+       export const IDENTITY_VERIFIER_INTERFACE = 1
        export async function verifyIdentity(token) {
          return token === "t" ? { result: "verified", actor: "@dev/7", sid: "s1" } : { result: "absent" }
        }`,

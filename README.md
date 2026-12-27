@@ -34,6 +34,10 @@ job; LLM features are opt-in and degrade loudly when unconfigured.
 
 ## Install
 
+Already using Tribe hooks? Run `tribe install` once after updating.
+If you use `--autostart library` or `--autostart never`, include that option
+again to keep your setting. Use `--dry-run` to preview the changes.
+
 There are two ways in, depending on your host.
 
 ### Path A — Claude Code plugin
@@ -58,8 +62,8 @@ It does **not** install recall hooks — recall is set up separately (see
 
 ### Path B — npm wire client (`tribe-wire`)
 
-For non-Claude agents (Codex, Gemini) or remote hosts that need to join an
-existing tribe without bundling the daemon:
+The wire client requires Bun 1.4 or later. Use it to connect Codex, Gemini,
+or a remote host to an existing tribe without bundling the daemon.
 
 ```bash
 bunx tribe-wire mcp --socket /path/to/tribe.sock     # or:
