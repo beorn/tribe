@@ -2859,38 +2859,8 @@ export function createStatements(db: Database) {
 			GROUP BY p.request_id, p.sender, p.message_id
 		`),
 
-    /** Incident insert: the typed discriminator, not the request-id spelling,
-     *  owns emitter-only settlement. Reassertion promotes a legacy row after
-     *  migration and removes its request deadline; on a row that is already an
-     *  incident it keeps `expires_at`, the quiet-until its owner's TAKING receipt
-     *  set (31092, @cto 618f9d5a), so a monitor tick never wipes the owner's
-     *  promise. `opened_at` is DELIBERATELY
-     *  preserved across reassertion — it is the demand instant the rung-5
-     *  escalation fold measures standing duration against (@hab/core
-     *  wait-watch.ts: "the daemon upserts never touch it"); resetting it on
-     *  every tick would make every incident look freshly opened forever and
-     *  escalation could never fire.
-     *
-     *  `message_id` is NOT preserved (@hh/pm/@i/5-no-wedged-agents/22964,
-     *  2026-08-19 — was previously frozen alongside opened_at, undocumented
-     *  and untested): it is repointed at the reasserting tick's own message
-     *  on every upsert, so a reader's displayed content (counts, ages,
-     *  example refs) reflects THIS tick rather than whichever tick first
-     *  opened the ball. Measured before this fix: a re-evaluating watcher
-     *  could tick correctly for days while `tribe pending` still showed text
-     *  frozen at first-open — one incident named a specific ball as still
-     *  waiting five minutes after that exact ball had been closed, with its
-     *  age frozen at the ball's original two-day-old open time. */
-    /** Ball-tracker close: deletes pending_request rows for a given (request_id, recipient).
-     *  In single-recipient and multi-target cases this matches one row; in broadcast cases
-     *  with fanout='first' it deletes all rows for the request when ANY recipient replies. */
     closePendingRequest: db.prepare(`
 		DELETE FROM pending_request WHERE request_id = $request_id AND recipient = $recipient
-	`),
-
-    /** Ball-tracker close-all: for fanout='first' on broadcast, deletes ALL rows on first reply. */
-    closePendingRequestAll: db.prepare(`
-		DELETE FROM pending_request WHERE request_id = $request_id
 	`),
 
     /** Daemon-owned expiry-observation input. Deadline passage changes the
@@ -3088,11 +3058,25 @@ export function createStatements(db: Database) {
 		LIMIT 1
 	`),
 
+    sameListRequest: db.prepare(`
+		WITH deliveries AS (
+			SELECT id, recipient, type, content, bead_id, ref FROM messages
+			WHERE id IN ($message, $copy) AND kind = 'direct' AND sender = $sender AND request = $request_id
+			UNION ALL
+			SELECT id, recipient, type, content, bead_id, ref FROM messages_archive
+			WHERE id IN ($message, $copy) AND kind = 'direct' AND sender = $sender AND request = $request_id
+		)
+		SELECT 1 FROM deliveries a JOIN deliveries b ON a.type = b.type AND a.content = b.content
+			AND a.bead_id IS b.bead_id AND a.ref IS b.ref
+		WHERE a.id = $message AND b.id = $copy AND a.recipient <> b.recipient
+	`),
+
     /** Full evidence for every owner of a semantic request before a shared
      *  non-reply settlement such as incident clear. */
     selectPendingSettlementsForRequest: db.prepare(`
 		SELECT p.request_id, p.recipient, p.sender, p.opened_at, p.expires_at, p.message_id, p.fanout,
 			p.request_kind,
+			COALESCE(m.recipient, a.recipient, p.recipient) AS addressed,
 			COALESCE(m.summary, a.summary) AS summary
 		FROM pending_request p
 		LEFT JOIN messages m ON m.id = p.message_id

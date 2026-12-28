@@ -499,6 +499,7 @@ export function deriveReplyHint(opts: { kind: MessageKind; recipient: string; se
 
 type PendingReplyRow = {
   request_id: string
+  message_id: string
   fanout: string
   expires_at: number | null
   sender: string
@@ -548,6 +549,27 @@ function resolveReplyState(
   return { pendingReply, canonicalReplyId, correlatedReply, tracker }
 }
 
+export function firstAnswerRows(
+  ctx: TribeContext,
+  request: Pick<PendingSettlementRow, "request_id" | "sender" | "message_id">,
+) {
+  const rows = ctx.stmts.selectPendingSettlementsForRequest.all({
+    $request_id: request.request_id,
+  }) as PendingSettlementRow[]
+  return rows.filter(
+    (row) =>
+      row.sender === request.sender &&
+      row.fanout === "first" &&
+      (row.message_id === request.message_id ||
+        ctx.stmts.sameListRequest.get({
+          $request_id: request.request_id,
+          $sender: request.sender,
+          $message: request.message_id,
+          $copy: row.message_id,
+        }) != null),
+  )
+}
+
 function settleDirectReply(
   ctx: TribeContext,
   canonicalReplyId: string,
@@ -556,9 +578,7 @@ function settleDirectReply(
   ts: number,
 ): { request_id: string; closed: number } {
   if (pendingReply?.fanout === "first") {
-    const rows = ctx.stmts.selectPendingSettlementsForRequest.all({
-      $request_id: canonicalReplyId,
-    }) as PendingSettlementRow[]
+    const rows = firstAnswerRows(ctx, pendingReply)
     return {
       request_id: canonicalReplyId,
       closed: settlePendingRows(ctx, rows, "answered", sender, ts),
@@ -691,11 +711,7 @@ export function sendMessage(
   // Daemon session broadcasts are journal events; explicit
   // events remain events, and all other calls keep their normal transport kind.
   const daemonLogBroadcast =
-    sender === "daemon" &&
-    senderRole === "daemon" &&
-    recipient === "*" &&
-    kind === "broadcast" &&
-    type === "session"
+    sender === "daemon" && senderRole === "daemon" && recipient === "*" && kind === "broadcast" && type === "session"
   const resolvedKind: MessageKind =
     kind === "event" || daemonLogBroadcast ? "event" : recipient === "*" ? "broadcast" : kind
   // Direct messages default to channel fanout. Events are journal-only and

@@ -285,6 +285,51 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     return (sent.request_id ?? sent.id) as string
   }
 
+  it("keeps a pending request bound to its original send", () => {
+    const request = opened(dev4, "@dev/2", "request")
+    for (const from of [dev14, dev4]) {
+      const result = send(from, { to: "@dev/14", type: "request", request, message: "another task" })
+      expect(result.error).toContain("request")
+    }
+    expect(db.query("SELECT recipient FROM messages WHERE request = ?").all(request)).toEqual([{ recipient: "@dev/2" }])
+    const reminder = { to: "@dev/2", type: "request", request, message: "reminder" }
+    expect(send(dev4, reminder).error).toBeUndefined()
+    const redirected = handleToolCall(dev4, "tribe.send", reminder, {
+      ...allLive(),
+      resolveDelivery: () => ({ status: "accepted", state: "bounced", to: "@dev/14", reason: "offline" }),
+    })
+    expect(parseToolJson(redirected).error).toContain("request")
+    expect(db.query("SELECT message_id FROM pending_request WHERE request_id = ?").all(request)).toEqual([
+      { message_id: request },
+    ])
+  })
+
+  it.each(["close", "reply"])("%s settles just the deliveries of one first-answer request", (action) => {
+    const sent = send(dev4, { to: ["@dev/2", "@dev/14"], type: "request", fanout: "first", message: "one answer" })
+    const request = sent.request_id as string
+    db.run(
+      `INSERT INTO messages_archive (seq, archived_at, id, kind, type, sender, recipient, content, ts, request, bead_id, ref) VALUES
+       (7, 2, 'another-message', 'direct', 'request', '@dev/4', '@another', 'different task', 1, ?, NULL, NULL),
+       (8, 2, 'another-issue', 'direct', 'request', '@dev/4', '@issue', 'one answer', 1, ?, '123', NULL),
+       (9, 2, 'another-ref', 'direct', 'request', '@dev/4', '@ref', 'one answer', 1, ?, NULL, 'prior')`,
+      [request, request, request],
+    )
+    db.run(
+      `INSERT INTO pending_request (request_id, recipient, sender, opened_at, message_id, fanout)
+       SELECT request, recipient, sender, ts, id, 'first' FROM messages_archive WHERE request = ?
+       UNION ALL SELECT ?, '@other', '@separate', 1, 'other-message', 'first'`,
+      [request, request],
+    )
+    const result =
+      action === "close"
+        ? parseToolJson(handleToolCall(dev2, "tribe.pending", { close: request }, allLive()))
+        : send(dev2, { to: "@dev/4", message: "done", type: "response", reply: request }).tracker
+    expect(result).toMatchObject({ closed: 2 })
+    expect(
+      db.query("SELECT recipient FROM pending_request WHERE request_id = ? ORDER BY recipient").all(request),
+    ).toEqual([{ recipient: "@another" }, { recipient: "@issue" }, { recipient: "@other" }, { recipient: "@ref" }])
+  })
+
   it("refuses a response whose --ref names the sender's own open ball, stores nothing, and names --reply", () => {
     const ball = opened(dev4, "@dev/2", "request")
     const refused = send(dev2, { to: "@dev/4", message: "done", type: "response", ref: ball })

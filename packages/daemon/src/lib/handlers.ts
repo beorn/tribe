@@ -41,6 +41,7 @@ import {
   ballDeadline,
   defaultBallTtlMs,
   MAX_BALL_TTL_MS,
+  firstAnswerRows,
   settlePendingRows,
   settlementCauseVerb,
   pendingCloseCause,
@@ -1393,7 +1394,26 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts, targets: 
   const transport = ownerTransportObservationProjector(ctx, opts, observedAt, true)
   const resolveRecipient = (recipient: string, tracked: boolean): DirectDeliveryResolution =>
     resolveDirectDelivery(recipient, transport, opts.resolveDelivery, tracked, delivery)
-  if (Array.isArray(recipients) || (Array.isArray(a.to) && recipients !== "*")) {
+  const list = Array.isArray(recipients) || (Array.isArray(a.to) && recipients !== "*")
+  const direct = !list && recipients !== "*" ? resolveRecipient(recipients, willTrack) : undefined
+  const namedRequest = !list && trackWithMessageId ? classification.messageId : (requestId ?? classification.messageId)
+  if (willTrack && namedRequest) {
+    const owner = direct?.status === "accepted" && direct.state === "bounced" ? direct.to : recipients
+    const pending = ctx.stmts.selectPendingSettlementsForRequest.all({
+      $request_id: namedRequest,
+    }) as (PendingSettlementRow & { addressed: string })[]
+    for (const row of pending) {
+      const retry =
+        list && classification.messageId
+          ? recipientListMessageId(classification.messageId, row.addressed)
+          : classification.messageId
+      const reminder = direct?.status === "accepted" && requestId !== null && row.recipient === owner
+      if (row.sender !== sender || (row.message_id !== retry && !reminder)) {
+        return jsonResult({ error: "tribe.send: request id already belongs to another pending message" })
+      }
+    }
+  }
+  if (list) {
     return handleMultiSend({
       ctx,
       args: a,
@@ -1449,9 +1469,7 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts, targets: 
           new Set([...transport.liveTransportNames].filter((name) => !transport.mailboxDeafNames.has(name))),
         ).length > 0)
   const resolution =
-    recipients === "*"
-      ? ({ status: "accepted", state: hasLiveBroadcastRecipient ? "online" : "offline" } as const)
-      : resolveRecipient(recipients, willTrack)
+    direct ?? ({ status: "accepted", state: hasLiveBroadcastRecipient ? "online" : "offline" } as const)
   if (resolution.status !== "accepted") {
     if (willTrack) {
       return trackedDeliveryFailure(ctx, {
@@ -3026,10 +3044,7 @@ function closeOneBall(
   // behind, the co-owner's row is an untaken ball the tracked attention branch
   // re-presents past the mailbox cursor (22203), so it reads as owed forever
   // and no drain can clear it.
-  const closedRows =
-    row.fanout === "first"
-      ? (ctx.stmts.selectPendingSettlementsForRequest.all({ $request_id: requestId }) as PendingSettlementRow[])
-      : [row]
+  const closedRows = row.fanout === "first" ? firstAnswerRows(ctx, row) : [row]
   const closed = settlePendingRows(ctx, closedRows, settlement, ctx.getName(), now, evidence, offlineOwner)
   return {
     request_id: requestId,
