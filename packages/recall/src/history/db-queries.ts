@@ -1474,8 +1474,7 @@ function contentSearch(
 // ============================================================================
 
 /**
- * Get messages from the same session near a given timestamp.
- * Returns messages within +/-radius rows of the closest message to the timestamp.
+ * Get a message and up to `radius` messages of the same session before and after it.
  */
 export function getSessionContext(
   db: Database,
@@ -1485,9 +1484,10 @@ export function getSessionContext(
 ): MessageRecord[] {
   return db
     .prepare(`
-    SELECT * FROM messages
-    WHERE session_id = ? AND id >= ? AND id <= ?
+    SELECT * FROM (SELECT * FROM messages WHERE session_id = ?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3 + 1)
+    UNION ALL
+    SELECT * FROM (SELECT * FROM messages WHERE session_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3)
     ORDER BY id
   `)
-    .all(sessionId, messageId - radius, messageId + radius) as MessageRecord[]
+    .all(sessionId, messageId, radius) as MessageRecord[]
 }
