@@ -5,6 +5,8 @@
 ### Changed — a conversation that grew gets only its new rows
 
 - Each reading of a longer Codex, Grok or agy conversation deleted all its rows and stored all again. Rows that are there now stay, and only missing ones are written; where a file was rewritten in the middle, everything from there on is stored anew.
+- The same for a Claude transcript that is read whole again, because it was changed in the middle, got shorter, or only got a new modification time. Until now each of these deleted and stored the whole conversation.
+- A conversation of `codex` that lay under its plain id and is now there once per account could stay under the plain id too, and was found twice.
 - Rows that stay get today's masking of keys as well.
 - The messages around a hit are found by their order in the conversation, so rows of others stored in between no longer push them out.
 
@@ -44,6 +46,7 @@
 - What people and agents wrote stays; commands, their output and the texts that programs write in a person's place go. A hit names the transcript that holds the rest, in `--json` as `wholeAt`. The README has the details under "How far back the index reaches".
 - A conversation whose transcript is gone from the disk stays in the index, whole. Until now two index runs in a row that didn't find the file deleted it. `recall index` names such conversations.
 - Transcripts of agents that were taken out are read in `~/.claude/retired-agents`.
+- An answer to a question that reaches further back than a program's oldest conversation names that conversation's day, in `--json` as `provenanceDetail.leftOut.goesBackTo`; `recall index` names it for each program.
 - With the deletion go `--allow-large-prune`, `RECALL_ALLOW_LARGE_PRUNE`, exit 5 of `recall index` and, from the package's main export, `RECALL_INDEX_PRUNE_REFUSED_EXIT`.
 
 ### Removed — the daily and weekly summaries

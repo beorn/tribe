@@ -34,6 +34,7 @@ import {
 } from "./profile-roots.ts"
 import { recordLeftOut } from "./left-out.ts"
 import { keepOnlyWhatWasSaid, SAID_ONLY, thinOldSessions, WHOLE_FOR_MS, type OldSessions } from "./said.ts"
+import { storedRows } from "./stored-rows.ts"
 import type { LeftOut } from "./recall-shared.ts"
 import {
   PROJECTS_DIR,
@@ -699,7 +700,8 @@ export async function indexSessionFile(
     db.run(assertSingleStatement(`SAVEPOINT ${spId}`))
 
     try {
-      db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId)
+      if (options.force) db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId)
+      const stored = storedRows(db, sessionId, true)
       db.prepare("DELETE FROM writes WHERE session_id = ?").run(sessionId)
 
       let lineNum = 0
@@ -735,7 +737,9 @@ export async function indexSessionFile(
         }
 
         const hasRecordTimestamp = !!record.timestamp
-        const timestamp = record.timestamp ? new Date(record.timestamp).getTime() : Date.now()
+        const timestamp: number = record.timestamp
+          ? new Date(record.timestamp).getTime()
+          : (lastTimestamp ?? Date.now())
         if (hasRecordTimestamp) {
           if (firstTimestamp === null) firstTimestamp = timestamp
           lastTimestamp = timestamp
@@ -751,7 +755,9 @@ export async function indexSessionFile(
 
         if (textContent || toolName) {
           const msgUuid = record.uuid ?? null
-          insertMessage(db, msgUuid, sessionId, record.type, textContent, toolName, filePaths, timestamp)
+          if (!stored.holds({ uuid: msgUuid, type: record.type, toolName, timestamp, text: textContent })) {
+            insertMessage(db, msgUuid, sessionId, record.type, textContent, toolName, filePaths, timestamp)
+          }
           messageCount++
         }
 
@@ -793,6 +799,8 @@ export async function indexSessionFile(
           }
         }
       }
+
+      stored.dropRest()
 
       if (mismatchedRecords > 0) {
         console.warn(

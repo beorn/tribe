@@ -213,6 +213,25 @@ process.exit(await child.exited)
     ])
   })
 
+  test("a conversation whose program names no start begins with its first message", async () => {
+    const first = Date.now() - 7_200_000
+    const turn = (at: number) =>
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(at).toISOString(),
+        payload: { type: "user_message", message: `said at ${at}` },
+      })
+    const header = JSON.stringify({ type: "session_meta", payload: { id: "no-start", cwd: "/fixture" } })
+    writeFileSync(
+      join(tempDir, "rollout-no-start.jsonl"),
+      [header, turn(first), turn(first + 3_600_000)].join("\n") + "\n",
+    )
+
+    await indexCodexTranscripts(db, { full: true, agBin: makeFixtureProducer() })
+
+    expect(getSession(db, "codex:no-start")).toMatchObject({ created_at: first, message_count: 2 })
+  })
+
   test("query refresh reads the newest conversation alone and all others in one Ag call", async () => {
     const now = Date.now()
     for (const [at, id] of ["newest", "second", "third", "fourth"].entries()) {
@@ -1262,6 +1281,15 @@ if (args.includes("list")) {
       const msg2 = db.prepare("SELECT content FROM messages WHERE session_id = ?").get(key2) as { content: string }
       expect(msg1.content).toBe("copy 1 text")
       expect(msg2.content).toBe("copy 2 text")
+
+      upsertSession(db, "codex:amb-123", "", "/fake/plain.jsonl", 1000, 1000, 1, null, { status: "complete" })
+      insertMessage(db, null, "codex:amb-123", "user", "copy 1 text", null, null, 1000)
+      await indexCodexTranscripts(db, { agBin: mock })
+      const holders = db.prepare("SELECT DISTINCT session_id AS id FROM messages ORDER BY id").all()
+      expect(holders, "the plain key is gone, though both others were there").toEqual(
+        [key1, key2].toSorted().map((id) => ({ id })),
+      )
+      expect(getSession(db, "codex:amb-123")).toBeNull()
     })
   })
 
@@ -4195,6 +4223,30 @@ if (args.includes("list")) {
       expect(rows().map(({ content }) => content)).toEqual(["said 1", "said instead", "output 3", "said 4", "said 5"])
       expect(rows()[0]).toEqual(first)
       expect(getSession(db, `codex:${nativeId}`)?.message_count).toBe(5)
+    })
+
+    test("a file that is shorter and differs in the middle is refused, and every row is still there", async () => {
+      const { write, filesRead, rows } = conversation()
+      write(live, head, turn, said(1), said(2), output(3), said(4))
+      await filesRead()
+      const before = rows()
+      write(live, head, turn, said(1), said(2, "said instead"), said(4))
+      await filesRead()
+      expect(getSession(db, `codex:${nativeId}`)?.status).toBe("shrunk")
+      expect(rows()).toEqual(before)
+    })
+
+    test("a line that disappears with nothing in its place moves the lines behind it", async () => {
+      const { write, filesRead } = conversation()
+      const lines = () =>
+        db.prepare("SELECT content, line FROM messages WHERE session_id = ? ORDER BY id").all(`codex:${nativeId}`)
+      write(live, head, turn, said(1), output(2), said(3))
+      await filesRead()
+      const [first] = lines()
+      write(live, head, turn, said(1), said(3), said(4))
+      await filesRead()
+      const { line: at } = first as { line: number }
+      expect(lines()).toEqual([first, { content: "said 3", line: at + 1 }, { content: "said 4", line: at + 2 }])
     })
 
     test("a key stored before its masking rule is hidden when the conversation goes on, whole or shortened", async () => {
