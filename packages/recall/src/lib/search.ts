@@ -1,6 +1,6 @@
 import { assertSingleStatement } from "@bearly/sqlite"
 /**
- * Unified search command — FTS5 search with optional LLM synthesis, grep, and raw filters.
+ * Unified search command — FTS5 search, grep, and raw filters.
  */
 
 import * as path from "path"
@@ -10,22 +10,12 @@ import * as fs from "fs"
 import { getDb, closeDb, getIndexMeta, getSnapshotPath, PROJECTS_DIR, type MessageSearchOptions } from "../history/db"
 import {
   recall,
-  suggestRetryTimeoutMs,
   type IndexProvenance,
   type RecallOptions,
   type RecallResult,
   type RecallSearchResult,
-  type SynthesisDiagnostics,
 } from "../history/recall"
-import {
-  DEFAULT_SYNTHESIS_TIMEOUT_MS,
-  isStopword,
-  nameInProject,
-  type IndexProvenanceDetail,
-  type RecallSkip,
-} from "../history/recall-shared.ts"
-import type { AgentRecallOptions, AgentRecallResult } from "./agent.ts"
-import type { QueryPlan } from "./plan.ts"
+import { isStopword, nameInProject, type IndexProvenanceDetail, type RecallSkip } from "../history/recall-shared.ts"
 import { refreshIndexBeforeRead, resolveSearchWindow, retrieveCandidates, searchLiveSession } from "../history/search"
 import { refreshScope } from "../history/query-refresh"
 import { bindVaultDb, getVaultDbPath, searchVault, vaultRootOf, type VaultMatch } from "../history/vault-fts.ts"
@@ -57,13 +47,11 @@ import {
 // ============================================================================
 
 export interface SearchOptions {
-  allowMetered?: boolean
   raw?: boolean
   json?: boolean
   since?: string
   until?: string
   limit?: string
-  timeout?: string
   project?: string
   grep?: boolean
   question?: boolean
@@ -71,16 +59,6 @@ export interface SearchOptions {
   tool?: string
   session?: string
   include?: string
-  agent?: boolean
-  round2?: "auto" | "wider" | "deeper" | "off"
-  maxRounds?: string
-  debugPlan?: boolean
-  planTimeout?: string
-  /**
-   * Commander maps --no-speculative-synth to speculativeSynth:false.
-   * Default (undefined) = speculative synth enabled.
-   */
-  speculativeSynth?: boolean
   /**
    * Commander maps --no-refresh to refresh:false. Retained for compatibility:
    * it skips the read-only freshness classification and reports unknown provenance.
@@ -254,36 +232,24 @@ function reportSearchSkips(result: RecallResult, json: boolean | undefined): voi
 // ============================================================================
 
 export async function cmdSearch(query: string | undefined, options: SearchOptions): Promise<void> {
-  const {
-    raw,
-    json,
-    since,
-    limit: limitStr,
-    timeout: timeoutStr,
-    grep: regexMode,
-    question,
-    response,
-    tool,
-    session,
-    include,
-  } = options
+  const { raw, json, since, limit: limitStr, grep: regexMode, question, response, tool, session, include } = options
   const project = resolveProjectScope(options.project)
   // Power-user flags imply raw mode.
   const indexedRaw = raw || !!question || !!response || !!tool || !!session || !!include
 
   if (options.until !== undefined) {
     resolveSearchWindow(since, options.until)
-    if (!indexedRaw || regexMode || options.agent || options.debugPlan) {
-      throw new Error("--until supports indexed raw search, not --grep, agent, debug-plan or synthesis")
+    if (!indexedRaw || regexMode) {
+      throw new Error("--until works only with --raw (or a filter that implies it), and not with --grep")
     }
     if (getVaultDbPath() !== null) throw new Error("--until cannot search --vault-db rows without timestamps")
   }
 
   // Snapshot searches must not add live transcripts, vault rows, or model context.
   if (getSnapshotPath() !== null) {
-    if (!indexedRaw || regexMode || options.agent || options.debugPlan || getVaultDbPath() !== null) {
+    if (!indexedRaw || regexMode || getVaultDbPath() !== null) {
       throw new Error(
-        `Recall snapshot ${getSnapshotPath()} supports raw indexed search only; use --raw without --grep, --agent, --debug-plan or --vault-db`,
+        `Recall snapshot ${getSnapshotPath()} supports raw indexed search only; use --raw without --grep or --vault-db`,
       )
     }
   }
@@ -341,31 +307,21 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
   }
 
   if (query === undefined) {
-    throw new Error("Recall search reached synthesis mode without a query")
+    throw new Error("Recall search needs a query here")
   }
 
-  // Default: LLM synthesis mode via recall()
   const issuesIn = since === undefined && project === undefined ? vaultDb : null
   if (issuesIn !== vaultDb) console.error("issues: left out with -s or -p; ask without them for issues")
   const recallOpts: RecallOptions = {
-    allowMetered: options.allowMetered,
-    raw: false,
     json: json,
     refresh: options.refresh,
     since,
     until: options.until,
     limit: limitStr ? parseInt(limitStr, 10) : 10,
-    timeout: timeoutStr ? parseInt(timeoutStr, 10) : DEFAULT_SYNTHESIS_TIMEOUT_MS,
     projectFilter: project,
     provenance,
     provenanceDetail: freshness,
     vaultDb: issuesIn,
-  }
-
-  const agentEnabled = !!options.agent || !!options.debugPlan || process.env.RECALL_AGENT === "1"
-  if (agentEnabled) {
-    await runAgentSearch(query, options, recallOpts)
-    return
   }
 
   const result = await recall(query, recallOpts)
@@ -382,12 +338,11 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
   }
   reportSearchSkips(result, json)
   if (unanswered !== null && getGitLogs().length > 0) result.notSearched = unanswered.notSearched
-  await formatRecallOutput(result, { json, searched: searchedByRecall(recallOpts, (unanswered?.searched ?? 0) > 0) })
+  formatRecallOutput(result, { json, searched: searchedByRecall(recallOpts, (unanswered?.searched ?? 0) > 0) })
 }
 
 function isBareQuestion(options: SearchOptions): boolean {
-  const named = [options.since, options.until, options.project, options.timeout, options.agent, options.debugPlan]
-  return named.every((option) => !option) && process.env.RECALL_AGENT !== "1"
+  return !options.since && !options.until && !options.project
 }
 
 const COMMITS = { limit: 5, timeoutMs: 3000 }
@@ -442,7 +397,7 @@ async function answerFromFiles(
     return { searched, notSearched }
   }
   if (json) {
-    const answer = { query, provenance, provenanceDetail, synthesis: null, results, notSearched, durationMs }
+    const answer = { query, provenance, provenanceDetail, results, notSearched, durationMs }
     console.log(JSON.stringify(answer, null, 2))
   } else {
     printFiles("Issues, as of now", issues)
@@ -477,81 +432,6 @@ function printFiles(heading: string, files: readonly PrintedFile[]): void {
   console.log()
 }
 
-async function runAgentSearch(query: string, options: SearchOptions, base: RecallOptions): Promise<void> {
-  const { recallAgent } = await import("./agent.ts")
-  const agentOpts: AgentRecallOptions = {
-    ...base,
-    round2: options.round2 ?? "auto",
-    maxRounds: options.maxRounds ? (parseInt(options.maxRounds, 10) === 1 ? 1 : 2) : 2,
-    planTimeoutMs: options.planTimeout ? parseInt(options.planTimeout, 10) : undefined,
-    debugPlan: !!options.debugPlan,
-    speculativeSynth: options.speculativeSynth,
-  }
-
-  const result = await recallAgent(query, agentOpts)
-  const searched = searchedByRecall(base)
-  reportSearchSkips(result, options.json)
-
-  // The CLI's own verdict names its root and window on the result it prints, so a
-  // stale answer says what it judged without the caller running a second tool.
-  if (base.provenanceDetail) result.provenanceDetail = base.provenanceDetail
-
-  // A failed planner falls through to the default recall: a degraded answer whatever it found, never a clean one.
-  // With no fall-through hits nothing else marks it, so exit 0 read as "searched, found nothing" (pair-042).
-  if (result.fellThrough) process.exitCode = 3
-
-  // Check FIRST, before requireSynthesizedAnswer would throw a generic "no
-  // synthesized answer" error that discards the lexical hits recallAgent()
-  // already found — mirrors formatRecallOutput's own ordering on the
-  // non-agent path (same reasoning, see its comment). Agent mode used to
-  // skip straight to requireSynthesizedAnswer and let it throw uncaught,
-  // which discarded the found results and exited 1 (generic crash) instead
-  // of the documented 3 (degraded-but-useful).
-  // @i/20-search-and-memory/agent-mode-skips-exit-3
-  if (result.synthesisFailure) {
-    await formatRecallOutput(result, { json: options.json, searched })
-    return
-  }
-
-  requireSynthesizedAnswer(result)
-
-  if (options.json) {
-    console.log(JSON.stringify(recallJsonEnvelope(result, searched), null, 2))
-    return
-  }
-
-  // Always print the one-line per-round trace so users can see what was searched.
-  printAgentTrace(result, !!options.debugPlan)
-
-  if (result.results.length === 0) {
-    const rawProbe = await probeLiteralRawMatches(query, base)
-    if (rawProbe && rawProbe.result.results.length > 0) {
-      console.log(
-        `${YELLOW}⚠ recall: agent variants missed literal raw matches; showing raw hits for "${rawProbe.token}".${RESET}\n`,
-      )
-      formatRawRecallResults(rawProbe.result)
-      const costText = await formatRecallCost(result)
-      if (costText) console.log(`${DIM}${costText}${RESET}`)
-      return
-    }
-  }
-
-  // Reuse the standard output formatter for the final answer.
-  await formatRecallOutput(result, { json: false, searched })
-
-  // Surface the synth path explicitly after the answer — users should know
-  // whether the answer was short-circuited after round 1 or cost 2 synth
-  // calls (one of which was wasted).
-  const synthLabel = describeSynthPath(result.trace)
-  if (synthLabel) {
-    console.log(`${DIM}${synthLabel}${RESET}`)
-  }
-
-  if (result.traceFile) {
-    console.log(`${DIM}trace: ${result.traceFile}${RESET}`)
-  }
-}
-
 function literalRawProbeTokens(query: string): string[] {
   const seen = new Set<string>()
   return (query.match(/[\p{L}\p{N}_@#./:-]+/gu) ?? [])
@@ -568,188 +448,17 @@ function literalRawProbeTokens(query: string): string[] {
     .slice(0, 5)
 }
 
-async function probeLiteralRawMatches(
-  query: string,
-  base: RecallOptions,
-): Promise<{ token: string; result: RecallResult } | null> {
-  const tokens = literalRawProbeTokens(query)
-  if (tokens.length === 0) return null
-
-  const db = getDb()
-  const sessionTitles = (await retrieveCandidates({ db, query: "", titles: true })).titles
-  const limit = base.limit ?? 10
-  const { sinceTime, untilTime } = resolveSearchWindow(base.since, base.until)
-  const projectFilter = base.projectFilter
-
-  for (const token of tokens) {
-    const start = Date.now()
-    const { messages: messageResults, projectContent: contentResults } = await retrieveCandidates({
-      db,
-      query: token,
-      messages: { limit, sinceTime, untilTime, projectFilter, snippetTokens: 200 },
-      projectContent: {
-        limit,
-        projectFilter,
-        types: ["bead", "session_memory", "project_memory", "doc", "claude_md", "llm_research"] as ContentType[],
-      },
-    })
-
-    // 29981: omit collapsedCopyLocations — literal-raw probe, not the --json page the KPI reads.
-    const results: RecallSearchResult[] = [
-      ...messageResults.results.map((r) => ({
-        type: "message" as const,
-        sessionId: r.session_id,
-        sessionTitle: sessionTitles.get(r.session_id) ?? null,
-        timestamp: Number(r.timestamp),
-        snippet: r.snippet || (r.content?.slice(0, 500) ?? ""),
-        rank: r.rank,
-      })),
-      ...contentResults.results.map((r) => ({
-        type: r.content_type as RecallSearchResult["type"],
-        sessionId: r.source_id,
-        sessionTitle: r.title ?? sessionTitles.get(r.source_id) ?? null,
-        timestamp: Number(r.timestamp),
-        snippet: r.snippet || r.content.slice(0, 500),
-        rank: r.rank,
-      })),
-    ]
-      .sort((a, b) => a.rank - b.rank)
-      .slice(0, limit)
-
-    if (results.length > 0) {
-      const durationMs = Date.now() - start
-      return {
-        token,
-        result: {
-          query: token,
-          provenance: base.provenance ?? "unknown",
-          synthesis: null,
-          results,
-          durationMs,
-          timing: { searchMs: durationMs },
-        },
-      }
-    }
-  }
-
-  return null
-}
-
-function describeSynthPath(trace: AgentRecallResult["trace"]): string {
-  const { synthPath, synthCallsUsed, round1ShortCircuited, rounds } = trace
-  if (!synthPath || synthPath === "none") return ""
-
-  const calls = synthCallsUsed ?? 1
-  const callsLabel = calls === 2 ? "2 synth calls (1 WASTED)" : "1 synth call"
-  const round2Ran = (rounds[1]?.variants.length ?? 0) > 0
-
-  // Four honest outcomes:
-  if (!round2Ran) {
-    // Round 1 was enough (short-circuit or max-rounds=1). One synth call.
-    return `↳ short-circuited after round 1 — ${callsLabel}`
-  }
-  if (round1ShortCircuited) {
-    // Round 2 ran but was judged marginal; spec answer was used. One synth call.
-    return `↳ round 2 ran but was marginal — used round-1 speculative synth — ${callsLabel}`
-  }
-  if (calls === 2) {
-    // Speculative was fired AND a fresh synth was also needed. Two synth calls.
-    return `↳ round 2 added new top-K docs — fresh synth ran AND speculative was WASTED — ${callsLabel}`
-  }
-  // Speculative was disabled; single fresh synth on merged results.
-  return `↳ fresh synth on merged round-1+round-2 results (speculative disabled) — ${callsLabel}`
-}
-
-function printAgentTrace(result: AgentRecallResult, debugPlan: boolean): void {
-  for (const round of result.trace.rounds) {
-    const label = round.round === 1 ? "plan r1" : `plan r2 (${round.mode ?? "?"})`
-    const plannerInfo = round.planner.model
-      ? `${round.planner.model} ${round.planner.elapsedMs}ms`
-      : round.planner.error
-        ? `${DIM}no-planner (${round.planner.error})${RESET}`
-        : `${DIM}no-planner${RESET}`
-
-    console.log(`${DIM}[${label}]${RESET} ${plannerInfo}`)
-
-    const plan = round.plan as QueryPlan | null
-    if (plan && round.variants.length > 0) {
-      console.log(
-        `  ${DIM}variants (${round.variants.length}):${RESET} ${round.variants.slice(0, 10).join(", ")}${round.variants.length > 10 ? ", …" : ""}`,
-      )
-
-      if (debugPlan) {
-        if (plan.keywords.length) console.log(`    keywords: ${plan.keywords.join(", ")}`)
-        if (plan.phrases.length) console.log(`    phrases:  ${plan.phrases.join(" | ")}`)
-        if (plan.concepts.length) console.log(`    concepts: ${plan.concepts.join(", ")}`)
-        if (plan.paths.length) console.log(`    paths:    ${plan.paths.join(", ")}`)
-        if (plan.errors.length) console.log(`    errors:   ${plan.errors.join(" | ")}`)
-        if (plan.bead_ids.length) console.log(`    bead_ids: ${plan.bead_ids.join(", ")}`)
-        if (plan.time_hint) console.log(`    time_hint: ${plan.time_hint}`)
-        if (plan.notes) console.log(`    notes: ${plan.notes}`)
-      }
-    }
-
-    if (round.variants.length > 0) {
-      const s = round.stats
-      console.log(
-        `  ${DIM}fanout:${RESET} ${s.totalQueries} queries → ${s.rawHits} raw → ${s.uniqueDocs} unique, top-coverage=${s.topCoverage}/${round.variants.length}, median=${s.medianCoverage} (${s.msTotal}ms)`,
-      )
-    }
-  }
-
-  const d = result.trace.decision
-  if (result.trace.rounds.length > 0) {
-    console.log(`${DIM}[decide]${RESET} round2=${d.round2Mode} — ${d.reason}`)
-  }
-
-  if (result.trace.synthPath && result.trace.synthPath !== "none") {
-    console.log(`${DIM}[synth]${RESET} path=${result.trace.synthPath}`)
-  }
-
-  if (result.fellThrough) {
-    const reason = result.trace.rounds[0]?.planner.error ?? "planner unavailable"
-    console.log(`${DIM}[fallthrough]${RESET} ${reason} — used default recall`)
-  }
-  console.log()
-}
-
 // ============================================================================
-// Recall output (synthesis mode)
+// Recall output
 // ============================================================================
 
-async function formatRecallCost(result: RecallResult): Promise<string | undefined> {
-  if (result.list_equivalent_basis !== undefined) {
-    const { requireLlm } = await import("./llm-backend.ts")
-    const llm = await requireLlm("Recall cost display")
-    return llm.formatCostColumns(llm.deserializeCost(result))
-  }
-}
-
-async function formatRecallOutput(result: RecallResult, options: { json?: boolean; searched: string }): Promise<void> {
-  const costText = options.json ? undefined : await formatRecallCost(result)
-  // Check FIRST, before requireSynthesizedAnswer would throw a generic
-  // "no synthesized answer" error that discards the rich diagnostic report
-  // recall() already built. A synthesis failure with lexical results in
-  // hand is a distinct, better-understood case than "nothing came back."
-  if (result.synthesisFailure) {
-    renderSynthesisFailure(result, result.synthesisFailure, options)
-    if (!options.json && costText) console.log(`${DIM}${costText}${RESET}`)
-    return
-  }
-
-  requireSynthesizedAnswer(result)
-
+function formatRecallOutput(result: RecallResult, options: { json?: boolean; searched: string }): void {
   if (options.json) {
     console.log(JSON.stringify(recallJsonEnvelope(result, options.searched), null, 2))
     return
   }
 
   if (result.results.length === 0) {
-    // #4 — agent zero-result lie. When agent mode returns 0 but the literal
-    // query is non-empty + non-trivial, surface explicitly that the FTS fanout
-    // returned 0 and suggest --raw fallback. The previous "No results found"
-    // looked authoritative when it wasn't — raw mode with the same token
-    // may return matches (variant-construction bug class).
     if (result.skipped?.length) {
       console.log(`No results returned from partial search for "${result.query}"`)
     } else if (result.provenance === "complete") {
@@ -762,38 +471,16 @@ async function formatRecallOutput(result: RecallResult, options: { json?: boolea
     if (result.query.trim().length > 0) {
       const probeToken = literalRawProbeTokens(result.query)[0] ?? result.query.split(/\s+/)[0]
       console.log(
-        `${DIM}  Note: if you expect matches, try \`bun recall --raw "${probeToken}"\`. Agent mode's planner-generated FTS variants may not cover the literal token.${RESET}`,
+        `${DIM}  Note: if you expect matches, try one word of it: \`bun recall --raw "${probeToken}"\`.${RESET}`,
       )
     }
     console.log(`${DIM}(searched in ${result.durationMs}ms)${RESET}`)
-    if (costText) console.log(`${DIM}${costText}${RESET}`)
     return
   }
 
-  console.log(result.synthesis)
-  console.log()
-  const uniqueSessions = new Set(result.results.map((r) => r.sessionId)).size
-  const timingParts = [`${result.durationMs}ms`]
-  if (result.timing) {
-    timingParts.push(`search=${result.timing.searchMs}ms`)
-    if (result.timing.llmMs !== undefined) timingParts.push(`llm=${result.timing.llmMs}ms`)
-  }
-  console.log(
-    `${DIM}${result.results.length} results${unprovenSuffix(result.provenance, result.provenanceDetail)} from ${uniqueSessions} sessions (${timingParts.join(", ")})${RESET}`,
-  )
-  printIndexAge(result.provenance, result.provenanceDetail)
-  if (costText) console.log(`${DIM}${costText}${RESET}`)
+  formatRawRecallResults(result)
 }
 
-function requireSynthesizedAnswer(result: RecallResult): void {
-  if (result.results.length === 0 || result.synthesis) return
-  throw new Error(
-    "Recall synthesis failed or is unavailable; no synthesized answer was produced. " +
-      "Configure TRIBE_LLM_DIR and provider credentials, or rerun with --raw for lexical results.",
-  )
-}
-
-/** Shared per-result renderer — used by raw mode and by the synthesis-failure report, so failed synthesis never has to throw its lexical hits away. */
 function printResultEntries(results: RecallSearchResult[]): void {
   for (const r of results) {
     const date = new Date(r.timestamp)
@@ -837,124 +524,8 @@ function formatRawRecallResults(result: RecallResult): void {
   const timingParts = [`${result.durationMs}ms`]
   if (result.timing) {
     timingParts.push(`search=${result.timing.searchMs}ms`)
-    if (result.timing.llmMs !== undefined) timingParts.push(`llm=${result.timing.llmMs}ms`)
   }
   console.log(`${DIM}(${timingParts.join(", ")})${RESET}`)
-}
-
-/**
- * The tool is BROKEN, not empty — lexical search succeeded but the LLM
- * synthesis step didn't. Render a report that's impossible to mistake for
- * "no prior work exists": an unambiguous banner, per-attempt provider
- * detail, budget accounting, what got excluded and why, what DID work
- * (the lexical hits, printed below, never dropped), and a concrete retry
- * command naming a provider that's actually available on this host.
- *
- * Exit code 3 (distinct from 0=full success, 1=hard crash, 2=CLI usage
- * error already used elsewhere in this CLI) — a caller or script must be
- * able to tell "search worked, synthesis degraded" apart from both a clean
- * run and a total failure. Silently returning 0 here would be its own
- * silent-failure variant: real, unsummarized results sitting behind a
- * green exit code nobody double-checks.
- */
-function renderSynthesisFailure(
-  result: RecallResult,
-  diag: SynthesisDiagnostics,
-  options: { json?: boolean; searched: string },
-): void {
-  process.exitCode = 3
-
-  if (options.json) {
-    console.log(JSON.stringify(recallJsonEnvelope(result, options.searched), null, 2))
-    return
-  }
-
-  // 37776: an excluded route is not a broken tool. When nothing was even raced because every candidate was excluded,
-  // the cause is the route (a logged-out CLI, a missing key, a host deny list), and the headline says so; "THE TOOL IS
-  // BROKEN, NOT EMPTY" stays for a synthesis that had a live candidate and failed anyway.
-  const nothingRaced = diag.batches.length === 0 && diag.excludedProviders.length > 0
-  console.log(
-    `${BOLD}${RED}⚠ RECALL SYNTHESIS FAILED — ${nothingRaced ? "NO CONFIGURED ROUTE CAN ANSWER" : "THE TOOL IS BROKEN, NOT EMPTY"}${RESET}`,
-  )
-  console.log(
-    `${BOLD}Lexical search found ${result.results.length} result(s)${unprovenSuffix(result.provenance, result.provenanceDetail)} for "${result.query}" — the LLM step that summarizes them did not complete.${RESET}`,
-  )
-  console.log(diag.summary)
-  console.log()
-
-  // Budget accounting — total, per-batch allocation vs actual spend, and
-  // what was left over. This is the exact detail (e.g. "8265ms then only
-  // 1735ms left") that made the original provider-starvation bug diagnosable.
-  console.log(`${BOLD}Budget:${RESET} ${diag.totalBudgetMs}ms total`)
-  if (diag.batches.length === 0 && diag.excludedProviders.length > 0) {
-    console.log(`  (no batch was ever raced — see "Excluded before racing" below)`)
-  } else if (diag.batches.length === 0) {
-    console.log(`  (no batch was ever raced — see the summary above)`)
-  }
-  for (const b of diag.batches) {
-    const leftAfter = Math.max(0, b.budgetAtStartMs - b.elapsedMs)
-    console.log(
-      `  [${b.modelIds.join(", ")}] given ${b.allocatedMs}ms (of ${b.budgetAtStartMs}ms remaining) → ` +
-        `took ${b.elapsedMs}ms${b.timedOut ? " (hit its share timeout)" : ""} → ${leftAfter}ms left for the next batch`,
-    )
-  }
-  console.log()
-
-  // Per-model attempt detail — model, provider, why it failed, timing.
-  if (diag.attempts.length > 0) {
-    console.log(`${BOLD}Attempts:${RESET}`)
-    for (const a of diag.attempts) {
-      const reason = a.error ?? a.status
-      console.log(
-        `  ${a.modelId} (${a.provider}): ${a.status} — ${reason} — ${a.elapsedMs}ms of ${a.timeoutMs}ms given`,
-      )
-    }
-    console.log()
-  }
-
-  // Excluded providers — key missing vs key present but flagged dead.
-  if (diag.excludedProviders.length > 0) {
-    console.log(`${BOLD}Excluded before racing:${RESET}`)
-    for (const e of diag.excludedProviders) {
-      console.log(`  ${e.provider} (${e.modelId}) — ${e.reason}`)
-    }
-    console.log()
-  }
-
-  // What DID work — never let a synthesis failure imply the search failed too.
-  const searchMs = result.timing?.searchMs
-  console.log(
-    `${GREEN}Lexical search: OK${RESET} — found ${result.results.length} result(s)${searchMs !== undefined ? ` in ${searchMs}ms` : ""} (shown below).`,
-  )
-  console.log()
-
-  // Concrete next action — name providers that actually work on THIS host,
-  // not the ones already known dead (they're in "Excluded" above).
-  console.log(`${BOLD}Next steps:${RESET}`)
-  const q = JSON.stringify(result.query)
-  console.log(`  • See the lexical results without needing an LLM: bun recall ${q} --raw`)
-  if (diag.consideredProviders.length > 0) {
-    const suggestedTimeout = suggestRetryTimeoutMs(diag.totalBudgetMs, diag.attempts)
-    const providers = [...new Set(diag.consideredProviders)].join(", ")
-    console.log(`  • Retry with more time for ${providers}: bun recall ${q} --timeout ${suggestedTimeout}`)
-  } else if (diag.excludedProviders.length > 0) {
-    // Every candidate was excluded before any call: the reason on each line above is the cause (a missing key, a
-    // logged-out CLI, the host deny list) — never assume it was the key.
-    console.log(`  • No configured route was available to try — see "Excluded before racing" above for why.`)
-  } else {
-    console.log(`  • No provider was available to try — see the summary above (likely TRIBE_LLM_DIR is unset).`)
-  }
-  console.log(
-    `  • Provider exclusions come from RECALL_LLM_DENY_PROVIDERS in the current environment — change the environment source that exports it if an excluded provider is working now.`,
-  )
-  console.log()
-
-  printResultEntries(result.results)
-
-  if (diag.rawStack) {
-    console.log(`${DIM}raw error (debugging only, not the primary signal):${RESET}`)
-    console.log(`${DIM}${diag.rawStack}${RESET}`)
-  }
 }
 
 function formatType(type: string): string {

@@ -7,11 +7,10 @@ normally lack: a way to **talk to each other** while they work, and a way to
 **search everything they've done before**. A local daemon lets sessions
 discover each other, exchange messages, and track who owes whom a reply; a
 separate recall engine indexes past Claude Code transcripts into full-text
-search with optional LLM synthesis and file recovery.
+search with file recovery.
 
 The two pillars are independent — use coordination without recall, recall
-without coordination, or both together. Neither requires an LLM to do its core
-job; LLM features are opt-in and degrade loudly when unconfigured.
+without coordination, or both together. Neither calls an LLM.
 
 > **Scope.** This repo is _reusable infrastructure only_: wire protocol,
 > broker daemon, recall engine, prompt-injection defense, and host plugins.
@@ -28,7 +27,7 @@ job; LLM features are opt-in and degrade loudly when unconfigured.
 | Pillar           | What it does                                                                                                                 | Core entry point                             |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
 | **Coordination** | Sessions join a tribe, send direct/broadcast messages, see who's online, and track open "balls" (requests awaiting a reply). | `tribe.*` MCP tools, or the `tribe-wire` CLI |
-| **Recall**       | FTS5-indexed search over past Claude Code sessions, with LLM synthesis and file recovery.                                    | `bun packages/recall/src/cli.ts "query"`     |
+| **Recall**       | FTS5-indexed search over past Claude Code sessions, with file recovery.                                                      | `bun packages/recall/src/cli.ts "query"`     |
 
 ---
 
@@ -175,14 +174,11 @@ clone.
 ```bash
 bun install
 
-# Search — LLM-synthesized narrative by default ("pointer mode")
-bun packages/recall/src/cli.ts "the parser refactor we abandoned"
+# Search issues, documents and commits; conversations with a time, a project or --raw
+bun packages/recall/src/cli.ts "the parser refactor we abandoned" --since 30d
 
-# Raw FTS5 hits, no LLM required
+# Every kind of hit together, best match first
 bun packages/recall/src/cli.ts "SQLITE_BUSY" --raw
-
-# Multi-round LLM planner (plan -> fan out -> rerank -> synthesize)
-bun packages/recall/src/cli.ts "why did we switch off autostash" --agent
 
 # Build / refresh the index
 bun packages/recall/src/cli.ts index --incremental
@@ -204,11 +200,6 @@ preserving positive hits. A degraded empty response is `results: null`,
 `total: null`, never `[]`/`0`. The legacy `--no-refresh` flag skips freshness
 classification, reports `unknown` provenance, and exits 3.
 
-**LLM vs no-LLM.** Raw FTS5 search, file recovery, and session listing work with
-zero configuration. The synthesized default ("pointer mode") and the `--agent`
-planner call an LLM — point `TRIBE_LLM_DIR` at an external backend (see
-[Configuration](#configuration)) to enable them. Without it, use `--raw`.
-
 ### Recall as Claude Code hooks (optional)
 
 The recall CLI can index automatically instead of by hand:
@@ -227,7 +218,7 @@ hook config (or adapt your host's) yourself.
 | ------------------ | -------------------------- | -------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Wire client        | `tribe-wire`               | `tribe-wire`   | ✅ published  | Unix-socket JSON-RPC client, reconnecting transport, MCP stdio + HTTP adapters, protocol CLI                                                                                                                       |
 | Daemon             | `tribe-daemon`             | `tribe-daemon` | ships in repo | Broker process: Unix socket server, SQLite state, session registry, message journal, delivery modes, pending-ball tracker, health cadence, daemon plugins (git / github / health / `beads` issue-tracker observer) |
-| Recall engine      | `tribe-recall`             | recall CLI     | ships in repo | FTS5 session-history search, LLM planner/agent, file recovery, hook handlers                                                                                                                                       |
+| Recall engine      | `tribe-recall`             | recall CLI     | ships in repo | FTS5 session-history search, file recovery, hook handlers                                                                                                                                                          |
 | Injection envelope | `tribe-injection-envelope` | n/a            | ships in repo | Reads the notes hooks put into old conversations; keeps the hooks' own log                                                                                                                                         |
 | Claude Code plugin | `plugins/claude`           | n/a            | marketplace   | `tribe@tribe`: MCP registration + host-managed daemon lifecycle                                                                                                                                                    |
 
@@ -252,7 +243,7 @@ tribe-daemon  ── broker ──►  SQLite state · session registry · messa
    │                          pending-ball tracker · delivery modes · health cadence
    │
    ├── daemon plugins  (git, github, health-monitor, issue-tracker event emitters)
-   └── recall RPC surface  ──►  tribe-recall engine (FTS5 + optional LLM)
+   └── recall RPC surface  ──►  tribe-recall engine (FTS5)
 ```
 
 - **`tribe-wire`** is the protocol surface — everything an external agent needs
@@ -350,20 +341,19 @@ diagnostic body from a failure document; check it before consuming the capture.
 
 ## Configuration
 
-Everything works with zero configuration. These knobs are for LLM features,
-custom paths, and observability.
+Everything works with zero configuration. These knobs are for custom paths
+and observability.
 
-| Variable                                               | Applies to         | Purpose                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TRIBE_SOCKET`                                         | wire, daemon       | Override the daemon socket path                                                                                                                                                                                                                                                                                                                 |
-| `TRIBE_DB`                                             | daemon             | Override the SQLite database path                                                                                                                                                                                                                                                                                                               |
-| `TRIBE_DELIVERY`                                       | wire (MCP adapter) | `push` or `pull` — threaded into the join call on start                                                                                                                                                                                                                                                                                         |
-| `TRIBE_LLM_DIR`                                        | recall, injection  | `@bearly/llm` source directory exposing its public `index.ts` barrel, including query, provider-fact/store, selector, and dispatch-failure APIs. Enables LLM synthesis and the query planner. Without it—or when required exports are missing—those features degrade to their documented no-LLM paths loudly and name the missing capabilities. |
-| `RECALL_STALE_THRESHOLD`                               | recall             | The ONE index-freshness window, judged over `index_meta.last_rebuild` for both search `provenance` and `recall status`'s `isStale` (default `5m`; accepts `10m`, `1h`, `30s`, bare number = minutes)                                                                                                                                            |
-| `TRIBE_LOG`                                            | recall MCP         | Set `1` to un-silence recall engine logging over MCP stderr                                                                                                                                                                                                                                                                                     |
-| `TRIBE_NO_DAEMON`                                      | recall MCP         | Set `1` to force in-process library mode (skip the daemon)                                                                                                                                                                                                                                                                                      |
-| `LOGGILY_FILE`, `DEBUG`                                | injection          | Wire a JSONL observability file and namespace filter (e.g. `DEBUG='injection:*'`)                                                                                                                                                                                                                                                               |
-| `TRIBE_RECALL_ENGINE_DIR`, `TRIBE_INJECTION_DEBUG_DIR` | forks              | Override in-repo engine/recorder locations. You normally never set these.                                                                                                                                                                                                                                                                       |
+| Variable                                               | Applies to         | Purpose                                                                                                                                                                                              |
+| ------------------------------------------------------ | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TRIBE_SOCKET`                                         | wire, daemon       | Override the daemon socket path                                                                                                                                                                      |
+| `TRIBE_DB`                                             | daemon             | Override the SQLite database path                                                                                                                                                                    |
+| `TRIBE_DELIVERY`                                       | wire (MCP adapter) | `push` or `pull` — threaded into the join call on start                                                                                                                                              |
+| `RECALL_STALE_THRESHOLD`                               | recall             | The ONE index-freshness window, judged over `index_meta.last_rebuild` for both search `provenance` and `recall status`'s `isStale` (default `5m`; accepts `10m`, `1h`, `30s`, bare number = minutes) |
+| `TRIBE_LOG`                                            | recall MCP         | Set `1` to un-silence recall engine logging over MCP stderr                                                                                                                                          |
+| `TRIBE_NO_DAEMON`                                      | recall MCP         | Set `1` to force in-process library mode (skip the daemon)                                                                                                                                           |
+| `LOGGILY_FILE`, `DEBUG`                                | injection          | Wire a JSONL observability file and namespace filter (e.g. `DEBUG='injection:*'`)                                                                                                                    |
+| `TRIBE_RECALL_ENGINE_DIR`, `TRIBE_INJECTION_DEBUG_DIR` | forks              | Override in-repo engine/recorder locations. You normally never set these.                                                                                                                            |
 
 **Default paths.**
 
@@ -380,8 +370,6 @@ custom paths, and observability.
   (`bun:sqlite`, WAL mode + FTS5) — no separate SQLite install needed.
 - **macOS or Linux.** The daemon is a Unix-domain-socket server; run it under
   WSL on Windows.
-- **An LLM backend (optional)** via `TRIBE_LLM_DIR` for recall synthesis and the
-  query planner. Everything else runs LLM-free.
 
 ---
 
@@ -434,9 +422,7 @@ bun run fmt:check   # oxfmt --check
 ## History
 
 Extracted from `github.com/beorn/bearly` in June 2026, preserving the recall and
-injection-envelope subtree history. bearly retains the shared LLM toolkit
-(`plugins/llm`); Tribe consumes it through `TRIBE_LLM_DIR` rather than depending
-on it directly.
+injection-envelope subtree history.
 
 ## License
 

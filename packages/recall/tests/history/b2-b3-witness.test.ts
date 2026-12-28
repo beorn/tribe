@@ -500,7 +500,7 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
     // Acquire writer lock
     using _lock = acquireIndexWriter(db)
 
-    const { results } = await recall("architectural invariants", { raw: true })
+    const { results } = await recall("architectural invariants")
 
     expect(results.map((hit) => hit.sessionId)).toEqual(["sess-b3-1"])
   })

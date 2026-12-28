@@ -1,12 +1,10 @@
 # tribe-recall
 
-Search over issues, documents and past Claude Code sessions: FTS5-indexed, with LLM synthesis for conversations, and file recovery.
+Search over issues, documents and past Claude Code sessions: FTS5-indexed, with file recovery.
 
 Ships with the tribe repository (`packages/recall`); the daemon lazy-loads it
 for the memory verbs (`tribe.ask`, `tribe.brief`) and the
-`tribe hook` handlers index sessions through it. LLM-backed features (synthesis,
-planner) need `TRIBE_LLM_DIR` pointed at an external backend (see the
-repo README); FTS search and file recovery work without one.
+`tribe hook` handlers index sessions through it. No command asks a model.
 
 ## CLI
 
@@ -32,7 +30,7 @@ when missing), without a freshness judgment against the clock. Valid empty searc
 return `results: []`, `total: 0`, exit 0; query rejection still reports degradation.
 
 This selector supports raw or implied-raw indexed search only. Other commands,
-regex, agent/synthesis mode and a simultaneous `--vault-db` are unavailable;
+regex and a simultaneous `--vault-db` are unavailable;
 human output does not enrich results from the current live transcript.
 `--since all` removes the lower time bound; omission retains the 30-day default,
 and invalid window text remains an error. A stable snapshot does not establish
@@ -48,11 +46,10 @@ naming the requested bound. `all` is only a lower bound. Library `untilTime`
 values must be integer milliseconds, including signed values before 1970.
 
 The CLI supports this bound for raw/implied-raw indexed JSON searches (and raw
-snapshot output). Regex, agent/debug-plan, synthesis, bound-vault searches and
+snapshot output). Regex, plain questions, bound-vault searches and
 ordinary human message output with live-transcript enrichment refuse it by
-name. Direct `recall()` calls must request raw indexed phases, exclude the live
-session and leave the vault unbound. Numeric fanout bounds apply to message
-and content candidates; the planner does not generate an upper bound.
+name. Direct `recall()` calls must exclude the live session and leave the vault
+unbound.
 The existing four-times raw window, copy collapse, rank and annotations are
 unchanged. UUID representatives remain global: their selection subquery does
 not apply the caller's time window. An upper bound does not guarantee a full
@@ -60,9 +57,9 @@ distinct page under eligible-copy pressure.
 
 A plain question, `recall <question>`, prints the issues and documents that hold any of its words, best first: path, state, date, what replaced them, and the passage with the most of its words. No model takes part and no conversation is shown, so decoded prompt-injection or stuck-loop noise from a transcript can't reach the reader.
 
-Conversations are searched when the call names a time (`-s 30d`), a project (`-p`) or a kind (`-i m`). With a time or a project, `recall` returns a **synthesized narrative** — the LLM digests raw FTS5 hits into a coherent summary that points to the original sessions. Issues carry no moment and no project, so such a search leaves them out. A plain question without a single hit goes on to conversations the same way.
+Conversations are searched when the call names a time (`-s 30d`), a project (`-p`) or a kind (`-i m`). With a time or a project, one hit per conversation is shown, and documents beside them. Issues carry no moment and no project, so such a search leaves them out. A plain question without a single hit goes on to conversations the same way.
 
-The legacy snippet mode (raw FTS5 hits with surrounding text) is opt-in via `--raw` (alias `--snippets`). Power-user flags (`--question`, `--response`, `--tool`, `--session`, `--include`, `--grep`) also imply raw mode.
+`--raw` shows every kind of hit together, best match first. Power-user flags (`--question`, `--response`, `--tool`, `--session`, `--include`, `--grep`) also imply raw mode.
 
 ## Commands
 
@@ -70,12 +67,11 @@ The legacy snippet mode (raw FTS5 hits with surrounding text) is opt-in via `--r
 # Search issues and documents (default)
 bun tools/recall.ts "the question as it was asked"
 
-# Search conversations of the last 30 days, summarized by an LLM
+# Search conversations of the last 30 days
 bun tools/recall.ts "query terms" -s 30d
 
-# Raw FTS5 results (legacy snippet mode)
+# Every kind of hit together
 bun tools/recall.ts "query" --raw
-bun tools/recall.ts "query" --snippets    # alias
 
 # Build/rebuild FTS5 index
 bun tools/recall.ts index [--incremental]
@@ -100,12 +96,11 @@ bun tools/recall.ts files --restore <file>
 
 1. Claude Code session transcripts are indexed into a SQLite FTS5 database
 2. Searches match against messages, tool calls, and file contents
-3. LLM synthesis (optional) summarizes results into a coherent narrative
-4. File recovery extracts written file contents from past sessions
+3. File recovery extracts written file contents from past sessions
 
 ### Keys and tokens
 
-Whatever looks like a key, a token, a password or a private key is replaced by `«REDACTED:<kind>»` before it is indexed, and once more before anything is printed or handed to a model, so a match read straight from a transcript is covered too. The one list of shapes is `src/lib/keys.ts`. The text around a key stays, and so do commit ids, checksums and message ids. What to know:
+Whatever looks like a key, a token, a password or a private key is replaced by `«REDACTED:<kind>»` before it is indexed, and once more before anything is printed, so a match read straight from a transcript is covered too. The one list of shapes is `src/lib/keys.ts`. The text around a key stays, and so do commit ids, checksums and message ids. What to know:
 
 - `files --restore` gives a file back without its keys.
 - Rows that an older version indexed still hold theirs in the index file until it is rebuilt; no command shows them.
@@ -114,13 +109,12 @@ Whatever looks like a key, a token, a password or a private key is replaced by `
 - A private key of more than 64 KiB stays.
 - Rows hidden later, in an index that already held them: SQLite may keep old bytes of them in the unused part of a page. No search reaches those, and a `VACUUM` or a new index takes them out.
 
-### Query stopwords, all-stopword fallback, and context exclusions
+### Query stopwords and all-stopword fallback
 
 `toFts5Query`, vault FTS (`vaultTerms`), and raw-probe token extraction share one 95-word query stopword set (`QUERY_STOPWORDS` / `isStopword` in `src/history/recall-shared.ts`).
 
 - **Positive bare tokens**: `toFts5Query` strips stopwords in `QUERY_STOPWORDS` from unquoted positive tokens while keeping `"quoted phrases"`, `-term` (`NOT "term"`), and punctuation-only tokens (`""`), joining the remaining parts by space (implicit FTS5 `AND`). Code verbs and domain terms (`make`, `new`, `user`, `set`, `get`, `run`, `use`, `try`, `see`, `need`, `want`, `work`, `first`, `last`) are not in `QUERY_STOPWORDS` and remain searchable.
 - **All-stopword fallback vs. vault `none`**: When stopword filtering leaves no positive content term and no quoted phrase (for example `"what is this?"` or `"what -bad"`), `toFts5Query` falls back to the literal query as written (`rawParts.join(" ")`), so message/content FTS and vault `as-written` queries run the literal query. By contrast, natural-language vault search (`searchVault` when the input does not contain explicit FTS syntax) strips `QUERY_STOPWORDS` via `vaultTerms` and reports `vaultQuery.form: "none"` with `terms: []` when no content terms remain.
-- **Planner rare-vocabulary exclusions (`CONTEXT_STOPWORDS`)**: Query-planner rare-vocabulary extraction (`src/lib/context.ts`) combines `QUERY_STOPWORDS` (95 words) with a 55-word conversational/verb delta (`CONTEXT_STOPWORDS`, 150 words total — 38 more entries than the legacy 112-word list, including 20 words of length >= 3: `after`, `again`, `before`, `being`, `between`, `during`, `kind`, `name`, `other`, `perhaps`, `really`, `still`, `such`, `things`, `well`, `while`, `whom`, `whose`, `your`, `yours`).
 - **Message rank tie-break**: Exact (`ftsSearchWithSnippet`) and hook (`hookMessageSearch`) message searches order by `ORDER BY rank, m.id ASC` so equal BM25 scores break ties deterministically by ascending message ID.
 
 ### How far back the index reaches

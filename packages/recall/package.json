@@ -2,7 +2,7 @@
   "name": "tribe-recall",
   "version": "0.4.0",
   "private": true,
-  "description": "Session history recall — FTS-indexed search, LLM-driven planner, multi-round agent over Claude Code transcripts",
+  "description": "Session history recall — FTS-indexed search over issues, documents and agent conversations",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -22,8 +22,6 @@
     "./cli": "./src/cli.ts",
     "./lib/keys": "./src/lib/keys.ts",
     "./lib/staleness": "./src/lib/staleness.ts",
-    "./lib/llm-backend": "./src/lib/llm-backend.ts",
-    "./lib/agent": "./src/lib/agent.ts",
     "./history/recall-shared": "./src/history/recall-shared.ts"
   },
   "dependencies": {

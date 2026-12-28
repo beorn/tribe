@@ -1,12 +1,12 @@
 ---
 name: recall
-description: "Session history search — search past Claude Code sessions, synthesize findings, recover files. Use when user says /recall."
+description: "Session history search — search past Claude Code sessions, recover files. Use when user says /recall."
 allowed-tools: Bash, Read
 ---
 
 # Recall Skill
 
-Search issues, documents and past Claude Code sessions with FTS5 indexing and optional LLM synthesis.
+Search issues, documents and past Claude Code sessions with FTS5 indexing.
 
 ## When to Use
 
@@ -21,10 +21,10 @@ Search issues, documents and past Claude Code sessions with FTS5 indexing and op
 # Search issues and documents (default)
 bun tools/recall.ts "the question as it was asked"
 
-# Search conversations of the last 30 days, summarized by an LLM
+# Search conversations of the last 30 days
 bun tools/recall.ts "query terms" -s 30d
 
-# Raw search results (no LLM)
+# Every kind of hit together, best match first
 bun tools/recall.ts "query terms" --raw
 
 # Build/rebuild FTS5 index
@@ -54,7 +54,7 @@ bun tools/recall.ts show <id>
 
 ## Output
 
-A plain question prints issues and documents with path, state, date, what replaced them and the matching passage. With a time or a project, conversations are summarized into a coherent narrative with key findings; `--raw` and `-i m` print the hits with session metadata, excerpts and relevance scores.
+A plain question prints issues and documents with path, state, date, what replaced them and the matching passage. With a time or a project, one hit per conversation is printed; `--raw` and `-i m` print every hit with session metadata and excerpts.
 
 ## Workflow
 

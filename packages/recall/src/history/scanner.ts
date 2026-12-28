@@ -10,12 +10,10 @@ import * as path from "path"
 import { getDb, closeDb, ftsSearchWithSnippet, searchAll, getAllSessionTitles, getIndexMeta } from "./db.ts"
 import { HAB_SESSION_HABITAT_ROOT_ENV } from "tribe-wire/lib/hab-session-env"
 import type { ContentType } from "./types.ts"
-import { loadLlm, selectAvailableCheapModels, type LlmCostFields, type LlmCostCall } from "../lib/llm-backend.ts"
 import { log, THIRTY_DAYS_MS } from "./recall-shared.ts"
 import { describeFreshness, judgeIndexFreshness, type IndexFreshness } from "../lib/staleness.ts"
 import type { RecallSearchResult } from "./recall-shared.ts"
 import { recall, parseTimeToMs } from "./search.ts"
-import { SYNTHESIS_PROMPT, raceLlmModels, formatResultsForLlm, type LlmRaceModelResult } from "./synthesize.ts"
 
 // ============================================================================
 // Review / Diagnostics
@@ -68,75 +66,25 @@ export interface ReviewResult {
     uniqueSessions: number
     hasTitles: boolean
   }[]
-  recallTest:
-    | ({
-        query: string
-        synthesisOk: boolean
-        synthesisLength: number
-        calls?: LlmCostCall[]
-        durationMs: number
-        resultCount: number
-        uniqueSessions: number
-      } & Partial<LlmCostFields>)
-    | null
-  llmRaceBenchmark: {
-    models: string[]
-    queries: number
-    results: ({
-      query: string
-      searchMs: number
-      winner: string | null
-      timedOut: boolean
-      totalMs: number
-      perModel: LlmRaceModelResult[]
-      calls: LlmCostCall[]
-    } & LlmCostFields)[]
-    summary: {
-      winsByModel: Record<string, number>
-      timeoutCount: number
-      timeoutPct: number
-      p50Ms: number
-      p95Ms: number
-      avgSearchMs: number
-      avgLlmMs: number
-      total: LlmCostFields
-      average: LlmCostFields
-    }
-  } | null
   recommendations: string[]
 }
 
 /**
  * Run a full diagnostic review of the memory system.
  *
- * Checks index health, hook configuration, search quality, and recall synthesis.
+ * Checks index health, hook configuration and search quality.
  * Returns a structured ReviewResult with actionable recommendations.
  *
  * @param projectRoot - Absolute path to the project root (for finding settings.json)
  */
 export interface ReviewOptions {
-  /** Explicit consent for metered model routes in the optional LLM benchmarks. */
-  allowMetered?: boolean
-  /**
-   * Skip every LLM-bound stage (the recall synthesis test + the multi-model
-   * race benchmark). Used by the default `recall status` so chief recovery
-   * gets bounded index/hook diagnostics without blocking 20s+ on provider
-   * round-trips. Opt back in with `recall status --bench`.
-   */
-  skipLlm?: boolean
   /**
    * Skip the four FTS search benchmarks (the `"bug fix"`, `"inline edit"`,
-   * `"test" (1d)` and `project knowledge` searches). Independent of {@link skipLlm}:
-   * a caller that wants index/hook diagnostics but not the search probes sets
-   * this. Skipping yields an EMPTY `searchBenchmarks` plus one explicit
+   * `"test" (1d)` and `project knowledge` searches).
+   * Skipping yields an EMPTY `searchBenchmarks` plus one explicit
    * "skipped" recommendation — never a zero result read as an empty index.
    */
   skipSearchBenchmarks?: boolean
-  /**
-   * The vault the live recall test searches: `--vault-db`, resolved by the caller at its boundary; null searches none.
-   * recall() reads no binding of its own (@cto 456e6e77).
-   */
-  vaultDb: string | null
 }
 
 /**
@@ -181,9 +129,8 @@ export function getBlockedRebuildInfo(projectRoot?: string): BlockedRebuildInfo 
 
 export async function reviewMemorySystem(projectRoot: string, opts: ReviewOptions): Promise<ReviewResult> {
   const startTime = Date.now()
-  const skipLlm = opts.skipLlm ?? false
   const skipSearchBenchmarks = opts.skipSearchBenchmarks ?? false
-  log(`review: starting diagnostics for ${projectRoot}${skipLlm ? " (bounded — LLM stages skipped)" : ""}`)
+  log(`review: starting diagnostics for ${projectRoot}`)
   const recommendations: string[] = []
 
   // ── Index Health ──────────────────────────────────────────────────────
@@ -305,246 +252,17 @@ export async function reviewMemorySystem(projectRoot: string, opts: ReviewOption
     recommendations.push(...benchmarkRecommendations(searchBenchmarks))
   }
 
-  // ── Recall Quality Test ───────────────────────────────────────────────
-  let recallTest: ReviewResult["recallTest"] = null
-  const reviewLlm = skipLlm ? null : await loadLlm({ allowMetered: opts.allowMetered })
-  if (skipLlm) {
-    log(`review: skipping live LLM synthesis test (bounded mode)`)
-  } else {
-    log(`review: testing recall quality with live LLM synthesis...`)
-    try {
-      const testQuery = "inline edit"
-      const startTime = Date.now()
-      const result = await recall(testQuery, {
-        limit: 5,
-        timeout: 8000,
-        vaultDb: opts.vaultDb,
-        deps: { llm: reviewLlm ?? undefined },
-        allowMetered: opts.allowMetered,
-      })
-      const durationMs = Date.now() - startTime
-      const uniqueSessions = new Set(result.results.map((r) => r.sessionId)).size
-
-      recallTest = {
-        query: testQuery,
-        synthesisOk: result.synthesis !== null && result.synthesis.length > 0,
-        synthesisLength: result.synthesis?.length ?? 0,
-        calls: result.calls,
-        ...(reviewLlm ? reviewLlm.serializeCost(reviewLlm.deserializeCost(result)) : {}),
-        durationMs,
-        resultCount: result.results.length,
-        uniqueSessions,
-      }
-
-      // Recall quality recommendations
-      if (!recallTest.synthesisOk) {
-        const exclusions = result.synthesisFailure?.excludedProviders ?? []
-        const reason =
-          exclusions.length > 0
-            ? exclusions.map((entry) => `${entry.modelId} (${entry.provider}): ${entry.reason}`).join("; ")
-            : (result.synthesisFailure?.summary ??
-              `no synthesized answer for "${testQuery}" from ${result.results.length} lexical results`)
-        recommendations.push(`LLM synthesis failed — ${reason}`)
-      } else {
-        if (recallTest.synthesisLength < 50) {
-          recommendations.push(`Synthesis too short (${recallTest.synthesisLength} chars) — may not be useful`)
-        } else if (recallTest.synthesisLength > 2000) {
-          recommendations.push(`Synthesis too long (${recallTest.synthesisLength} chars) — consider reducing --limit`)
-        }
-        if (durationMs > 8000) {
-          recommendations.push(`Synthesis is slow (${(durationMs / 1000).toFixed(1)}s) — consider reducing --limit`)
-        }
-        if (
-          recallTest.synthesisOk &&
-          recallTest.synthesisLength >= 50 &&
-          recallTest.synthesisLength <= 2000 &&
-          durationMs <= 8000
-        ) {
-          const cost = reviewLlm
-            ? reviewLlm.formatCostColumns(reviewLlm.deserializeCost(recallTest))
-            : "charged unknown; list-equivalent unknown (no LLM backend)"
-          recommendations.push(
-            `Synthesis working — ${recallTest.synthesisLength} chars in ${(durationMs / 1000).toFixed(1)}s (${cost})`,
-          )
-        }
-      }
-    } catch (error) {
-      recommendations.push(`Recall test failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
-
-  // ── LLM Race Benchmark ─────────────────────────────────────────────────
-  let llmRaceBenchmark: ReviewResult["llmRaceBenchmark"] = null
-  if (skipLlm) {
-    log(`review: skipping LLM race benchmark (bounded mode)`)
-    recommendations.push("Bounded status: LLM checks skipped — run `recall status --bench` to benchmark providers")
-  }
-  const raceSelection = reviewLlm ? selectAvailableCheapModels(reviewLlm, { limit: 2 }) : null
-  const raceModels = raceSelection?.models ?? []
-  if (!skipLlm && !reviewLlm) {
-    recommendations.push("LLM backend unavailable (TRIBE_LLM_DIR unset or failed) — race benchmark skipped")
-  }
-
-  if (!skipLlm && reviewLlm && raceModels.length > 0) {
-    log(`review: running LLM race benchmark...`)
-    const raceQueries = ["inline edit", "bug fix", "refactor", "test failure", "keyboard input"]
-    const raceTimeoutMs = 10000 // generous for benchmarking
-    const raceResults: NonNullable<ReviewResult["llmRaceBenchmark"]>["results"] = []
-
-    for (const q of raceQueries) {
-      try {
-        // Do a quick FTS5 search to build context
-        const searchStart = Date.now()
-        const db = getDb()
-        const msgResults = ftsSearchWithSnippet(db, q, {
-          limit: 10,
-          sinceTime: Date.now() - THIRTY_DAYS_MS,
-          snippetTokens: 200,
-        })
-        const contentResults = searchAll(db, q, {
-          limit: 10,
-          types: ["bead", "session_memory", "doc", "llm_research"] as ContentType[],
-          snippetTokens: 200,
-        })
-        closeDb()
-        const searchMs = Date.now() - searchStart
-
-        // Build minimal results for context
-        const sessionTitles = getAllSessionTitles()
-        // 29981: omit collapsedCopyLocations — review-race fakeResults, not the --json page.
-        const fakeResults: RecallSearchResult[] = [
-          ...msgResults.results.slice(0, 5).map((r) => ({
-            type: "message" as ContentType,
-            sessionId: r.session_id,
-            sessionTitle: sessionTitles.get(r.session_id) ?? null,
-            timestamp: r.timestamp,
-            snippet: r.snippet || r.content?.slice(0, 300) || "",
-            rank: r.rank,
-          })),
-          ...contentResults.results.slice(0, 3).map((r) => ({
-            type: r.content_type as ContentType,
-            sessionId: r.source_id,
-            sessionTitle: r.title ?? null,
-            timestamp: r.timestamp,
-            snippet: r.snippet || r.content.slice(0, 300),
-            rank: r.rank,
-          })),
-        ]
-
-        if (fakeResults.length === 0) {
-          log(`review: race benchmark skipping "${q}" — no search results`)
-          continue
-        }
-
-        const context = formatResultsForLlm(q, fakeResults)
-        log(
-          `review: racing "${q}" context=${context.length} chars across [${raceModels.map((m) => m.modelId).join(", ")}]`,
-        )
-
-        const race = await raceLlmModels(context, SYNTHESIS_PROMPT, raceModels, raceTimeoutMs, reviewLlm ?? undefined, {
-          allowMetered: opts.allowMetered,
-        })
-
-        raceResults.push({
-          query: q,
-          searchMs,
-          winner: race.winner,
-          timedOut: race.timedOut,
-          totalMs: race.totalMs,
-          perModel: race.perModel,
-          calls: race.calls,
-          ...reviewLlm.serializeCost(reviewLlm.deserializeCost(race)),
-        })
-
-        log(
-          `review: "${q}" → ${race.winner ?? "TIMEOUT"} in ${race.totalMs}ms [${race.perModel.map((m) => `${m.model}=${m.ms}ms(${m.status})`).join(", ")}]`,
-        )
-      } catch (err) {
-        log(`review: race benchmark error for "${q}": ${err instanceof Error ? err.message : String(err)}`)
-      }
-    }
-
-    if (raceResults.length > 0) {
-      // Compute summary stats
-      const winsByModel: Record<string, number> = {}
-      for (const r of raceResults) {
-        if (r.winner) {
-          winsByModel[r.winner] = (winsByModel[r.winner] ?? 0) + 1
-        }
-      }
-
-      const timeoutCount = raceResults.filter((r) => r.timedOut).length
-
-      const allLlmMs = raceResults.map((r) => r.totalMs).sort((a, b) => a - b)
-
-      const total = reviewLlm.aggregateCosts(
-        raceResults.flatMap((r) => r.calls).map((call) => reviewLlm.resolveResponseCost(call)),
-      )
-      llmRaceBenchmark = {
-        models: raceModels.map((m) => m.modelId),
-        queries: raceResults.length,
-        results: raceResults,
-        summary: {
-          winsByModel,
-          timeoutCount,
-          timeoutPct: Math.round((timeoutCount / raceResults.length) * 100),
-          p50Ms: percentile(allLlmMs, 50),
-          p95Ms: percentile(allLlmMs, 95),
-          avgSearchMs: Math.round(raceResults.reduce((s, r) => s + r.searchMs, 0) / raceResults.length),
-          avgLlmMs: Math.round(raceResults.reduce((s, r) => s + r.totalMs, 0) / raceResults.length),
-          total: reviewLlm.serializeCost(total),
-          average: reviewLlm.serializeCost(reviewLlm.averageCost(total, raceResults.length)),
-        },
-      }
-
-      // Recommendations based on benchmark
-      if (llmRaceBenchmark.summary.timeoutPct > 50) {
-        recommendations.push(
-          `LLM race: ${llmRaceBenchmark.summary.timeoutPct}% timeouts at ${raceTimeoutMs}ms — providers are slow`,
-        )
-      }
-      if (llmRaceBenchmark.summary.p95Ms > 8000) {
-        recommendations.push(
-          `LLM race P95: ${(llmRaceBenchmark.summary.p95Ms / 1000).toFixed(1)}s — consider making raw mode the default`,
-        )
-      }
-      const topWinner = Object.entries(winsByModel).sort((a, b) => b[1] - a[1])[0]
-      if (topWinner) {
-        recommendations.push(
-          `LLM race winner: ${topWinner[0]} won ${topWinner[1]}/${raceResults.length} (P50=${(llmRaceBenchmark.summary.p50Ms / 1000).toFixed(1)}s, P95=${(llmRaceBenchmark.summary.p95Ms / 1000).toFixed(1)}s)`,
-        )
-      }
-    }
-  } else if (!skipLlm && reviewLlm) {
-    // Backend loaded but no cheap providers were available — genuinely a config
-    // gap. In bounded mode (skipLlm) we never loaded a backend, so stay quiet.
-    if (!raceSelection?.failure) {
-      throw new Error("LLM race model selection returned no models without an exhaustive failure report")
-    }
-    recommendations.push(`LLM race benchmark unavailable — ${raceSelection.failure}`)
-  }
-
   log(`review: completed in ${Date.now() - startTime}ms — ${recommendations.length} recommendations`)
 
   return {
     indexHealth,
     hookConfig,
     searchBenchmarks,
-    recallTest,
-    llmRaceBenchmark,
     recommendations,
   }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
-
-function percentile(sorted: number[], pct: number): number {
-  if (sorted.length === 0) return 0
-  const idx = Math.ceil((pct / 100) * sorted.length) - 1
-  const value = sorted[Math.max(0, idx)]
-  if (value === undefined) throw new Error(`Percentile ${pct} resolved outside ${sorted.length} sorted values`)
-  return value
-}
 
 export function checkHookConfig(projectRoot: string, recommendations: string[]): ReviewResult["hookConfig"] {
   const settingsPath = path.join(projectRoot, ".claude", "settings.json")

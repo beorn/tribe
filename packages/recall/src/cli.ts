@@ -2,12 +2,12 @@
 /**
  * recall.ts - Unified CLI for Claude Code session history
  *
- * Searches issues, documents and indexed sessions using FTS5, sessions with optional LLM synthesis.
+ * Searches issues, documents and indexed sessions using FTS5.
  * Replaces both the old `recall.ts` and `history.ts` CLIs.
  *
  * Usage:
  *   recall <query>                    # Issues and documents (default)
- *   recall <query> -s 30d             # Conversations + LLM synthesis
+ *   recall <query> -s 30d             # Conversations of the last 30 days, and documents
  *   recall <query> --raw              # Raw search results
  *   recall index [--incremental]      # Build/rebuild FTS5 index
  *   recall status                     # Dashboard: activity + stats + index health
@@ -21,7 +21,6 @@
  */
 
 import { Command, CommanderError, int, uint } from "@silvery/commander"
-import { DEFAULT_PLAN_TIMEOUT_MS, DEFAULT_SYNTHESIS_TIMEOUT_MS } from "./history/recall-shared"
 import { cmdSearch, type SearchOptions } from "./lib/search"
 import { resolveVaultDbFlag } from "./lib/vault-db"
 import { bindVaultDb } from "./history/vault-fts"
@@ -79,7 +78,7 @@ program
       `  1  hard failure — an unexpected crash, not the degraded path below\n` +
       `  2  CLI usage error (bad flags, removed subcommand)\n` +
       `  3  degraded — index provenance is stale, missing, or unknown, or a\n` +
-      `     partial refresh that found nothing, or LLM synthesis failed. Positive\n` +
+      `     partial refresh that found nothing. Positive\n` +
       `     hits from a stale index still print; degraded empty JSON is\n` +
       `     discriminated with results:null and total:null, never []/0.\n` +
       `  ${RECALL_INDEX_BUSY_EXIT}  busy — index writer lock is held by another process\n`,
@@ -90,7 +89,7 @@ program
   .command("search", { hidden: true })
   .description("Search issues and documents; with a time or a filter, old conversations too")
   .argument("[query]", "Search query")
-  .option("--raw", "Skip LLM synthesis, show raw FTS5 snippets")
+  .option("--raw", "Search conversations and documents together, best match first")
   .option("--json", "JSON output")
   .option("-s, --since <time>", "Lower bound: Nh, Nd, Nw, today, yesterday, all or explicit-zone ISO (default: 30d)")
   .option(
@@ -98,7 +97,6 @@ program
     "Inclusive indexed upper bound: explicit-zone ISO (at most milliseconds), or relative time",
   )
   .option("-n, --limit <num>", "Max results (default: 10)", int)
-  .option("--timeout <ms>", `LLM timeout in ms (default: ${DEFAULT_SYNTHESIS_TIMEOUT_MS})`, uint)
   .option("-p, --project <glob>", "Project filter")
   .option("-g, --grep", "Regex mode: reads Claude's own files, newest conversation first, each from its start (slower)")
   .option("-q, --question", "User messages only (implies --raw)")
@@ -106,13 +104,6 @@ program
   .option("-t, --tool <name>", "Tool filter: Write, Bash, etc. (implies --raw)")
   .option("--session <id>", "Specific session (implies --raw)")
   .option("-i, --include <types>", "Content types: m,b,e,d,c or long names (implies --raw)")
-  .option("--agent", "LLM query-planner mode: plan → fan out → rerank → synthesize")
-  .option("--allow-metered", "Allow metered LLM routes for this invocation (default: subscription or local only)")
-  .option("--round2 <mode>", "Round 2 mode: auto|wider|deeper|off (default auto)")
-  .option("--max-rounds <n>", "Cap agent rounds (1 or 2, default 2)", int)
-  .option("--debug-plan", "Print full planner output each round (implies --agent)")
-  .option("--plan-timeout <ms>", `One planner attempt's deadline in ms (default: ${DEFAULT_PLAN_TIMEOUT_MS})`, uint)
-  .option("--no-speculative-synth", "Disable speculative synthesis on round-1 (runs synth only after round 2 merge)")
   .option(
     "--no-refresh",
     "Compatibility flag: skip freshness classification; index provenance is unknown and search exits 3",
@@ -173,14 +164,13 @@ program
 // ── status ──────────────────────────────────────────────────────────────
 program
   .command("status")
-  .description("Dashboard: activity, stats, index health, hook config (bounded — no LLM calls by default)")
+  .description("Dashboard: activity, stats, index health, hook config")
   .option("--json", "Output as JSON")
   .option(
     "--bench",
-    'Also run the four FTS search benchmarks ("bug fix", "inline edit", "test" (1d), project knowledge) plus the LLM synthesis test and multi-model race (slow)',
+    'Also run the four FTS search benchmarks ("bug fix", "inline edit", "test" (1d), project knowledge)',
   )
-  .option("--allow-metered", "Allow metered LLM routes in --bench (default: subscription or local only)")
-  .action(async (opts: { json?: boolean; bench?: boolean; allowMetered?: boolean }) => {
+  .action(async (opts: { json?: boolean; bench?: boolean }) => {
     await cmdStatus(opts)
   })
 
@@ -278,6 +268,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     process.exit(2)
   }
 
+  const gone = askedOfAModel(argv)
+  if (gone !== undefined) {
+    console.error(
+      `[recall] '${gone}' was removed: recall no longer asks a model. Ask without it for issues, documents and commits; add --since 30d or --raw for conversations`,
+    )
+    process.exit(2)
+  }
+
   // If first arg isn't a known subcommand, treat as `search <query> [opts]`
   const firstArg = argv[0]
   if (firstArg === undefined || !SUBCOMMANDS.has(firstArg)) {
@@ -309,6 +307,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     }
     throw e
   }
+}
+
+/** The first option in the call that belonged to the planner or the written answer. */
+function askedOfAModel(argv: readonly string[]): string | undefined {
+  const flags = ["--agent", "--debug-plan", "--round2", "--max-rounds", "--plan-timeout", "--no-speculative-synth"]
+  const options = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv
+  return [...flags, "--allow-metered", "--timeout"].find((flag) =>
+    options.some((option) => option === flag || option.startsWith(`${flag}=`)),
+  )
 }
 
 /** One leading-binding parser; valueless flags carry true for the named usage error. */

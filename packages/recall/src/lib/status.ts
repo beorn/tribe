@@ -9,7 +9,6 @@ import type { Database } from "bun:sqlite"
 import { getDb, closeDb, DB_PATH, getActiveSessionsInWindow, getActivitySummary, getIndexMeta } from "../history/db"
 import { reviewMemorySystem } from "../history/recall"
 import { getVaultDbPath } from "../history/vault-fts.ts"
-import { requireLlm } from "./llm-backend.ts"
 import { discoverActiveSession, renderDiscoveryDiagnostics } from "./session-discovery.ts"
 import { resolveHostProjectRoot } from "./project-root.ts"
 import {
@@ -51,20 +50,14 @@ export function getPersistedFailedSessions(db: Database): PersistedFailedSession
     .all() as PersistedFailedSession[]
 }
 
-export async function cmdStatus(opts: { json?: boolean; bench?: boolean; allowMetered?: boolean }): Promise<void> {
+export async function cmdStatus(opts: { json?: boolean; bench?: boolean }): Promise<void> {
   // Resolve the project root from the CALLER's cwd, not this file's location.
   // recall is a vendored submodule, so a code-relative walk lands on
   // vendor/tribe and makes hook config always read "unknown" (19990); cwd-based
   // resolution inspects the real host repo's .claude/settings.json.
   const projectRoot = resolveHostProjectRoot(process.cwd())
-  // Bounded by default: skip the LLM synthesis test + multi-model race so
-  // chief recovery gets index/hook diagnostics promptly. `--bench` opts in.
-  // The four FTS search benchmarks are gated by the same flag but skip independently (27712).
-  const skipLlm = !opts.bench
+  // Four searches run only with --bench (27712).
   const skipSearchBenchmarks = !opts.bench
-  // The leading --vault-db, resolved at this command's boundary for the review's live recall test (@cto 456e6e77).
-  const vaultDb = getVaultDbPath()
-
   // Active-session discovery diagnostics (@km/bearly/19943): a bounded
   // filesystem scan (mtime-windowed, codex-inspect-capped) — NO LLM. Makes the
   // searched roots, session-candidate counts, freshness, exclusions, and
@@ -73,12 +66,7 @@ export async function cmdStatus(opts: { json?: boolean; bench?: boolean; allowMe
   const sessionDiscovery = discoverActiveSession({ cwd: process.cwd() }).diagnostics
 
   if (opts.json) {
-    const review = await reviewMemorySystem(projectRoot, {
-      skipLlm,
-      skipSearchBenchmarks,
-      vaultDb,
-      allowMetered: opts.allowMetered,
-    })
+    const review = await reviewMemorySystem(projectRoot, { skipSearchBenchmarks })
     console.log(JSON.stringify({ ...review, sessionDiscovery }, null, 2))
     return
   }
@@ -310,12 +298,7 @@ export async function cmdStatus(opts: { json?: boolean; bench?: boolean; allowMe
   }
 
   // ── Hook Configuration ──────────────────────────────────────────────
-  const review = await reviewMemorySystem(projectRoot, {
-    skipLlm,
-    skipSearchBenchmarks,
-    vaultDb,
-    allowMetered: opts.allowMetered,
-  })
+  const review = await reviewMemorySystem(projectRoot, { skipSearchBenchmarks })
   const hk = review.hookConfig
 
   console.log(`${BOLD}Hook Configuration${RESET}`)
@@ -337,50 +320,6 @@ export async function cmdStatus(opts: { json?: boolean; bench?: boolean; allowMe
     console.log(`  ${line}`)
   }
   console.log()
-
-  // ── LLM Race Benchmark ─────────────────────────────────────────────────
-  if (review.llmRaceBenchmark) {
-    const llm = await requireLlm("benchmark cost display")
-    const bench = review.llmRaceBenchmark
-    console.log(`${BOLD}LLM Race Benchmark${RESET}`)
-    console.log(`  Models: ${bench.models.join(" vs ")}  (${bench.queries} queries, 10s timeout)`)
-    console.log()
-
-    // Per-query results table
-    for (const r of bench.results) {
-      const winnerLabel = r.winner ? `${GREEN}${r.winner}${RESET}` : `${RED}TIMEOUT${RESET}`
-      const modelParts = r.perModel
-        .map((m) => {
-          const ms = `${(m.ms / 1000).toFixed(1)}s`
-          const costStr = ` ${llm.formatCostColumns(m)}`
-          const tokStr = ` ${m.tokens?.input ?? "unknown"}+${m.tokens?.output ?? "unknown"}tok`
-          if (m.status === "ok") return `${GREEN}${m.model}=${ms}${tokStr}${costStr}${RESET}`
-          if (m.status === "timeout") return `${DIM}${m.model}=${ms}(timeout)${costStr}${RESET}`
-          return `${RED}${m.model}=${ms}(error)${costStr}${RESET}`
-        })
-        .join("  ")
-      console.log(`  "${r.query}" → ${winnerLabel}  search=${r.searchMs}ms  [${modelParts}]`)
-    }
-    console.log()
-
-    // Summary
-    const s = bench.summary
-    const winEntries = Object.entries(s.winsByModel)
-      .sort((a, b) => b[1] - a[1])
-      .map(([model, wins]) => `${model}: ${wins}/${bench.queries}`)
-      .join(", ")
-
-    console.log(`  Wins: ${winEntries || "none"}`)
-    console.log(`  Timeouts: ${s.timeoutCount}/${bench.queries} (${s.timeoutPct}%)`)
-    console.log(
-      `  Latency: P50=${(s.p50Ms / 1000).toFixed(1)}s  P95=${(s.p95Ms / 1000).toFixed(1)}s  avg=${(s.avgLlmMs / 1000).toFixed(1)}s`,
-    )
-    console.log(`  Avg search: ${s.avgSearchMs}ms`)
-    console.log(
-      `  Total: ${llm.formatCostColumns(s.total)}; average/query: ${llm.formatCostColumns(s.average)} (racing ${bench.models.length} models per query)`,
-    )
-    console.log()
-  }
 
   // ── Recommendations ───────────────────────────────────────────────────
   if (review.recommendations.length > 0) {
