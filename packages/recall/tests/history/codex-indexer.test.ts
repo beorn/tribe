@@ -21,7 +21,13 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest"
 import { initSchema } from "../../src/history/db-schema.ts"
-import { getSession, upsertSession, insertMessage, ftsSearchWithSnippet } from "../../src/history/db-queries.ts"
+import {
+  getSession,
+  getSessionContext,
+  upsertSession,
+  insertMessage,
+  ftsSearchWithSnippet,
+} from "../../src/history/db-queries.ts"
 import { getSessionStatus } from "../helpers/db-queries.ts"
 import { closeDb } from "../../src/history/db.ts"
 import {
@@ -4158,9 +4164,77 @@ if (args.includes("list")) {
               .prepare("SELECT content FROM messages WHERE session_id = ? ORDER BY timestamp, id")
               .all(`codex:${nativeId}`) as { content: string }[]
           ).map(({ content }) => content),
+        rows: () =>
+          db.prepare("SELECT id, content FROM messages WHERE session_id = ? ORDER BY id").all(`codex:${nativeId}`) as {
+            id: number
+            content: string
+          }[],
         livePath: join(dir, live),
       }
     }
+
+    test("one that only grew keeps its rows, and one more is written", async () => {
+      const { write, filesRead, rows } = conversation()
+      write(live, head, turn, said(1), said(1), output(2))
+      await filesRead()
+      const before = rows()
+      const other = insertMessage(db, null, "another", "user", "so no row number is used twice", null, null, began)
+      write(live, head, turn, said(1), said(1), output(2), said(3))
+      expect(await filesRead()).toBe(1)
+      expect(rows()).toEqual([...before, { id: other + 1, content: "said 3" }])
+      expect(getSession(db, `codex:${nativeId}`)).toMatchObject({ message_count: 4, tail_fingerprint: null })
+    })
+
+    test("a turn taken back leaves the index, and what follows it is stored once, in the file's order", async () => {
+      const { write, filesRead, rows } = conversation()
+      write(live, head, turn, said(1), said(2, "taken back"), output(3), said(4))
+      await filesRead()
+      const [first] = rows()
+      write(live, head, turn, said(1), said(2, "said instead"), output(3), said(4), said(5))
+      await filesRead()
+      expect(rows().map(({ content }) => content)).toEqual(["said 1", "said instead", "output 3", "said 4", "said 5"])
+      expect(rows()[0]).toEqual(first)
+      expect(getSession(db, `codex:${nativeId}`)?.message_count).toBe(5)
+    })
+
+    test("a key stored before its masking rule is hidden when the conversation goes on, whole or shortened", async () => {
+      const { write, filesRead, rows } = conversation()
+      const key = ["sk-ant", "api03", "x9Kq".repeat(12)].join("-")
+      const withKey = said(1, `the key is ${key} for now`)
+      const oldRule = () =>
+        db.run("UPDATE messages SET content = ?, file_paths = ? WHERE id = ?", [
+          `the key is ${key} for now`,
+          JSON.stringify([`/fixture/${key}`]),
+          rows()[0]!.id,
+        ])
+      write(live, head, turn, withKey, said(2))
+      await filesRead()
+      const { id } = rows()[0]!
+      for (const [file, count] of [
+        [[head, turn, withKey, said(2), said(3)], 3],
+        [[head, cut(2), said(3), said(4)], 4],
+      ] as const) {
+        oldRule()
+        write(live, ...file)
+        await filesRead()
+        expect(rows()).toHaveLength(count)
+        expect(rows()[0]).toEqual({ id, content: expect.stringContaining("«REDACTED:") })
+        expect(JSON.stringify(db.query("SELECT * FROM messages").all())).not.toContain(key)
+      }
+    })
+
+    test("the lines around a hit are its conversation's own, however many others were stored in between", async () => {
+      const { write, filesRead, rows } = conversation()
+      write(live, head, turn, said(1), said(2))
+      await filesRead()
+      for (let n = 0; n < 20; n++) insertMessage(db, null, "another", "user", `other ${n}`, null, null, began)
+      write(live, head, turn, said(1), said(2), said(3), said(4))
+      await filesRead()
+      const around = (at: number) =>
+        getSessionContext(db, `codex:${nativeId}`, rows()[at]!.id, 1).map(({ content }) => content)
+      expect(around(1)).toEqual(["said 1", "said 2", "said 3"])
+      expect(around(2)).toEqual(["said 2", "said 3", "said 4"])
+    })
 
     test("what was said in between is read from the whole copies laid aside, once and in order", async () => {
       const { agBin, write, filesRead, stored, livePath } = conversation()
