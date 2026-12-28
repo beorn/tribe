@@ -393,11 +393,6 @@ export function settledEnvelopeMeta(event: { settled?: boolean; settled_by?: str
  * the message it re-presents, so the facts a reader would have got from the
  * body travel in the envelope META: `from`, `type`, `message_id` and `sent_at`
  * are set by the caller, and the sender's SUMMARY rides here.
- *
- * Free text in an attribute is the one value the host renders verbatim; it is
- * escaped for that context by `escapeEnvelopeMeta`, the single place the meta
- * is assembled before it leaves the wire. Absent on every row that is not a
- * directive, so those envelopes stay byte-for-byte what they were.
  */
 export function directiveEnvelopeMeta(event: { summary?: string | null }): { summary?: string } {
   const summary = typeof event.summary === "string" ? event.summary.trim() : ""

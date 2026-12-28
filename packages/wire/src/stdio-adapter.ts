@@ -1849,9 +1849,7 @@ async function forwardFetchedEvent(event: NonNullable<TribeFetchResult["events"]
     // 29327 - a settled row names itself settled in the envelope, not in the
     // sender's words: the type marker says no reply is owed and this says why.
     ...settledEnvelopeMeta(event),
-    // 29327 row 5 - a directive carries no body, so the summary that would have
-    // introduced it travels as an attribute instead (never on any other kind).
-    ...(composed.directive ? directiveEnvelopeMeta(event) : {}),
+    ...(composed.directive || kind === "verdict" ? directiveEnvelopeMeta(event) : {}),
   })
   if (handoff === undefined) return false
   await handoff

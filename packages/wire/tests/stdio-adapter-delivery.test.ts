@@ -2695,28 +2695,24 @@ process.exit(0);\n`,
     expect(fetchRequest?.params?.limit).toBe(500)
   })
 
-  it("forwards attention actionables before capped ambient replay", async () => {
+  const verdicts = ["PASS abc123", "REVISE abc123", 'Check "a" <b>']
+  it.each(verdicts)("forwards verdict %s with its body before capped ambient replay", async (summary) => {
     const socketPath = join(tmpDir, "tribe.sock")
     const recentTs = new Date().toISOString()
+    const content = "See the review details"
+    const verdict = { id: "late-verdict", type: "verdict", from: "@ci", content, ts: recentTs }
     const fetchEvents = Array.from({ length: MAX_REPLAY_EVENTS + 5 }, (_, i) => ({
       id: `ambient-${i}`,
       type: "status",
       from: "daemon",
+      summary: "status summary",
       content: `ambient-${i}`,
       ts: recentTs,
     }))
     daemon = await spawnFakeDaemon(socketPath, {
       fetchEvents,
       fetchAttention: {
-        actionable_unread: [
-          {
-            id: "late-verdict",
-            type: "verdict",
-            from: "@ci",
-            content: "REVISE before continuing ordinary work",
-            ts: recentTs,
-          },
-        ],
+        actionable_unread: [{ ...verdict, summary: `  ${summary.replace(" ", "\r\n")}  ` }],
         pending_balls: [],
       },
     })
@@ -2737,18 +2733,16 @@ process.exit(0);\n`,
     await writeJsonAndWaitForLine(child, callToolPayload(2, "join", { name: "@agent/test" }), (line) => line.id === 2)
     daemon.clients[0]?.write(makeNotification("wakeup", {}))
 
-    await waitForStdout(child, stdout, () =>
-      stdout.some((line) => JSON.stringify(line).includes("REVISE before continuing ordinary work")),
-    )
+    await waitForStdout(child, stdout, () => stdout.some((line) => JSON.stringify(line).includes("ambient-0")))
 
     const channels = stdout.filter(
       (line) =>
         line.method === "notifications/claude/channel" &&
         (line.params as { meta?: { from?: string } })?.meta?.from !== "tribe-startup",
     )
-    const verdict = channels.find((line) => JSON.stringify(line).includes("late-verdict"))
-    expect(verdict).toBeDefined()
-    expect(channels.indexOf(verdict!)).toBe(0)
+    expect(channels[0]?.params).toMatchObject({ content, meta: { message_id: verdict.id, summary } })
+    expect(channels[1]?.params).toMatchObject({ content: "ambient-0" })
+    expect(channels[1]?.params).not.toHaveProperty("meta.summary")
 
     // 21757 — the wake-up drain is not a model read. Every fetch it sends
     // carries receipt:false, so the daemon neither acknowledges the mailbox
