@@ -2437,8 +2437,15 @@ describe("the pattern mode, which held every conversation whole and took 26 GB (
     appendFileSync(file, " needle\n")
     const line = `{"type":"user","message":{"content":"${"x".repeat(1 << 20)}"}}\n`
     for (let i = 0; i < 256; i++) appendFileSync(file, line)
+    // Linux counts the peak of the process that starts another as the other's own, so a small one starts it.
+    const small = `const child = Bun.spawn(process.argv.slice(1), { stdout: "inherit", stderr: "ignore" })
+      await child.exited
+      console.error(child.resourceUsage().maxRSS)`
     const child = Bun.spawn(
       [
+        process.execPath,
+        "-e",
+        small,
         process.execPath,
         fileURLToPath(new URL("../../src/cli.ts", import.meta.url)),
         "^\u20ac+ needle$",
@@ -2447,11 +2454,12 @@ describe("the pattern mode, which held every conversation whole and took 26 GB (
       ],
       { env, stdout: "pipe", stderr: "pipe" },
     )
-    const stdout = await new Response(child.stdout).text()
-    await child.exited
+    const [stdout, bytes] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
 
     expect(read(stdout)).toMatchObject({ total: 1, linesTooLong: 1 })
-    expect(child.resourceUsage()!.maxRSS / 1e6, "MB at most, for a conversation of 650 MB").toBeLessThan(350)
+    const most = Number(bytes) / 1e6
+    expect(most, "MB at most, for a conversation of 650 MB").toBeGreaterThan(50)
+    expect(most, "MB at most, for a conversation of 650 MB").toBeLessThan(350)
   }, 20_000)
 
   test("a conversation it can't read is named, and the search goes on", async () => {

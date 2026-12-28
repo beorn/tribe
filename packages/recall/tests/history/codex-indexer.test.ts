@@ -4225,6 +4225,17 @@ if (args.includes("list")) {
       expect(getSession(db, `codex:${nativeId}`)?.message_count).toBe(5)
     })
 
+    test("a file that is shorter and differs in the middle is refused, and every row is still there", async () => {
+      const { write, filesRead, rows } = conversation()
+      write(live, head, turn, said(1), said(2), output(3), said(4))
+      await filesRead()
+      const before = rows()
+      write(live, head, turn, said(1), said(2, "said instead"), said(4))
+      await filesRead()
+      expect(getSession(db, `codex:${nativeId}`)?.status).toBe("shrunk")
+      expect(rows()).toEqual(before)
+    })
+
     test("a line that disappears with nothing in its place moves the lines behind it", async () => {
       const { write, filesRead } = conversation()
       const lines = () =>
