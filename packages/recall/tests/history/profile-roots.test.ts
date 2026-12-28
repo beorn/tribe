@@ -69,13 +69,13 @@ function transcript(dir: string, project: string, sessionId: string, text: strin
 
 const born = (n: number) => `0199b3f2-6d11-7c52-9f3a-5b8e2f1c4d7${n}`
 
-const holds = (id: string) => {
+const holds = (id: string, began = Date.now()) => {
   const file = join(root, `held-${id.replace(":", "-")}.jsonl`)
   writeFileSync(file, "")
   db.run("INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at) VALUES (?, '-hh', ?, ?, ?)", [
     id,
     file,
-    Date.now(),
+    began,
     Date.now(),
   ])
 }
@@ -280,7 +280,9 @@ describe("ag profile roots are transcript roots (38420)", () => {
     rollout("hosts/dev-4/chats", born(4), { changed: new Date(Date.now() - WHOLE_FOR_MS - 60_000) })
     rollout("plugins", born(5))
     rollout("sessions", born(6))
-    holds(`codex:${born(6)}`)
+    const longAgo = Date.now() - 500 * 86_400_000
+    holds(`codex:${born(6)}`, longAgo)
+    holds(`codex:${born(10)}`)
     const shut = join(account, "shut")
     mkdirSync(shut)
     chmodSync(shut, 0)
@@ -325,6 +327,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
         { folder: "codex/*/circle", reason: "ELOOP" },
         { folder: "codex/*/hosts/dev-9/chats", reason: "ELOOP" },
       ]),
+      goesBackTo: { claude: "2026-11-25T07:37:00.000Z", codex: expect.any(String), agy: expect.any(String) },
     })
     expect(run.leftOut?.unreadable).toHaveLength(5)
     const lines = [
@@ -357,10 +360,19 @@ describe("ag profile roots are transcript roots (38420)", () => {
       const text = await answer(word)
       for (const line of [...lines, NEWER_CODEX]) expect(text).toContain(line)
       expect(text).not.toContain("42 days")
+      expect(text).not.toContain("goes back to")
     }
-    expect(await answer(TOKEN, "--since", "400d")).toContain(olderLine)
+    const day = (at: string | number) => new Date(at).toLocaleDateString("sv-SE")
+    const claude = `claude ${day("2026-11-25T07:37:00.000Z")}`
+    const reaches = async (since: string) => {
+      const text = await answer(TOKEN, "--since", since)
+      expect(text).toContain(olderLine)
+      return /this index goes back to: ([\w, -]*)/.exec(text)?.[1]
+    }
+    expect(await reaches("400d")).toMatch(new RegExp(`^agy \\S+, ${claude}$`))
+    expect((await reaches("all"))?.split(", ")).toEqual(expect.arrayContaining([claude, `codex ${day(longAgo)}`]))
     const { provenanceDetail } = JSON.parse(await answer(TOKEN, "--json")) as { provenanceDetail: unknown }
-    const { older: _onlyWhenAskedFor, ...recent } = run.leftOut!
+    const { older: _older, goesBackTo: _onlyWhenAskedFor, ...recent } = run.leftOut!
     expect(provenanceDetail).toMatchObject({
       leftOut: { ...recent, partsNotRead: [NEWER_CODEX.replace("left out: ", "")] },
     })

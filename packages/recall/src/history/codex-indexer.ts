@@ -1339,8 +1339,12 @@ export async function indexCodexTranscripts(
                   const copyLastEvent = matchedCopy?.lastEventAtMs ?? session.lastEventAtMs ?? null
                   const headFp = currentHeadFingerprints.get(key) ?? computeTranscriptHeadFingerprint(copyPath)
                   const tailFp = shortened ? `compacted:${rereadCount}` : null
+                  const firstWord = db.prepare("SELECT MIN(timestamp) AS at FROM messages WHERE session_id = ?")
+                  const beganAt = session.createdAt
+                    ? createdAtMs
+                    : ((firstWord.get(key) as { at: number | null }).at ?? createdAtMs)
 
-                  upsertSession(db, key, session.cwd || "", copyPath, createdAtMs, copyMtime, count, null, {
+                  upsertSession(db, key, session.cwd || "", copyPath, beganAt, copyMtime, count, null, {
                     status: status,
                     sizeBytes: copySize,
                     mtimeMs: copyMtime,

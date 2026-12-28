@@ -213,6 +213,25 @@ process.exit(await child.exited)
     ])
   })
 
+  test("a conversation whose program names no start begins with its first message", async () => {
+    const first = Date.now() - 7_200_000
+    const turn = (at: number) =>
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(at).toISOString(),
+        payload: { type: "user_message", message: `said at ${at}` },
+      })
+    const header = JSON.stringify({ type: "session_meta", payload: { id: "no-start", cwd: "/fixture" } })
+    writeFileSync(
+      join(tempDir, "rollout-no-start.jsonl"),
+      [header, turn(first), turn(first + 3_600_000)].join("\n") + "\n",
+    )
+
+    await indexCodexTranscripts(db, { full: true, agBin: makeFixtureProducer() })
+
+    expect(getSession(db, "codex:no-start")).toMatchObject({ created_at: first, message_count: 2 })
+  })
+
   test("query refresh reads the newest conversation alone and all others in one Ag call", async () => {
     const now = Date.now()
     for (const [at, id] of ["newest", "second", "third", "fourth"].entries()) {

@@ -23,7 +23,6 @@ import {
   type QueryRefreshRoot,
 } from "./query-refresh.ts"
 import { judgeIndexFreshness, provenanceForRefreshCoverage } from "../lib/staleness.ts"
-import { WHOLE_FOR_MS } from "./said.ts"
 import { leftOutOf } from "./left-out.ts"
 import { hideKeys } from "../lib/keys.ts"
 import { loadLlm } from "../lib/llm-backend.ts"
@@ -144,11 +143,6 @@ export function resolveSearchWindow(
   }
   if (sinceTime != null && untilTime != null && sinceTime > untilTime) throw new Error("--since is after --until")
   return { sinceTime: sinceTime ?? undefined, untilTime: untilTime ?? undefined }
-}
-
-/** Whether a question reaches back to where the index holds only what was said; no `sinceTime` means no limit. */
-export function asksForOld({ sinceTime = 0 }: { sinceTime: number | undefined }): boolean {
-  return sinceTime < Date.now() - WHOLE_FOR_MS
 }
 
 // ============================================================================
@@ -565,7 +559,7 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
         provenance = lowered
         refreshedDetail = {
           ...judged,
-          ...leftOutOf(db, asksForOld({ sinceTime })),
+          ...leftOutOf(db, { sinceTime }),
           provenance: lowered,
           refresh: scope,
         }

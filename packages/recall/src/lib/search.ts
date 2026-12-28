@@ -26,13 +26,7 @@ import {
 } from "../history/recall-shared.ts"
 import type { AgentRecallOptions, AgentRecallResult } from "./agent.ts"
 import type { QueryPlan } from "./plan.ts"
-import {
-  asksForOld,
-  refreshIndexBeforeRead,
-  resolveSearchWindow,
-  retrieveCandidates,
-  searchLiveSession,
-} from "../history/search"
+import { refreshIndexBeforeRead, resolveSearchWindow, retrieveCandidates, searchLiveSession } from "../history/search"
 import { refreshScope } from "../history/query-refresh"
 import { bindVaultDb, getVaultDbPath, searchVault, vaultRootOf, type VaultMatch } from "../history/vault-fts.ts"
 import { documentSearch, ftsPhrase, type DocumentHit } from "../history/db-queries.ts"
@@ -151,14 +145,14 @@ export function readIndexFreshness(options: { refresh?: boolean; since?: string 
       refresh: null,
     }
   }
-  const old = asksForOld(resolveSearchWindow(options.since))
+  const asked = resolveSearchWindow(options.since)
   if (options.refresh === false) {
     // --no-refresh: this run deliberately did not classify the index, so there is
     // no window verdict to name. provenance stays "unknown" (unchanged contract).
-    return { ...judgeIndexFreshness(null), ...leftOutOf(getDb(), old), provenance: "unknown", refresh: null }
+    return { ...judgeIndexFreshness(null), ...leftOutOf(getDb(), asked), provenance: "unknown", refresh: null }
   }
   try {
-    return { ...judgeIndexFreshness(readLastRebuild()), ...leftOutOf(getDb(), old), refresh: null }
+    return { ...judgeIndexFreshness(readLastRebuild()), ...leftOutOf(getDb(), asked), refresh: null }
   } catch {
     return { ...judgeIndexFreshness(null), provenance: "unknown", refresh: null }
   }
