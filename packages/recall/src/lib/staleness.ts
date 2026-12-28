@@ -2,7 +2,7 @@
  * Pure staleness helpers — see @km/bearly/19216-recall-freshness-shrink-threshold.
  *
  * Split from search.ts so unit tests can import these without dragging the
- * search.ts transitive closure (`bun:sqlite`, indexer, llm/agent → zod) into
+ * search.ts transitive closure (`bun:sqlite`, indexer → zod) into
  * vitest's node runtime. search.ts re-exports these for the existing surface.
  */
 

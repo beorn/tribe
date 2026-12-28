@@ -186,7 +186,7 @@ describe("Subagent Migration Witness (CTO Ruling 25158)", () => {
     expect(subHitUnderParent.agent_id).toBe("agent-sub1")
 
     // 2. High-level recall search exposes parentSessionId and agentId in results
-    const recallResult = await recall("subagent finished task", { raw: true, since: "180d" })
+    const recallResult = await recall("subagent finished task", { since: "180d" })
     const subHit = recallResult.results.find((r) => r.sessionId === "parent-sess:agent-sub1")
     expect(subHit).toBeDefined()
     expect(subHit?.parentSessionId).toBe("parent-sess")
@@ -195,14 +195,13 @@ describe("Subagent Migration Witness (CTO Ruling 25158)", () => {
     // 3. Exclude current session filters out subagents when current session is parent
     vi.stubEnv("CLAUDE_SESSION_ID", "parent-sess")
     const excludedResult = await recall("subagent finished task", {
-      raw: true,
       since: "180d",
       excludeCurrentSession: true,
     })
     const subHitExcluded = excludedResult.results.find((r) => r.sessionId === "parent-sess:agent-sub1")
     expect(subHitExcluded).toBeUndefined()
     const plain = async () =>
-      (await recall("subagent finished task", { raw: true, since: "180d" })).results.find(
+      (await recall("subagent finished task", { since: "180d" })).results.find(
         (r) => r.sessionId === "parent-sess:agent-sub1",
       )
     expect(await plain(), "no live transcript to show it, so the own session stays (#47327)").toBeDefined()

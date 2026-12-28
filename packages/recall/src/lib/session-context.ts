@@ -1,10 +1,8 @@
 /**
  * session-context.ts — Read the CURRENT Claude Code session transcript.
  *
- * Biggest quality lever for vague queries: the planner needs to know
- * what the user is actually doing right now. "That link thing" is
- * unambiguous if the last 200 lines of conversation show work on
- * storage/links.ts and discussion of host_id/href/rel.
+ * What the user is doing right now: files, issues and words of the last
+ * messages, for `recall current-brief` and Tribe's session brief.
  *
  * Fails silently if no session is active (CI, scripts, cron).
  */
@@ -293,34 +291,6 @@ export function renderSessionBriefResult(result: CurrentSessionResolution): stri
   lines.push("Session discovery diagnostics:")
   lines.push(indent(renderDiscoveryDiagnostics(result.diagnostics), "  "))
   return lines.join("\n")
-}
-
-/**
- * Render the session context as a section for the planner prompt.
- * Distinct from the brief: more structured, intended for an LLM to read.
- */
-export function renderSessionContextForPlanner(ctx: SessionContext): string {
-  const parts: string[] = []
-  parts.push(
-    `CURRENT WORKING SESSION (last activity ${ctx.ageMs === null ? "unknown" : `${Math.round(ctx.ageMs / 60_000)}m ago`}):`,
-  )
-  parts.push("(The user's query below may or may not relate to this recent work — use only if relevant.)")
-  parts.push("")
-
-  if (ctx.mentionedPaths.length > 0) {
-    parts.push(`Files touched in this session: ${ctx.mentionedPaths.slice(0, 15).join(", ")}`)
-  }
-  if (ctx.mentionedBeads.length > 0) {
-    parts.push(`Beads mentioned: ${ctx.mentionedBeads.slice(0, 10).join(", ")}`)
-  }
-  if (ctx.mentionedTokens.length > 0) {
-    parts.push(`Distinctive tokens: ${ctx.mentionedTokens.slice(0, 25).join(", ")}`)
-  }
-  parts.push("")
-  parts.push("Recent conversation tail:")
-  parts.push(ctx.recentMessages)
-
-  return parts.join("\n")
 }
 
 // ============================================================================

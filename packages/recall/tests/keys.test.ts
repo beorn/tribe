@@ -33,7 +33,6 @@ import {
 import { searchLiveSession } from "../src/history/search.ts"
 import { openPromises } from "../src/lib/compact-note.ts"
 import { hideKeys } from "../src/lib/keys.ts"
-import { loadLlm } from "../src/lib/llm-backend.ts"
 import { getCurrentSessionContextWithDiagnostics } from "../src/lib/session-context.ts"
 import { makeKmVault } from "./helpers/km-vault.ts"
 import { runRecallCli } from "./helpers/recall-cli.ts"
@@ -91,8 +90,6 @@ beforeEach(() => {
   vi.stubEnv("HOME", root)
   vi.stubEnv("CLAUDE_DIR", undefined)
   vi.stubEnv("CLAUDE_SESSION_ID", undefined)
-  vi.stubEnv("TRIBE_LLM_DIR", undefined)
-  vi.stubEnv("RECALL_AGENT", "0")
   vi.stubEnv("RECALL_DB_PATH", join(root, "index.db"))
   vi.stubEnv("RECALL_PROFILE_ROOTS", "off")
   vi.stubEnv("RECALL_SKIP_PROVIDER_TRANSCRIPTS", "1")
@@ -419,59 +416,5 @@ describe("a text that is cut shows no half of a key", () => {
     const text = read(made(name)) ?? ""
 
     expect([text.includes("word word"), shows(text, made(name))]).toEqual([true, false])
-  })
-})
-
-/** Stands in for the model: it answers with what it was asked. */
-const useEcho = (): void => {
-  file(
-    "index.ts",
-    `const none = () => undefined
-     export const queryModel = async ({ question, systemPrompt }) => ({ response: { content: systemPrompt + question } })
-     export const resolveQueryRoute = () => ({ kind: "local" })
-     export const getCheapModels = () => [{ provider: "p", modelId: "m" }]
-     export const selectModels = ({ candidates }) => ({ selected: candidates, excluded: [] })
-     export {
-       none as getModel, none as resolveResponseCost, none as aggregateCosts, none as averageCost,
-       none as formatCostColumns, none as serializeCost, none as deserializeCost, none as isProviderAvailable,
-       none as createProviderObservationStore, none as readProviderAvailability, none as describeDispatchFailure,
-     }`,
-  )
-  vi.stubEnv("TRIBE_LLM_DIR", root)
-  vi.stubEnv("RECALL_LLM_DENY_PROVIDERS", "")
-}
-
-describe("what is handed on", () => {
-  test("a model is asked without the key", async () => {
-    useEcho()
-    const llm = await loadLlm()
-
-    const answer = await llm?.queryModel({
-      model: { provider: "p", modelId: "m" },
-      systemPrompt: `system ${made("system")} `,
-      question: `question ${made("question")}`,
-    } as never)
-
-    expect(answer?.response.content).toBe("system «REDACTED:google-oauth» question «REDACTED:google-oauth»")
-  })
-
-  const call = (file: string, what: string, input = "", env: NodeJS.ProcessEnv = {}): string => {
-    const from = JSON.stringify(fileURLToPath(new URL(`../src/lib/${file}`, import.meta.url)))
-    const child = spawnSync(process.execPath, ["-e", `const at = await import(${from}); ${what}`], {
-      input,
-      encoding: "utf8",
-      env: { ...process.env, ...env },
-    })
-    return child.stdout + child.stderr
-  }
-
-  test("a trace that stays on the disk holds no key", () => {
-    const query = JSON.stringify(`why does it show ${made("trace")}`)
-
-    call("trace.ts", `at.writeTrace({ query: ${query} })`, "", { RECALL_AGENT_TRACE: "1" })
-
-    const folder = join(root, ".claude/recall-traces")
-    const written = readdirSync(folder).map((name) => readFileSync(join(folder, name), "utf8"))
-    expect(written.map((text) => [text.includes("why does"), shows(text, made("trace"))])).toEqual([[true, false]])
   })
 })

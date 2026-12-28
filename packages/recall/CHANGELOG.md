@@ -2,6 +2,14 @@
 
 ## 0.4.0 (2026-12-26)
 
+### Removed — the written answer and the planner
+
+- No command asks a model any more. A question with `--since` or `--project` handed its hits to one and printed the summary it wrote; now it prints the hits. `--agent` had a model split the question into several searches first.
+- Gone with them: `--agent`, `--debug-plan`, `--round2`, `--max-rounds`, `--plan-timeout`, `--no-speculative-synth`, `--allow-metered` and `--timeout`. A call with one of them ends with exit 2 and says what to use instead. `RECALL_AGENT`, `RECALL_AGENT_TRACE` and `TRIBE_LLM_DIR` are no longer read.
+- In `--json`: `synthesis`, `synthesisFailure`, `trace` and the cost fields. `results`, `provenance` and `skipped` stay as they were.
+- `recall status --bench` runs its four searches and no model.
+- For programs: `recallAgent`, `synthesizeResults`, `raceLlmModels`, `BUDGETED_MODEL_IDS`, `writeTrace`, the exports `./lib/agent` and `./lib/llm-backend`, and `raw`, `timeout`, `allowMetered` and `deps` in `RecallOptions`.
+
 ### Removed — the search by meaning and `recall export`
 
 - Beside the search by words, a question with `--since` or `--project` could load a small language model and compare issues by meaning. It knew 4,251 of 34,275 documents, every index run had up to four minutes set aside for it, and of the 27 answers it took part in within two weeks 21 got something new from it. Gone with it: `index --vault-seed-qmd`, the block "Vault Semantic" in `recall status`, `vaultSemantic` and `timing.lexicalMs` in `--json` (`timing.searchMs` says the same now), and the packages `@tobilu/qmd` and `node-llama-cpp`.
@@ -60,7 +68,7 @@
 - `recall summarize`, `weekly`, `show` and `remember` are gone. The four words are plain search words now: `recall summarize` searches for "summarize". Summaries already written stay on disk; recall writes no new ones.
 - With them go `tribe-recall/lib/summarize-session` and, from the package's main export, `remember`, `RememberOptions`, `RememberResult` and `extractTranscriptMessages`.
 - `recall status` no longer reports on daily notes; `hookConfig` in its JSON loses `rememberHookConfigured`.
-- `tribe-recall/lib/llm-backend` loses `resolveAvailableCheapModel`, `CheapModelResolution`, `CheapModelSelectionOrder` and the `order` option of `selectAvailableCheapModels`, which now always takes the registry's order. A backend no longer has to export `getCheapModel`.
+- `tribe-recall/lib/llm-backend` loses `resolveAvailableCheapModel`, `CheapModelResolution`, `CheapModelSelectionOrder` and the `order` option of which now always takes the registry's order. A backend no longer has to export `getCheapModel`.
 
 ## 0.3.0 (2026-12-26)
 

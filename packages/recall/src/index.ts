@@ -1,17 +1,13 @@
 /**
  * @bearly/recall — barrel export
  *
- * Session history recall: FTS-indexed search, LLM-driven planner, multi-round
- * agent over Claude Code transcripts. Stateless per-call library + CLI.
+ * Session history recall: FTS-indexed search over issues, documents and
+ * conversations. Stateless per-call library + CLI.
  *
  * Used standalone via `bun recall` CLI, or as a dependency of /tribe
  * (the memory daemon that adds focus cache, summaries, and dedup on top).
  */
 
-export { recallAgent } from "./lib/agent.ts"
-export { planQuery, planVariants } from "./lib/plan.ts"
-export { fanoutSearch, mergeFanouts } from "./lib/fanout.ts"
-export { buildQueryContext, renderContextPrompt } from "./lib/context.ts"
 export {
   getCurrentSessionContext,
   getCurrentSessionContextWithDiagnostics,
@@ -29,12 +25,7 @@ export type {
   SessionDiscoveryResult,
   DiscoverOptions,
 } from "./lib/session-discovery.ts"
-export { writeTrace } from "./lib/trace.ts"
-// The models recall's budgeted calls may use: the eval runner names their providers' state in its receipt (29495).
-export { BUDGETED_MODEL_IDS } from "./lib/llm-backend.ts"
-
 export { recall, boostedRank, expandQueryVariants, setRecallLogging, parseTimeToMs } from "./history/search.ts"
-export { synthesizeResults, raceLlmModels, SYNTHESIS_PROMPT, formatResultsForLlm } from "./history/synthesize.ts"
 export { reviewMemorySystem } from "./history/scanner.ts"
 export { RECALL_INDEX_BUSY_EXIT } from "./lib/sessions.ts"
 
@@ -45,9 +36,4 @@ export type {
   RecallSearchResult,
   RecallSkip,
 } from "./history/recall-shared.ts"
-export type { LlmRaceModelResult, LlmRaceResult, SynthesisResult } from "./history/synthesize.ts"
 export type { ReviewResult, ReviewOptions } from "./history/scanner.ts"
-export type { QueryContext } from "./lib/context.ts"
-export type { PlanCall, QueryPlan } from "./lib/plan.ts"
-export type { FanoutResult } from "./lib/fanout.ts"
-export type { RoundTrace, TracePayload } from "./lib/trace.ts"

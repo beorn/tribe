@@ -1,9 +1,8 @@
 import { assertSingleStatement } from "@bearly/sqlite"
 /**
  * bounded-status — `recall status` must return prompt index/hook diagnostics
- * without blocking on LLM round-trips during chief recovery (km-bead
- * @km/bearly/19925). The default path passes `skipLlm: true`, which must skip
- * BOTH the live synthesis test and the multi-model race benchmark.
+ * without running searches during chief recovery (km-bead
+ * @km/bearly/19925): those run with `--bench` alone.
  *
  * Driven through the CLI as a subprocess so it is hermetic (HOME → temp dir, so
  * an empty session index is auto-created) and so the diagnostic `log()` output
@@ -30,7 +29,7 @@ function runStatus(
     encoding: "utf8",
     timeout: 60_000,
     cwd,
-    env: { ...process.env, HOME: home, TRIBE_LLM_DIR: "", ...extraEnv },
+    env: { ...process.env, HOME: home, ...extraEnv },
   })
   return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "", elapsedMs: Date.now() - start }
 }
@@ -47,92 +46,6 @@ describe("recall status (bounded by default)", () => {
   // 33909 / CTO d7ecb647: exercise the real CLI and benchmark paths against
   // a host that records EVERY dispatch and deliberately has no consent guard.
   // The opted-in control proves the same corpus actually reaches model calls.
-  test("--bench needs explicit metered consent before dispatching", () => {
-    const dbPath = join(home, "session-index.db")
-    const fixture = join(home, "llm-host")
-    const callsPath = join(home, "dispatches.jsonl")
-    mkdirSync(fixture)
-    const fixtureEnv = {
-      RECALL_DB_PATH: dbPath,
-      TRIBE_LLM_DIR: fixture,
-      RECALL_LLM_DENY_PROVIDERS: "",
-      CONSENT_CALLS: callsPath,
-    }
-    writeFileSync(
-      join(fixture, "index.ts"),
-      `
-      import { appendFileSync } from "node:fs"
-      const models = [
-        { provider: "openrouter", modelId: "deepseek/deepseek-chat" },
-        { provider: "google", modelId: "gemini-2.5-flash" },
-      ]
-      export const queryModel = async (options) => {
-        appendFileSync(process.env.CONSENT_CALLS, JSON.stringify({ model: options.model.modelId, consent: options.allowMetered }) + "\\n")
-        return { response: { model: options.model, content: "Fixture synthesis retains the indexed inline edit evidence without any provider request." } }
-      }
-      export const resolveQueryRoute = () => ({ kind: "metered" })
-      export const getModel = (id) => models.find(model => model.modelId === id)
-      export const getCheapModels = () => models
-      export const isProviderAvailable = () => true
-      export const createProviderObservationStore = () => ({})
-      export const readProviderAvailability = async (provider) => ({ provider, status: "unknown", source: "fixture", reason: "no stored observation" })
-      export const selectModels = ({ candidates, limit }) => ({ candidates, selected: candidates.slice(0, limit), excluded: [], evidence: [] })
-      const cost = { charged: { usd: 0 }, listEquivalent: { usd: 0 }, listEquivalentBasis: [] }
-      export const resolveResponseCost = () => cost
-      export const aggregateCosts = () => cost
-      export const averageCost = () => cost
-      export const formatCostColumns = () => "fixture cost"
-      export const serializeCost = () => ({ cost_usd: 0, list_equivalent_usd: 0, list_equivalent_basis: [] })
-      export const deserializeCost = () => cost
-      export const describeDispatchFailure = (error) => ({ message: String(error) })
-    `,
-    )
-    expect(runStatus(["--json"], fixtureEnv).status).toBe(0)
-    const db = new Database(dbPath)
-    try {
-      const now = Date.now()
-      db.prepare(
-        "INSERT INTO sessions (id, project_path, jsonl_path, created_at, updated_at, message_count, title, cwd) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      ).run("consent-session", "/fixture", "/fixture/transcript.jsonl", now, now, 1, "inline edit", "/fixture")
-      db.prepare("INSERT INTO messages (uuid, session_id, type, content, timestamp) VALUES (?, ?, ?, ?, ?)").run(
-        "consent-message",
-        "consent-session",
-        "user",
-        "inline edit bug fix test project knowledge",
-        now,
-      )
-    } finally {
-      db.close()
-    }
-    const ordinary = runStatus(["--json", "--bench"], fixtureEnv)
-    expect(ordinary.status, ordinary.stderr).toBe(0)
-    expect(existsSync(callsPath)).toBe(false)
-    const ordinaryReview = JSON.parse(ordinary.stdout) as { recommendations: string[] }
-    expect(ordinaryReview.recommendations.join(" ")).toContain("no unpaid route for deepseek/deepseek-chat")
-    const optedIn = runStatus(["--json", "--bench", "--allow-metered"], fixtureEnv)
-    expect(optedIn.status, optedIn.stderr).toBe(0)
-    const calls = readFileSync(callsPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { model: string; consent: boolean })
-    expect(calls.length).toBeGreaterThan(0)
-    expect(calls.every((call) => call.consent === true)).toBe(true)
-  })
-
-  test("default JSON omits both LLM stages and flags bounded mode", () => {
-    const { status, stdout } = runStatus(["--json"])
-    expect(status).toBe(0)
-
-    const review = JSON.parse(stdout) as {
-      llmRaceBenchmark: unknown
-      recallTest: unknown
-      recommendations: string[]
-    }
-    expect(review.llmRaceBenchmark).toBeNull()
-    expect(review.recallTest).toBeNull()
-    expect(review.recommendations.join(" ")).toMatch(/bounded status/i)
-  })
-
   test("default JSON pins status to no searches (search benchmarks skipped by default)", () => {
     const { status, stdout } = runStatus(["--json"])
     expect(status).toBe(0)
@@ -169,7 +82,7 @@ describe("recall status (bounded by default)", () => {
     const res = spawnSync(process.execPath, [CLI, "status", "--json"], {
       encoding: "utf8",
       timeout: 60_000,
-      env: { ...process.env, HOME: home, TRIBE_LLM_DIR: "", HAB_DIR: join(home, "main.hab") },
+      env: { ...process.env, HOME: home, HAB_DIR: join(home, "main.hab") },
     })
     expect(res.status).toBe(0)
     const review = JSON.parse(res.stdout) as {
@@ -181,7 +94,7 @@ describe("recall status (bounded by default)", () => {
     expect(review.recommendations.join(" ")).toMatch(/rebuild is blocked by @chief/i)
   })
 
-  test("--bench opts back into search benchmarks and LLM stages", () => {
+  test("--bench opts back into search benchmarks", () => {
     const { status, stdout } = runStatus(["--json", "--bench"])
     expect(status).toBe(0)
     const review = JSON.parse(stdout) as {
@@ -190,7 +103,6 @@ describe("recall status (bounded by default)", () => {
     }
     // With --bench the bounded-skip notices must NOT be emitted and searches must run
     expect(review.recommendations.join(" ")).not.toMatch(/search benchmarks skipped/i)
-    expect(review.recommendations.join(" ")).not.toMatch(/bounded status: llm checks skipped/i)
     expect(review.searchBenchmarks).toHaveLength(4)
   })
 
@@ -226,7 +138,7 @@ describe("recall status (bounded by default)", () => {
     expect(Array.isArray(sd.unsupportedProviders)).toBe(true)
   })
 
-  test("default JSON returns within a small bounded time (no live-LLM race path)", () => {
+  test("default JSON returns within a small bounded time", () => {
     const { status, elapsedMs } = runStatus(["--json"])
     expect(status).toBe(0)
     expect(elapsedMs).toBeLessThan(30_000)

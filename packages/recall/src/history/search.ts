@@ -14,7 +14,6 @@ import {
   type ContentSearchOptions,
 } from "./db.ts"
 import type { ContentType } from "./types.ts"
-import { synthesizeResults } from "./synthesize.ts"
 import {
   refreshIndexForQuery,
   reportQueryRefresh,
@@ -25,15 +24,7 @@ import {
 import { judgeIndexFreshness, provenanceForRefreshCoverage } from "../lib/staleness.ts"
 import { leftOutOf } from "./left-out.ts"
 import { hideKeys } from "../lib/keys.ts"
-import { loadLlm } from "../lib/llm-backend.ts"
-import {
-  DEFAULT_SYNTHESIS_TIMEOUT_MS,
-  log,
-  ONE_HOUR_MS,
-  ONE_DAY_MS,
-  THIRTY_DAYS_MS,
-  SynthesisFailure,
-} from "./recall-shared.ts"
+import { log, ONE_HOUR_MS, ONE_DAY_MS, THIRTY_DAYS_MS } from "./recall-shared.ts"
 import type {
   IndexProvenanceDetail,
   IndexProvenance,
@@ -41,7 +32,6 @@ import type {
   RecallResult,
   RecallSearchResult,
   RecallSkip,
-  SynthesisDiagnostics,
 } from "./recall-shared.ts"
 
 import { existsSync } from "node:fs"
@@ -359,36 +349,6 @@ export function searchLiveSession(query: string, limit: number): RecallSearchRes
   }
 }
 
-// ============================================================================
-// Synthesis-failure helpers — keep recall()'s catch block flat
-// ============================================================================
-
-function describeSynthesisError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
-/**
- * Build the diagnostics attached to RecallResult.synthesisFailure. A
- * SynthesisFailure carries a full structured report; any other thrown
- * value (unexpected — synthesizeResults is documented to only throw
- * SynthesisFailure) still gets a minimal, honest one rather than being
- * silently dropped.
- */
-export function synthesisDiagnosticsFromError(err: unknown, timeoutMs: number): SynthesisDiagnostics {
-  if (err instanceof SynthesisFailure) {
-    return { ...err.diagnostics, rawStack: err.stack }
-  }
-  return {
-    summary: describeSynthesisError(err),
-    totalBudgetMs: timeoutMs,
-    attempts: [],
-    batches: [],
-    excludedProviders: [],
-    consideredProviders: [],
-    rawStack: err instanceof Error ? err.stack : undefined,
-  }
-}
-
 /** The indexed and vault sources behind one lexical candidate request. */
 export type CandidateLeg = "messages" | "project_content" | "vault" | "titles"
 
@@ -403,7 +363,7 @@ export interface CandidateRequest {
   measure?: <T>(leg: CandidateLeg, run: () => Promise<T> | T) => Promise<T> | T
 }
 
-/** One read-only query boundary for Recall's normal, raw and planned variants. */
+/** One read-only query boundary for Recall's normal and raw searches. */
 export async function retrieveCandidates(request: CandidateRequest) {
   const legs: CandidateLeg[] = []
   const run = async <T>(leg: CandidateLeg, query: () => Promise<T> | T): Promise<T> => {
@@ -445,37 +405,25 @@ export async function refreshIndexBeforeRead(
 }
 
 /**
- * Search session history and optionally synthesize results via cheap LLM.
- *
- * Searches both the messages FTS table and the unified content table
- * (project knowledge), merges results by rank, deduplicates by session,
- * and optionally passes them through a cheap LLM for synthesis.
+ * Search conversations by their messages, and the project's texts beside them (issues, documents, notes):
+ * merged by rank, one hit per conversation.
  */
 export async function recall(query: string, options: RecallOptions = {}): Promise<RecallResult> {
   if (options.until !== undefined) {
-    if (!options.raw) throw new Error("--until supports indexed raw Recall, not synthesis")
     if (options.vaultDb != null) throw new Error("--until cannot search vault rows without timestamps")
     if (!options.excludeCurrentSession) {
       throw new Error("--until cannot enrich from the live session; set excludeCurrentSession for indexed raw Recall")
     }
   }
   const { sinceTime, untilTime } = resolveSearchWindow(options.since, options.until)
-  const {
-    limit = 10,
-    raw = false,
-    since,
-    timeout = DEFAULT_SYNTHESIS_TIMEOUT_MS,
-    snippetTokens = 200,
-    projectFilter,
-    excludeCurrentSession = false,
-  } = options
+  const { limit = 10, since, snippetTokens = 200, projectFilter, excludeCurrentSession = false } = options
   let provenance: IndexProvenance = options.provenance ?? "unknown"
   const currentSessionId =
     excludeCurrentSession || liveSessionPath() !== null ? process.env[CLAUDE_SESSION_ID_ENV] : undefined
 
   const startTime = Date.now()
   const sinceLabel = since ?? "30d"
-  log(`search query="${query.slice(0, 80)}" limit=${limit} since=${sinceLabel} raw=${raw} timeout=${timeout}ms`)
+  log(`search query="${query.slice(0, 80)}" limit=${limit} since=${sinceLabel}`)
 
   // A query's synonym expansion rides the one MATCH each lexical leg runs (@ag/recall/29622).
   const foldedVariants = expandQueryVariants(query)?.slice(0, 4)
@@ -745,7 +693,6 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       return {
         query,
         provenance,
-        synthesis: null,
         results: [],
         durationMs: Date.now() - startTime,
         timing: { searchMs, phases },
@@ -753,69 +700,13 @@ export async function recall(query: string, options: RecallOptions = {}): Promis
       }
     }
 
-    // Raw mode — return results as-is without LLM
-    if (raw) {
-      log(`raw mode — returning ${deduped.length} results without synthesis (${Date.now() - startTime}ms total)`)
-      return {
-        query,
-        provenance,
-        synthesis: null,
-        results: deduped,
-        durationMs: Date.now() - startTime,
-        timing: { searchMs, phases },
-        ...said(),
-      }
-    }
-
-    // Attempt LLM synthesis with AbortController for clean timeout. A
-    // failure here must NOT throw the lexical results away — the search
-    // already succeeded (deduped.length > 0, checked above); losing that on
-    // a downstream LLM failure is exactly the "tool is broken" reading as
-    // "nothing found" defect. Catch, keep the lexical results, and attach a
-    // full diagnostic report so the formatter can say so loudly.
-    const llmStart = Date.now()
-    const llm = await loadLlm({ backend: options.deps?.llm, allowMetered: options.allowMetered })
-    let synthesis
-    try {
-      synthesis = await synthesizeResults(query, deduped, timeout, llm ?? undefined, {
-        allowMetered: options.allowMetered,
-      })
-    } catch (err) {
-      const failure = synthesisDiagnosticsFromError(err, timeout)
-      const llmMs = Date.now() - llmStart
-      const totalMs = Date.now() - startTime
-      log(
-        `synthesis FAILED after ${llmMs}ms — keeping ${deduped.length} lexical results: ${describeSynthesisError(err)}`,
-      )
-      return {
-        query,
-        provenance,
-        synthesis: null,
-        results: deduped,
-        durationMs: totalMs,
-        timing: { searchMs, llmMs, phases },
-        synthesisFailure: failure,
-        calls: failure.calls ?? [],
-        ...(llm ? llm.serializeCost(llm.deserializeCost(failure)) : {}),
-        ...said(),
-      }
-    }
-    const llmMs = Date.now() - llmStart
-
-    const totalMs = Date.now() - startTime
-    log(
-      `synthesis OK: ${synthesis.text.length} chars, costs=${JSON.stringify(llm?.serializeCost(llm.deserializeCost(synthesis)))} (${totalMs}ms total, search=${searchMs}ms llm=${llmMs}ms${synthesis.aborted ? " ABORTED" : ""})`,
-    )
-
+    log(`returning ${deduped.length} results (${Date.now() - startTime}ms total)`)
     return {
       query,
       provenance,
-      synthesis: synthesis.text,
       results: deduped,
-      durationMs: totalMs,
-      calls: synthesis.calls,
-      ...(llm ? llm.serializeCost(llm.deserializeCost(synthesis)) : {}),
-      timing: { searchMs, llmMs, phases },
+      durationMs: Date.now() - startTime,
+      timing: { searchMs, phases },
       ...said(),
     }
   } finally {
