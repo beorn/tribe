@@ -157,7 +157,7 @@ Whatever looks like a key, a token, a password or a private key is replaced by `
 
 A conversation is indexed whole until 42 days after its last word. From then on the index keeps what was said in it: what people and agents wrote, the messages that came in while an agent worked, the last summary, and each goal once. Every call of a tool goes with its output: commands, and also messages an agent sent or fetched by a tool. So do the texts that programs write in a person's place (a skill's text, a wake line, project instructions); `src/history/said.ts` lists them. When the conversation goes on, the next index run reads it whole again.
 
-A hit in such a conversation names the transcript that holds the rest, in `--json` as `wholeAt`. An answer to a question that reaches further back than 42 days (`--since 90d`, `--since all`) also says that only what was said is searched there, in `--json` as `provenanceDetail.leftOut.partsNotRead`.
+A hit in such a conversation names the transcript that holds the rest, in `--json` as `wholeAt`. An answer to a question that reaches further back than 42 days (`--since 90d`, `--since all`) also says that only what was said is searched there, in `--json` as `provenanceDetail.leftOut.partsNotRead`, and since when the index holds conversations of a program that it doesn't hold for all of that time, as `provenanceDetail.leftOut.goesBackTo`.
 
 While no file is known to hold the rest, a conversation stays whole in the index: its transcript is gone, can't be read or got shorter, or `ag` shortened it and a whole copy laid beside it is missing. `recall index` names these. Apart from that, a conversation leaves the index only if `~/.claude/.recall-ignore` names it.
 

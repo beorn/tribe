@@ -106,6 +106,8 @@ export interface LeftOut {
   unreadable: { folder: string; reason: string }[]
   /** Parts of conversations the index does hold that nothing hands to it. */
   partsNotRead?: string[]
+  /** By program, when its oldest conversation in the index began, as an ISO time; an answer names those that began after `--since`. */
+  goesBackTo?: Record<string, string>
 }
 
 /** Snapshot provenance describes the selected file, without a live freshness judgment. */

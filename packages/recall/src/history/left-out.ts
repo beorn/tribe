@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { getIndexMeta, setIndexMeta } from "./db"
 import type { ProfileRoots } from "./profile-roots.ts"
 import type { LeftOut } from "./recall-shared.ts"
-import { WHOLE_FOR_DAYS } from "./said.ts"
+import { WHOLE_FOR_DAYS, WHOLE_FOR_MS } from "./said.ts"
 
 const KEPT_AS = "left_out"
 const ID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/
@@ -48,8 +48,13 @@ export function recordLeftOut(
     ignored: (file: string) => boolean
   },
 ): LeftOut {
-  const ids = (db.prepare("SELECT id FROM sessions").all() as { id: string }[]).map(({ id }) => id)
-  const held = new Set(ids.map((id) => id.slice(id.indexOf(":") + 1)))
+  const newestFirst = db.prepare("SELECT id, created_at AS first FROM sessions ORDER BY first DESC").all() as {
+    id: string
+    first: number
+  }[]
+  const held = new Set(newestFirst.map(({ id }) => id.slice(id.indexOf(":") + 1)))
+  // Of several conversations of a program the last one put in stays: its oldest.
+  const oldest = new Map(newestFirst.map(({ id, first }) => [/^[a-z]+(?=:)/.exec(id)?.[0] ?? "claude", first]))
   const oldByLastWord = new Set(tooOld)
   const missing = new Map<string, { folder: string; onPurpose: boolean; old: boolean }>()
   const unreadable = new Map(
@@ -114,7 +119,6 @@ export function recordLeftOut(
       .map(([folder, conversations]) => ({ folder, conversations }))
       .toSorted((a, b) => b.conversations - a.conversations)
   }
-  const programs = new Set(ids.flatMap((id) => /^[a-z]+(?=:)/.exec(id) ?? []))
   const named = new Set([...places, ...failures].map(({ provider }) => provider))
   const folders = byFolder(false)
   const leftOut: LeftOut = {
@@ -122,8 +126,11 @@ export function recordLeftOut(
     folders,
     older: byFolder(true),
     onPurpose: [...missing.values()].filter(({ onPurpose }) => onPurpose).length,
-    uncounted: named.has("*") ? [] : [...programs].filter((program) => !named.has(program)),
+    uncounted: named.has("*")
+      ? []
+      : [...oldest.keys()].filter((program) => program !== "claude" && !named.has(program)),
     unreadable: [...unreadable].map(([folder, reason]) => ({ folder, reason })),
+    goesBackTo: Object.fromEntries([...oldest].map(([program, first]) => [program, new Date(first).toISOString()])),
   }
   setIndexMeta(db, KEPT_AS, JSON.stringify(leftOut))
   return leftOut
@@ -135,12 +142,16 @@ function sumOf(folders: LeftOut["folders"]): number {
 
 /**
  * What the last run left out, as a field for a verdict; no field when nothing is missing. What is missing of old
- * conversations only a question that asks for old ones (`asksForOld`) hears of.
+ * conversations only a question hears of whose window reaches back to where the index holds only what was said; a
+ * window without `sinceTime` has no limit.
  */
-export function leftOutOf(db: Database, asksForOld = false): { leftOut?: LeftOut } {
+export function leftOutOf(db: Database, asked?: { sinceTime: number | undefined }): { leftOut?: LeftOut } {
+  const since = asked === undefined ? Date.now() : (asked.sinceTime ?? 0)
+  const asksForOld = since < Date.now() - WHOLE_FOR_MS
   const holdsCodex = db.prepare("SELECT 1 FROM sessions WHERE id LIKE 'codex:%' LIMIT 1").get() !== null
   const partsNotRead = [...(holdsCodex ? [NEWER_CODEX_CALLS] : []), ...(asksForOld ? [REST_OF_OLD_ONES] : [])]
-  const { older = [], ...recorded } = JSON.parse(getIndexMeta(db, KEPT_AS) ?? "{}") as Partial<LeftOut>
+  const { older = [], goesBackTo = {}, ...recorded } = JSON.parse(getIndexMeta(db, KEPT_AS) ?? "{}") as Partial<LeftOut>
+  const beganLater = Object.entries(goesBackTo).filter(([, first]) => Date.parse(first) > since)
   const leftOut: LeftOut = {
     conversations: 0,
     folders: [],
@@ -149,6 +160,7 @@ export function leftOutOf(db: Database, asksForOld = false): { leftOut?: LeftOut
     unreadable: [],
     ...recorded,
     ...(asksForOld && older.length > 0 ? { older } : {}),
+    ...(asksForOld && beganLater.length > 0 ? { goesBackTo: Object.fromEntries(beganLater) } : {}),
     ...(partsNotRead.length === 0 ? {} : { partsNotRead }),
   }
   return leftOut.conversations === 0 && leftOut.unreadable.length === 0 && partsNotRead.length === 0 ? {} : { leftOut }
@@ -156,7 +168,7 @@ export function leftOutOf(db: Database, asksForOld = false): { leftOut?: LeftOut
 
 /** The lines that name what was left out, with the `most` biggest folders by name. */
 export function leftOutLines(
-  { conversations, folders, older = [], onPurpose, uncounted, unreadable, partsNotRead = [] }: LeftOut,
+  { conversations, folders, older = [], onPurpose, uncounted, unreadable, partsNotRead = [], goesBackTo = {} }: LeftOut,
   most = Number.POSITIVE_INFINITY,
 ): string[] {
   const names = (all: LeftOut["folders"]): string => {
@@ -164,6 +176,9 @@ export function leftOutLines(
     if (all.length > most) named.push(`${all.length - most} more folders`)
     return named.join(", ")
   }
+  const firstDays = Object.entries(goesBackTo).map(
+    ([program, first]) => `${program} ${new Date(first).toLocaleDateString("sv-SE")}`,
+  )
   return [
     ...(conversations === 0
       ? []
@@ -175,6 +190,7 @@ export function leftOutLines(
         ]),
     ...unreadable.map(({ folder, reason }) => `left out: ${folder}, not read (${reason})`),
     ...partsNotRead.map((part) => `left out: ${part}`),
+    ...(firstDays.length === 0 ? [] : [`this index goes back to: ${firstDays.join(", ")}`]),
     ...(onPurpose === 0 ? [] : [`left out on purpose, by .recall-ignore: ${onPurpose}`]),
     ...uncounted.map((program) => `not counted: ${program}, ag names no folder for it`),
   ]
