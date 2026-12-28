@@ -94,37 +94,7 @@ bun tools/recall.ts files [pattern]
 
 # Recover file content
 bun tools/recall.ts files --restore <file>
-
-# Export quality-gated transcript markdown for qmd
-bun tools/recall.ts export --all
-bun tools/recall.ts export --catchup --hook
 ```
-
-## qmd runtime and native ABI repair
-
-Recall search is FTS-backed; qmd is pinned at `2.8.3` only for the transcript
-export/index workflow. Its `better-sqlite3` 13 dependency ships native binaries
-for the supported platforms. The package root trusts only the first-party
-`tribe-recall` workspace package, excluding Bun's default trusted list: running
-the SQLite build during a clean install requires an unavailable `node-gyp`.
-The hh checkout exposes that exact qmd package through `tools/installed/qmd`;
-it never falls back to an unmanaged global qmd cache.
-
-The 2026-08-01 failure was a mixed-runtime install: the native addon had Bun's
-embedded Node ABI while the qmd launcher used system Node. Repair the repo-owned
-installation with one install/runtime pair, then verify the actual search seam:
-
-```bash
-bun install --force
-qmd doctor
-qmd search "<known term>"
-```
-
-After a Node or qmd upgrade, compare `process.versions.modules` in Node and Bun
-instead of hard-coding an ABI number, rerun the install, and require the native
-load plus isolated `qmd search` tests to pass. Do not repair this by installing
-qmd globally: that recreates the cache/runtime ambiguity that caused the
-incident.
 
 ## How it works
 
@@ -135,7 +105,7 @@ incident.
 
 ### Keys and tokens
 
-Whatever looks like a key, a token, a password or a private key is replaced by `«REDACTED:<kind>»` before it is indexed, and once more before anything is printed, exported or handed to a model, so a match read straight from a transcript is covered too. The one list of shapes is `src/lib/keys.ts`. The text around a key stays, and so do commit ids, checksums and message ids. What to know:
+Whatever looks like a key, a token, a password or a private key is replaced by `«REDACTED:<kind>»` before it is indexed, and once more before anything is printed or handed to a model, so a match read straight from a transcript is covered too. The one list of shapes is `src/lib/keys.ts`. The text around a key stays, and so do commit ids, checksums and message ids. What to know:
 
 - `files --restore` gives a file back without its keys.
 - Rows that an older version indexed still hold theirs in the index file until it is rebuilt; no command shows them.

@@ -14,7 +14,6 @@
  *   recall sessions [id]              # List sessions or show details
  *   recall files [pattern]            # List/search file writes
  *   recall files --restore <file>     # Recover file content
- *   recall export [session|--all]      # Export transcript markdown for qmd
  *   recall --vault-db <path> <verb…>  # Bind the km vault for any verb (leading, global)
  *
  * Note: SessionStart, SessionEnd and PreCompact hooks are dispatched
@@ -32,7 +31,6 @@ import { cmdStatus } from "./lib/status"
 import { cmdSessions, cmdIndex, RECALL_INDEX_BUSY_EXIT } from "./lib/sessions"
 import { cmdFiles } from "./lib/files"
 import { hideKeysInOutput } from "./lib/keys.ts"
-import { cmdExport } from "./qmd-export"
 
 // ============================================================================
 // CLI
@@ -45,7 +43,6 @@ const SUBCOMMANDS = new Set([
   "status",
   "sessions",
   "files",
-  "export",
   "current-brief",
   "help",
   "--help",
@@ -137,12 +134,8 @@ program
   .option("--project-root <path>", "Project root for indexing project sources (beads, docs, memory)")
   .option("--migrate", "Run pending database schema migrations")
   .option(
-    "--vault-seed-qmd <index>",
-    "One-time: copy complete, hash-current vault vectors from qmd's index.sqlite (needs --vault-db and RECALL_EMBED_MODEL)",
-  )
-  .option(
     "--run-budget-ms <ms>",
-    "The caller's wall-clock budget for this whole run (lock wait, transcript phase, and vault embed phase); stops cleanly with a partial summary on budget expiry",
+    "The caller's wall-clock budget for this whole run (lock wait and transcripts); stops cleanly with a partial summary on budget expiry",
     uint,
   )
   .option(
@@ -159,7 +152,6 @@ program
       path?: string
       projectRoot?: string
       migrate?: boolean
-      vaultSeedQmd?: string
       runBudgetMs?: number
       rereadLongAfterMs?: number
     }) => {
@@ -211,19 +203,6 @@ program
   .option("--date <date>", "Filter by date (e.g., 2026-02)")
   .actionMerged(async (opts: { pattern?: string; restore?: string; date?: string }) => {
     await cmdFiles(opts.pattern, opts)
-  })
-
-// ── qmd transcript export adapter ──────────────────────────────────────
-program
-  .command("export")
-  .argument("[session]", "Session ID or transcript JSONL path")
-  .description("Export Claude Code transcripts as quality-gated markdown for qmd")
-  .option("--all", "Export every transcript")
-  .option("--force", "Rewrite existing exports")
-  .option("--catchup", "Export only missing transcripts")
-  .option("--hook", "Read SessionEnd input and emit a valid hook response")
-  .actionMerged((opts: { session?: string; all?: boolean; force?: boolean; catchup?: boolean; hook?: boolean }) => {
-    cmdExport(opts)
   })
 
 // ── current-brief ────────────────────────────────────────────────────

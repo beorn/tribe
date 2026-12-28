@@ -6,7 +6,6 @@ import { createLogger } from "loggily"
 import type { ContentType } from "./types.ts"
 import type { IndexFreshness } from "../lib/staleness.ts"
 import type { VaultQuery } from "./vault-fts.ts"
-import type { VaultLoadStepRecorder, VaultQueryModel, VaultSemanticReceipt } from "./vault-semantic.ts"
 import type { LlmBackend, LlmCostCall, LlmCostFields } from "../lib/llm-backend.ts"
 
 // ============================================================================
@@ -128,14 +127,6 @@ export interface RecallOptions {
   /** Existing host backend, also forwarded by the agent's fallback path. */
   deps?: {
     llm?: LlmBackend
-    /** The vault semantic leg's query model; production loads node-llama-cpp on RECALL_EMBED_MODEL (rev23). */
-    vaultQueryModel?: (modelPath: string, contextTokens: number, record?: VaultLoadStepRecorder) => VaultQueryModel
-    /** The query embedding's cap; absent, VAULT_SEMANTIC_TIMEOUT_MS. */
-    vaultQueryTimeoutMs?: number
-    /** The pre-lexical wait's bound in ms (default VAULT_PRE_LEXICAL_BOUND_MS); a test shortens it. */
-    vaultPreLexicalBoundMs?: number
-    /** The clock the vault leg's spans read (CTO 3a638efb D1); absent, performance.now. */
-    clock?: () => number
   }
   limit?: number // Max results to include (default 10)
   raw?: boolean // Return raw results without LLM synthesis
@@ -164,11 +155,6 @@ export interface RecallOptions {
    * is searched, and the entry point says so. Each entry point resolves `--vault-db` into it at its boundary.
    */
   vaultDb?: string | null
-  /**
-   * Add the vault semantic leg (@ag/recall/three-dark-search-paths): default false. Normal CLI search turns it on only
-   * with a bound vault; raw and regex never do.
-   */
-  vaultSemantic?: boolean
 }
 
 /** How a search reaches FTS: every match ranked and counted, or the window's matches ranked under a cap (@ag/tribe/25071 row 2). */
@@ -223,8 +209,6 @@ export interface RecallResult extends Partial<LlmCostFields> {
   calls?: LlmCostCall[]
   timing?: {
     searchMs: number
-    /** The lexical search and its synonym variants, without the vault semantic leg's wait, scan and merge. */
-    lexicalMs?: number
     llmMs?: number
     /** Each search phase's wall time in ms, so a slow run names the slow phase (@ag/tribe/25071). */
     phases?: Record<string, number>
@@ -233,8 +217,6 @@ export interface RecallResult extends Partial<LlmCostFields> {
   vaultQuery?: VaultQuery
   /** Repositories whose commit messages a bare question could not read, each with why; absent when none was bound. */
   notSearched?: string[]
-  /** What the vault semantic leg did, when it was asked for: degraded with its cause, or its generation and coverage. */
-  vaultSemantic?: VaultSemanticReceipt
   /** Each phase skipped rather than run, or cut short (a capped window); absent when none was. */
   skipped?: RecallSkip[]
   /**

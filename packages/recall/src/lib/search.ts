@@ -32,7 +32,6 @@ import { bindVaultDb, getVaultDbPath, searchVault, vaultRootOf, type VaultMatch 
 import { documentSearch, ftsPhrase, type DocumentHit } from "../history/db-queries.ts"
 import { getGitLogs, searchCommits, type CommitSearch } from "../history/commits.ts"
 import { WHOLE_AT_SQL } from "../history/said.ts"
-import type { VaultSemanticSpans } from "../history/vault-semantic.ts"
 import { findSessionFiles, extractTextContent, parseSessionPath } from "../history/indexer"
 import type { ContentType, ContentRecord, MessageRecord, JsonlRecord } from "../history/types"
 import {
@@ -250,52 +249,6 @@ function reportSearchSkips(result: RecallResult, json: boolean | undefined): voi
   }
 }
 
-/**
- * The leg's spans as the search prints them (CTO 3a638efb D1), after its line or its degradation. Kept here so the CLI
- * never loads the leg's module (and qmd) just to print.
- */
-export function formatVaultSemanticSpans(spans: VaultSemanticSpans): string {
-  const ms = (value: number) => Math.round(value)
-  return (
-    `ms: lexical ${ms(spans.lexicalMs)}, module ${ms(spans.moduleMs)}, ` +
-    (spans.preLexical === null
-      ? ""
-      : `pre-lexical wait ${ms(spans.preLexical.waitMs)} (bound ${spans.preLexical.boundMs}, ` +
-        `${spans.preLexical.hit ? "HIT: lexical started before the load was called" : "not hit"}), `) +
-    `load ${ms(spans.loadMs)} (raw ${ms(spans.rawLoadMs)}), ` +
-    `embed ${ms(spans.embedMs)}, scan ${ms(spans.scanMs)} (${spans.chunksScanned} chunks), ` +
-    `merge ${ms(spans.mergeMs)}, total ${ms(spans.totalMs)}` +
-    (spans.loadSteps.length === 0
-      ? ""
-      : `; load steps, ms from load start: ${spans.loadSteps
-          .map(
-            (s) =>
-              `${s.step} ${ms(s.startMs)}-${s.endMs === null ? "unfinished" : ms(s.endMs)} ` + `(started ${s.started})`,
-          )
-          .join(", ")}`)
-  )
-}
-
-/** The semantic leg's coverage, or its degradation: lexical vault hits are kept and the run exits 3. */
-function reportVaultSemantic(result: RecallResult, json: boolean | undefined): void {
-  const leg = result.vaultSemantic
-  if (!leg) return
-  if (leg.state === "degraded") {
-    process.exitCode = 3
-    if (!json) {
-      console.log(`${YELLOW}⚠ vault semantic leg degraded, lexical vault hits kept: ${leg.cause}${RESET}`)
-      if (leg.spans) console.error(`vault semantic: ${formatVaultSemanticSpans(leg.spans)}`)
-    }
-    return
-  }
-  if (!json && leg.coverage) {
-    console.error(
-      `vault semantic: generation ${leg.generation}, ${leg.coverage.embedded} of ${leg.coverage.documents} documents embedded, ${leg.added} added` +
-        (leg.spans ? `; ${formatVaultSemanticSpans(leg.spans)}` : ""),
-    )
-  }
-}
-
 // ============================================================================
 // Main search command
 // ============================================================================
@@ -415,9 +368,7 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
     return
   }
 
-  // Normal search adds the vault semantic leg only with an explicit vault (rev23 P:70); raw, regex and agent stay FTS.
-  const result = await recall(query, { ...recallOpts, vaultSemantic: issuesIn !== null })
-  reportVaultSemantic(result, json)
+  const result = await recall(query, recallOpts)
   // The CLI's own verdict names its root and window on the result it prints, so a
   // stale answer says what it judged without the caller running a second tool.
   // 37777: recall judged the index again after its own refresh (it holds the only open connection that can), so keep
@@ -432,17 +383,6 @@ export async function cmdSearch(query: string | undefined, options: SearchOption
   reportSearchSkips(result, json)
   if (unanswered !== null && getGitLogs().length > 0) result.notSearched = unanswered.notSearched
   await formatRecallOutput(result, { json, searched: searchedByRecall(recallOpts, (unanswered?.searched ?? 0) > 0) })
-  // A timed-out query model may still be loading natively, and agents wait for the process, not the output: once the
-  // output is flushed, a degraded leg ends the process (CTO 0edff0e3 fix 2).
-  if (result.vaultSemantic?.state === "degraded") {
-    await new Promise<void>((resolve) => {
-      process.stdout.write("", () => resolve())
-    })
-    await new Promise<void>((resolve) => {
-      process.stderr.write("", () => resolve())
-    })
-    process.exit()
-  }
 }
 
 function isBareQuestion(options: SearchOptions): boolean {
@@ -983,9 +923,8 @@ function renderSynthesisFailure(
 
   // What DID work — never let a synthesis failure imply the search failed too.
   const searchMs = result.timing?.searchMs
-  const lexicalMs = result.timing?.lexicalMs
   console.log(
-    `${GREEN}Lexical search: OK${RESET} — found ${result.results.length} result(s)${searchMs !== undefined ? ` in ${searchMs}ms` : ""}${lexicalMs !== undefined ? ` (lexical ${Math.round(lexicalMs)}ms)` : ""} (shown below).`,
+    `${GREEN}Lexical search: OK${RESET} — found ${result.results.length} result(s)${searchMs !== undefined ? ` in ${searchMs}ms` : ""} (shown below).`,
   )
   console.log()
 

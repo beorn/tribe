@@ -13,7 +13,6 @@ import { THIRTY_DAYS_MS, formatBytes, displayProjectPath, matchProjectGlob } fro
 import { findSessionTranscriptById } from "./session-discovery"
 import * as os from "os"
 import { acquireIndexWriter, IndexWriterBusyError } from "../history/db.ts"
-import { getVaultDbPath } from "../history/vault-fts.ts"
 import { indexRootsReport } from "./index-roots-report.ts"
 
 // ============================================================================
@@ -22,8 +21,6 @@ import { indexRootsReport } from "./index-roots-report.ts"
 
 /** Index writer already active: the scheduled index tick has nothing to do. */
 export const RECALL_INDEX_BUSY_EXIT = 4
-/** Vault embed phase: cooperative budget measured from embed-pass entry, not from index start. */
-export const RECALL_VAULT_EMBED_STOP_MS = 240_000
 /** Default polling interval while a budgeted index waits for an active writer lock to clear (#41637). */
 const RECALL_INDEX_LOCK_WAIT_POLL_MS = 1_000
 
@@ -67,8 +64,7 @@ export async function cmdIndex(opts: {
   force?: boolean
   path?: string
   migrate?: boolean
-  vaultSeedQmd?: string
-  /** 38987 / 41637: the caller's own wall-clock budget for the whole run (transcripts + vault embed + lock wait). */
+  /** 38987 / 41637: the caller's own wall-clock budget for the whole run (transcripts + lock wait). */
   runBudgetMs?: number
   /** How old the indexed version of a long provider transcript must be before one that grew is read whole again. */
   rereadLongAfterMs?: number
@@ -76,12 +72,7 @@ export async function cmdIndex(opts: {
   lockWaitPollMs?: number
 }): Promise<void> {
   const startedAt = Date.now()
-  // 38987: with a caller budget, the vault embed phase spends only what the transcript phase left;
-  // without one the embed phase keeps its fresh window (34234) past whatever the transcripts cost.
   const runDeadline = opts.runBudgetMs === undefined ? null : startedAt + opts.runBudgetMs
-  if (opts.vaultSeedQmd !== undefined && getVaultDbPath() === null) {
-    throw new Error("--vault-seed-qmd needs --vault-db: the seed copies vectors for that vault's documents only")
-  }
   const db = getDb({ allowMigration: opts.migrate })
   if (opts.migrate && !opts.incremental && !opts.full && !opts.path) {
     console.log("Database schema migration complete.")
@@ -215,61 +206,6 @@ export async function cmdIndex(opts: {
     // The first full index is the expensive one; report what it cost once rather than on every incremental tick.
     if (!opts.incremental) {
       console.log(`  full index took ${(transcriptMs / 1000).toFixed(1)} s`)
-    }
-
-    // @ag/recall/three-dark-search-paths: vault embeddings refresh only for a bound --vault-db, inside the same
-    // writer lock. The embed phase has its own budget from pass entry; native setup and calls may overrun it.
-    const vaultDbPath = getVaultDbPath()
-    if (vaultDbPath !== null && result.stoppedAtBudget !== undefined) {
-      console.log("  vault embeddings deferred (run budget spent in transcript phase; resumes next run)")
-    } else if (vaultDbPath !== null) {
-      // Loaded only here: qmd and node-llama-cpp never load on an unbound index or any other command.
-      const { runVaultEmbedPass, runVaultEmbedSeed } = await import("../history/vault-embed-index.ts")
-      if (opts.vaultSeedQmd !== undefined) {
-        const seed = await runVaultEmbedSeed({ db, vaultDbPath, qmdDbPath: opts.vaultSeedQmd })
-        const skipped = Object.entries(seed.skipped)
-          .map(([reason, count]) => `${count} ${reason}`)
-          .join("; ")
-        console.log(
-          `  vault seed from qmd (generation ${seed.generation}): ${seed.seededDocuments} documents, ` +
-            `${seed.seededChunks} chunks copied, ${seed.alreadyCovered} already covered` +
-            (skipped ? `; not seeded: ${skipped}` : ""),
-        )
-      }
-      const embedStartedAt = Date.now()
-      const embedStopAt =
-        runDeadline === null
-          ? embedStartedAt + RECALL_VAULT_EMBED_STOP_MS
-          : Math.min(embedStartedAt + RECALL_VAULT_EMBED_STOP_MS, runDeadline)
-      const embedWindowMs = embedStopAt - embedStartedAt
-      const embedWindowBasis = runDeadline !== null && embedStopAt === runDeadline ? " (rest of the run budget)" : ""
-      console.log(
-        `  transcript phase ${transcriptMs} ms; embed window remaining ${Math.max(0, embedWindowMs)} ms${embedWindowBasis}`,
-      )
-      const vault = await runVaultEmbedPass({
-        db,
-        vaultDbPath,
-        timeLeftMs: () => embedStopAt - Date.now(),
-      })
-      const uncoveredCount = Object.values(vault.uncovered).reduce((sum, count) => sum + count, 0)
-      const uncovered = Object.entries(vault.uncovered)
-        .map(([reason, count]) => `${count} ${reason}`)
-        .join("; ")
-      console.log(
-        `  vault embeddings (generation ${vault.generation}${vault.published ? "" : ", building"}): ` +
-          `${vault.coveredDocuments + vault.embeddedDocuments} of ${vault.documents} documents covered, ` +
-          `${vault.embeddedChunks} chunks embedded, ${vault.reusedChunks} reused; ${uncoveredCount} uncovered` +
-          (uncovered ? `; uncovered: ${uncovered}` : "") +
-          (vault.stoppedEarly ? " (stopped at the time budget)" : ""),
-      )
-      if (embedWindowMs <= 0 && vault.embeddedChunks === 0) {
-        console.log(`  embed window spent before embedding started; 0 embedded, ${uncoveredCount} uncovered`)
-      }
-      console.log(
-        `  vault embedding times: ms per chunk, first embed call ${vault.msPerChunk.first ?? "none"}, steady median ` +
-          `${vault.msPerChunk.steadyMedian ?? "none"}; ${vault.tooLarge.documents} documents too large for this pass` +
-          (vault.tooLarge.documents > 0 ? ` (largest ${vault.tooLarge.largestChunks} chunks)` : ""),
-      )
     }
 
     // What a finished run skipped stands in the lines above and in the failed-session status, not in the exit code.

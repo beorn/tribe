@@ -61,16 +61,6 @@ function makeAgentMock() {
 
 vi.mock("../../src/lib/agent.ts", () => makeAgentMock())
 
-// The vault semantic leg's model route (@ag/recall/three-dark-search-paths): counted, so a test proves a path never
-// loads a model; no test here needs a real one.
-const llamaLoads = vi.hoisted(() => ({ count: 0 }))
-vi.mock("node-llama-cpp", () => ({
-  getLlama: async () => {
-    llamaLoads.count++
-    throw new Error("search-output tests load no query model")
-  },
-}))
-
 type SearchModule = typeof import("../../src/lib/search")
 type DbModule = typeof import("../../src/history/db")
 type VaultModule = typeof import("../../src/history/vault-fts.ts")
@@ -492,7 +482,7 @@ describe("recall search output", () => {
       expect(human.stdout).not.toContain("should stay outside snapshot")
       expect(human.stdout).not.toContain("UNPROVEN")
 
-      for (const command of ["index", "migrate", "export", "sessions", "files", "status", "current-brief"]) {
+      for (const command of ["index", "migrate", "sessions", "files", "status", "current-brief"]) {
         const refused = await run([command])
         expect(refused.code, command).toBe(2)
         expect(refused.stderr).toContain("raw indexed search only")
@@ -746,65 +736,6 @@ describe("recall search output", () => {
       expect(callsText(logSpy)).toContain("vaultboundneedle")
     } finally {
       rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  // CTO 0edff0e3 fixes 2 and 9: a bound normal search with no query model keeps its lexical vault hits, names the
-  // degradation, exits 3, and ends the process after printing; raw search makes no receipt and loads no model.
-  test("a bound normal search without RECALL_EMBED_MODEL keeps the vault hits, exits 3 and ends the process", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "tribe-vault-semantic-unset-"))
-    const dbPath = join(dir, "index.db")
-    const savedModel = process.env.RECALL_EMBED_MODEL
-    const previousExitCode = process.exitCode
-    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never)
-    // The process ends only after both streams flush, so the stubbed stderr acknowledges its writes.
-    stderrWriteSpy.mockImplementation(((_chunk: unknown, done?: unknown) => {
-      if (typeof done === "function") done()
-      return true
-    }) as never)
-    delete process.env.RECALL_EMBED_MODEL
-    try {
-      await seedVaultDb(dbPath, "vaultsemanticneedle only lives in the km vault")
-      bindVaultDb(dbPath)
-      setIndexMeta(getDb(), "last_rebuild", new Date().toISOString())
-
-      await cmdSearch("vaultsemanticneedle", { refresh: false, timeout: "40000" })
-
-      const output = callsText(logSpy)
-      expect(output).toContain("vault semantic leg degraded, lexical vault hits kept")
-      expect(output).toContain("RECALL_EMBED_MODEL is not set")
-      expect(output).toContain("vaultsemanticneedle")
-      expect(process.exitCode).toBe(3)
-      expect(exitSpy).toHaveBeenCalledTimes(1)
-      expect(llamaLoads.count).toBe(0)
-    } finally {
-      exitSpy.mockRestore()
-      process.exitCode = previousExitCode
-      if (savedModel === undefined) delete process.env.RECALL_EMBED_MODEL
-      else process.env.RECALL_EMBED_MODEL = savedModel
-      safeRemoveSync(dir, { within: tmpdir() })
-    }
-  })
-
-  test("a bound raw search makes no vault semantic receipt and loads no model", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "tribe-vault-semantic-raw-"))
-    const dbPath = join(dir, "index.db")
-    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never)
-    try {
-      await seedVaultDb(dbPath, "vaultsemanticrawneedle only lives in the km vault")
-      bindVaultDb(dbPath)
-
-      await cmdSearch("vaultsemanticrawneedle", { raw: true, json: true, project: "*" })
-
-      const payload = jsonStdout<{ vaultSemantic?: unknown; results: unknown[] | null }>(logSpy)
-      expect(payload.vaultSemantic).toBeUndefined()
-      expect(payload.results).not.toBeNull()
-      expect(callsText(errSpy)).not.toContain("vault semantic")
-      expect(exitSpy).not.toHaveBeenCalled()
-      expect(llamaLoads.count).toBe(0)
-    } finally {
-      exitSpy.mockRestore()
-      safeRemoveSync(dir, { within: tmpdir() })
     }
   })
 
