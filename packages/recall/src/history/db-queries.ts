@@ -925,7 +925,8 @@ export function getActiveSessionsInWindow(
     .prepare(`
     SELECT s.project_path, m.session_id, MAX(m.timestamp) as last_activity, COUNT(*) as message_count
     FROM messages m
-    JOIN sessions s ON m.session_id = s.id
+    -- CROSS keeps the order: by time first, or SQLite walks through every conversation ever held.
+    CROSS JOIN sessions s ON m.session_id = s.id
     WHERE m.timestamp > ?
     GROUP BY s.project_path, m.session_id
     ORDER BY last_activity DESC
@@ -955,7 +956,7 @@ export function getActivitySummary(
            COUNT(DISTINCT m.session_id) as session_count,
            MAX(m.timestamp) as last_activity
     FROM messages m
-    JOIN sessions s ON m.session_id = s.id
+    CROSS JOIN sessions s ON m.session_id = s.id
     WHERE m.timestamp > ?
     GROUP BY s.project_path
     ORDER BY message_count DESC

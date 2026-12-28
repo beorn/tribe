@@ -24,6 +24,10 @@
 - Rows that stay get today's masking of keys as well.
 - The messages around a hit are found by their order in the conversation, so rows of others stored in between no longer push them out.
 
+### Fixed — `recall status` took over a minute
+
+- "Active Now" and "Today's Activity" each went through every conversation ever held to find the messages of the last minutes or the last day. Both ask by time first now: the report takes under 3 s instead of more than 50, with the same rows.
+
 ### Fixed — a question inside one conversation read every match of all the others
 
 - `recall --session <id>` looked whose each match is by reading its message: 22 s for a common word, up to a minute with a cold disk. It now asks for the conversation's own row numbers first; the same questions take 1 to 7 s. The option that added a conversation's helpers had no user and is gone.
