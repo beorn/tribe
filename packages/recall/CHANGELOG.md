@@ -2,6 +2,12 @@
 
 ## 0.4.0 (2026-12-26)
 
+### Removed — the search by meaning and `recall export`
+
+- Beside the search by words, a question with `--since` or `--project` could load a small language model and compare issues by meaning. It knew 4,251 of 34,275 documents, every index run had up to four minutes set aside for it, and of the 27 answers it took part in within two weeks 21 got something new from it. Gone with it: `index --vault-seed-qmd`, the block "Vault Semantic" in `recall status`, `vaultSemantic` and `timing.lexicalMs` in `--json` (`timing.searchMs` says the same now), and the packages `@tobilu/qmd` and `node-llama-cpp`.
+- `recall export` wrote conversations as Markdown for qmd, which nothing reads any more. Files it wrote stay. Gone with it: `analyzeQuality` and `scanChats`.
+- The index's tables `vault_doc_embed` and `vault_embed_generation` are no longer made or read. An index that has them works as before; `DROP TABLE` frees the room.
+
 ### Changed — a conversation that grew gets only its new rows
 
 - Each reading of a longer Codex, Grok or agy conversation deleted all its rows and stored all again. Rows that are there now stay, and only missing ones are written; where a file was rewritten in the middle, everything from there on is stored anew.

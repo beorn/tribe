@@ -33,10 +33,6 @@ export { writeTrace } from "./lib/trace.ts"
 // The models recall's budgeted calls may use: the eval runner names their providers' state in its receipt (29495).
 export { BUDGETED_MODEL_IDS } from "./lib/llm-backend.ts"
 
-export { analyzeQuality } from "./lib/quality-gate.ts"
-export type { QualityResult, QualitySignals } from "./lib/quality-gate.ts"
-export { scanChats } from "./lib/purge-corrupted.ts"
-
 export { recall, boostedRank, expandQueryVariants, setRecallLogging, parseTimeToMs } from "./history/search.ts"
 export { synthesizeResults, raceLlmModels, SYNTHESIS_PROMPT, formatResultsForLlm } from "./history/synthesize.ts"
 export { reviewMemorySystem } from "./history/scanner.ts"

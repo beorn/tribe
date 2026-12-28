@@ -5,7 +5,7 @@
  *           as it was, and the agent that had searched kept it in its own record.
  * @level    l2 — the real command in its own process, a temp home, temp indexes on disk, a temp git repository. Every
  *           key is made up, and put together only while the test runs.
- * @consumer every `recall` search, index run, export and session brief.
+ * @consumer every `recall` search, index run and session brief.
  * @reach    fs-walk <fixture-only: lists only this test's mkdtempSync folder>
  * @testonly none
  */
@@ -310,8 +310,7 @@ describe("what the command prints", () => {
         user(`${keys[1]}\nneedle before it`),
       ),
     )
-    const out = join(root, "out")
-    const env = { ...process.env, RECALL_SESSIONS_DIR: out, RECALL_REJECTED_DIR: out }
+    const env = { ...process.env }
 
     const indexed = await runRecallCli(["index", "--incremental"], env)
     expect(indexed.stdout, indexed.stderr).toContain("3 messages from 1 session files")
@@ -336,16 +335,15 @@ describe("what the command prints", () => {
       ["need.e", "--grep", "--json"],
       ["sessions", SESSION],
       ["files", "--restore", "notes.env"],
-      ["export", SESSION],
     ]
     const answers = await Promise.all(asked.map(async (argv) => ({ argv, ...(await runRecallCli(argv, env)) })))
-    const exported = readdirSync(out).map((name) => readFileSync(join(out, name), "utf8"))
 
     expect(
-      answers.map(({ argv, stdout, stderr }) => {
-        const text = argv[0] === "export" ? exported.join("\n") : stdout
-        return [argv.join(" "), text.includes("before it"), keys.some((key) => shows(text + stderr, key))]
-      }),
+      answers.map(({ argv, stdout, stderr }) => [
+        argv.join(" "),
+        stdout.includes("before it"),
+        keys.some((key) => shows(stdout + stderr, key)),
+      ]),
     ).toEqual(asked.map((argv) => [argv.join(" "), true, false]))
   }, 30_000)
 

@@ -24,7 +24,6 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 
 const corpus = vi.hoisted(() => ({
   projects: "",
-  vaultDb: null as string | null,
   plans: [] as string[],
   todos: [] as string[],
   legacyEntries: [] as Array<{ sessionId: string; summary: string; firstPrompt: string }>,
@@ -39,14 +38,6 @@ vi.mock("../../src/history/db", async (original) => ({
   findTodoFiles: () => corpus.todos,
 }))
 
-// The command owns the vault embed-phase clock and reporting; refresh behavior stays in its own fixture suites.
-vi.mock("../../src/history/vault-fts.ts", async (original) => ({
-  ...(await original<typeof import("../../src/history/vault-fts.ts")>()),
-  getVaultDbPath: () => corpus.vaultDb,
-}))
-vi.mock("../../src/history/vault-embed-index.ts", () => ({ runVaultEmbedPass: vi.fn(), runVaultEmbedSeed: vi.fn() }))
-const { runVaultEmbedPass } = await import("../../src/history/vault-embed-index.ts")
-
 const { rebuildIndex, indexProjectSources, indexSessionFile } = await import("../../src/history/indexer")
 const { cmdIndex, RECALL_INDEX_BUSY_EXIT } = await import("../../src/lib/sessions")
 const { closeDb, initSchema, getIndexMeta, setIndexMeta } = await import("../../src/history/db")
@@ -57,8 +48,6 @@ let dbPath: string
 
 beforeEach(() => {
   root = mkdtempSync(join(realpathSync(tmpdir()), "recall-refresh-"))
-  corpus.vaultDb = null
-  vi.mocked(runVaultEmbedPass).mockReset()
   corpus.projects = join(root, "projects")
   mkdirSync(corpus.projects)
   corpus.plans = []
@@ -84,75 +73,6 @@ afterEach(() => {
 })
 
 describe("Recall refresh completion", () => {
-  /** @failure A transcript longer than the old shared window left the vault embed pass with no time, so the scheduled index embedded nothing. */
-  test.each([15_000, 45_002, 65_487])(
-    "vault embed pass gets a fresh 240s budget after %i ms of transcripts",
-    async (transcriptMs) => {
-      corpus.vaultDb = dbPath
-      vi.spyOn(Date, "now").mockReturnValueOnce(0).mockReturnValue(transcriptMs)
-      vi.mocked(runVaultEmbedPass).mockImplementation(async ({ timeLeftMs }) => {
-        expect(timeLeftMs()).toBe(240_000)
-        vi.spyOn(Date, "now").mockReturnValue(transcriptMs + 1_000)
-        expect(timeLeftMs()).toBe(239_000)
-        return {
-          generation: 1,
-          published: true,
-          documents: 280,
-          coveredDocuments: 5,
-          embeddedDocuments: 0,
-          embeddedChunks: 0,
-          reusedChunks: 0,
-          uncovered: { "refresh budget spent before this document": 275 },
-          stoppedEarly: true,
-          tooLarge: { documents: 0, largestChunks: 0 },
-          msPerChunk: { first: null, steadyMedian: null },
-        }
-      })
-      await cmdIndex({ incremental: true })
-      expect(runVaultEmbedPass).toHaveBeenCalledOnce()
-      const output = vi.mocked(console.log).mock.calls.flat().join("\n")
-      expect(output).toContain(`transcript phase ${transcriptMs} ms; embed window remaining 240000 ms`)
-      expect(output).toContain("0 chunks embedded")
-      expect(output).toContain("275 uncovered")
-      expect(output).not.toContain("embed window spent before embedding started")
-    },
-  )
-
-  /** @failure The embed phase still took its full 240s window after a long transcript phase, so the
-   *  recall-index wrapper's 600s timeout killed the run (exit 124) instead of the index ending with a report. */
-  test.each([
-    { transcriptMs: 500_000, windowMs: 100_000, timeLeftMs: 100_000 },
-    { transcriptMs: 620_000, windowMs: 0, timeLeftMs: -20_000 },
-  ])(
-    "a 600s run budget leaves the embed pass $windowMs ms after a $transcriptMs ms transcript phase",
-    async ({ transcriptMs, windowMs, timeLeftMs: expectedTimeLeftMs }) => {
-      corpus.vaultDb = dbPath
-      vi.spyOn(Date, "now").mockReturnValueOnce(0).mockReturnValue(transcriptMs)
-      vi.mocked(runVaultEmbedPass).mockImplementation(async ({ timeLeftMs }) => {
-        expect(timeLeftMs()).toBe(expectedTimeLeftMs)
-        return {
-          generation: 1,
-          published: false,
-          documents: 280,
-          coveredDocuments: 0,
-          embeddedDocuments: 0,
-          embeddedChunks: 0,
-          reusedChunks: 0,
-          uncovered: { "run budget spent": 280 },
-          stoppedEarly: true,
-          tooLarge: { documents: 0, largestChunks: 0 },
-          msPerChunk: { first: null, steadyMedian: null },
-        }
-      })
-      await cmdIndex({ incremental: true, runBudgetMs: 600_000 })
-      expect(runVaultEmbedPass).toHaveBeenCalledOnce()
-      const output = vi.mocked(console.log).mock.calls.flat().join("\n")
-      expect(output).toContain(
-        `transcript phase ${transcriptMs} ms; embed window remaining ${windowMs} ms (rest of the run budget)`,
-      )
-    },
-  )
-
   /** @failure #41637: transcript phase ignored --run-budget-ms and was killed by wrapper timeout (exit 124) instead of stopping cleanly, committing progress, and printing a loud partial line. */
   test("transcript phase stops at a tiny run budget, commits indexed files, prints loud partial line with exit 0, and resumes next run", async () => {
     const projectDir = join(corpus.projects, "budget-proj")
