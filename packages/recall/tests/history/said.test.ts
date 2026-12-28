@@ -1,5 +1,5 @@
 /**
- * 42 days after its last word the index keeps of a conversation what was said in it.
+ * 14 days after its last word a conversation loses what its commands printed, after 42 days all but what was said in it.
  *
  * @failure  An old conversation left the index whole, so no question reached what a person had said two months ago; or
  *           it lost what somebody said, or what only the index still held.
@@ -24,10 +24,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { safeRemoveSync } from "removely"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
-import { getSession, insertMessage, upsertSession } from "../../src/history/db-queries.ts"
+import { getSession, insertMessage, updateSessionStatus, upsertSession } from "../../src/history/db-queries.ts"
 import { initSchema } from "../../src/history/db-schema.ts"
 import { indexSessionFile, rebuildIndex } from "../../src/history/indexer.ts"
-import { SAID_ONLY, thinOldSessions, WHOLE_FOR_MS } from "../../src/history/said.ts"
+import { OUTPUT_FOR_MS, SAID_ONLY, thinOldSessions, WHOLE_FOR_MS, WITHOUT_OUTPUT } from "../../src/history/said.ts"
 import { runRecallCli } from "../helpers/recall-cli.ts"
 
 const HOUR = 3_600_000
@@ -128,7 +128,7 @@ const PROGRAMS: Row[] = [
 ]
 
 describe("42 days after its last word", () => {
-  test("what was said stays, and commands, output and the texts of programs go; a younger conversation keeps it all", async () => {
+  test("what was said stays, and commands, output and the texts of programs go; a younger one keeps all but the output", async () => {
     const all = [...PROGRAMS, ...SAID, ...PROGRAMS]
     holds("codex:old", longAgo(), all)
     holds("codex:young", Date.now() - WHOLE_FOR_MS + HOUR, all)
@@ -137,11 +137,12 @@ describe("42 days after its last word", () => {
 
     expect(kept("codex:old")).toEqual(SAID.map(([, , content]) => content))
     expect(getSession(db, "codex:old")).toMatchObject({ status: SAID_ONLY, message_count: all.length })
-    expect(kept("codex:young")).toEqual(all.map(([, , content]) => content))
+    const butOutput = all.filter(([type]) => type !== "tool_result")
+    expect(kept("codex:young")).toEqual(butOutput.map(([, , content]) => content))
     expect(db.prepare("SELECT session_id FROM writes").all()).toEqual([{ session_id: "codex:young" }])
-    expect(old).toEqual({ thinned: 1, rows: 2 * PROGRAMS.length, whole: [] })
+    expect(old).toEqual({ thinned: 1, rows: 2 * PROGRAMS.length, quiet: 1, output: 2, whole: [] })
     expect(searchTableIsExact()).toBe(true)
-    expect((await run()).old).toEqual({ thinned: 0, rows: 0, whole: [] })
+    expect((await run()).old).toEqual({ thinned: 0, rows: 0, quiet: 0, output: 0, whole: [] })
   })
 
   test("of the summaries the last one stays, and of each goal its last turn, whichever row was stored first", async () => {
@@ -180,7 +181,7 @@ describe("42 days after its last word", () => {
 
     const { old } = await run()
 
-    expect(old).toEqual({ thinned: 0, rows: 0, whole: [{ id: "codex:old", reason }] })
+    expect(old).toEqual({ thinned: 0, rows: 0, quiet: 0, output: 0, whole: [{ id: "codex:old", reason }] })
     expect(kept("codex:old")).toHaveLength(PROGRAMS.length)
   })
 
@@ -230,6 +231,74 @@ describe("42 days after its last word", () => {
     expect(() => thinOldSessions(db, new Map())).toThrow(/messages_ad trigger does not maintain messages_fts/)
 
     expect(kept("codex:old")).toHaveLength(PROGRAMS.length)
+  })
+})
+
+describe("14 days after its last word", () => {
+  const quiet = () => Date.now() - OUTPUT_FOR_MS - HOUR
+  const RAN: Row[] = [
+    ["user", null, "why is the build red?"],
+    ["tool_use", "exec_command", '{"cmd":"git status"}'],
+    ["tool_result", "exec_command", "On branch main"],
+    ["user", null, "Base directory for this skill: /skills/do"],
+    ["tool_result", null, "exit 0"],
+    ["assistant", null, "Because the lockfile is stale."],
+  ]
+  const texts = (rows: readonly Row[]) => rows.map(([, , content]) => content)
+  const BUT_OUTPUT = texts(RAN.filter(([type]) => type !== "tool_result"))
+
+  test("what commands printed goes, once; what was said and which commands ran stays until day 42", async () => {
+    holds("codex:quiet", quiet(), RAN)
+    holds("codex:young", Date.now() - OUTPUT_FOR_MS + HOUR, RAN)
+    holds("agy:quiet", quiet(), RAN.slice(0, 2))
+
+    expect((await run()).old).toEqual({ thinned: 0, rows: 0, quiet: 1, output: 2, whole: [] })
+    expect(kept("codex:quiet")).toEqual(BUT_OUTPUT)
+    expect(getSession(db, "codex:quiet")).toMatchObject({ status: WITHOUT_OUTPUT, message_count: RAN.length })
+    expect(kept("codex:young")).toEqual(texts(RAN))
+    expect(getSession(db, "agy:quiet")?.status, "one without output lost nothing").toBe("complete")
+    expect(searchTableIsExact()).toBe(true)
+    expect((await run()).old).toEqual({ thinned: 0, rows: 0, quiet: 0, output: 0, whole: [] })
+
+    db.run("UPDATE sessions SET updated_at = ? WHERE id = 'codex:quiet'", [longAgo()])
+    expect((await run()).old).toMatchObject({ thinned: 1, rows: 2 })
+    expect(kept("codex:quiet")).toEqual(["why is the build red?", "Because the lockfile is stale."])
+    expect(getSession(db, "codex:quiet")?.status).toBe(SAID_ONLY)
+  })
+
+  test("the output stays while no file is known to hold it, and the run says why", async () => {
+    unlinkSync(holds("codex:quiet", quiet(), RAN))
+
+    const { old } = await run()
+
+    expect(old).toMatchObject({ quiet: 0, whole: [{ id: "codex:quiet", reason: "its file is gone or can't be read" }] })
+    expect(kept("codex:quiet")).toEqual(texts(RAN))
+  })
+
+  test("when a later reading of it failed, its commands stay on day 42 too", async () => {
+    holds("codex:quiet", quiet(), RAN)
+    await run()
+    updateSessionStatus(db, "codex:quiet", "shrunk", { failureReason: "shrunk: prior count 6 > new count 2" })
+    db.run("UPDATE sessions SET updated_at = ?", [longAgo()])
+
+    const { old } = await run()
+
+    expect(old?.whole).toEqual([{ id: "codex:quiet", reason: "shrunk: prior count 6 > new count 2" }])
+    expect(kept("codex:quiet")).toEqual(BUT_OUTPUT)
+    expect(getSession(db, "codex:quiet")?.status).toBe(WITHOUT_OUTPUT)
+  })
+
+  test("the command names how many rows went", async () => {
+    holds("codex:quiet", quiet(), RAN)
+    chmodSync(join(root, "index.db"), 0o600)
+
+    const { stdout, code } = await runRecallCli(["index", "--incremental"], {
+      ...process.env,
+      RECALL_DB_PATH: join(root, "index.db"),
+    })
+
+    expect(code).toBe(0)
+    expect(stdout).toContain("(1 sessions got older than 14 days: 2 rows of what their commands printed went)")
   })
 })
 

@@ -2,6 +2,12 @@
 
 ## 0.4.0 (2026-12-26)
 
+### Changed — what commands printed leaves the index after 14 days
+
+- It was more than half of what the index holds, and searches hardly ever needed old output. 14 days after its last word a conversation of Codex or Grok loses it; what was said and which commands were run stays until day 42, when only what was said does. The first index run afterwards takes out all that is older.
+- The transcripts stay as they are. When a conversation goes on, the next run reads its files again and the output is back. While no file is known to hold it, it stays.
+- A hit in such a conversation names its transcript (`wholeAt`), an answer that reaches further back than 14 days says what it can't find, and `recall index` names how many rows went.
+
 ### Removed — the written answer and the planner
 
 - No command asks a model any more. A question with `--since` or `--project` handed its hits to one and printed the summary it wrote; now it prints the hits. `--agent` had a model split the question into several searches first.

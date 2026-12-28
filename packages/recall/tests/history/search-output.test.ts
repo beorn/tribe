@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url"
 import { Database } from "bun:sqlite"
 import { safeRemoveSync } from "removely"
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest"
-import { SAID_ONLY } from "../../src/history/said.ts"
+import { SAID_ONLY, WITHOUT_OUTPUT } from "../../src/history/said.ts"
 import { makeKmVault } from "../helpers/km-vault.ts"
 import { runRecallCli } from "../helpers/recall-cli.ts"
 
@@ -835,24 +835,48 @@ describe("recall search output", () => {
       },
     )
 
-    const oneOldAndOneNew = () => {
+    test.each([
+      [
+        "15d",
+        [
+          expect.stringContaining("custom_tool_call"),
+          "what commands of Codex agents printed, in conversations older than 14 days",
+        ],
+      ],
+      ["13d", [expect.stringContaining("custom_tool_call")]],
+    ])(
+      "where Codex conversations are held, one that reaches back %s names the output it can't find",
+      async (since, lacking) => {
+        seedMessage("xineedle said today")
+        getDb().run("UPDATE messages SET session_id = 'codex:' || session_id")
+        getDb().run("UPDATE sessions SET id = 'codex:' || id")
+
+        await cmdSearch("xineedle", { include: "m", since, json: true })
+
+        const { provenanceDetail } = jsonStdout<{ provenanceDetail: { leftOut?: { partsNotRead: string[] } } }>(logSpy)
+        expect(provenanceDetail.leftOut?.partsNotRead).toEqual(lacking)
+      },
+    )
+
+    const oneOldAndOneNew = (status = SAID_ONLY) => {
       seedMessage("nuneedle said in October?", "old")
       seedMessage("nuneedle said today?", "new")
-      getDb().run("UPDATE sessions SET status = ? WHERE id = 'sess-old'", [SAID_ONLY])
+      getDb().run("UPDATE sessions SET status = ? WHERE id = 'sess-old'", [status])
     }
 
     test.each([
-      ["nuneedle", { include: "m" }],
-      ["nuneedle", { include: "m", raw: true }],
-      ["nuneedle", { since: "all", refresh: false }],
-      [undefined, { include: "m", question: true }],
-    ])("a hit in an old conversation says where the rest of it lies, %s %o", async (words, how) => {
-      oneOldAndOneNew()
+      ["nuneedle", { include: "m" }, SAID_ONLY],
+      ["nuneedle", { include: "m" }, WITHOUT_OUTPUT],
+      ["nuneedle", { include: "m", raw: true }, SAID_ONLY],
+      ["nuneedle", { since: "all", refresh: false }, SAID_ONLY],
+      [undefined, { include: "m", question: true }, SAID_ONLY],
+    ])("a hit in an old conversation says where the rest of it lies, %s %o %s", async (words, how, status) => {
+      oneOldAndOneNew(status)
 
       await cmdSearch(words, how)
 
       expect(callsText(logSpy).match(/an old conversation: .*\.jsonl/g)).toEqual([
-        "an old conversation: only what was said in it is searched; the whole lies in /tmp/sess-old.jsonl",
+        "an old conversation: the index no longer holds all of it; the whole lies in /tmp/sess-old.jsonl",
       ])
     })
 

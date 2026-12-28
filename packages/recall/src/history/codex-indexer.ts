@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url"
 import * as path from "path"
 import * as fs from "fs"
 import { getSession, insertMessage, updateSessionStatus, upsertSession } from "./db-queries.ts"
-import { keepOnlyWhatWasSaid, SAID_ONLY } from "./said.ts"
+import { isThinned, keepOnlyWhatWasSaid } from "./said.ts"
 import { storedRows, type StoredRows } from "./stored-rows.ts"
 import type { SessionRecord } from "./types.ts"
 
@@ -164,8 +164,8 @@ function leavesLongOneForLater(
   const longCopy = wholeCopies.some((copy) => copy.sizeBytes > LONG_TRANSCRIPT_BYTES)
   if (rereadLongAfterMs === undefined || (!longCopy && sizeBytes <= LONG_TRANSCRIPT_BYTES)) return false
   if (longCopy && rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
-  if (stored?.status !== "complete" && stored?.status !== "incomplete-tail" && stored?.status !== SAID_ONLY)
-    return false
+  if (stored == null) return false
+  if (stored.status !== "complete" && stored.status !== "incomplete-tail" && !isThinned(stored.status)) return false
   if (rereadLongAfterMs === Number.POSITIVE_INFINITY) return true
   const everRewritten = stored.tail_fingerprint != null
   if (everRewritten || stored.size_bytes == null || sizeBytes <= stored.size_bytes) return false
@@ -181,7 +181,7 @@ function isUnchangedStoredCopy(
   const skippable =
     stored.status === "complete" ||
     stored.status === "incomplete-tail" ||
-    stored.status === SAID_ONLY ||
+    isThinned(stored.status) ||
     stored.status === "bad-header" ||
     stored.status === "unreadable" ||
     stored.status === "stale-bad-header" ||
@@ -223,8 +223,8 @@ function wholeCopiesSince(
   stored: SessionRecord | null | undefined,
   copies: TranscriptCatalogSession["copies"],
 ): TranscriptCatalogSession["copies"] {
-  // Once only what was said is left of it, a conversation that goes on needs all its files again.
-  const last = stored?.status === SAID_ONLY ? undefined : stored
+  // Once a part of it was given up, a conversation that goes on needs all its files again.
+  const last = isThinned(stored?.status) ? undefined : stored
   return copies
     .filter((copy) => copy.kind === "archived-prefix" && copy.sizeBytes !== last?.size_bytes)
     .filter((copy) => last?.mtime_ms == null || copy.mtimeMs > last.mtime_ms)
@@ -715,7 +715,12 @@ export async function indexCodexTranscripts(
           const stored = getSession(db, keyOf(session))
           const live = session.copies.find((one) => one.path === session.canonicalPath)
           // Reading all its files again, up to 34 of them, would leave the same rows.
-          if (stored?.status === SAID_ONLY && live !== undefined && isUnchangedStoredCopy(stored, live.path, live)) {
+          if (
+            stored &&
+            isThinned(stored.status) &&
+            live !== undefined &&
+            isUnchangedStoredCopy(stored, live.path, live)
+          ) {
             skipped++
             skippedSessionIds.push(stored.id)
             continue
@@ -989,7 +994,7 @@ export async function indexCodexTranscripts(
               const hasPriorCompacted = Number.isFinite(priorCompacted)
               const baselineCount = hasPriorCompacted ? priorCompacted : existing.message_count
               // Once thinned it is read from its first copy laid aside on; the live file's count says nothing about that.
-              const startsOver = hasPriorCompacted && existing.status === SAID_ONLY
+              const startsOver = hasPriorCompacted && isThinned(existing.status)
               currentBaselineCounts.set(key, startsOver ? 0 : baselineCount)
               const headChanged =
                 existing.head_fingerprint != null

@@ -505,13 +505,13 @@ function printResultEntries(results: RecallSearchResult[]): void {
       .map((line) => `  ${line}`)
       .join("\n")
     console.log(indented)
-    if (r.wholeAt) console.log(`  ${DIM}${onlyWhatWasSaid(r.wholeAt)}${RESET}`)
+    if (r.wholeAt) console.log(`  ${DIM}${noLongerWhole(r.wholeAt)}${RESET}`)
     console.log()
   }
 }
 
-function onlyWhatWasSaid(wholeAt: string): string {
-  return `an old conversation: only what was said in it is searched; the whole lies in ${wholeAt}`
+function noLongerWhole(wholeAt: string): string {
+  return `an old conversation: the index no longer holds all of it; the whole lies in ${wholeAt}`
 }
 
 function formatRawRecallResults(result: RecallResult): void {
@@ -1005,7 +1005,7 @@ async function rawSearch(query: string | undefined, options: RawSearchOptions): 
       if (sessionResults.length > 3) {
         console.log(`\n  ... and ${sessionResults.length - 3} more matches in this session`)
       }
-      if (first.whole_at) console.log(`\n  ${onlyWhatWasSaid(first.whole_at)}`)
+      if (first.whole_at) console.log(`\n  ${noLongerWhole(first.whole_at)}`)
       console.log()
     }
   }

@@ -7,7 +7,7 @@ import * as path from "path"
 import * as fs from "fs"
 import { getDb, closeDb, PROJECTS_DIR, getAllSessionTitles, getSessionTitle, getSession } from "../history/db"
 import { completeLines, rebuildIndex, findSessionFiles } from "../history/indexer"
-import { WHOLE_FOR_DAYS, type OldSessions } from "../history/said.ts"
+import { OUTPUT_FOR_DAYS, WHOLE_FOR_DAYS, type OldSessions } from "../history/said.ts"
 import type { JsonlRecord } from "../history/types"
 import { THIRTY_DAYS_MS, formatBytes, displayProjectPath, matchProjectGlob } from "./format"
 import { findSessionTranscriptById } from "./session-discovery"
@@ -42,8 +42,13 @@ async function acquireIndexWriterWithinBudget(
   }
 }
 
-function oldSessionLines(old: OldSessions = { thinned: 0, rows: 0, whole: [] }): string[] {
+function oldSessionLines(old: OldSessions = { thinned: 0, rows: 0, quiet: 0, output: 0, whole: [] }): string[] {
   const lines: string[] = []
+  if (old.quiet > 0) {
+    lines.push(
+      `  (${old.quiet} sessions got older than ${OUTPUT_FOR_DAYS} days: ${old.output.toLocaleString()} rows of what their commands printed went)`,
+    )
+  }
   if (old.thinned > 0) {
     lines.push(
       `  (${old.thinned} sessions got older than ${WHOLE_FOR_DAYS} days: the index keeps what was said in them; ${old.rows.toLocaleString()} rows of commands, output and program texts went)`,
