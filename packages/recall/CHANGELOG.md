@@ -5,6 +5,8 @@
 ### Changed — a conversation that grew gets only its new rows
 
 - Each reading of a longer Codex, Grok or agy conversation deleted all its rows and stored all again. Rows that are there now stay, and only missing ones are written; where a file was rewritten in the middle, everything from there on is stored anew.
+- The same for a Claude transcript that is read whole again, because it was changed in the middle, got shorter, or only got a new modification time. Until now each of these deleted and stored the whole conversation.
+- A conversation of `codex` that lay under its plain id and is now there once per account could stay under the plain id too, and was found twice.
 - Rows that stay get today's masking of keys as well.
 - The messages around a hit are found by their order in the conversation, so rows of others stored in between no longer push them out.
 

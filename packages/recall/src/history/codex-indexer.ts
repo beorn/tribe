@@ -12,9 +12,9 @@ import { StringDecoder } from "node:string_decoder"
 import { fileURLToPath } from "node:url"
 import * as path from "path"
 import * as fs from "fs"
-import { hideKeys } from "../lib/keys.ts"
-import { getCachedStatement, getSession, insertMessage, updateSessionStatus, upsertSession } from "./db-queries.ts"
+import { getSession, insertMessage, updateSessionStatus, upsertSession } from "./db-queries.ts"
 import { keepOnlyWhatWasSaid, SAID_ONLY } from "./said.ts"
+import { storedRows, type StoredRows } from "./stored-rows.ts"
 import type { SessionRecord } from "./types.ts"
 
 const HEAD_SCAN_MAX_BYTES = 256 * 1024
@@ -229,43 +229,6 @@ function wholeCopiesSince(
     .filter((copy) => copy.kind === "archived-prefix" && copy.sizeBytes !== last?.size_bytes)
     .filter((copy) => last?.mtime_ms == null || copy.mtimeMs > last.mtime_ms)
     .toSorted((a, b) => a.mtimeMs - b.mtimeMs)
-}
-
-function signatureAsStored(type: string, toolName: string | null, timestamp: number, text: string | null): string {
-  return createHash("sha256")
-    .update(`${type}\0${toolName ?? ""}\0${timestamp}\0${hideKeys(text ?? "")}`)
-    .digest("base64")
-}
-
-type RowsNotSeen = Map<string, number[]>
-
-function rowsAsStored(db: Database, key: string): RowsNotSeen {
-  const rows = db
-    .prepare(
-      "SELECT id, type, tool_name, content, file_paths, timestamp FROM messages WHERE session_id = ? ORDER BY id",
-    )
-    .iterate(key) as Iterable<{
-    id: number
-    type: string
-    tool_name: string | null
-    content: string | null
-    file_paths: string | null
-    timestamp: number
-  }>
-  const notSeen: RowsNotSeen = new Map()
-  for (const { id, type, tool_name, content, file_paths, timestamp } of rows) {
-    // A masking rule younger than the row reaches it here.
-    const text = content && hideKeys(content)
-    const paths = file_paths && hideKeys(file_paths)
-    if (text !== content || paths !== file_paths) {
-      getCachedStatement(db, "UPDATE messages SET content = ?, file_paths = ? WHERE id = ?").run(text, paths, id)
-    }
-    const sig = signatureAsStored(type, tool_name, timestamp, text)
-    const ids = notSeen.get(sig)
-    if (ids) ids.push(id)
-    else notSeen.set(sig, [id])
-  }
-  return notSeen
 }
 
 /** One source policy shared by the provider consumer and rebuild/prune owner. */
@@ -920,16 +883,7 @@ export async function indexCodexTranscripts(
       const currentHeadFingerprints = new Map<string, string | null>()
       const currentKeepExisting = new Map<string, boolean>()
       const currentShortened = new Map<string, boolean>()
-      const rowsNotSeen = new Map<string, RowsNotSeen>()
-      const differsFromHere = new Set<string>()
-      const isStored = (key: string, type: string, toolName: string | null, timestamp: number, text: string | null) => {
-        const notSeen = rowsNotSeen.get(key)
-        if (!notSeen || differsFromHere.has(key)) return false
-        if (notSeen.get(signatureAsStored(type, toolName, timestamp, text))?.shift() !== undefined) return true
-        // A search takes a row's number for its age, so in a whole file everything behind a new row is stored anew.
-        if (!currentShortened.get(key)) differsFromHere.add(key)
-        return false
-      }
+      const currentStored = new Map<string, StoredRows>()
       const currentRowCounts = new Map<string, number>()
       let totalRowsThisSession = 0
       let totalToolsThisSession = 0
@@ -1014,8 +968,7 @@ export async function indexCodexTranscripts(
           currentHeadFingerprints.clear()
           currentKeepExisting.clear()
           currentShortened.clear()
-          rowsNotSeen.clear()
-          differsFromHere.clear()
+          currentStored.clear()
 
           for (const key of keys) {
             const matchedCopy =
@@ -1067,15 +1020,13 @@ export async function indexCodexTranscripts(
 
           try {
             const defaultKey = `${currentSession.provider ?? "codex"}:${nativeId}`
-            const keysToDelete = keys.filter((k) => !currentKeepExisting.get(k))
-            if (keysToDelete.length > 0) {
-              const deleteList = currentKeepExisting.get(defaultKey) ? keysToDelete : [defaultKey, ...keysToDelete]
-              // Delete old rows for this native id inside the transaction by explicit keys list (A1: fully indexed)
-              deleteCodexSessionKeys(db, deleteList)
-            }
-            for (const key of keys) {
-              if (currentKeepExisting.get(key)) rowsNotSeen.set(key, rowsAsStored(db, key))
-            }
+            const kept = keys.filter((k) => currentKeepExisting.get(k))
+            // The plain key goes too once the conversation has a key per account.
+            deleteCodexSessionKeys(
+              db,
+              [defaultKey, ...keys].filter((k) => !kept.includes(k)),
+            )
+            for (const key of kept) currentStored.set(key, storedRows(db, key, !currentShortened.get(key)))
           } catch (err) {
             safeRollback(db)
             inTx = false
@@ -1100,7 +1051,8 @@ export async function indexCodexTranscripts(
           const createdAtMs = currentSession.createdAt ? new Date(currentSession.createdAt).getTime() : Date.now()
           const rowTimestamp = row.timestamp ? new Date(row.timestamp).getTime() : createdAtMs
 
-          if (!isStored(key, row.role, null, rowTimestamp, row.text)) {
+          const read = { type: row.role, toolName: null, timestamp: rowTimestamp, text: row.text, line: row.line }
+          if (!currentStored.get(key)?.holds(read)) {
             try {
               insertMessage(
                 db,
@@ -1140,7 +1092,14 @@ export async function indexCodexTranscripts(
           const toolType = tool.phase === "call" ? "tool_use" : "tool_result"
           const filePaths = tool.phase === "call" ? extractToolFilePathsFromArguments(tool.text) : null
 
-          if (!isStored(key, toolType, tool.toolName ?? null, toolTimestamp, tool.text)) {
+          const read = {
+            type: toolType,
+            toolName: tool.toolName ?? null,
+            timestamp: toolTimestamp,
+            text: tool.text,
+            line: tool.line,
+          }
+          if (!currentStored.get(key)?.holds(read)) {
             try {
               insertMessage(
                 db,
@@ -1360,11 +1319,8 @@ export async function indexCodexTranscripts(
                   const rereadCount = currentRowCounts.get(key) ?? 0
                   const kept = currentKeepExisting.get(key) ?? false
                   const shortened = currentShortened.get(key) ?? false
-                  if (kept && !shortened) {
-                    // A whole file holds everything: a row it lacks was taken back or stored anew.
-                    const drop = getCachedStatement(db, "DELETE FROM messages WHERE id = ?")
-                    for (const ids of rowsNotSeen.get(key)?.values() ?? []) for (const id of ids) drop.run(id)
-                  }
+                  // A whole file holds everything: a row it lacks was taken back.
+                  if (!shortened) currentStored.get(key)?.dropRest()
                   const count = kept
                     ? ((
                         db.prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ?").get(key) as {

@@ -25,7 +25,13 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { safeRemoveSync } from "removely"
 import { initSchema, CURRENT_SCHEMA_VERSION } from "../../src/history/db-schema.ts"
-import { getSession, ftsSearchWithSnippet, getIndexMeta, setIndexMeta } from "../../src/history/db-queries.ts"
+import {
+  getSession,
+  ftsSearchWithSnippet,
+  getIndexMeta,
+  insertMessage,
+  setIndexMeta,
+} from "../../src/history/db-queries.ts"
 import { closeDb, acquireIndexWriter } from "../../src/history/db.ts"
 import { rebuildIndex, discoverProjectCwds, indexSessionFile } from "../../src/history/indexer.ts"
 import { indexCodexTranscripts } from "../../src/history/codex-indexer.ts"
@@ -310,6 +316,54 @@ describe("Change 2 Tier B2 & B3 Witness Tests (CTO Ruling 2026-09-22: B2, B3)", 
 
     const sessAfter = getSession(db, "sess-b2-4")
     expect(sessAfter?.tail_fingerprint).not.toBe(sessBefore?.tail_fingerprint)
+  })
+
+  test("a transcript read whole again is written only from its first difference on", async () => {
+    const projDir = join(projectsDir, "-test-proj")
+    mkdirSync(projDir, { recursive: true })
+    const file = join(projDir, "sess-again.jsonl")
+    let written = Date.now() - 3_600_000
+    const said = (n: number, content = `said ${n}`, timestamp: string | undefined = `2026-12-17T10:00:0${n}.000Z`) => ({
+      type: "user",
+      uuid: `u${n}`,
+      cwd: "/test/proj",
+      timestamp,
+      message: { content },
+    })
+    const read = async (...lines: object[]) => {
+      writeFileSync(file, lines.map((line) => JSON.stringify(line) + "\n").join(""))
+      written += 60_000
+      utimesSync(file, new Date(written), new Date(written))
+      // Another conversation takes the next number, so no number is used twice.
+      insertMessage(db, null, "another", "user", "other", null, null, written)
+      await rebuildIndex(db, { incremental: true })
+      return db.prepare("SELECT id, uuid, content FROM messages WHERE session_id = 'sess-again' ORDER BY id").all() as {
+        id: number
+        uuid: string
+        content: string
+      }[]
+    }
+    const texts = (rows: { content: string }[]) => rows.map(({ content }) => content)
+
+    const noTime = { ...said(3), timestamp: undefined }
+    const first = await read(said(1), said(2), noTime, said(4))
+    expect(texts(first)).toEqual(["said 1", "said 2", "said 3", "said 4"])
+    expect(await read(said(1), said(2), noTime, said(4)), "only its time is new").toEqual(first)
+
+    const changed = await read(said(1), said(2, "SAID 2"), noTime, said(4))
+    expect(texts(changed)).toEqual(["said 1", "SAID 2", "said 3", "said 4"])
+    expect(changed[0]).toEqual(first[0])
+    expect(changed[1]!.id, "everything behind it is stored anew, in order").toBeGreaterThan(first[3]!.id)
+
+    const swapped = await read(said(2, "SAID 2"), said(1), noTime, { ...said(4), uuid: "u9" })
+    expect(texts(swapped)).toEqual(["SAID 2", "said 1", "said 3", "said 4"])
+    const renamed = await read(said(2, "SAID 2"), said(1), noTime, { ...said(4), uuid: "u8" })
+    expect(renamed.slice(0, 3)).toEqual(swapped.slice(0, 3))
+    expect(renamed[3], "the same words under another id").toMatchObject({ uuid: "u8", content: "said 4" })
+
+    const shorter = await read(said(1), said(4))
+    expect(texts(shorter)).toEqual(["said 1", "said 4"])
+    expect(getSession(db, "sess-again")).toMatchObject({ message_count: 2, shrink_old_count: 4, shrink_new_count: 2 })
   })
 
   test("B2.5: Fingerprint mismatch triggers full re-index", async () => {

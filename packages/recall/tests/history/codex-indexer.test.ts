@@ -1262,6 +1262,15 @@ if (args.includes("list")) {
       const msg2 = db.prepare("SELECT content FROM messages WHERE session_id = ?").get(key2) as { content: string }
       expect(msg1.content).toBe("copy 1 text")
       expect(msg2.content).toBe("copy 2 text")
+
+      upsertSession(db, "codex:amb-123", "", "/fake/plain.jsonl", 1000, 1000, 1, null, { status: "complete" })
+      insertMessage(db, null, "codex:amb-123", "user", "copy 1 text", null, null, 1000)
+      await indexCodexTranscripts(db, { agBin: mock })
+      const holders = db.prepare("SELECT DISTINCT session_id AS id FROM messages ORDER BY id").all()
+      expect(holders, "the plain key is gone, though both others were there").toEqual(
+        [key1, key2].toSorted().map((id) => ({ id })),
+      )
+      expect(getSession(db, "codex:amb-123")).toBeNull()
     })
   })
 
@@ -4195,6 +4204,19 @@ if (args.includes("list")) {
       expect(rows().map(({ content }) => content)).toEqual(["said 1", "said instead", "output 3", "said 4", "said 5"])
       expect(rows()[0]).toEqual(first)
       expect(getSession(db, `codex:${nativeId}`)?.message_count).toBe(5)
+    })
+
+    test("a line that disappears with nothing in its place moves the lines behind it", async () => {
+      const { write, filesRead } = conversation()
+      const lines = () =>
+        db.prepare("SELECT content, line FROM messages WHERE session_id = ? ORDER BY id").all(`codex:${nativeId}`)
+      write(live, head, turn, said(1), output(2), said(3))
+      await filesRead()
+      const [first] = lines()
+      write(live, head, turn, said(1), said(3), said(4))
+      await filesRead()
+      const { line: at } = first as { line: number }
+      expect(lines()).toEqual([first, { content: "said 3", line: at + 1 }, { content: "said 4", line: at + 2 }])
     })
 
     test("a key stored before its masking rule is hidden when the conversation goes on, whole or shortened", async () => {
