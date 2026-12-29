@@ -13,7 +13,7 @@ import { readFileSync, statSync } from "node:fs"
 import { basename, dirname, join, posix } from "node:path"
 import { hideKeys } from "../lib/keys.ts"
 import { resolveVaultDbFlag } from "../lib/vault-db.ts"
-import { isStopword } from "./recall-shared.ts"
+import { isStopword, startOfId } from "./recall-shared.ts"
 
 export { isStopword }
 
@@ -173,6 +173,11 @@ export function vaultTerms(query: string): string[] {
   return terms
 }
 
+function asFilter(term: string): Filter {
+  const start = startOfId(term)
+  return start === null ? { text: term } : { text: start, prefix: true }
+}
+
 /** A quoted phrase or a `-term` at a word's start: the caller wrote FTS syntax, parsed into a `@ds/core` Filter. */
 const FTS_SYNTAX = /"|(?:^|\s)-\S/u
 
@@ -252,8 +257,8 @@ export async function searchVault(query: string, limit: number, vaultDb: string 
       return filter ? { ...none, ...matchVault(idx, filter, limit, vaultDb) } : none
     }
     if (terms.length === 0) return none
-    const unmatched = terms.filter((text) => idx.count({ text }).count === 0)
-    return { ...none, unmatched, ...matchVault(idx, { or: terms.map((text) => ({ text })) }, limit, vaultDb) }
+    const unmatched = terms.filter((term) => idx.count(asFilter(term)).count === 0)
+    return { ...none, unmatched, ...matchVault(idx, { or: terms.map(asFilter) }, limit, vaultDb) }
   } catch (error) {
     throw vaultDbError(vaultDb, `FTS query failed (${errorMessage(error)})`)
   }
