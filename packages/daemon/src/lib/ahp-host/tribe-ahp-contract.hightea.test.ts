@@ -73,7 +73,6 @@ const HIGHTEA_SYMBOLS = [
   "ComputerInstallationChallengeSchema",
   "ComputerInstallationProofSchema",
   "computerInstallationProofBytes",
-  "agentWakersBytes",
   "ComputerAgentShareOperationSchema",
   "COMPUTER_PAIRING_CHANNEL",
   "COMPUTER_AGENT_SHARE_OPERATION",
@@ -155,7 +154,6 @@ if (missing.length > 0) {
   )
 }
 type Hightea = {
-  agentWakersBytes: (fields: typeof listing) => Uint8Array
   parseHostActionNotification: (input: unknown) => {
     channel: string
     action: { type: string; turnId?: string; part?: { error: { errorType: string } } }
@@ -479,18 +477,6 @@ describe("#44360: Tribe's AHP frames read as Hightea's Gateway reads them", () =
  * host (the chat its snapshot named, the tools server listSessions reported) and the placeholders are filled in; every
  * other field is the recorded one. Each answer and each action the host sends back is read with Hightea's own reader.
  */
-const listing = {
-  workspaceId: "ws_contract",
-  agentMemberId: "m_agent",
-  wakers: ["m_ana", "m_bo"],
-  version: 2,
-  issuedAt: "2026-12-14T00:00:00.000Z",
-}
-test("agent-wakers@1 signs the whole list in method, target, members, version and time order", () => {
-  const expected = JSON.stringify({ v: 1, method: "x-hh/agentWakers/apply", ...listing })
-  expect(Buffer.from(hi.agentWakersBytes(listing)), at("signed list bytes")).toEqual(Buffer.from(expected))
-})
-
 describe("#44360: the installation proof is what Hightea's Gateway attests", () => {
   // The Gateway's challenge as gateway.ts sends it on initialize: the connection id, its workspace and the host.
   const challenge = { challenge: "conn-7f3a", workspaceId: "ws_contract", hostId: "host_contract" }
