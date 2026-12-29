@@ -480,6 +480,15 @@ function readLastSendAge(stmts: TribeContext["stmts"], name: string, now: number
   return row === null ? null : Math.max(0, now - row.ts)
 }
 
+export function isKnownMailbox(ctx: TribeContext, name: string, roster: HandlerOpts["getExpectedMembers"]): boolean {
+  if (ctx.db.prepare("SELECT 1 FROM sessions WHERE name = ?").get(name) || roster?.()?.byName.has(name)) return true
+  return (
+    ctx.db
+      .prepare(assertSingleStatement(`SELECT 1 FROM (${RECENT_SENDERS_SQL}) WHERE name = $name`))
+      .get({ $name: name, $since: Date.now() - DEFAULT_MAX_SILENCE_SEC * 1_000 }) !== null
+  )
+}
+
 function ownerTransportObservationProjector<IncludeRecipientDirectory extends boolean>(
   ctx: TribeContext,
   opts: Pick<HandlerOpts, "getActiveSessionInfo" | "inboxWait">,

@@ -1981,20 +1981,24 @@ describe("dispatcher bounded mailbox drain", () => {
   /** @failure 24269: missing identity or request source is reported as zero statuses.
    * @level l2
    * @consumer inbox-status diagnostics */
-  it("distinguishes unavailable open-request status evidence from known empty", async () => {
+  it("rejects unknown explicit inboxes and distinguishes unavailable request evidence from known empty", async () => {
     const harness = createDispatcherHarness()
     cleanup = harness.dispose
-    const read = async (session: string) =>
-      parseResult<Record<string, unknown>>(
-        await harness.dispatcher.handleRequest(
-          { jsonrpc: "2.0", id: session, method: "cli_inbox_status", params: { session } },
-          "reader",
-        ),
+    const call = (method: string, session?: string) =>
+      harness.dispatcher.handleRequest(
+        { jsonrpc: "2.0", id: method, method, params: session ? { session, timeout_ms: 1 } : { timeout_ms: 1 } },
+        "reader",
       )
-    expect(await read("unknown")).toMatchObject({
-      open_request_status_count: null,
-      latest_open_request_status_seq: null,
-    })
+    const read = async (session: string) => parseResult(await call("cli_inbox_status", session))
+    const agent = harness.connectClient()
+    await harness.register(agent.connId, { name: "@fixer/hightea", pid: otherLivePid, project: "/tmp/km" })
+    agent.socket.emitClose()
+    for (const method of ["cli_inbox_status", "cli_inbox_wait"]) {
+      expect(parseError(await call(method, "nosuch/seat")).code).toBe(-32602)
+      expect(parseError(await call(method, "fixer/hightea")).message).toContain("@fixer/hightea")
+      expect(parseResult(await call(method, "@fixer/hightea"))).toMatchObject({ session: "@fixer/hightea" })
+      expect(parseResult(await call(method))).toMatchObject({ session: "@chief" })
+    }
     harness.addPendingClient("owner")
     await harness.register("owner", { name: "owner", pid: liveHolderPid, project: "/tmp/km" })
     expect(await read("owner")).toMatchObject({ open_request_status_count: 0, latest_open_request_status_seq: null })
