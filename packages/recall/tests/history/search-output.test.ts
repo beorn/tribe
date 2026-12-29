@@ -573,6 +573,37 @@ describe("recall search output", () => {
     }
   })
 
+  test.each([7, 8, 10, 40])(
+    "an id asked with %i characters is found at whatever length it was written",
+    async (asked) => {
+      const dir = mkdtempSync(join(tmpdir(), "tribe-id-length-"))
+      const id = "9f460e13e8ca2d3cfe673e9849ed047ee6e79028"
+      try {
+        await seedVaultDb(join(dir, "index.db"), `merged as ${id.slice(0, 12)}`, "merged as 9f461e13e8ca")
+        bindVaultDb(join(dir, "index.db"))
+        for (const length of [7, 8, 11, 40]) seedMessage(`HEAD is now at ${id.slice(0, length)}`, `length-${length}`)
+        seedMessage("HEAD is now at 9f461e13", "another")
+
+        await cmdSearch(id.slice(0, asked), { raw: true, refresh: false })
+
+        const output = callsText(logSpy)
+        expect(output).toContain("Found 5 matches")
+        expect(output).toContain("Vault raw-mode fixture")
+        expect(output).not.toContain("fixture two")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.each(["defaced", "20261228"])("%s is no id and finds only itself", async (word) => {
+    for (const said of [word, `${word}a1`]) seedMessage(`it says ${said}`, said)
+
+    await cmdSearch(word, { raw: true, refresh: false })
+
+    expect(callsText(logSpy)).toContain("Found 1 matches")
+  })
+
   // 25149: recall binds a vault only explicitly, so an unbound search says so
   // instead of reading as "no vault hits"; the CLI's leading --vault-db binds it
   // through bindVaultDb (the CLI half is witnessed in cli-vault-db.test.ts).
