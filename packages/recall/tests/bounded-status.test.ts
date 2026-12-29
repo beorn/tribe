@@ -14,6 +14,8 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync
 import { Database } from "bun:sqlite"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { getActiveSessionsInWindow, getActivitySummary } from "../src/history/db-queries.ts"
+import { initSchema } from "../src/history/db-schema.ts"
 
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts")
 
@@ -43,6 +45,38 @@ afterEach(() => {
 })
 
 describe("recall status (bounded by default)", () => {
+  test.each([
+    ["Active Now", getActiveSessionsInWindow],
+    ["Today's Activity", getActivitySummary],
+  ])("%s starts from the newest messages and not from every conversation", (_part, ask) => {
+    const db = new Database(":memory:")
+    initSchema(db)
+    // SQLite's statistics of a real index with 8 million messages; without them it happens to choose well.
+    db.run("ANALYZE")
+    db.run(`INSERT INTO sqlite_stat1 VALUES
+      ('sessions', 'idx_sessions_project', '21793 51'), ('sessions', 'sqlite_autoindex_sessions_1', '21793 1'),
+      ('messages', 'idx_messages_timestamp', '8139133 2'), ('messages', 'idx_messages_session', '8139133 61')`)
+    db.run("ANALYZE sqlite_schema")
+    const plan: string[] = []
+    const explained = new Proxy(db, {
+      get: (_db, name) =>
+        name !== "prepare"
+          ? Reflect.get(db, name)
+          : (sql: string) => ({
+              all: (since: number) => {
+                const steps = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(since) as { detail: string }[]
+                plan.push(...steps.map(({ detail }) => detail))
+                return []
+              },
+            }),
+    })
+
+    ask(explained, 60_000)
+
+    expect(plan[0]).toBe("SEARCH m USING INDEX idx_messages_timestamp (timestamp>?)")
+    db.close()
+  })
+
   // 33909 / CTO d7ecb647: exercise the real CLI and benchmark paths against
   // a host that records EVERY dispatch and deliberately has no consent guard.
   // The opted-in control proves the same corpus actually reaches model calls.
