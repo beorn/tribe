@@ -65,6 +65,7 @@ import {
   fetchEvent,
   handleToolCall,
   isRemovedTribeMethod,
+  isKnownMailbox,
   projectMailboxReadIssues,
   projectSessionRowTransport,
   readAttentionProjection,
@@ -1078,7 +1079,7 @@ export function withDispatcher<
      */
     async function resolveInboxTarget(
       params: Record<string, unknown>,
-      opts: { mode: "launch" } | { mode: "explicit"; defaultSession?: string },
+      opts: { mode: "launch" } | { mode: "explicit" | "drain"; defaultSession?: string },
       connId: string,
     ): Promise<InboxTargetResolution> {
       const hasSession = Object.prototype.hasOwnProperty.call(params, "session")
@@ -1086,11 +1087,18 @@ export function withDispatcher<
       const hasLaunchParentPid = Object.prototype.hasOwnProperty.call(params, "launch_parent_pid")
       const hasLaunchParentPids = Object.prototype.hasOwnProperty.call(params, "launch_parent_pids")
       const hasPersona = Object.prototype.hasOwnProperty.call(params, "persona")
-      if (opts.mode === "explicit") {
+      if (opts.mode !== "launch") {
         if (hasLaunchId || hasLaunchParentPid || hasLaunchParentPids) {
           return { errorCode: -32602, errorMessage: "Explicit inbox request accepts session, not launch identity" }
         }
-        if (hasSession) return { sessionName: String(params.session) }
+        if (hasSession) {
+          const sessionName = String(params.session)
+          const known = (name: string) =>
+            name === DEFAULT_INBOX_WAIT_SESSION || isKnownMailbox(daemonCtx, name, hooks.getExpectedMembers)
+          if (opts.mode === "drain" || known(sessionName)) return { sessionName }
+          const hint = !sessionName.startsWith("@") && known(`@${sessionName}`) ? `. Did you mean @${sessionName}?` : ""
+          return { errorCode: -32602, errorMessage: `Unknown inbox session ${JSON.stringify(sessionName)}${hint}` }
+        }
         if (opts.defaultSession !== undefined) return { sessionName: opts.defaultSession }
         return { errorCode: -32602, errorMessage: "Explicit inbox request requires session" }
       }
@@ -4771,7 +4779,7 @@ export function withDispatcher<
                 p,
                 method === "cli_inbox_drain_by_launch_v1"
                   ? { mode: "launch" }
-                  : { mode: "explicit", defaultSession: DEFAULT_INBOX_WAIT_SESSION },
+                  : { mode: "drain", defaultSession: DEFAULT_INBOX_WAIT_SESSION },
                 connId,
               )
               if ("errorCode" in target) return makeError(id, target.errorCode, target.errorMessage, target.errorData)
