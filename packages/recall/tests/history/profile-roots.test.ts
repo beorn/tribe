@@ -41,6 +41,8 @@ const { indexRootsReport } = await import("../../src/lib/index-roots-report.ts")
 const TOKEN = "hosted_seat_phrase_4b19"
 const NEWER_CODEX =
   "left out: what newer Codex agents ran, changed and sent (calls of type custom_tool_call); of them only what they said is searched"
+const CLAUDE_TOOLS =
+  "left out: what tools answered Claude agents, printed errors too; of them only what they said and ran is searched"
 const QUIET_CODEX = "left out: what commands of Codex agents printed, in conversations older than 14 days"
 let root: string
 let claudeDir: string
@@ -375,7 +377,10 @@ describe("ag profile roots are transcript roots (38420)", () => {
     const { provenanceDetail } = JSON.parse(await answer(TOKEN, "--json")) as { provenanceDetail: unknown }
     const { older: _older, goesBackTo: _onlyWhenAskedFor, ...recent } = run.leftOut!
     expect(provenanceDetail).toMatchObject({
-      leftOut: { ...recent, partsNotRead: [NEWER_CODEX, QUIET_CODEX].map((line) => line.replace("left out: ", "")) },
+      leftOut: {
+        ...recent,
+        partsNotRead: [CLAUDE_TOOLS, NEWER_CODEX, QUIET_CODEX].map((line) => line.replace("left out: ", "")),
+      },
     })
 
     const beforeTheyWereBorn = Date.now() - 60_000

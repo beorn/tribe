@@ -67,6 +67,7 @@
 
 ### Changed — an answer names what it doesn't search of newer Codex agents
 
+- What tools answered Claude agents was never in the index, so an error only a tool printed isn't found. Answers from conversations now say so.
 - `ag` doesn't hand over calls of type `custom_tool_call` yet, so what those agents ran, changed and sent isn't in the index. Answers from conversations say so, in `--json` as `provenanceDetail.leftOut.partsNotRead`.
 
 ### Changed — after 42 days the index keeps what was said in a conversation instead of dropping it

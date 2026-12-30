@@ -842,14 +842,19 @@ describe("recall search output", () => {
       }
     })
 
-    const OLDER = ["commands and output of conversations older than 42 days; of them only what was said is searched"]
+    const CLAUDE =
+      "what tools answered Claude agents, printed errors too; of them only what they said and ran is searched"
+    const OLDER = [
+      CLAUDE,
+      "commands and output of conversations older than 42 days; of them only what was said is searched",
+    ]
     test.each([
       [{ include: "m", since: "400d" }, OLDER],
       [{ include: "m", since: "all", refresh: false }, OLDER],
-      [{ include: "m", since: "41d" }, undefined],
+      [{ include: "m", since: "41d" }, [CLAUDE]],
       [{ since: "400d" }, OLDER],
       [{ since: "all", refresh: false }, OLDER],
-      [{ since: "41d" }, undefined],
+      [{ since: "41d" }, [CLAUDE]],
     ])(
       "an answer that reaches back to old conversations says that only what was said in them is searched, %o",
       async (options, lacking) => {
@@ -1638,6 +1643,7 @@ describe("recall search output", () => {
           `\x1b[2mSearching: "goldenneedle" last 30d\x1b[0m\n`,
           `Found 8 matches for "goldenneedle" in 0ms:\n`,
           "\x1b[2m  transcript index rebuilt 2026-10-20T12:00:00.000Z (0s ago, within its 275m schedule window); sessions after that may be absent\x1b[0m",
+          "\x1b[2m  left out: what tools answered Claude agents, printed errors too; of them only what they said and ran is searched\x1b[0m",
           HEAVY,
           "\u{1F4C1} golden-a...  |  /test/golden  |  2h ago",
           HEAVY,
@@ -1711,6 +1717,7 @@ describe("recall search output", () => {
           `\x1b[2mSearching: "livegoldenneedle" last 30d\x1b[0m\n`,
           `Found 5 matches for "livegoldenneedle" in 0ms:\n`,
           "\x1b[2m  transcript index rebuilt 2026-10-20T12:00:00.000Z (0s ago, within its 275m schedule window); sessions after that may be absent\x1b[0m",
+          "\x1b[2m  left out: what tools answered Claude agents, printed errors too; of them only what they said and ran is searched\x1b[0m",
           HEAVY,
           "\u{1F534} CURRENT SESSION  |  4 matches",
           HEAVY,
