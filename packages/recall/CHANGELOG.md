@@ -44,6 +44,10 @@
 
 - A waiting Claude session renews its transcript's date every hour. The search took that for new content, read the whole file again and ran into its 10-second limit before it reached what was new. A transcript that didn't grow is now left to the index run.
 
+### Fixed — an id was found only where it stood at the same length
+
+- A commit id has 7 characters in one place, 11 in another and 40 in a third, and a question matched only its own length. Its first 7 characters now find it at every length, in issues, documents and conversations.
+
 ### Changed — a search no longer starts `ag` once for every changed Codex or Grok conversation
 
 - The conversation asked for (or the newest) still gets its own start, so it's in first. All others share one; only one that `ag` has shortened since takes another.

@@ -64,6 +64,7 @@ export function cpuGapMsForCadence(pollIntervalSec: number): number {
   return Math.round(pollIntervalSec * 1000 * CPU_WINDOW_GAP_POLLS)
 }
 const CPU_OFFENDER_MIN_PERCENT = 3
+const MEMORY_OFFENDER_MIN_PERCENT = 1
 
 /**
  * #34311: what the CPU page says about pressure beside its load. A measured reading is reported with the
@@ -124,6 +125,7 @@ export interface HealthMetrics {
     pressurePercent: number
     swapUsedMB?: number
   }
+  topMemory?: HealthMetrics["cpu"]["topProcesses"]
   disk?: CanonicalDiskCapacity
   fdCount?: {
     total: number
@@ -625,6 +627,7 @@ export function deriveProcessMetricsFromSnapshot(
   supervisorPid: number,
 ): {
   topProcesses: HealthMetrics["cpu"]["topProcesses"]
+  topMemory: HealthMetrics["cpu"]["topProcesses"]
   bunProcesses: number
   pidToParent: Map<number, number>
 } {
@@ -641,7 +644,8 @@ export function deriveProcessMetricsFromSnapshot(
   return {
     // Match the operator survey's definition of a real CPU offender. A quiet
     // process must never become a blame target merely because it filled slot 5.
-    topProcesses: topCpuConsumers(observed.filter((process) => process.cpu > CPU_OFFENDER_MIN_PERCENT)),
+    topProcesses: topConsumers(observed, "cpu", CPU_OFFENDER_MIN_PERCENT),
+    topMemory: topConsumers(observed, "mem", MEMORY_OFFENDER_MIN_PERCENT),
     bunProcesses: countBunNodeProcesses(observed),
     pidToParent,
   }
@@ -655,6 +659,7 @@ export function deriveProcessMetricsFromCanonical(
   totalBytes?: number,
 ): {
   topProcesses: HealthMetrics["cpu"]["topProcesses"]
+  topMemory: HealthMetrics["cpu"]["topProcesses"]
   bunProcesses: number
   pidToParent: Map<number, number>
 } {
@@ -677,7 +682,8 @@ export function deriveProcessMetricsFromCanonical(
       !isDescendantOf(process.pid, supervisorPid, pidToParent),
   )
   return {
-    topProcesses: topCpuConsumers(observed.filter((process) => process.cpu > CPU_OFFENDER_MIN_PERCENT)),
+    topProcesses: topConsumers(observed, "cpu", CPU_OFFENDER_MIN_PERCENT),
+    topMemory: topConsumers(observed, "mem", MEMORY_OFFENDER_MIN_PERCENT),
     bunProcesses: countBunNodeProcesses(observed),
     pidToParent,
   }
@@ -727,20 +733,26 @@ export function countBunNodeProcesses(processes: Array<{ command: string }>): nu
   return processes.filter((p) => /\b(bun|node)\b/.test(p.command)).length
 }
 
-/** Get top N CPU consumers from a parsed process list. */
-export function topCpuConsumers(
+function topConsumers(
   processes: Array<{ pid: number; cpu: number; mem?: number; command: string }>,
-  n = 5,
+  by: "cpu" | "mem",
+  minPercent: number,
 ): Array<{ pid: number; cpu: number; mem?: number; command: string }> {
-  return [...processes]
-    .sort((a, b) => b.cpu - a.cpu)
-    .slice(0, n)
+  return processes
+    .filter((p) => (p[by] ?? 0) > minPercent)
+    .sort((a, b) => (b[by] ?? 0) - (a[by] ?? 0))
+    .slice(0, 5)
     .map((p) => ({
       pid: p.pid,
       cpu: p.cpu,
       ...(p.mem === undefined ? {} : { mem: p.mem }),
       command: p.command.slice(0, HEALTH_ALERT_ARGV_MAX_CHARS),
     }))
+}
+
+function offenderLine(process: HealthAlert["topOffenders"][number]): string {
+  const mem = process.mem === undefined ? "" : ` mem=${process.mem.toFixed(1)}%`
+  return `pid=${process.pid} cpu=${process.cpu}%${mem} argv=${process.command.slice(0, HEALTH_ALERT_ARGV_MAX_CHARS)}`
 }
 
 export function formatHealthAlertForDelivery(
@@ -753,8 +765,7 @@ export function formatHealthAlertForDelivery(
     const session = attributeToSession(process.pid, pidToParent, sessions)
     const key = session ?? "unattributed"
     const offenders = sessionLoad.get(key) ?? []
-    const argv = process.command.slice(0, HEALTH_ALERT_ARGV_MAX_CHARS)
-    offenders.push(`pid=${process.pid} cpu=${process.cpu}% argv=${argv}`)
+    offenders.push(offenderLine(process))
     sessionLoad.set(key, offenders)
   }
 
@@ -786,8 +797,7 @@ export function formatCanonicalHealthAlertForDelivery(
   let hasUnattributed = false
   for (const process of alert.topOffenders) {
     const row = byPid.get(process.pid)
-    const argv = process.command.slice(0, HEALTH_ALERT_ARGV_MAX_CHARS)
-    const prefix = `pid=${process.pid} cpu=${process.cpu}% argv=${argv}`
+    const prefix = offenderLine(process)
     if (row?.attribution.kind === "owned" || row?.attribution.kind === "exempt") {
       attributedSessions.add(row.attribution.ownerId)
       offenders.push(`${row.attribution.ownerId} via=${row.attribution.via}: ${prefix}`)
@@ -2153,7 +2163,7 @@ export function evaluateAlerts(
         severity: "critical",
         message: `Memory critical: ${memPressure}% used (${memory.usedMB}MB / ${memory.totalMB}MB)${memory.swapUsedMB === undefined ? "" : `, swap: ${memory.swapUsedMB}MB`}`,
         metrics: { memory },
-        topOffenders: metrics.cpu.topProcesses.slice(0, 5),
+        topOffenders: metrics.topMemory ?? [],
       })
     } else if (
       state.memAboveWarning >= 1 &&
@@ -2166,7 +2176,7 @@ export function evaluateAlerts(
         severity: "warning",
         message: `Memory warning: ${memPressure}% used (${memory.usedMB}MB / ${memory.totalMB}MB)`,
         metrics: { memory },
-        topOffenders: metrics.cpu.topProcesses.slice(0, 5),
+        topOffenders: metrics.topMemory ?? [],
       })
     }
   } else if (evaluateScalarMetrics) {
@@ -2892,6 +2902,7 @@ export async function collectFullMetrics(
   const hostMetrics = directDisk === undefined ? sampledHostMetrics : { ...sampledHostMetrics, disk: directDisk }
 
   let topProcesses: Array<{ pid: number; cpu: number; mem?: number; command: string }> = []
+  let topMemory: HealthMetrics["topMemory"]
   let bunProcesses: number | undefined
   let swapUsedMB = 0
   let pidToParent = new Map<number, number>()
@@ -2903,6 +2914,7 @@ export async function collectFullMetrics(
         : undefined
     const processMetrics = deriveProcessMetricsFromCanonical(processObservation, process.pid, totalBytes)
     topProcesses = processMetrics.topProcesses
+    topMemory = processMetrics.topMemory
     bunProcesses = processMetrics.bunProcesses
     pidToParent = processMetrics.pidToParent
   }
@@ -2934,6 +2946,7 @@ export async function collectFullMetrics(
     if (processObservation.kind === "standalone-os") {
       const processMetrics = deriveProcessMetricsFromSnapshot(observedPs, process.pid)
       topProcesses = processMetrics.topProcesses
+      topMemory = processMetrics.topMemory
       bunProcesses = processMetrics.bunProcesses
       pidToParent = processMetrics.pidToParent
     }
@@ -3002,6 +3015,7 @@ export async function collectFullMetrics(
               ...(processObservation.kind === "standalone-os" ? { swapUsedMB } : {}),
             },
           }),
+      ...(topMemory === undefined ? {} : { topMemory }),
       disk: hostMetrics.disk,
       fdCount,
       ...(bunProcesses === undefined ? {} : { bunProcesses }),

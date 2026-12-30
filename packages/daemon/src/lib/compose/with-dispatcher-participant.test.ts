@@ -845,3 +845,82 @@ describe("#44809 — a request parsed before register settled waits for the iden
     expect(h.messagesTo(CHIEF)).toBe(1)
   })
 })
+
+describe("a connection the relay marks as coming from a box (#49204)", () => {
+  const SENTENCE = "An agent in a box can't stop or restart Tribe. Ask @fixer/hab."
+  const mark = { jsonrpc: "2.0", method: "tribe.transport.from_a_box" }
+  const ask = (id: string, method: string, params: Record<string, unknown> = {}) => ({
+    jsonrpc: "2.0",
+    id,
+    method,
+    params,
+  })
+  const STOP = ask("stop", "tribe.stop", { force: true })
+  const RESTART = ask("restart", "tribe.restart")
+
+  const say = async (h: ReturnType<typeof harness>, messages: readonly object[], { hangUp = false } = {}) => {
+    const { connId, socket } = h.connect()
+    socket.emit("data", Buffer.from(messages.map((message) => `${JSON.stringify(message)}\n`).join("")))
+    if (hangUp) socket.emit("close")
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const writes = (socket as unknown as { writes: string[] }).writes.join("")
+    const answers = writes.split("\n").filter((line) => line !== "")
+    return {
+      connId,
+      answer: (id: string) => answers.find((line) => (JSON.parse(line) as { id?: string }).id === id) ?? "no answer",
+    }
+  }
+  let kill: ReturnType<typeof vi.spyOn>
+  beforeEach(() => {
+    kill = vi.spyOn(process, "kill").mockImplementation(() => true)
+  })
+  const restarts = () => kill.mock.calls.filter(([, signal]: unknown[]) => signal === "SIGHUP").length
+
+  it("may neither stop nor restart Tribe, and still gets every other answer", async () => {
+    const box = await say(harness(), [mark, STOP, RESTART, ask("other", "cli_protocol")])
+    expect(box.answer("stop")).toContain(SENTENCE)
+    expect(box.answer("restart")).toContain(SENTENCE)
+    expect(box.answer("other")).toContain("protocol_version")
+    const noted = logged.filter((line) => line.includes("comes from a box")).join("\n")
+    expect(noted).toMatch(/tribe\.stop[^]*tribe\.restart/)
+    expect(restarts()).toBe(0)
+  })
+
+  it("stays marked after it signs in, joins under another name and renames itself", async () => {
+    const h = harness()
+    const signIn = ask("in", "register", {
+      name: "plain-1",
+      role: "member",
+      pid: process.pid,
+      project: "/hh",
+      delivery: "pull",
+      protocolVersion: TRIBE_PROTOCOL_VERSION,
+    })
+    const box = await say(h, [
+      mark,
+      signIn,
+      ask("join", "tribe.join", { name: "plain-2" }),
+      ask("rename", "tribe.rename", { new_name: "plain-3" }),
+      { ...mark, params: { from_a_box: false } },
+      STOP,
+      RESTART,
+    ])
+    expect(box.answer("in")).toContain("plain-1")
+    expect(box.answer("rename")).toContain("plain-3")
+    expect(box.answer("stop")).toContain(SENTENCE)
+    expect(box.answer("restart")).toContain(SENTENCE)
+    expect(restarts()).toBe(0)
+  })
+
+  it("can't slip a restart through by hanging up while it still waits in line", async () => {
+    await say(harness(), [mark, ask("first", "cli_protocol"), RESTART], { hangUp: true })
+    expect(restarts()).toBe(0)
+  })
+
+  it("changes nothing for a connection without the mark", async () => {
+    const seat = await say(harness(), [STOP, RESTART])
+    expect(seat.answer("stop")).toContain("no daemon shutdown hook")
+    expect(seat.answer("restart")).toContain("restarting")
+    expect(restarts()).toBe(1)
+  })
+})

@@ -55,7 +55,7 @@ function oldSessionLines(old: OldSessions = { thinned: 0, rows: 0, quiet: 0, out
     )
   }
   if (old.whole.length > 0) {
-    lines.push(`  (${old.whole.length} older ones stay whole, because the index may hold the only copy):`)
+    lines.push(`  (${old.whole.length} older ones stay as they are, because the index may hold the only copy):`)
     for (const { id, reason } of old.whole.slice(0, 5)) lines.push(`    - ${id}: ${reason}`)
     if (old.whole.length > 5) lines.push(`    ... and ${old.whole.length - 5} more`)
   }

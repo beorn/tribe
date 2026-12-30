@@ -14,6 +14,7 @@ import { hideKeys } from "../lib/keys.ts"
 import { SAID_ONLY, WHOLE_AT_SQL, WITHOUT_OUTPUT } from "./said.ts"
 import {
   isStopword,
+  startOfId,
   type CollapsedCopyLocation,
   type HookSearchSummary,
   type RecallSkip,
@@ -313,11 +314,12 @@ export function insertWrite(
 
 /**
  * One token as an FTS5 exact phrase: quoted, so no character in it is FTS syntax (`.` would select a column), with
- * trailing punctuation dropped and internal double quotes doubled. Never a prefix term: FTS5 reads `"tok"*` only
- * outside quotes, and every token is quoted.
+ * trailing punctuation dropped and internal double quotes doubled. Only a commit id, or the start of a message id, is a prefix term.
  */
 export function ftsPhrase(token: string): string {
   const cleaned = token.replace(/[?!.,;]+$/, "")
+  const start = startOfId(cleaned)
+  if (start !== null) return `${start}*`
   // A plain word needs no quotes, and a bare term costs far less to match than a quoted one: on the live index the
   // same six-term OR cost 7.2 s of CPU quoted and 1.4-2.0 s bare (@ag/recall/29622, @cto 2026-11-30). Identical
   // results hold only for letters and digits with no FTS5 operator in them, so everything else stays quoted.

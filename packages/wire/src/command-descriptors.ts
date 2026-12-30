@@ -495,7 +495,8 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
           },
           close: {
             type: "string",
-            description: "Close one ordinary request by id after verified out-of-band completion.",
+            description:
+              "Close one ordinary request by id, or by its unique first 8 characters, after verified out-of-band completion.",
           },
           claim: {
             type: "string",
@@ -578,7 +579,8 @@ export const TRIBE_COMMAND_DESCRIPTORS = [
         {
           name: "close",
           flags: "--close <request_id>",
-          description: "Requires --owner. Close one ordinary request",
+          description:
+            "Requires --owner. Close one ordinary request; the first 8 characters do when only one open one starts so",
           requires: ["owner"],
         },
         {

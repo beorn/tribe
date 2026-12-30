@@ -209,7 +209,7 @@ describe("42 days after its last word", () => {
     expect(stdout).toContain(
       `(1 sessions got older than 42 days: the index keeps what was said in them; ${PROGRAMS.length} rows of commands, output and program texts went)`,
     )
-    expect(stdout).toContain("(6 older ones stay whole, because the index may hold the only copy):")
+    expect(stdout).toContain("(6 older ones stay as they are, because the index may hold the only copy):")
     expect(stdout.match(/codex:gone-\d: its file is gone or can't be read/g)).toHaveLength(5)
     expect(stdout).toContain("... and 1 more")
   })

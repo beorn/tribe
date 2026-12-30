@@ -208,3 +208,8 @@ export interface RecallSearchResult {
   /** Where the whole conversation lies, if the index holds only what was said in it. */
   wholeAt?: string | null
 }
+
+/** The part of a commit id, or of a message id's start, that is the same at every length a tool cuts it to (7 to 40), or null for any other word. */
+export function startOfId(word: string): string | null {
+  return /^(?=.*\d)(?=.*[a-f])[0-9a-f]{7,40}$/.test(word) ? word.slice(0, 7) : null
+}

@@ -88,6 +88,7 @@ beforeEach(async () => {
 afterEach(() => {
   for (const child of children.splice(0)) child.kill("SIGKILL")
   daemon?.close()
+  // raw-delete-allow: this test's own mkdtemp root.
   rmSync(dir, { recursive: true, force: true })
 })
 

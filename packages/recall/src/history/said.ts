@@ -198,7 +198,7 @@ export interface OldSessions {
   /** Conversations that lost what their commands printed, and the rows of it. */
   quiet: number
   output: number
-  /** Old ones that stay whole, because the index may hold what no file does. */
+  /** Old ones that stay as they are, because the index may hold what no file does. */
   whole: { id: string; reason: string }[]
 }
 
