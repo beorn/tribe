@@ -388,6 +388,26 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     expect(String(stray.error)).toContain("to may be left out only when reply names an open ball of yours")
   })
 
+  it("the first 8 characters of an open ball do for a reply without to and for a TAKING receipt", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    const short = ball.slice(0, 8)
+    const due = send(dev2, { to: "@dev/4", message: "TAKING", type: "status", ref: short, expires_in_ms: 60_000 })
+    expect(due.error).toBeUndefined()
+    expect(due.applied_due).toMatchObject({ request_id: ball })
+    expect(send(dev2, { message: "done", type: "response", reply: short }).tracker).toMatchObject({
+      request_id: ball,
+      closed: 1,
+    })
+  })
+
+  it("a short id of two open balls answers and re-dues neither", () => {
+    for (const id of ["abcdefgh-1", "abcdefgh-2"])
+      send(dev4, { to: "@dev/2", message: id, type: "request", request: id })
+    expect(String(send(dev2, { message: "done", type: "response", reply: "abcdefgh" }).error)).toContain("names none")
+    const due = send(dev2, { to: "@dev/4", message: "TAKING", type: "status", ref: "abcdefgh", expires_in_ms: 60_000 })
+    expect(String(due.error)).toContain("names no open ball")
+  })
+
   it("a list send reaches the reachable recipients and names the rest", () => {
     const sent = send(dev4, { to: ["@dev/2", "@ghost/9"], message: "please both look", type: "request", fanout: "all" })
     expect(sent.sent).toBe(true)
