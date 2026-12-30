@@ -8,6 +8,10 @@
 - The transcripts stay as they are. When a conversation goes on, the next run reads its files again and the output is back. While no file is known to hold it, it stays.
 - A hit in such a conversation names its transcript (`wholeAt`), an answer that reaches further back than 14 days says what it can't find, and `recall index` names how many rows went.
 
+### Changed — folders nobody may read take one line
+
+- Folders that differ only in the number at their end are named once, as `name.*`. That no program could be asked for its folders now stands first: new conversations of all of them may be missing then.
+
 ### Removed — the written answer and the planner
 
 - No command asks a model any more. A question with `--since` or `--project` handed its hits to one and printed the summary it wrote; now it prints the hits. `--agent` had a model split the question into several searches first.

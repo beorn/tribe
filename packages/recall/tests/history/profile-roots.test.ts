@@ -285,9 +285,8 @@ describe("ag profile roots are transcript roots (38420)", () => {
     const longAgo = Date.now() - 500 * 86_400_000
     holds(`codex:${born(6)}`, longAgo)
     holds(`codex:${born(10)}`)
-    const shut = join(account, "shut")
-    mkdirSync(shut)
-    chmodSync(shut, 0)
+    const shut = ["shut.11", "shut.12"].map((name) => join(account, name))
+    for (const dir of shut) mkdirSync(dir, { mode: 0 })
     symlinkSync(join(account, "hosts"), join(account, "linked"))
     transcript(join(root, "elsewhere"), "chats", born(7), "behind a link")
     symlinkSync(join(root, "elsewhere"), join(account, "moved"))
@@ -311,7 +310,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
     }
 
     const run = await rebuildIndex(db, { incremental: true, profileRoots })
-    chmodSync(shut, 0o700)
+    for (const dir of shut) chmodSync(dir, 0o700)
 
     expect(run.leftOut).toEqual({
       conversations: 3,
@@ -325,7 +324,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
       unreadable: expect.arrayContaining([
         { folder: "grok", reason: "ag exited 1" },
         { folder: "codex/*/moved", reason: "it leads to a folder nobody looks in" },
-        { folder: "codex/*/shut", reason: "EACCES" },
+        { folder: "codex/*/shut.*", reason: "EACCES" },
         { folder: "codex/*/circle", reason: "ELOOP" },
         { folder: "codex/*/hosts/dev-9/chats", reason: "ELOOP" },
       ]),
@@ -336,7 +335,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
       "left out: 3 conversations that aren't in this index: codex/*/hosts/dev-9/chats 2, codex/*/hosts/dev-4/chats 1",
       "left out: grok, not read (ag exited 1)",
       "left out: codex/*/moved, not read (it leads to a folder nobody looks in)",
-      "left out: codex/*/shut, not read (EACCES)",
+      "left out: codex/*/shut.*, not read (EACCES)",
       "left out on purpose, by .recall-ignore: 1",
       "not counted: agy, ag names no folder for it",
     ]
@@ -461,6 +460,7 @@ describe("ag profile roots are transcript roots (38420)", () => {
         folders: [{ folder: "claude/retired-agents/dev-9", conversations: 1 }],
       },
     })
+    expect(leftOutLines(leftOutOf(db).leftOut!)[0]).toBe(`left out: all programs, not read (${reason})`)
   })
 
   test("a run Muse started for a reminder isn't counted as a conversation left out, its helper is", () => {
