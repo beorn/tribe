@@ -3719,6 +3719,10 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
   // A close that HITS is flat at ~0.047ms whether 20 or 400 balls are open —
   // both lookups are keyed on pending_request's primary key — and a full drain
   // is linear, not quadratic. The win here is collapsing n round trips into 1.
+  const fullRequestId = (id: string): string => {
+    const cause = id.length < 8 ? undefined : pendingCloseCause(ctx, id, owner)
+    return cause?.kind === "prefix-of-open" ? cause.full_id : id
+  }
   const closeBatch = Array.isArray(a.close) ? a.close : null
   if (closeBatch !== null) {
     if (closeBatch.length === 0 || !closeBatch.every((id) => typeof id === "string" && id.length > 0)) {
@@ -3737,7 +3741,7 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
           `split it into batches of at most ${PENDING_CLOSE_BATCH_MAX}.`,
       })
     }
-    const ids = closeBatch as string[]
+    const ids = (closeBatch as string[]).map(fullRequestId)
     const transport = ownerTransportObservationProjector(ctx, opts, now, false)
     const authorityRefusal = pendingCloseAuthorityRefusalResult(ctx, owner, ids, now, transport)
     if (authorityRefusal !== undefined) return authorityRefusal
@@ -3769,7 +3773,7 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
     })
   }
 
-  const closeId = typeof a.close === "string" && a.close.length > 0 ? a.close : null
+  const closeId = typeof a.close === "string" && a.close.length > 0 ? fullRequestId(a.close) : null
   if (closeId) {
     const transport = ownerTransportObservationProjector(ctx, opts, now, false)
     const authorityRefusal = pendingCloseAuthorityRefusalResult(ctx, owner, [closeId], now, transport)
