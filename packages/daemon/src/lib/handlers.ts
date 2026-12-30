@@ -249,7 +249,7 @@ type ToolArgs = Record<string, unknown>
  *
  * Spec: @km/infra/15623-mcp-tools-structuredcontent.
  */
-function jsonResult(payload: unknown, opts?: { text?: string; isError?: boolean }): ToolResult {
+export function jsonResult(payload: unknown, opts?: { text?: string; isError?: boolean }): ToolResult {
   const structured = ensureRecord(payload)
   const text = opts?.text ?? JSON.stringify(payload, null, 2)
   return {
