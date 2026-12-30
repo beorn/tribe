@@ -285,6 +285,13 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     return (sent.request_id ?? sent.id) as string
   }
 
+  const openIds = () =>
+    (
+      db.query("SELECT request_id FROM pending_request WHERE recipient = '@dev/2' ORDER BY request_id").all() as Array<{
+        request_id: string
+      }>
+    ).map((row) => row.request_id)
+
   it("keeps a pending request bound to its original send", () => {
     const request = opened(dev4, "@dev/2", "request")
     for (const from of [dev14, dev4]) {
@@ -387,6 +394,68 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     const stray = send(dev2, { message: "again", type: "response", reply: "no-such-ball" })
     expect(String(stray.error)).toContain("to may be left out only when reply names an open ball of yours")
   })
+
+  it("the first 8 characters of an open ball do for a reply without to and for a TAKING receipt", () => {
+    const ball = opened(dev4, "@dev/2", "request")
+    const short = ball.slice(0, 8)
+    const due = send(dev2, { to: "@dev/4", message: "TAKING", type: "status", ref: short, expires_in_ms: 60_000 })
+    expect(due.error).toBeUndefined()
+    expect(due.applied_due).toMatchObject({ request_id: ball })
+    expect(send(dev2, { message: "done", type: "response", reply: short }).tracker).toMatchObject({
+      request_id: ball,
+      closed: 1,
+    })
+  })
+
+  it("a short id of two open balls answers and re-dues neither", () => {
+    for (const id of ["abcdefgh-1", "abcdefgh-2"])
+      send(dev4, { to: "@dev/2", message: id, type: "request", request: id })
+    expect(String(send(dev2, { message: "done", type: "response", reply: "abcdefgh" }).error)).toContain("names none")
+    const due = send(dev2, { to: "@dev/4", message: "TAKING", type: "status", ref: "abcdefgh", expires_in_ms: 60_000 })
+    expect(String(due.error)).toContain("names no open ball")
+  })
+
+  it("the exact id of a request's message wins over a longer request id that starts with it", () => {
+    const exact = String(send(dev4, { to: "@dev/2", message: "a", type: "request", request: "custom-id" }).id)
+    send(dev14, { to: "@dev/2", message: "b", type: "request", request: `${exact}-more` })
+    const answer = send(dev2, { message: "for a", type: "response", reply: exact })
+    expect(answer.tracker).toMatchObject({ request_id: "custom-id", closed: 1 })
+    expect(openIds()).toEqual([`${exact}-more`])
+  })
+
+  it("an answer to a settled request leaves a longer request id that starts with it open", () => {
+    send(dev4, { to: "@dev/2", message: "a", type: "request", request: "old-case" })
+    send(dev2, { message: "done", type: "response", reply: "old-case" })
+    send(dev14, { to: "@dev/2", message: "b", type: "request", request: "old-case-longer" })
+    send(dev2, { to: "@dev/4", message: "more", type: "response", reply: "old-case" })
+    expect(openIds()).toEqual(["old-case-longer"])
+  })
+
+  it.each<[string, (id: string) => Record<string, unknown>]>([
+    ["a status that cites it", (ref) => ({ to: "@dev/14", ref })],
+    ["a progress reply", (reply) => ({ to: "@dev/14", reply })],
+    ["a due sent to everyone", (ref) => ({ to: "*", ref, expires_in_ms: 60_000 })],
+    ["a due sent to a list", (ref) => ({ to: ["@dev/14", "@dev/4"], ref, expires_in_ms: 60_000 })],
+  ])("the first 8 characters of an open question in %s decline nothing", (_name, args) => {
+    send(dev4, { to: ["@dev/2", "@dev/14"], message: "whose is it?", type: "request", solicitation: true })
+    const open = openIds()
+    expect(open).toHaveLength(1)
+    const sent = send(dev2, { message: "looking", type: "status", ...args(open[0]?.slice(0, 8) ?? "") })
+    expect(sent.error).toBeUndefined()
+    expect(openIds()).toEqual(open)
+  })
+
+  it.each([8, undefined])(
+    "a receipt with a due on a question nobody has claimed is refused and declines nothing",
+    (length) => {
+      send(dev4, { to: ["@dev/2", "@dev/14"], message: "whose is it?", type: "request", solicitation: true })
+      const open = openIds()
+      const ref = open[0]?.slice(0, length)
+      const due = send(dev2, { to: "@dev/4", message: "TAKING", type: "status", ref, expires_in_ms: 60_000 })
+      expect(String(due.error)).toContain(`claim it first: tribe pending --claim ${open[0]}`)
+      expect(openIds()).toEqual(open)
+    },
+  )
 
   it("a list send reaches the reachable recipients and names the rest", () => {
     const sent = send(dev4, { to: ["@dev/2", "@ghost/9"], message: "please both look", type: "request", fanout: "all" })

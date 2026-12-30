@@ -44,6 +44,7 @@ import {
   firstAnswerRows,
   settlePendingRows,
   settlementCauseVerb,
+  fullBallId,
   pendingCloseCause,
   formatPendingCloseCause,
   type BallTracker,
@@ -1106,7 +1107,11 @@ function requesterCurrentName(ctx: TribeContext, messageId: string, storedSender
 /** The requester of the caller's open ball `reply` names: a reply needs no `to`, because the daemon knows who asked. */
 export function replyRequester(ctx: TribeContext, reply: unknown): string | undefined {
   if (typeof reply !== "string") return undefined
-  const open = ctx.stmts.selectPendingForReplyRecipient.get({ $reply_id: reply, $recipient: ctx.getName() }) as {
+  const owner = ctx.getName()
+  const open = ctx.stmts.selectPendingForReplyRecipient.get({
+    $reply_id: fullBallId(ctx, reply, owner),
+    $recipient: owner,
+  }) as {
     sender: string
     message_id: string
   } | null
@@ -1161,7 +1166,11 @@ function ctoRulingLineRefusal(sender: string, msgType: string, body: string): st
   )
 }
 
-function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts, targets: string[]): ToolResult {
+function handleSend(ctx: TribeContext, args: ToolArgs, opts: HandlerOpts, targets: string[]): ToolResult {
+  const a = { ...args }
+  if (typeof a.reply === "string" && (a.type === "response" || a.type === "verdict")) {
+    a.reply = fullBallId(ctx, a.reply, ctx.getName())
+  }
   // The tribe-wire daemon is role-agnostic (F12 of
   // @km/tribe/15496-coordination-drift): every message type is delivered to
   // every session with no role gate. `assign` / `verdict` are ordinary
@@ -1360,7 +1369,8 @@ function handleSend(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts, targets: 
           "send that receipt with expires_in_ms, or omit expires_in_ms to send a non-closing progress reply",
       })
     }
-    const resolved = receiptRedue(ctx, { owner: sender, requester: recipients, ref, expiresInMs })
+    a.ref = fullBallId(ctx, ref, sender)
+    const resolved = receiptRedue(ctx, { owner: sender, requester: recipients, ref: a.ref as string, expiresInMs })
     if ("error" in resolved) return jsonResult({ error: `tribe.send: refused re-due - ${resolved.error}` })
     redue = resolved
     expiresInMs = undefined
@@ -1639,7 +1649,15 @@ function receiptRedue(
     request_id: string
     expires_at: number | null
     sender: string
+    request_kind: "request" | "solicitation"
   } | null
+  if (ball?.request_kind === "solicitation") {
+    return {
+      error:
+        `${input.ref} is a question to several seats that nobody has claimed yet, so it has no due of yours; ` +
+        `claim it first: tribe pending --claim ${ball.request_id}`,
+    }
+  }
   if (ball === null || ball.sender !== input.requester) {
     return {
       error:
@@ -2306,23 +2324,10 @@ function refNamesOwnOpenBallRefusal(
   ref?: string,
 ): string | null {
   if (typeof ref !== "string" || ref.length === 0) return null
-  let open = ctx.stmts.selectPendingForReplyRecipient.get({
-    $reply_id: ref,
+  const open = ctx.stmts.selectPendingForReplyRecipient.get({
+    $reply_id: fullBallId(ctx, ref, owner),
     $recipient: owner,
   }) as { request_id: string; request_kind: "request" | "solicitation" } | null
-  if (open === null && ref.length >= 8) {
-    const prefixMatches = ctx.stmts.selectOpenBallIdsByPrefix.all({
-      $name: owner,
-      $prefix: ref,
-    }) as Array<{ request_id: string }>
-    const only = prefixMatches.length === 1 ? prefixMatches[0] : undefined
-    if (only !== undefined) {
-      open = ctx.stmts.selectPendingForReplyRecipient.get({
-        $reply_id: only.request_id,
-        $recipient: owner,
-      }) as { request_id: string; request_kind: "request" | "solicitation" } | null
-    }
-  }
   if (open === null) return null
   const requester = pendingBallsForOwner(ctx, owner, Date.now()).find(
     (ball) => ball.request_id === open.request_id,
@@ -3719,10 +3724,6 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
   // A close that HITS is flat at ~0.047ms whether 20 or 400 balls are open —
   // both lookups are keyed on pending_request's primary key — and a full drain
   // is linear, not quadratic. The win here is collapsing n round trips into 1.
-  const fullRequestId = (id: string): string => {
-    const cause = id.length < 8 ? undefined : pendingCloseCause(ctx, id, owner)
-    return cause?.kind === "prefix-of-open" ? cause.full_id : id
-  }
   const closeBatch = Array.isArray(a.close) ? a.close : null
   if (closeBatch !== null) {
     if (closeBatch.length === 0 || !closeBatch.every((id) => typeof id === "string" && id.length > 0)) {
@@ -3741,7 +3742,7 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
           `split it into batches of at most ${PENDING_CLOSE_BATCH_MAX}.`,
       })
     }
-    const ids = (closeBatch as string[]).map(fullRequestId)
+    const ids = (closeBatch as string[]).map((id) => fullBallId(ctx, id, owner))
     const transport = ownerTransportObservationProjector(ctx, opts, now, false)
     const authorityRefusal = pendingCloseAuthorityRefusalResult(ctx, owner, ids, now, transport)
     if (authorityRefusal !== undefined) return authorityRefusal
@@ -3773,7 +3774,7 @@ function handlePending(ctx: TribeContext, a: ToolArgs, opts: HandlerOpts): ToolR
     })
   }
 
-  const closeId = typeof a.close === "string" && a.close.length > 0 ? fullRequestId(a.close) : null
+  const closeId = typeof a.close === "string" && a.close.length > 0 ? fullBallId(ctx, a.close, owner) : null
   if (closeId) {
     const transport = ownerTransportObservationProjector(ctx, opts, now, false)
     const authorityRefusal = pendingCloseAuthorityRefusalResult(ctx, owner, [closeId], now, transport)

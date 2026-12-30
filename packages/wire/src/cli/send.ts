@@ -287,8 +287,7 @@ export type ResolvedRequest = { sender: string; id: string } | { error: string }
 
 /**
  * Same lookups as {@link resolveRequestSender}, plus the full id when fetch
- * resolved a unique prefix. `tribe reply` and `tribe taking` must send that
- * full id; the daemon close still matches request ids exactly.
+ * resolved a unique prefix, so the message carries the full id.
  */
 export async function resolveRequestAddress(
   requestId: string,

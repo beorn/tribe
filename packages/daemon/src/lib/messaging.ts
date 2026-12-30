@@ -320,6 +320,17 @@ export type PendingCloseCause =
   | { kind: "prefix-ambiguous"; ids: readonly string[]; truncated: boolean }
   | { kind: "never-tracked" }
 
+/**
+ * The full id when `id` is the unique start (8 characters or more) of one open ball of `owner`; else `id` itself.
+ * The exact id of a request, settled or not, or of an open request's message is never read as the start of a longer one.
+ */
+export function fullBallId(ctx: TribeContext, id: string, owner: string): string {
+  if (id.length < 8) return id
+  if (ctx.stmts.selectPendingForReplyRecipient.get({ $reply_id: id, $recipient: owner }) !== null) return id
+  const cause = pendingCloseCause(ctx, id, owner)
+  return cause.kind === "prefix-of-open" ? cause.full_id : id
+}
+
 /** Fold the journal for one request id, across both retention tiers, into the
  * exact reason its owner's row is gone. Read-only; never mutates the tracker
  * or the journal. */
@@ -742,16 +753,12 @@ export function sendMessage(
   // A unique open-ball prefix is the id pending prints. Ambiguous stays unresolved
   // so the close cause names the collision instead of guessing.
   if (replyId !== null && replyId.length >= 8) {
-    const prefixMatches = ctx.stmts.selectOpenBallIdsByPrefix.all({
-      $name: sender,
-      $prefix: replyId,
-    }) as Array<{ request_id: string }>
-    const only = prefixMatches.length === 1 ? prefixMatches[0] : undefined
-    if (only !== undefined) {
-      replyId = only.request_id
-    } else if (
-      prefixMatches.length === 0 &&
-      ctx.stmts.selectPendingOutcomeFactsForRequest.all({ $request_id: replyId }).length === 0
+    const typed = replyId
+    replyId = fullBallId(ctx, typed, sender)
+    if (
+      replyId === typed &&
+      ctx.stmts.selectPendingForReplyRecipient.get({ $reply_id: typed, $recipient: sender }) === null &&
+      pendingCloseCause(ctx, typed, sender).kind === "never-tracked"
     ) {
       const lastCode = replyId.charCodeAt(replyId.length - 1)
       const settledMatches = ctx.stmts.selectSettledBallIdsByPrefix.all({
