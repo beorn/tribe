@@ -44,6 +44,7 @@ import {
   firstAnswerRows,
   settlePendingRows,
   settlementCauseVerb,
+  fullBallId,
   pendingCloseCause,
   formatPendingCloseCause,
   type BallTracker,
@@ -1103,12 +1104,6 @@ function requesterCurrentName(ctx: TribeContext, messageId: string, storedSender
   return row.name
 }
 
-/** The full id when `id` is the unique start (8 characters or more) of one open ball of `owner`; else `id` itself. */
-function fullBallId(ctx: TribeContext, id: string, owner: string): string {
-  const cause = id.length < 8 ? undefined : pendingCloseCause(ctx, id, owner)
-  return cause?.kind === "prefix-of-open" ? cause.full_id : id
-}
-
 /** The requester of the caller's open ball `reply` names: a reply needs no `to`, because the daemon knows who asked. */
 export function replyRequester(ctx: TribeContext, reply: unknown): string | undefined {
   if (typeof reply !== "string") return undefined
@@ -1173,7 +1168,8 @@ function ctoRulingLineRefusal(sender: string, msgType: string, body: string): st
 
 function handleSend(ctx: TribeContext, args: ToolArgs, opts: HandlerOpts, targets: string[]): ToolResult {
   const a = { ...args }
-  for (const key of ["reply", "ref"] as const) {
+  const isReceipt = a.type === "status" && a.expires_in_ms != null
+  for (const key of isReceipt ? (["reply", "ref"] as const) : (["reply"] as const)) {
     const id = a[key]
     if (typeof id === "string") a[key] = fullBallId(ctx, id, ctx.getName())
   }
@@ -1654,7 +1650,15 @@ function receiptRedue(
     request_id: string
     expires_at: number | null
     sender: string
+    request_kind: "request" | "solicitation"
   } | null
+  if (ball?.request_kind === "solicitation") {
+    return {
+      error:
+        `${input.ref} is a question to several seats that nobody has claimed yet, so it has no due of yours; ` +
+        `claim it first: tribe pending --claim ${ball.request_id}`,
+    }
+  }
   if (ball === null || ball.sender !== input.requester) {
     return {
       error:
@@ -2322,7 +2326,7 @@ function refNamesOwnOpenBallRefusal(
 ): string | null {
   if (typeof ref !== "string" || ref.length === 0) return null
   const open = ctx.stmts.selectPendingForReplyRecipient.get({
-    $reply_id: ref,
+    $reply_id: fullBallId(ctx, ref, owner),
     $recipient: owner,
   }) as { request_id: string; request_kind: "request" | "solicitation" } | null
   if (open === null) return null

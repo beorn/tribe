@@ -285,6 +285,13 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     return (sent.request_id ?? sent.id) as string
   }
 
+  const openIds = () =>
+    (
+      db.query("SELECT request_id FROM pending_request WHERE recipient = '@dev/2' ORDER BY request_id").all() as Array<{
+        request_id: string
+      }>
+    ).map((row) => row.request_id)
+
   it("keeps a pending request bound to its original send", () => {
     const request = opened(dev4, "@dev/2", "request")
     for (const from of [dev14, dev4]) {
@@ -407,6 +414,42 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     const due = send(dev2, { to: "@dev/4", message: "TAKING", type: "status", ref: "abcdefgh", expires_in_ms: 60_000 })
     expect(String(due.error)).toContain("names no open ball")
   })
+
+  it("the exact id of a request's message wins over a longer request id that starts with it", () => {
+    const exact = String(send(dev4, { to: "@dev/2", message: "a", type: "request", request: "custom-id" }).id)
+    send(dev14, { to: "@dev/2", message: "b", type: "request", request: `${exact}-more` })
+    const answer = send(dev2, { message: "for a", type: "response", reply: exact })
+    expect(answer.tracker).toMatchObject({ request_id: "custom-id", closed: 1 })
+    expect(openIds()).toEqual([`${exact}-more`])
+  })
+
+  it("an answer to a settled request leaves a longer request id that starts with it open", () => {
+    send(dev4, { to: "@dev/2", message: "a", type: "request", request: "old-case" })
+    send(dev2, { message: "done", type: "response", reply: "old-case" })
+    send(dev14, { to: "@dev/2", message: "b", type: "request", request: "old-case-longer" })
+    send(dev2, { to: "@dev/4", message: "more", type: "response", reply: "old-case" })
+    expect(openIds()).toEqual(["old-case-longer"])
+  })
+
+  it("a status to a third seat that cites an open question by its first 8 characters declines nothing", () => {
+    send(dev4, { to: ["@dev/2", "@dev/14"], message: "whose is it?", type: "request", solicitation: true })
+    const open = openIds()
+    expect(open).toHaveLength(1)
+    send(dev2, { to: "@dev/14", message: "looking", type: "status", ref: open[0]?.slice(0, 8) })
+    expect(openIds()).toEqual(open)
+  })
+
+  it.each([8, undefined])(
+    "a receipt with a due on a question nobody has claimed is refused and declines nothing",
+    (length) => {
+      send(dev4, { to: ["@dev/2", "@dev/14"], message: "whose is it?", type: "request", solicitation: true })
+      const open = openIds()
+      const ref = open[0]?.slice(0, length)
+      const due = send(dev2, { to: "@dev/4", message: "TAKING", type: "status", ref, expires_in_ms: 60_000 })
+      expect(String(due.error)).toContain(`claim it first: tribe pending --claim ${open[0]}`)
+      expect(openIds()).toEqual(open)
+    },
+  )
 
   it("a list send reaches the reachable recipients and names the rest", () => {
     const sent = send(dev4, { to: ["@dev/2", "@ghost/9"], message: "please both look", type: "request", fanout: "all" })
