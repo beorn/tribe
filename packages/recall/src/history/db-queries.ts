@@ -11,7 +11,7 @@ import type { SessionRecord, MessageRecord, ContentType, ContentRecord, SessionI
 import { PROJECTS_DIR } from "./db-schema.ts"
 import { HOOK_CANDIDATE_LIMIT, MESSAGE_RANK_CANDIDATE_LIMIT } from "./recall-budget.ts"
 import { hideKeys } from "../lib/keys.ts"
-import { SAID_ONLY, WHOLE_AT_SQL } from "./said.ts"
+import { SAID_ONLY, WHOLE_AT_SQL, WITHOUT_OUTPUT } from "./said.ts"
 import {
   isStopword,
   startOfId,
@@ -106,7 +106,7 @@ export function upsertSession(
   )
 }
 
-/** Records a reading that failed. What the index holds of the conversation stays, and so does `SAID_ONLY`. */
+/** Records a reading that failed. What the index holds of the conversation stays, and so does the mark of a thinned one. */
 export function updateSessionStatus(
   db: Database,
   id: string,
@@ -128,7 +128,7 @@ export function updateSessionStatus(
 ): void {
   db.prepare(`
     UPDATE sessions
-    SET status = CASE WHEN status = ? THEN status ELSE ? END,
+    SET status = CASE WHEN status IN (?, ?) THEN status ELSE ? END,
         failure_reason = ?,
         failure_time = ?,
         shrink_old_count = ?,
@@ -144,6 +144,7 @@ export function updateSessionStatus(
     WHERE id = ?
   `).run(
     SAID_ONLY,
+    WITHOUT_OUTPUT,
     status,
     details?.failureReason ? hideKeys(details.failureReason) : null,
     details?.failureTime ?? null,

@@ -7,11 +7,22 @@ import type { SessionRecord } from "./types.ts"
 export const WHOLE_FOR_DAYS = 42
 export const WHOLE_FOR_MS = WHOLE_FOR_DAYS * 24 * 60 * 60 * 1000
 
+/** This many days after its last word a conversation loses what its commands printed; which ones were run stays. */
+export const OUTPUT_FOR_DAYS = 14
+export const OUTPUT_FOR_MS = OUTPUT_FOR_DAYS * 24 * 60 * 60 * 1000
+
 /** `sessions.status` of a conversation of which the index holds only what was said. */
 export const SAID_ONLY = "said-only"
+/** `sessions.status` of a conversation of which the index holds all but what its commands printed. */
+export const WITHOUT_OUTPUT = "without-output"
 
-/** For a hit's session `s`: where the whole of a conversation lies of which the index holds only what was said. */
-export const WHOLE_AT_SQL = `CASE WHEN s.status = '${SAID_ONLY}' THEN s.jsonl_path END AS whole_at`
+/** Whether the index gave up a part of the conversation, so that its files are all needed again when it goes on. */
+export function isThinned(status: string | null | undefined): boolean {
+  return status === SAID_ONLY || status === WITHOUT_OUTPUT
+}
+
+/** For a hit's session `s`: where the whole of a conversation lies of which the index gave up a part. */
+export const WHOLE_AT_SQL = `CASE WHEN s.status IN ('${SAID_ONLY}', '${WITHOUT_OUTPUT}') THEN s.jsonl_path END AS whole_at`
 
 /**
  * Texts that programs write in a person's place, each known by its program's own opening words. It is a list and no
@@ -93,7 +104,12 @@ function sizeIfReadable(file: string): number | undefined {
 
 function onlyInTheIndex(session: SessionRecord, wholeCopies: readonly string[]): string | undefined {
   const { status, jsonl_path: file, size_bytes: sizeAsRead, tail_fingerprint: tail } = session
-  if (status != null && status !== "complete" && status !== "incomplete-tail") return session.failure_reason ?? status
+  if (status === WITHOUT_OUTPUT) {
+    // Its status stays when a later reading fails, so only the reason tells of it.
+    if (session.failure_reason != null) return session.failure_reason
+  } else if (status != null && status !== "complete" && status !== "incomplete-tail") {
+    return session.failure_reason ?? status
+  }
   const size = sizeIfReadable(file)
   if (size === undefined) return "its file is gone or can't be read"
   if (size < (sizeAsRead ?? 0)) return "its file got shorter"
@@ -154,20 +170,47 @@ export function keepOnlyWhatWasSaid(
   })()
 }
 
+/** Takes out what commands printed in a conversation, all or nothing. Undefined if nothing of it is there. */
+function dropOutput(
+  db: Database,
+  session: SessionRecord,
+  wholeCopies: readonly string[] = [],
+): { rows: number } | { whole: string } | undefined {
+  const { id } = session
+  const printed = "FROM messages WHERE session_id = ? AND type = 'tool_result'"
+  if (db.prepare(`SELECT 1 ${printed} LIMIT 1`).get(id) === null) return undefined
+  const whole = onlyInTheIndex(session, wholeCopies)
+  if (whole !== undefined) return { whole }
+
+  assertFtsDeleteMaintenance(db)
+  return db.transaction(() => {
+    const { rows } = db.prepare(`SELECT COUNT(*) AS rows ${printed}`).get(id) as { rows: number }
+    db.prepare(`DELETE ${printed}`).run(id)
+    db.prepare("UPDATE sessions SET status = ? WHERE id = ?").run(WITHOUT_OUTPUT, id)
+    return { rows }
+  })()
+}
+
 export interface OldSessions {
   /** Conversations of which this run left only what was said, and the rows that went. */
   thinned: number
   rows: number
-  /** Old ones that stay whole, because the index may hold what no file does. */
+  /** Conversations that lost what their commands printed, and the rows of it. */
+  quiet: number
+  output: number
+  /** Old ones that stay as they are, because the index may hold what no file does. */
   whole: { id: string; reason: string }[]
 }
 
-/** `keepOnlyWhatWasSaid` for every conversation that got old since the last run. `wholeCopies` goes by conversation. */
+/**
+ * `keepOnlyWhatWasSaid` and `dropOutput` for every conversation that got old enough since the last run, each in a
+ * transaction of its own, so that other writers get their turn in between. `wholeCopies` goes by conversation.
+ */
 export function thinOldSessions(db: Database, wholeCopies: ReadonlyMap<string, readonly string[]>): OldSessions {
   const old = db
     .prepare("SELECT id FROM sessions WHERE updated_at < ? AND status IS NOT ?")
     .all(Date.now() - WHOLE_FOR_MS, SAID_ONLY) as { id: string }[]
-  const result: OldSessions = { thinned: 0, rows: 0, whole: [] }
+  const result: OldSessions = { thinned: 0, rows: 0, quiet: 0, output: 0, whole: [] }
   for (const { id } of old) {
     const done = keepOnlyWhatWasSaid(db, id, wholeCopies.get(id))
     if (done === undefined) continue
@@ -176,6 +219,22 @@ export function thinOldSessions(db: Database, wholeCopies: ReadonlyMap<string, r
     } else {
       result.thinned++
       result.rows += done.rows
+    }
+  }
+
+  const quiet = db
+    .prepare("SELECT * FROM sessions WHERE updated_at < ? AND updated_at >= ? AND status IS NOT ?")
+    .all(Date.now() - OUTPUT_FOR_MS, Date.now() - WHOLE_FOR_MS, WITHOUT_OUTPUT) as SessionRecord[]
+  for (const session of quiet) {
+    // Claude's transcripts bring no output into the index, and their conversations have no program before their id.
+    if (!/^[a-z]+:/.test(session.id)) continue
+    const done = dropOutput(db, session, wholeCopies.get(session.id))
+    if (done === undefined) continue
+    if ("whole" in done) {
+      result.whole.push({ id: session.id, reason: done.whole })
+    } else {
+      result.quiet++
+      result.output += done.rows
     }
   }
   return result

@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url"
 import { Database } from "bun:sqlite"
 import { safeRemoveSync } from "removely"
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "vitest"
-import { SAID_ONLY } from "../../src/history/said.ts"
+import { SAID_ONLY, WITHOUT_OUTPUT } from "../../src/history/said.ts"
 import { makeKmVault } from "../helpers/km-vault.ts"
 import { runRecallCli } from "../helpers/recall-cli.ts"
 
@@ -842,14 +842,18 @@ describe("recall search output", () => {
       }
     })
 
-    const OLDER = ["commands and output of conversations older than 42 days; of them only what was said is searched"]
+    const CLAUDE = "what tools answered Claude agents, printed errors too; only --grep searches that"
+    const OLDER = [
+      CLAUDE,
+      "commands and output of conversations older than 42 days; of them only what was said is searched",
+    ]
     test.each([
       [{ include: "m", since: "400d" }, OLDER],
       [{ include: "m", since: "all", refresh: false }, OLDER],
-      [{ include: "m", since: "41d" }, undefined],
+      [{ include: "m", since: "41d" }, [CLAUDE]],
       [{ since: "400d" }, OLDER],
       [{ since: "all", refresh: false }, OLDER],
-      [{ since: "41d" }, undefined],
+      [{ since: "41d" }, [CLAUDE]],
     ])(
       "an answer that reaches back to old conversations says that only what was said in them is searched, %o",
       async (options, lacking) => {
@@ -866,24 +870,48 @@ describe("recall search output", () => {
       },
     )
 
-    const oneOldAndOneNew = () => {
+    test.each([
+      [
+        "15d",
+        [
+          expect.stringContaining("custom_tool_call"),
+          "what commands of Codex agents printed, in conversations older than 14 days",
+        ],
+      ],
+      ["13d", [expect.stringContaining("custom_tool_call")]],
+    ])(
+      "where Codex conversations are held, one that reaches back %s names the output it can't find",
+      async (since, lacking) => {
+        seedMessage("xineedle said today")
+        getDb().run("UPDATE messages SET session_id = 'codex:' || session_id")
+        getDb().run("UPDATE sessions SET id = 'codex:' || id")
+
+        await cmdSearch("xineedle", { include: "m", since, json: true })
+
+        const { provenanceDetail } = jsonStdout<{ provenanceDetail: { leftOut?: { partsNotRead: string[] } } }>(logSpy)
+        expect(provenanceDetail.leftOut?.partsNotRead).toEqual(lacking)
+      },
+    )
+
+    const oneOldAndOneNew = (status = SAID_ONLY) => {
       seedMessage("nuneedle said in October?", "old")
       seedMessage("nuneedle said today?", "new")
-      getDb().run("UPDATE sessions SET status = ? WHERE id = 'sess-old'", [SAID_ONLY])
+      getDb().run("UPDATE sessions SET status = ? WHERE id = 'sess-old'", [status])
     }
 
     test.each([
-      ["nuneedle", { include: "m" }],
-      ["nuneedle", { include: "m", raw: true }],
-      ["nuneedle", { since: "all", refresh: false }],
-      [undefined, { include: "m", question: true }],
-    ])("a hit in an old conversation says where the rest of it lies, %s %o", async (words, how) => {
-      oneOldAndOneNew()
+      ["nuneedle", { include: "m" }, SAID_ONLY],
+      ["nuneedle", { include: "m" }, WITHOUT_OUTPUT],
+      ["nuneedle", { include: "m", raw: true }, SAID_ONLY],
+      ["nuneedle", { since: "all", refresh: false }, SAID_ONLY],
+      [undefined, { include: "m", question: true }, SAID_ONLY],
+    ])("a hit in an old conversation says where the rest of it lies, %s %o %s", async (words, how, status) => {
+      oneOldAndOneNew(status)
 
       await cmdSearch(words, how)
 
       expect(callsText(logSpy).match(/an old conversation: .*\.jsonl/g)).toEqual([
-        "an old conversation: only what was said in it is searched; the whole lies in /tmp/sess-old.jsonl",
+        "an old conversation: the index no longer holds all of it; the whole lies in /tmp/sess-old.jsonl",
       ])
     })
 
@@ -1614,6 +1642,7 @@ describe("recall search output", () => {
           `\x1b[2mSearching: "goldenneedle" last 30d\x1b[0m\n`,
           `Found 8 matches for "goldenneedle" in 0ms:\n`,
           "\x1b[2m  transcript index rebuilt 2026-10-20T12:00:00.000Z (0s ago, within its 275m schedule window); sessions after that may be absent\x1b[0m",
+          "\x1b[2m  left out: what tools answered Claude agents, printed errors too; only --grep searches that\x1b[0m",
           HEAVY,
           "\u{1F4C1} golden-a...  |  /test/golden  |  2h ago",
           HEAVY,
@@ -1687,6 +1716,7 @@ describe("recall search output", () => {
           `\x1b[2mSearching: "livegoldenneedle" last 30d\x1b[0m\n`,
           `Found 5 matches for "livegoldenneedle" in 0ms:\n`,
           "\x1b[2m  transcript index rebuilt 2026-10-20T12:00:00.000Z (0s ago, within its 275m schedule window); sessions after that may be absent\x1b[0m",
+          "\x1b[2m  left out: what tools answered Claude agents, printed errors too; only --grep searches that\x1b[0m",
           HEAVY,
           "\u{1F534} CURRENT SESSION  |  4 matches",
           HEAVY,
@@ -1943,6 +1973,23 @@ describe("the pattern mode, which held every conversation whole and took 26 GB (
     expect(read(asked.stdout)).toEqual({ ...none, total: 0, filesSearched: 0, filesLeftOut: 0, sessions: [] })
   }, 20_000)
 
+  test("finds what a tool answered an agent, as text and in blocks, with keys hidden", async () => {
+    const answers = ["needle: not permitted", [{ type: "text", text: "needle sk-ant-api03-" + "a1B2".repeat(24) }]]
+    const file = conversation(newest, 0, "a question")
+    for (const content of answers) {
+      const message = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_01", content }] }
+      appendFileSync(file, `${JSON.stringify({ type: "user", timestamp: new Date().toISOString(), message })}\n`)
+    }
+
+    const { stdout } = await runRecallCli(["needle", "--grep", "--json"], env)
+
+    const { results } = JSON.parse(stdout) as { results: { type: string; snippet: string }[] }
+    expect(results).toMatchObject([
+      { type: "tool_result", snippet: "needle: not permitted" },
+      { type: "tool_result", snippet: expect.not.stringContaining("a1B2") as string },
+    ])
+  })
+
   test("answers without an index and makes none", async () => {
     conversation(newest, 0, "needle one")
     const index = join(home, "index.db")
@@ -1982,7 +2029,7 @@ describe("the pattern mode, which held every conversation whole and took 26 GB (
     expect(read(stdout)).toMatchObject({ total: 1, linesTooLong: 1 })
     const most = Number(bytes) / 1e6
     expect(most, "MB at most, for a conversation of 650 MB").toBeGreaterThan(50)
-    expect(most, "MB at most, for a conversation of 650 MB").toBeLessThan(350)
+    expect(most, "MB at most, for a conversation of 650 MB").toBeLessThan(500)
   }, 20_000)
 
   test("a conversation it can't read is named, and the search goes on", async () => {

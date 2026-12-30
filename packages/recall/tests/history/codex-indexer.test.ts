@@ -50,7 +50,7 @@ let isRecallIgnored: typeof Indexer.isRecallIgnored
 import { getPersistedFailedSessions } from "../../src/lib/status.ts"
 import { cmdIndex } from "../../src/lib/sessions.ts"
 import { refreshIndexForQuery, reportQueryRefresh } from "../../src/history/query-refresh.ts"
-import { SAID_ONLY, WHOLE_FOR_MS } from "../../src/history/said.ts"
+import { OUTPUT_FOR_MS, SAID_ONLY, thinOldSessions, WHOLE_FOR_MS, WITHOUT_OUTPUT } from "../../src/history/said.ts"
 
 const runReal = Boolean(
   process.env.TEST_REAL_PRODUCER === "1" ||
@@ -4351,6 +4351,40 @@ if (args.includes("list")) {
         const all = ["said 1", "output 2", "said 3", "output 4", "said 5", "output 6", "said 7", "said 8"]
         expect(stored()).toEqual(all)
         expect(getSession(db, `codex:${nativeId}`)?.status).toBe("complete")
+      },
+    )
+
+    test.each([
+      ["with a whole copy laid aside", { incremental: true }],
+      ["with a whole copy laid aside", { full: true }],
+      ["never shortened", { incremental: true }],
+      ["never shortened", { full: true }],
+    ] as const)(
+      "14 days after its last word the output goes; it comes back once when it goes on, and goes again: %s, %o",
+      async (which, how) => {
+        const { from, write, filesRead, stored } = conversation()
+        const quietSince = Date.now() - OUTPUT_FOR_MS - 3_600_000
+        const files = which === "never shortened" ? 1 : 2
+        from(quietSince)
+        const laidAside = files === 1 ? [] : [write(`archive-${live}`, head, turn, said(1), output(2))]
+        const lines =
+          files === 1 ? [head, turn, said(1), output(2), said(3), output(4)] : [head, cut(2), said(3), output(4)]
+        write(live, ...lines)
+        expect(await filesRead(how)).toBe(files)
+        expect(stored()).toEqual(["said 1", "said 3"])
+        const key = `codex:${nativeId}`
+        expect(getSession(db, key)).toMatchObject({ status: WITHOUT_OUTPUT, message_count: 4 })
+        expect(await filesRead(how), "unchanged, so none of its files is read").toBe(0)
+
+        from(began)
+        write(live, ...lines, said(5), output(6))
+        expect(await filesRead(how), "all its files are read again").toBe(files)
+        expect(stored()).toEqual(["said 1", "output 2", "said 3", "output 4", "said 5", "output 6"])
+        expect(getSession(db, key)?.status).toBe("complete")
+
+        db.run("UPDATE sessions SET updated_at = ?", [quietSince])
+        expect(thinOldSessions(db, new Map([[key, laidAside]]))).toMatchObject({ quiet: 1, output: 3, whole: [] })
+        expect(stored()).toEqual(["said 1", "said 3", "said 5"])
       },
     )
 

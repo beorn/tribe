@@ -4,7 +4,7 @@ import * as path from "node:path"
 import { getIndexMeta, setIndexMeta } from "./db"
 import type { ProfileRoots } from "./profile-roots.ts"
 import type { LeftOut } from "./recall-shared.ts"
-import { WHOLE_FOR_DAYS, WHOLE_FOR_MS } from "./said.ts"
+import { OUTPUT_FOR_DAYS, OUTPUT_FOR_MS, WHOLE_FOR_DAYS, WHOLE_FOR_MS } from "./said.ts"
 
 const KEPT_AS = "left_out"
 const ID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/
@@ -14,6 +14,8 @@ const DIFFERS_PER_CONVERSATION = /^\d{4}$|^[-%]|[0-9a-f]{8}-[0-9a-f]{4}-/
 const REMINDER_RUN = '"prompt":"You are a reminder observer for the main agent'
 const NEWER_CODEX_CALLS =
   "what newer Codex agents ran, changed and sent (calls of type custom_tool_call); of them only what they said is searched"
+const ANSWERS_TO_CLAUDE = "what tools answered Claude agents, printed errors too; only --grep searches that"
+const OUTPUT_OF_QUIET_ONES = `what commands of Codex agents printed, in conversations older than ${OUTPUT_FOR_DAYS} days`
 const REST_OF_OLD_ONES = `commands and output of conversations older than ${WHOLE_FOR_DAYS} days; of them only what was said is searched`
 
 function isReminderRun(file: string): boolean {
@@ -149,7 +151,14 @@ export function leftOutOf(db: Database, asked?: { sinceTime: number | undefined 
   const since = asked === undefined ? Date.now() : (asked.sinceTime ?? 0)
   const asksForOld = since < Date.now() - WHOLE_FOR_MS
   const holdsCodex = db.prepare("SELECT 1 FROM sessions WHERE id LIKE 'codex:%' LIMIT 1").get() !== null
-  const partsNotRead = [...(holdsCodex ? [NEWER_CODEX_CALLS] : []), ...(asksForOld ? [REST_OF_OLD_ONES] : [])]
+  const holdsClaude = db.prepare("SELECT 1 FROM sessions WHERE id NOT LIKE '%:%' LIMIT 1").get() !== null
+  const asksForQuiet = since < Date.now() - OUTPUT_FOR_MS
+  const partsNotRead = [
+    ...(holdsClaude ? [ANSWERS_TO_CLAUDE] : []),
+    ...(holdsCodex ? [NEWER_CODEX_CALLS] : []),
+    ...(holdsCodex && asksForQuiet ? [OUTPUT_OF_QUIET_ONES] : []),
+    ...(asksForOld ? [REST_OF_OLD_ONES] : []),
+  ]
   const { older = [], goesBackTo = {}, ...recorded } = JSON.parse(getIndexMeta(db, KEPT_AS) ?? "{}") as Partial<LeftOut>
   const beganLater = Object.entries(goesBackTo).filter(([, first]) => Date.parse(first) > since)
   const leftOut: LeftOut = {
