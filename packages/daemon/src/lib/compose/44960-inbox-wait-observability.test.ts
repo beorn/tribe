@@ -279,21 +279,30 @@ describe("44960 — inbox_wait_active, members consumers, and truthful inbox-wai
       type: "notify",
       summary: "heads up while waiting",
     })
-    const notifyWithWaitPayload = JSON.parse(notifyWithWait.content[0]!.text) as { warning?: string }
+    const notifyWithWaitPayload = JSON.parse(notifyWithWait.content[0]!.text) as {
+      warning?: string
+      ended_wait?: boolean
+    }
+    expect(notifyWithWaitPayload.ended_wait).toBeUndefined()
     expect(notifyWithWaitPayload.warning).toContain(
       "@dev/23: queued (inbox-wait wakes on actionable/correlated mail, not untracked notify)",
     )
     expect(notifyWithWaitPayload.warning).not.toContain("no push client")
 
     // 4. Sending a tracked request wakes the parked inbox-wait immediately; inbox_wait_active returns to false and consumers to [].
-    await h.request("conn-push", "tribe.send", {
-      to: "@dev/23",
-      message: "please answer now",
-      type: "request",
-      summary: "please answer now",
-    })
+    const askNow = async () => {
+      const sent = await h.request<{ content: Array<{ text: string }> }>("conn-push", "tribe.send", {
+        to: "@dev/23",
+        message: "please answer now",
+        type: "request",
+        summary: "please answer now",
+      })
+      return JSON.parse(sent.content[0]!.text) as { ended_wait?: boolean }
+    }
+    expect(await askNow()).toMatchObject({ sent: true, ended_wait: true })
     const waitResult = await waitPromise
     expect(waitResult.status).toBe("woken")
+    expect((await askNow()).ended_wait, "nobody waits any more").toBeUndefined()
 
     const statusAfter = await h.request<{ inbox_wait_active?: boolean }>("conn-push", "cli_inbox_status", {
       session: "@dev/23",

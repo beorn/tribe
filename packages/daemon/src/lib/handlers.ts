@@ -1508,6 +1508,7 @@ function handleSend(ctx: TribeContext, args: ToolArgs, opts: HandlerOpts, target
       ...(resolution.detail ? { detail: resolution.detail } : {}),
     })
   }
+  const wasWaiting = recipients !== "*" && opts.inboxWait?.hasLiveWaiter(recipients) === true
   const result = sendMessage(
     ctx,
     recipients,
@@ -1578,6 +1579,7 @@ function handleSend(ctx: TribeContext, args: ToolArgs, opts: HandlerOpts, target
     ...(effectiveRequestId ? { request_id: effectiveRequestId } : {}),
     ...(ballFact ? { ball: ballFact } : {}),
     delivery: deliveryReport([{ recipient: recipients, resolution }], transport)[0],
+    ...(wasWaiting && opts.inboxWait?.hasLiveWaiter(recipients) === false ? { ended_wait: true } : {}),
     ...(replyReport.tracker ? { tracker: replyReport.tracker } : {}),
     ...(result.deduplicated ? { deduplicated: true } : {}),
     ...(redue === undefined || result.deduplicated
