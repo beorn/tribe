@@ -14,8 +14,7 @@ const DIFFERS_PER_CONVERSATION = /^\d{4}$|^[-%]|[0-9a-f]{8}-[0-9a-f]{4}-/
 const REMINDER_RUN = '"prompt":"You are a reminder observer for the main agent'
 const NEWER_CODEX_CALLS =
   "what newer Codex agents ran, changed and sent (calls of type custom_tool_call); of them only what they said is searched"
-const ANSWERS_TO_CLAUDE =
-  "what tools answered Claude agents, printed errors too; of them only what they said and ran is searched"
+const ANSWERS_TO_CLAUDE = "what tools answered Claude agents, printed errors too; only --grep searches that"
 const OUTPUT_OF_QUIET_ONES = `what commands of Codex agents printed, in conversations older than ${OUTPUT_FOR_DAYS} days`
 const REST_OF_OLD_ONES = `commands and output of conversations older than ${WHOLE_FOR_DAYS} days; of them only what was said is searched`
 

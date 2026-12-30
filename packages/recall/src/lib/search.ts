@@ -1109,6 +1109,15 @@ function* linesOneAtATime(file: string): Generator<string | typeof TOO_LONG> {
   }
 }
 
+/** Claude writes what a tool answered inside a user record; here each answer is a record of its own. */
+function toolAnswersIn(record: JsonlRecord): JsonlRecord[] {
+  const content: unknown = record.type === "user" ? record.message?.content : undefined
+  if (!Array.isArray(content)) return []
+  return (content as Partial<JsonlRecord>[]).flatMap((item) =>
+    item?.type === "tool_result" ? [{ ...record, type: item.type, content: item.content }] : [],
+  )
+}
+
 async function cmdGrep(
   pattern: string,
   options: { project?: string; limit?: number; session?: string; json?: boolean; sinceTime?: number },
@@ -1206,28 +1215,30 @@ async function cmdGrep(
         const record = JSON.parse(line) as JsonlRecord
         // Apply the message window before a matching line can consume the cap.
         if (sinceTime !== undefined && !(new Date(record.timestamp || "").getTime() >= sinceTime)) continue
-        const textContent = extractTextContent(record)
-        if (!textContent || !regex.test(textContent)) continue
+        for (const part of [record, ...toolAnswersIn(record)]) {
+          const textContent = extractTextContent(part)
+          if (!textContent || !regex.test(textContent)) continue
 
-        const contentLines = hideKeys(textContent).split("\n")
-        for await (const [j, contentLine] of untilStopped(contentLines.entries())) {
-          if (!contentLine || !regex.test(contentLine)) continue
+          const contentLines = hideKeys(textContent).split("\n")
+          for await (const [j, contentLine] of untilStopped(contentLines.entries())) {
+            if (!contentLine || !regex.test(contentLine)) continue
 
-          const startIdx = Math.max(0, j - contextLines)
-          const endIdx = Math.min(contentLines.length, j + contextLines + 1)
-          const contextText = contentLines.slice(startIdx, endIdx).join("\n")
+            const startIdx = Math.max(0, j - contextLines)
+            const endIdx = Math.min(contentLines.length, j + contextLines + 1)
+            const contextText = contentLines.slice(startIdx, endIdx).join("\n")
 
-          matches.push({
-            sessionFile: relativePath,
-            sessionId,
-            timestamp: record.timestamp || "",
-            type: record.type || "unknown",
-            lineNumber: j + 1,
-            context: contextText,
-            matchLine: contentLine,
-          })
+            matches.push({
+              sessionFile: relativePath,
+              sessionId,
+              timestamp: record.timestamp || "",
+              type: part.type || "unknown",
+              lineNumber: j + 1,
+              context: contextText,
+              matchLine: contentLine,
+            })
 
-          if (matches.length >= limit) return
+            if (matches.length >= limit) return
+          }
         }
       } catch {
         // Skip malformed JSON

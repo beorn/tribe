@@ -98,7 +98,10 @@ program
   )
   .option("-n, --limit <num>", "Max results (default: 10)", int)
   .option("-p, --project <glob>", "Project filter")
-  .option("-g, --grep", "Regex mode: reads Claude's own files, newest conversation first, each from its start (slower)")
+  .option(
+    "-g, --grep",
+    "Regex mode: reads Claude's own files, what tools answered too, newest conversation first, each from its start (slower)",
+  )
   .option("-q, --question", "User messages only (implies --raw)")
   .option("-r, --response", "Assistant messages only (implies --raw)")
   .option("-t, --tool <name>", "Tool filter: Write, Bash, etc. (implies --raw)")
