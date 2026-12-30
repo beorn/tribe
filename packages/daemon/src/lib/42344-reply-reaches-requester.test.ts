@@ -431,11 +431,17 @@ describe("#47392 a reply that settles nothing says why, and --ref never answers 
     expect(openIds()).toEqual(["old-case-longer"])
   })
 
-  it("a status to a third seat that cites an open question by its first 8 characters declines nothing", () => {
+  it.each<[string, (id: string) => Record<string, unknown>]>([
+    ["a status that cites it", (ref) => ({ to: "@dev/14", ref })],
+    ["a progress reply", (reply) => ({ to: "@dev/14", reply })],
+    ["a due sent to everyone", (ref) => ({ to: "*", ref, expires_in_ms: 60_000 })],
+    ["a due sent to a list", (ref) => ({ to: ["@dev/14", "@dev/4"], ref, expires_in_ms: 60_000 })],
+  ])("the first 8 characters of an open question in %s decline nothing", (_name, args) => {
     send(dev4, { to: ["@dev/2", "@dev/14"], message: "whose is it?", type: "request", solicitation: true })
     const open = openIds()
     expect(open).toHaveLength(1)
-    send(dev2, { to: "@dev/14", message: "looking", type: "status", ref: open[0]?.slice(0, 8) })
+    const sent = send(dev2, { message: "looking", type: "status", ...args(open[0]?.slice(0, 8) ?? "") })
+    expect(sent.error).toBeUndefined()
     expect(openIds()).toEqual(open)
   })
 

@@ -1168,10 +1168,8 @@ function ctoRulingLineRefusal(sender: string, msgType: string, body: string): st
 
 function handleSend(ctx: TribeContext, args: ToolArgs, opts: HandlerOpts, targets: string[]): ToolResult {
   const a = { ...args }
-  const isReceipt = a.type === "status" && a.expires_in_ms != null
-  for (const key of isReceipt ? (["reply", "ref"] as const) : (["reply"] as const)) {
-    const id = a[key]
-    if (typeof id === "string") a[key] = fullBallId(ctx, id, ctx.getName())
+  if (typeof a.reply === "string" && (a.type === "response" || a.type === "verdict")) {
+    a.reply = fullBallId(ctx, a.reply, ctx.getName())
   }
   // The tribe-wire daemon is role-agnostic (F12 of
   // @km/tribe/15496-coordination-drift): every message type is delivered to
@@ -1371,7 +1369,8 @@ function handleSend(ctx: TribeContext, args: ToolArgs, opts: HandlerOpts, target
           "send that receipt with expires_in_ms, or omit expires_in_ms to send a non-closing progress reply",
       })
     }
-    const resolved = receiptRedue(ctx, { owner: sender, requester: recipients, ref, expiresInMs })
+    a.ref = fullBallId(ctx, ref, sender)
+    const resolved = receiptRedue(ctx, { owner: sender, requester: recipients, ref: a.ref as string, expiresInMs })
     if ("error" in resolved) return jsonResult({ error: `tribe.send: refused re-due - ${resolved.error}` })
     redue = resolved
     expiresInMs = undefined
