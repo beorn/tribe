@@ -46,6 +46,7 @@ import { HAB_ID_TOKEN_FILE_ENV } from "tribe-wire/lib/hab-session-env"
 import { isExplicitTribePersonaName } from "tribe-wire/lib/persona-name"
 import {
   createLineParser,
+  isNotification,
   isRequest,
   makeError,
   makeNotification,
@@ -80,6 +81,7 @@ import {
   type HandlerOpts,
   type ParticipantGrantRecord,
   type ParticipantGrantState,
+  jsonResult,
 } from "../handlers.ts"
 import { reservedNameError } from "../validation.ts"
 import { createLifecycleStore } from "../lifecycle-store.ts"
@@ -5089,6 +5091,15 @@ export function withDispatcher<
       // dispatched one after another, so register settles before the first send is judged with the identity it got.
       // An identified connection keeps the old concurrent path.
       let unidentified: Promise<void> = Promise.resolve()
+      let cameFromABox = false
+      const answerRequest = async (msg: JsonRpcRequest, acknowledgeOnDelivery: Array<() => void>): Promise<string> => {
+        if (!cameFromABox || !A_BOX_MAY_NOT.has(msg.method)) return handleRequest(msg, connId, acknowledgeOnDelivery)
+        log.warn?.(
+          `${msg.method} refused: the connection comes from a box`,
+          connectionLogIdentity(clients.get(connId), connId),
+        )
+        return makeResponse(msg.id, jsonResult({ error: A_BOX_MAY_NOT_SENTENCE }))
+      }
       const dispatchRequest = (msg: JsonRpcMessage): Promise<void> => {
         if (!isRequest(msg)) return Promise.resolve()
         // 39440 — a mailbox acknowledgement queued by the handler runs only
@@ -5098,7 +5109,7 @@ export function withDispatcher<
         // and the rows it never saw stay unread instead of retiring silently.
         const acknowledgeOnDelivery: Array<() => void> = []
         // Slow-method timing covers this path and the MCP tools/call path.
-        return handleRequest(msg, connId, acknowledgeOnDelivery)
+        return answerRequest(msg, acknowledgeOnDelivery)
           .then((response) => {
             deliverResponseThenAcknowledge(sock, response, acknowledgeOnDelivery, {
               onWithheld: (reason, writeErrorCode) => {
@@ -5136,6 +5147,7 @@ export function withDispatcher<
       }
 
       const parse = createLineParser((msg: JsonRpcMessage) => {
+        if (isNotification(msg) && msg.method === RELAY_SAYS_FROM_A_BOX) cameFromABox = true
         if (!isRequest(msg)) return
         if (clients.get(connId)?.role === "pending") {
           unidentified = unidentified.then(() => dispatchRequest(msg))
@@ -5246,6 +5258,10 @@ export function withDispatcher<
     }
   }
 }
+
+const RELAY_SAYS_FROM_A_BOX = "tribe.transport.from_a_box"
+const A_BOX_MAY_NOT: ReadonlySet<string> = new Set([TRIBE_COORD_METHODS.stop, TRIBE_COORD_METHODS.restart])
+const A_BOX_MAY_NOT_SENTENCE = "An agent in a box can't stop or restart Tribe. Ask @fixer/hab."
 
 type TransportRetirementReason = "self-registration-replaced" | "explicit-takeover" | "identity-displacement"
 
