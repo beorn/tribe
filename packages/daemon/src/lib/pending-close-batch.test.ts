@@ -104,6 +104,28 @@ describe("closing a ball backlog in one call", () => {
     return callCloseAs(ctx, close)
   }
 
+  it("takes the first 8 characters of an id when only one open ball starts with them", () => {
+    openBall("aaaaaaaa-1111")
+    openBall("bbbbbbbb-1111")
+    openBall("bbbbbbbb-2222")
+    openBall("cccccccc-1111")
+    openBall("dddddddd-1111", "@dev/1")
+
+    expect(callClose("aaaaaaaa")).toMatchObject({ request_id: "aaaaaaaa-1111", closed: 1 })
+    expect(callClose(["cccccccc", "bbbbbbbb", "dddddddd"])).toMatchObject({ closed: 1 })
+    expect(callClose("bbbbbbb")).toMatchObject({ closed: 0 })
+    expect(callClose("aaaaaaaa-1111"), "closed before").toMatchObject({ closed: 0 })
+    expect(openCount()).toBe(3)
+  })
+
+  it("never takes a settled ball's own id for the start of a longer one", () => {
+    openBall("alarm-0001")
+    callClose("alarm-0001")
+    openBall("alarm-0001-next")
+    expect(callClose("alarm-0001")).toMatchObject({ closed: 0 })
+    expect(openCount()).toBe(1)
+  })
+
   const openCount = (): number => (db.prepare("SELECT count(*) AS c FROM pending_request").get() as { c: number }).c
 
   /**
@@ -322,10 +344,7 @@ describe("closing a ball backlog in one call", () => {
     const senderEntry = { ...ownerEntry, id: "retired-sender", name: "@retired/sender" }
     const closeOpts: HandlerOpts = {
       ...opts,
-      getActiveSessionInfo: () => [
-        ...(live ? [ownerEntry] : []),
-        ...(senderLive ? [senderEntry] : []),
-      ],
+      getActiveSessionInfo: () => [...(live ? [ownerEntry] : []), ...(senderLive ? [senderEntry] : [])],
     }
     const close = () =>
       JSON.parse(
