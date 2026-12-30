@@ -12,6 +12,7 @@ const HOLDS_NO_CONVERSATION = /^(?:\..+|node_modules|cache|plugins|skills|worktr
 const DIFFERS_PER_CONVERSATION = /^\d{4}$|^[-%]|[0-9a-f]{8}-[0-9a-f]{4}-/
 // Muse keeps a run per reminder below the conversation it watches: a copy of that conversation, written by no one.
 const REMINDER_RUN = '"prompt":"You are a reminder observer for the main agent'
+const ALL_PROGRAMS = "all programs"
 const NEWER_CODEX_CALLS =
   "what newer Codex agents ran, changed and sent (calls of type custom_tool_call); of them only what they said is searched"
 const ANSWERS_TO_CLAUDE = "what tools answered Claude agents, printed errors too; only --grep searches that"
@@ -60,7 +61,7 @@ export function recordLeftOut(
   const oldByLastWord = new Set(tooOld)
   const missing = new Map<string, { folder: string; onPurpose: boolean; old: boolean }>()
   const unreadable = new Map(
-    failures.map(({ provider, reason }) => [provider === "*" ? "all programs" : provider, reason]),
+    failures.map(({ provider, reason }) => [provider === "*" ? ALL_PROGRAMS : provider, reason]),
   )
   const orNameIt = <T>(folder: string, read: () => T): T | undefined => {
     try {
@@ -83,7 +84,7 @@ export function recordLeftOut(
     for (const entry of orNameIt(folder, () => readdirSync(dir, { withFileTypes: true })) ?? []) {
       const at = path.join(dir, entry.name)
       const differs = named || DIFFERS_PER_CONVERSATION.test(entry.name)
-      const label = differs ? folder : `${folder}/${holdsAccounts ? "*" : entry.name}`
+      const label = differs ? folder : `${folder}/${holdsAccounts ? "*" : entry.name.replace(/\.\d+$/, ".*")}`
       if (entry.isDirectory()) {
         if (!HOLDS_NO_CONVERSATION.test(entry.name)) look(at, label, differs)
         continue
@@ -188,7 +189,12 @@ export function leftOutLines(
   const firstDays = Object.entries(goesBackTo).map(
     ([program, first]) => `${program} ${new Date(first).toLocaleDateString("sv-SE")}`,
   )
+  const notRead = (all: boolean): string[] =>
+    unreadable
+      .filter(({ folder }) => (folder === ALL_PROGRAMS) === all)
+      .map(({ folder, reason }) => `left out: ${folder}, not read (${reason})`)
   return [
+    ...notRead(true),
     ...(conversations === 0
       ? []
       : [`left out: ${conversations} conversations that aren't in this index: ${names(folders)}`]),
@@ -197,7 +203,7 @@ export function leftOutLines(
       : [
           `left out: ${sumOf(older)} conversations older than ${WHOLE_FOR_DAYS} days that aren't in this index yet: ${names(older)}`,
         ]),
-    ...unreadable.map(({ folder, reason }) => `left out: ${folder}, not read (${reason})`),
+    ...notRead(false),
     ...partsNotRead.map((part) => `left out: ${part}`),
     ...(firstDays.length === 0 ? [] : [`this index goes back to: ${firstDays.join(", ")}`]),
     ...(onPurpose === 0 ? [] : [`left out on purpose, by .recall-ignore: ${onPurpose}`]),
