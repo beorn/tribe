@@ -567,7 +567,9 @@ describe("generic direct-message delivery resolution", () => {
     expect(refusedNoAt.detail).toContain(
       'nobody named "dev/24" is connected or on record (no-session-record): it is switched off, or the name is wrong',
     )
-    expect(refusedNoAt.detail).toContain('address "@dev/24", the nearest live seat')
+    expect(refusedNoAt.detail).toContain(
+      'address "@dev/24" only if that is who you meant; ask whoever runs the team, or retry later',
+    )
     expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = 'req-bare-dev24'").get()).toBeNull()
 
     const offlineNotice = resultJson(

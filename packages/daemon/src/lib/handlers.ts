@@ -2019,9 +2019,8 @@ function resolveDirectDelivery(
       detail:
         `at admission snapshot ${snapshot}, nobody named ${JSON.stringify(recipient)} is connected or on record ` +
         `(no-session-record): it is switched off, or the name is wrong; ` +
-        (nearest === undefined
-          ? "ask whoever runs the team, or retry later"
-          : `address ${JSON.stringify(nearest)}, the nearest live seat, or retry later`),
+        (nearest === undefined ? "" : `address ${JSON.stringify(nearest)} only if that is who you meant; `) +
+        "ask whoever runs the team, or retry later",
     }
   }
   return {
