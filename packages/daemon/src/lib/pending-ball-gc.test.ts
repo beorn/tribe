@@ -4,8 +4,8 @@
  * A `pending_request` ball that never gets a reply (dead recipient, out-of-band
  * close, bead-closed handoff) used to stay "open" forever and pollute
  * `tribe.pending` (@km/tribe/19996 — chief saw ~124 stale balls). Two paths:
- *  - periodic auto-GC in `cleanupOldData` (ball never outlives its message's 7d
- *    retention);
+ *  - periodic auto-GC in `cleanupOldData` (7d after a ball's opening or its due
+ *    time, whichever is later);
  *  - the scoped `gcStalePendingForRecipient` engine behind the explicit
  *    scoped `tribe.pending` prune/close operations.
  * Neither deletes message history; each production path records a typed
@@ -485,7 +485,9 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
         },
         { request: "fresh" },
       )
-      db.prepare("UPDATE pending_request SET opened_at = ? WHERE request_id = 'stale'").run(now - 8 * DAY)
+      db.prepare("UPDATE pending_request SET opened_at = ?1, expires_at = ?1 WHERE request_id = 'stale'").run(
+        now - 8 * DAY,
+      )
       db.prepare("UPDATE pending_request SET opened_at = ? WHERE request_id = 'fresh'").run(now - 1 * DAY)
 
       cleanupOldData(ctx)
@@ -500,6 +502,26 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
           settlement: "gc-expired",
         }),
       ])
+    } finally {
+      db.close()
+    }
+  })
+
+  it("auto-GC keeps an old ball its owner renewed until seven days after its due time (#49512)", () => {
+    const { db, stmts } = setup()
+    try {
+      const now = Date.now()
+      const ctx = makeContext(db, stmts)
+      const openedAt = now - 8 * DAY
+      openBall(stmts, { id: "renewed", recipient: "@chief", openedAt, expiresAt: now + DAY })
+      openBall(stmts, { id: "just-due", recipient: "@chief", openedAt, expiresAt: now - 60_000 })
+      openBall(stmts, { id: "long-due", recipient: "@chief", openedAt: now - 20 * DAY, expiresAt: now - 8 * DAY })
+      openBall(stmts, { id: "no-due", recipient: "@chief", openedAt })
+
+      cleanupOldData(ctx)
+
+      expect(openIds(stmts, "@chief").toSorted()).toEqual(["just-due", "renewed"])
+      expect(settlementFacts(db).map((fact) => fact.request_id)).toEqual(["long-due", "no-due"])
     } finally {
       db.close()
     }
@@ -1202,7 +1224,9 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       handleToolCall(sender, "tribe.pending", { owner: "@chief", close: "withdrawn" }, makeOpts())
 
       track("gc", "never answered before retention")
-      db.prepare("UPDATE pending_request SET opened_at = ? WHERE request_id = 'gc'").run(Date.now() - 8 * DAY)
+      db.prepare("UPDATE pending_request SET opened_at = ?1, expires_at = ?1 WHERE request_id = 'gc'").run(
+        Date.now() - 8 * DAY,
+      )
       cleanupOldData(sender)
 
       const incident = { emitter: "test-monitor", subject: "yrd-runner", condition: "absent" }

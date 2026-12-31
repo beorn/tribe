@@ -887,9 +887,9 @@ export function cleanupOldData(ctx: TribeContext, options: CleanupOptions = {}):
   // statement preserves durable authority namespaces such as launch takeover.
   ctx.stmts.cleanupDedup.run({ $cutoff: now_ms - 24 * 60 * 60 * 1000 })
   // Ball-tracker GC (@km/tribe/20008): a pending request that never got a reply
-  // would otherwise stay "open" forever and pollute tribe.pending. Tie the GC to
-  // the SAME cutoff as message retention — a ball never outlives the message that
-  // opened it. Fresh request/reply balls (well within 7d) are untouched. Each
+  // would otherwise stay "open" forever and pollute tribe.pending. The SAME
+  // cutoff as message retention counts from a ball's opening or its due time,
+  // whichever is later: an alarm its owner keeps renewing stays (#49512). Each
   // stale row gets a recoverable gc-expired journal fact before active ownership
   // is removed; source message history remains subject only to normal retention.
   const pendingDel = ctx.db.transaction(() => {

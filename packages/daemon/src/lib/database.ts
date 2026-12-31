@@ -3094,7 +3094,7 @@ export function createStatements(db: Database) {
 		FROM pending_request p
 		LEFT JOIN messages m ON m.id = p.message_id
 		LEFT JOIN messages_archive a ON a.id = p.message_id
-		WHERE p.opened_at < $cutoff
+		WHERE MAX(p.opened_at, COALESCE(p.expires_at, p.opened_at)) < $cutoff
 		ORDER BY p.opened_at, p.request_id, p.recipient
 	`),
 
