@@ -97,23 +97,23 @@ describe("generic direct-message delivery resolution", () => {
 
   // 32959 seat rename Step A: old and new names are both live through the overlap, so each old name's row is a
   // bounce, never a refuse, and it fires only when the old name has no connected, PID-live transport.
-  it.each([
-    ["@cpo/update", "@chief/update"],
-    ["@cpo/terminal", "@cpo/term"],
-  ])("keeps mail on live renamed seat %s and bounces to %s only when it has no live transport", (old, successor) => {
-    const policy = parseDeliveryFallbackPolicy(tribeHabModule.wire.env.TRIBE_DELIVERY_FALLBACKS)
-    expect(policy?.resolveDelivery({ recipient: old, answerableNames: new Set([old, successor]) })).toEqual({
-      status: "accepted",
-      state: "online",
-    })
-    expect(policy?.resolveDelivery({ recipient: old, answerableNames: new Set([successor]) })).toEqual({
-      status: "accepted",
-      state: "bounced",
-      to: successor,
-      reason: `no answer-capable transport observed for ${old}; matched exact name ${old}`,
-    })
-    expect(policy?.retiredNames.has(old)).toBe(false)
-  })
+  it.each([["@cpo/terminal", "@cpo/term"]])(
+    "keeps mail on live renamed seat %s and bounces to %s only when it has no live transport",
+    (old, successor) => {
+      const policy = parseDeliveryFallbackPolicy(tribeHabModule.wire.env.TRIBE_DELIVERY_FALLBACKS)
+      expect(policy?.resolveDelivery({ recipient: old, answerableNames: new Set([old, successor]) })).toEqual({
+        status: "accepted",
+        state: "online",
+      })
+      expect(policy?.resolveDelivery({ recipient: old, answerableNames: new Set([successor]) })).toEqual({
+        status: "accepted",
+        state: "bounced",
+        to: successor,
+        reason: `no answer-capable transport observed for ${old}; matched exact name ${old}`,
+      })
+      expect(policy?.retiredNames.has(old)).toBe(false)
+    },
+  )
 
   // @yrd retired 2026-08-31; the declaration moved from a bounce row to a
   // refuse row alongside @fleet (@ag/tribe/tribe-membership-projection-
@@ -468,12 +468,14 @@ describe("generic direct-message delivery resolution", () => {
     )
 
     expect(refused).toMatchObject({
-      error: "tribe.send: failed to deliver to @ci - no seat is named @ci",
+      error: "tribe.send: failed to deliver to @ci - nobody named @ci is connected or on record",
       delivery_failure_id: expect.any(String),
       observed_at: expect.any(String),
     })
-    expect(refused.detail).toContain('no session ever held "@ci" (no-session-record)')
-    expect(refused.detail).toContain("address a name the team lists, or retry later")
+    expect(refused.detail).toContain(
+      'nobody named "@ci" is connected or on record (no-session-record): it is switched off, or the name is wrong',
+    )
+    expect(refused.detail).toContain("ask whoever runs the team, or retry later")
     expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = 'req-offline-ci'").get()).toBeNull()
     expect(
       db.prepare("SELECT id FROM messages WHERE kind = 'direct' AND content = 'run the integration gate'").get(),
@@ -498,10 +500,12 @@ describe("generic direct-message delivery resolution", () => {
       ),
     )
     expect(refusedUnknownPull).toMatchObject({
-      error: "tribe.send: failed to deliver to @never-seen - no seat is named @never-seen",
+      error: "tribe.send: failed to deliver to @never-seen - nobody named @never-seen is connected or on record",
       delivery_failure_id: expect.any(String),
     })
-    expect(refusedUnknownPull.detail).toContain('"@never-seen" (no-session-record)')
+    expect(refusedUnknownPull.detail).toContain(
+      'nobody named "@never-seen" is connected or on record (no-session-record)',
+    )
 
     // 25807 row 1: an unknown name close to a live seat names it; @never-seen above is close to none, so its
     // refusal is unchanged.
@@ -514,7 +518,7 @@ describe("generic direct-message delivery resolution", () => {
       ),
     )
     expect(refusedBareName.error).toBe(
-      "tribe.send: failed to deliver to dev - no seat is named dev; did you mean @dev?",
+      "tribe.send: failed to deliver to dev - nobody named dev is connected or on record; did you mean @dev?",
     )
     expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = 'req-unknown-pull'").get()).toBeNull()
 
@@ -558,9 +562,11 @@ describe("generic direct-message delivery resolution", () => {
       ),
     )
     expect(refusedNoAt.error).toBe(
-      "tribe.send: failed to deliver to dev/24 - no seat is named dev/24; did you mean @dev/24?",
+      "tribe.send: failed to deliver to dev/24 - nobody named dev/24 is connected or on record; did you mean @dev/24?",
     )
-    expect(refusedNoAt.detail).toContain('no session ever held "dev/24" (no-session-record)')
+    expect(refusedNoAt.detail).toContain(
+      'nobody named "dev/24" is connected or on record (no-session-record): it is switched off, or the name is wrong',
+    )
     expect(refusedNoAt.detail).toContain('address "@dev/24", the nearest live seat')
     expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = 'req-bare-dev24'").get()).toBeNull()
 
@@ -783,10 +789,12 @@ describe("generic direct-message delivery resolution", () => {
     )
 
     expect(refused).toMatchObject({
-      error: "tribe.send: failed to deliver to @stale - no seat is named @stale",
+      error: "tribe.send: failed to deliver to @stale - nobody named @stale is connected or on record",
       delivery_failure_id: expect.any(String),
     })
-    expect(refused.detail).toContain('no session ever held "@stale" (no-session-record)')
+    expect(refused.detail).toContain(
+      'nobody named "@stale" is connected or on record (no-session-record): it is switched off, or the name is wrong',
+    )
     expect(db.prepare("SELECT request_id FROM pending_request WHERE request_id = ?").get("req-stale")).toBeNull()
   })
 

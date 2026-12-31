@@ -67,11 +67,10 @@ export default {
       // #41051 (@cto 304459f5, option B): an unverified session (the operator's Mac or phone) never joins Wire; its
       // refused send names where it can reach a seat instead, and the sender relays that word for word.
       TRIBE_UNVERIFIED_SEND_ROUTE: "To reach {to}, write in its Hightea room or on Telegram to @chief/chat.",
-      // 32959 seat rename Step A: @cpo/update -> @chief/update, @cpo/terminal -> @cpo/term. Bounce rows, never refuse:
-      // both names stay live through the overlap, and a bounce fires only while the old name has no connected,
-      // PID-live transport (delivery-resolution.ts resolveDelivery), so a live @cpo/update keeps its own mail.
+      // 32959 seat rename Step A: @cpo/terminal -> @cpo/term. A bounce row, never refuse: it fires only while the old
+      // name has no connected, PID-live transport (delivery-resolution.ts resolveDelivery).
       TRIBE_DELIVERY_FALLBACKS:
-        '[{"name":"@fleet","to":"@chief","action":"refuse"},{"name":"@ci","to":"@chief"},{"name":"@yrd","to":"@chief","action":"refuse"},{"name":"@fable/0","to":"@chief","action":"refuse"},{"name":"@fable/1","to":"@chief","action":"refuse"},{"name":"@cpo/update","to":"@chief/update"},{"name":"@cpo/terminal","to":"@cpo/term"}]',
+        '[{"name":"@fleet","to":"@chief","action":"refuse"},{"name":"@ci","to":"@chief"},{"name":"@yrd","to":"@chief","action":"refuse"},{"name":"@fable/0","to":"@chief","action":"refuse"},{"name":"@fable/1","to":"@chief","action":"refuse"},{"name":"@cpo/terminal","to":"@cpo/term"}]',
     },
     // oxfmt-ignore
     stateRoots: ["${TRIBE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/tribe/tribe.db}", "${TRIBE_SOCKET:-${XDG_RUNTIME_DIR:-$HOME/.local/share/tribe}/tribe.sock}"],
