@@ -521,7 +521,11 @@ describe("pending-ball GC (@km/tribe/20008)", () => {
       cleanupOldData(ctx)
 
       expect(openIds(stmts, "@chief").toSorted()).toEqual(["just-due", "renewed"])
-      expect(settlementFacts(db).map((fact) => fact.request_id)).toEqual(["long-due", "no-due"])
+      expect(
+        settlementFacts(db)
+          .map((fact) => fact.request_id)
+          .toSorted(),
+      ).toEqual(["long-due", "no-due"])
     } finally {
       db.close()
     }

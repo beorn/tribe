@@ -2003,7 +2003,8 @@ function resolveDirectDelivery(
       detail: longDetail,
     }
   }
-  // A name no session ever held is usually a typo of a live one (25807 row 1): name it. A known seat that is only
+  // A name with no session record is a typo of a live one (25807 row 1): name it. Or a seat switched off for so long
+  // that its record is gone (#49402), so the answer never calls the name wrong. A known seat that is only
   // offline keeps the plain refusal, so its author is never steered to a different seat.
   if (original.owner_transport_reason === "no-session-record") {
     const nearest = nearestLiveName(
@@ -2013,13 +2014,13 @@ function resolveDirectDelivery(
     return {
       status: "unresolved",
       reason:
-        `failed to deliver to ${recipient} - no seat is named ${recipient}` +
+        `failed to deliver to ${recipient} - nobody named ${recipient} is connected or on record` +
         (nearest === undefined ? "" : `; did you mean ${nearest}?`),
       detail:
-        `at admission snapshot ${snapshot}, no session ever held ${JSON.stringify(recipient)} ` +
-        `(no-session-record); ` +
+        `at admission snapshot ${snapshot}, nobody named ${JSON.stringify(recipient)} is connected or on record ` +
+        `(no-session-record): it is switched off, or the name is wrong; ` +
         (nearest === undefined
-          ? "address a name the team lists, or retry later"
+          ? "ask whoever runs the team, or retry later"
           : `address ${JSON.stringify(nearest)}, the nearest live seat, or retry later`),
     }
   }
