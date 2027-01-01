@@ -70,7 +70,7 @@ export default {
       // 32959 seat rename Step A: @cpo/terminal -> @cpo/term. A bounce row, never refuse: it fires only while the old
       // name has no connected, PID-live transport (delivery-resolution.ts resolveDelivery).
       TRIBE_DELIVERY_FALLBACKS:
-        '[{"name":"@fleet","to":"@chief","action":"refuse"},{"name":"@ci","to":"@chief"},{"name":"@yrd","to":"@chief","action":"refuse"},{"name":"@fable/0","to":"@chief","action":"refuse"},{"name":"@fable/1","to":"@chief","action":"refuse"},{"name":"@cpo/terminal","to":"@cpo/term"}]',
+        '[{"name":"@fleet","to":"@chief","action":"refuse"},{"name":"@ci","to":"@chief"},{"name":"@yrd","to":"@chief","action":"refuse"},{"name":"@fable/0","to":"@chief","action":"refuse"},{"name":"@fable/1","to":"@chief","action":"refuse"},{"name":"@cpo/terminal","to":"@cpo/term"},{"name":"@cpo/plat","to":"@cpo/infra"}]',
     },
     // oxfmt-ignore
     stateRoots: ["${TRIBE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/tribe/tribe.db}", "${TRIBE_SOCKET:-${XDG_RUNTIME_DIR:-$HOME/.local/share/tribe}/tribe.sock}"],
