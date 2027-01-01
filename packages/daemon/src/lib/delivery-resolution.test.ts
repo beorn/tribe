@@ -95,9 +95,12 @@ describe("generic direct-message delivery resolution", () => {
     })
   })
 
-  // 32959 seat rename Step A: old and new names are both live through the overlap, so each old name's row is a
+  // 32959 and 48537 seat renames: old and new names are both live through the overlap, so each old name's row is a
   // bounce, never a refuse, and it fires only when the old name has no connected, PID-live transport.
-  it.each([["@cpo/terminal", "@cpo/term"]])(
+  it.each([
+    ["@cpo/terminal", "@cpo/term"],
+    ["@cpo/plat", "@cpo/infra"],
+  ])(
     "keeps mail on live renamed seat %s and bounces to %s only when it has no live transport",
     (old, successor) => {
       const policy = parseDeliveryFallbackPolicy(tribeHabModule.wire.env.TRIBE_DELIVERY_FALLBACKS)
